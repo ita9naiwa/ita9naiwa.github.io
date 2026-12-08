@@ -191,7 +191,6 @@
       let navHtml = `
         <div class="sidebar-header">
           <div>
-            <div class="brand-kicker">GPU Systems Textbook</div>
             <div class="brand-title"><a href="${resolveHref("index.html", isSubdir)}">GPU Engineering Bible</a></div>
           </div>
           <div class="sidebar-tools">
@@ -201,7 +200,8 @@
       `;
 
       parts.forEach((part) => {
-        navHtml += `<div class="nav-group-label">${part.name}</div><ul class="nav-list">`;
+        const expanded = part.items.some(ch => ch.id === currentId);
+        navHtml += `<details class="nav-part"${expanded ? " open" : ""}><summary>${part.name}</summary><ul class="nav-list">`;
         part.items.forEach((ch) => {
           const active = ch.id === currentId ? "active" : "";
           const dot = done[ch.id] ? `<span class="nav-done-dot" title="Completed"></span>` : "";
@@ -215,7 +215,7 @@
             </li>
           `;
         });
-        navHtml += `</ul>`;
+        navHtml += `</ul></details>`;
       });
 
       const h2s = Array.from(document.querySelectorAll(".chapter-container h2"));
