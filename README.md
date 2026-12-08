@@ -1,6 +1,6 @@
 # Hyunsung Lee's Blog
 
-Static Astro blog, deployed to GitHub Pages. Node 24 is recommended (`.nvmrc`).
+Static Astro blog, deployed to GitHub Pages. Node 26 (LTS) is recommended (`.nvmrc`).
 
 ## Theme
 
@@ -34,9 +34,9 @@ Only `assets/`, `toy-examples/`, the favicon, and Google verification file are c
 
 ## Deployment
 
-The workflow in `.github/workflows/deploy.yml` builds and tests pull requests. Pushes to `master` build, test, and deploy **only `dist/`** through GitHub Pages Actions.
+The workflow in `.github/workflows/deploy.yml` builds and tests pull requests. Pushes to `main` build, test, and deploy **only `dist/`** through GitHub Pages Actions.
 
-For the first Astro deployment, set the repository's **Settings → Pages → Build and deployment → Source** to **GitHub Actions**. The repository previously used the legacy Jekyll build from `master`; that setting must be switched when this migration is published.
+The repository uses **GitHub Actions** as its source under **Settings → Pages → Build and deployment**.
 
 Existing post URLs and pathname-based Utterances comments are preserved. Old `/page2/` pagination links are retained alongside `/page2.html`. RSS remains at `/feed.xml`, and the sitemap remains at `/sitemap.xml`.
 
