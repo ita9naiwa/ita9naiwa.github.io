@@ -110,13 +110,13 @@
     document.documentElement.setAttribute("data-theme", theme);
     try { localStorage.setItem(STORAGE_THEME, theme); } catch (_) {}
     document.querySelectorAll("[data-theme-toggle]").forEach((btn) => {
-      btn.textContent = theme === "light" ? "🌙 Dark" : "☀️ Light";
+      btn.textContent = theme === "light" ? "Dark" : "Light";
     });
   }
 
   function initTheme() {
     const saved = (() => { try { return localStorage.getItem(STORAGE_THEME); } catch (_) { return null; } })();
-    applyTheme(saved === "light" ? "light" : "dark");
+    applyTheme(saved === "dark" ? "dark" : "light");
   }
 
   // Root pages (index/references/exercises) link directly; chapter pages live one level down.
@@ -171,9 +171,9 @@
     const topbar = document.createElement("div");
     topbar.className = "mobile-topbar";
     topbar.innerHTML = `
-      <button type="button" class="icon-btn" id="mobile-menu-btn" aria-expanded="false" aria-controls="book-sidebar">☰ Contents</button>
+      <button type="button" class="icon-btn" id="mobile-menu-btn" aria-expanded="false" aria-controls="book-sidebar">Contents</button>
       <strong style="font-size:14px;">GPU Engineering Bible</strong>
-      <button type="button" class="icon-btn" data-theme-toggle>☀️ Light</button>
+      <button type="button" class="icon-btn" data-theme-toggle>Dark</button>
     `;
     document.body.prepend(topbar);
 
@@ -196,7 +196,7 @@
             <div class="brand-title"><a href="${resolveHref("index.html", isSubdir)}">GPU Engineering Bible</a></div>
           </div>
           <div class="sidebar-tools">
-            <button type="button" class="icon-btn" data-theme-toggle title="Toggle theme">☀️ Light</button>
+            <button type="button" class="icon-btn" data-theme-toggle title="Toggle theme">Dark</button>
             <button type="button" class="icon-btn" id="sidebar-collapse-btn" title="Hide sidebar ([)">◀</button>
           </div>
         </div>
@@ -255,7 +255,7 @@
     fab.className = "sidebar-fab";
     fab.id = "sidebar-reopen-btn";
     fab.title = "Show sidebar ([)";
-    fab.textContent = "☰ Contents";
+    fab.textContent = "Contents";
     document.body.appendChild(fab);
 
     function setSidebarCollapsed(collapsed) {
