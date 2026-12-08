@@ -115,8 +115,7 @@
   }
 
   function initTheme() {
-    const saved = (() => { try { return localStorage.getItem(STORAGE_THEME); } catch (_) { return null; } })();
-    applyTheme(saved === "dark" ? "dark" : "light");
+    document.documentElement.setAttribute("data-theme", "light");
   }
 
   // Root pages (index/references/exercises) link directly; chapter pages live one level down.
@@ -173,7 +172,7 @@
     topbar.innerHTML = `
       <button type="button" class="icon-btn" id="mobile-menu-btn" aria-expanded="false" aria-controls="book-sidebar">Contents</button>
       <strong style="font-size:14px;">GPU Engineering Bible</strong>
-      <button type="button" class="icon-btn" data-theme-toggle>Dark</button>
+      <span></span>
     `;
     document.body.prepend(topbar);
 
@@ -196,7 +195,6 @@
             <div class="brand-title"><a href="${resolveHref("index.html", isSubdir)}">GPU Engineering Bible</a></div>
           </div>
           <div class="sidebar-tools">
-            <button type="button" class="icon-btn" data-theme-toggle title="Toggle theme">Dark</button>
             <button type="button" class="icon-btn" id="sidebar-collapse-btn" title="Hide sidebar ([)">◀</button>
           </div>
         </div>
