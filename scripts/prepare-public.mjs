@@ -15,7 +15,7 @@ export async function preparePublic() {
       filter: source => !path.relative(root, source).split(path.sep).some(part => /^_?drafts?$/i.test(part) || part.startsWith('.')),
     });
   }
-  for (const app of ['itascanner', 'itaview']) {
+  for (const app of ['itascanner', 'itaview', 'gpu-bible']) {
     await cp(path.join(root, 'public', app), path.join(output, app), {
       recursive: true,
       filter: source => !path.basename(source).startsWith('.'),
