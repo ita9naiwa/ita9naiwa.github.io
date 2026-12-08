@@ -8,7 +8,7 @@
 
   // Single source of truth for navigation. Paths are relative to the book root.
   const CHAPTERS = [
-    { id: "index", num: "00", week: "Roadmap", title: "Roadmap & Study Hub", hours: 1, path: "index.html", part: "Start" },
+    { id: "index", num: "00", week: "Overview", title: "Overview & Contents", hours: 1, path: "index.html", part: "Start" },
     { id: "ch01", num: "01", week: "Week 1", title: "GPU Hardware, SIMT & Roofline", hours: 12, path: "chapters/ch01_gpu_hardware_roofline.html", part: P1 },
     { id: "ch02", num: "02", week: "Week 2", title: "CUDA Core Patterns: Coalescing, Shuffle, Reduce", hours: 12, path: "chapters/ch02_cuda_core_patterns.html", part: P1 },
     { id: "ch03", num: "03", week: "Week 3", title: "PTX, SASS & the Memory Model", hours: 12, path: "chapters/ch03_ptx_sass_memory_model.html", part: P1 },
@@ -192,7 +192,7 @@
       let navHtml = `
         <div class="sidebar-header">
           <div>
-            <div class="brand-kicker">14-Week Mastery Book</div>
+            <div class="brand-kicker">GPU Systems Textbook</div>
             <div class="brand-title"><a href="${resolveHref("index.html", isSubdir)}">GPU Engineering Bible</a></div>
           </div>
           <div class="sidebar-tools">
@@ -303,7 +303,7 @@
           <div class="complete-bar">
             <div>
               <strong>Chapter progress</strong>
-              <div style="font-size:13px; color:var(--muted);">Your browser saves this. It shows on the 14-week progress table on the home page.</div>
+              <div style="font-size:13px; color:var(--muted);">Saved locally in your browser.</div>
             </div>
             <button type="button" class="lab-btn ${isDone ? "lab-btn-primary" : ""}" id="toggle-complete-btn">
               ${isDone ? "✓ Done (click to undo)" : "○ Mark this chapter as done"}
@@ -313,7 +313,7 @@
         <div class="chapter-footer">${completeHtml}
           <div class="pager">
             ${prev ? `<a href="${resolveHref(prev.path, isSubdir)}"><div class="pager-dir">← Previous</div><div class="pager-title">${prev.num}. ${prev.title}</div></a>` : ""}
-            ${next ? `<a href="${resolveHref(next.path, isSubdir)}" style="text-align:right;"><div class="pager-dir">Next →</div><div class="pager-title">${next.num}. ${next.title}</div></a>` : `<a href="${resolveHref("index.html", isSubdir)}" style="text-align:right;"><div class="pager-dir">Finish →</div><div class="pager-title">Back to the full roadmap</div></a>`}
+            ${next ? `<a href="${resolveHref(next.path, isSubdir)}" style="text-align:right;"><div class="pager-dir">Next →</div><div class="pager-title">${next.num}. ${next.title}</div></a>` : `<a href="${resolveHref("index.html", isSubdir)}" style="text-align:right;"><div class="pager-dir">Finish →</div><div class="pager-title">Back to Overview</div></a>`}
           </div>
         </div>
       `;
