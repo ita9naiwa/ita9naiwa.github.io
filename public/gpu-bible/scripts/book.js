@@ -23,9 +23,9 @@
     { id: "ch12", num: "12", week: "Week 12", title: "Distributed Systems & Capstone", hours: 16, path: "chapters/ch12_distributed_systems_capstone.html", part: P5 },
     { id: "ch13", num: "13", week: "Week 13", title: "CuTe DSL in Python", hours: 14, path: "chapters/ch13_cute_dsl_python.html", part: P6 },
     { id: "ch14", num: "14", week: "Week 14", title: "Python-Native CUDA: cuTile, cuda.core, Helion & TileLang", hours: 14, path: "chapters/ch14_python_native_cuda_cutile.html", part: P6 },
-    { id: "references", num: "R", week: "Library", title: "References (Verified Library)", hours: 0, path: "references.html", part: "Library" },
+    { id: "references", num: "R", week: "Library", title: "References", hours: 0, path: "references.html", part: "Library" },
     { id: "exercises", num: "EX", week: "Workbook", title: "Exercises & Capstone Projects", hours: 0, path: "exercises.html", part: "Library" },
-    { id: "cheatsheet", num: "CS", week: "Cheat Sheet", title: "Must-Remember Cheat Sheet", hours: 0, path: "cheatsheet.html", part: "Library" }
+    { id: "cheatsheet", num: "CS", week: "Cheat Sheet", title: "Cheat Sheet", hours: 0, path: "cheatsheet.html", part: "Library" }
   ];
 
   const EXERCISE_IDS = [];

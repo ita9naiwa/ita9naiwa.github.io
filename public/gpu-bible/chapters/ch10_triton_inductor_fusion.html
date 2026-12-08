@@ -21,13 +21,6 @@
     <div class="chapter-container">
 
       <header class="chapter-hero">
-        <div class="hero-meta">
-          <span class="badge badge-blue">Week 10</span>
-          <span class="badge badge-green">About 10 hours</span>
-          <span class="badge badge-purple">Fusion Calculator + Framework Matrix</span>
-          <span class="badge badge-amber">Intermediate</span>
-          <span class="badge badge-rose">B300 (SM103) · Triton · torch.compile · custom op</span>
-        </div>
         <h1>Chapter 10 · Triton, Inductor &amp; Fusion Design</h1>
         <p class="lead">Chapter 9 fused attention so its intermediate score matrix never touches HBM. The remaining transformer layers—RMSNorm, RoPE, SwiGLU, and AdaLN—do even less math for each byte they move. Their run time is set by the bytes moved to and from HBM (high-bandwidth memory, the GPU's main memory), so the biggest gain is to avoid round trips of intermediate tensors. This chapter counts those bytes, writes a fused kernel in Triton, connects it to training with a custom op, and gives a ladder for choosing a tool.</p>
       </header>
@@ -1181,7 +1174,7 @@ ALL CHECKS PASSED
 <div class="code-block"><div class="code-header"><span>Practice problem tests · run from the book root</span><button type="button" class="copy-btn">Copy</button></div><pre><code>python -m pytest -q exercises/test_practice_ch10.py</code></pre></div>
 </div>
 <div class="card">
-<h3 id="practice-p1"><span class="badge badge-amber">Practice 1 · ★★</span> A 130 µs "accurate" RMSNorm: the HBM cost of one float() line</h3>
+<h3 id="practice-p1">Practice 1. A 130 µs "accurate" RMSNorm: the HBM cost of one float() line</h3>
 <p>The training team wrote this reference function. It casts the values to FP32 with <code>.float()</code> for numerical safety. Its inputs <code>x, r, w</code> and its outputs <code>y, h</code> are BF16.</p>
 <p>A timeline profile from Nsight Systems (<code>nsys</code>, a timeline profiler) shows that this one function takes <strong>130 µs</strong> on a B300. Assume M = 4096 tokens and D = 4096, which are made-up numbers. The team lead says: "Section 1.1 says fusion gives 2×, so the fused version will take 65 µs."</p>
 <div class="code-block"><div class="code-header"><span>add_norm_ref.py · reference implementation</span><button type="button" class="copy-btn">Copy</button></div><pre><code>def add_norm_ref(x, r, w, eps=1e-6):                 # x, r, w : bf16
@@ -1247,7 +1240,7 @@ ALL CHECKS PASSED
 </div>
 
 <div class="card">
-<h3 id="practice-p2"><span class="badge badge-amber">Practice 2 · ★★</span> Fusing RoPE: expand cos and sin, or keep a table?</h3>
+<h3 id="practice-p2">Practice 2. Fusing RoPE: expand cos and sin, or keep a table?</h3>
 <p>Apply RoPE (rotary position embedding, which rotates pairs of values by a position-based angle) to the <code>q</code> tensor of a Llama-style model. Here batch = 8, seq = 2048, heads = 32 and head_dim = 128, all in BF16. So there are M = 8 × 2048 = 16384 tokens, and the hidden size is D = 32 × 128 = 4096.</p>
 <p>The Hugging Face style eager code <code>q * cos + rotate_half(q) * sin</code> moves 11MD elements, as in section 1.2. This count assumes that cos and sin are expanded to M×D.</p>
 <p>Compare two fused designs. Design A has the host expand cos and sin to M×D. Its kernel reads x, cos and sin, which is the 4MD of the main text.</p>
@@ -1313,7 +1306,7 @@ def _rope_kernel(X, COS, SIN, OUT, SEQ, D, HEAD_DIM: tl.constexpr, BLOCK: tl.con
 </div>
 
 <div class="card">
-<h3 id="practice-p3"><span class="badge badge-amber">Practice 3 · ★★★</span> When does launch overhead stop dominating as the decode batch grows?</h3>
+<h3 id="practice-p3">Practice 3. When does launch overhead stop dominating as the decode batch grows?</h3>
 <p>You serve an 80-layer model. Each layer has two chains of residual add plus RMSNorm, one before attention and one before the FFN (feed-forward network). The hidden size is D = 8192, and the data is BF16.</p>
 <p>Decode, the step that makes one new token, runs every layer once per token. Assume a launch overhead of 5 µs per kernel, an achieved efficiency of 0.8, and a B300 vendor bandwidth of 8 TB/s. The unfused chain has 4 kernels, and the fused chain has 1.</p>
 <p>(a) Take M = 1, the batch-1 decode. Find the unfused and fused time of one chain, and the speedup. (b) For the whole model (160 chains), find the time difference per token.</p>
@@ -1372,7 +1365,7 @@ def _rope_kernel(X, COS, SIN, OUT, SEQ, D, HEAD_DIM: tl.constexpr, BLOCK: tl.con
 </div>
 
 <div class="card">
-<h3 id="practice-p4"><span class="badge badge-amber">Practice 4 · ★★★</span> Bug hunt: the kernel autotune called "fastest"</h3>
+<h3 id="practice-p4">Practice 4. Bug hunt: the kernel autotune called "fastest"</h3>
 <p>A teammate added autotune to the single-pass RMSNorm kernel of section 2. Autotune is the Triton decorator that times candidate configs and keeps the fastest.</p>
 <p>The unit test passes on a small test model with D = 1024. In production with D = 8192, the loss turns into NaN.</p>
 <p>As a quick fix, the launcher now sets BLOCK = next_power_of_2(D). The NaN is gone. But another model with D = 5000 now returns outputs that are "a bit too big".</p>
@@ -1452,7 +1445,7 @@ for M, D in [(1, 4096), (7, 5000), (3, 8192), (2, 12288)]:
 </div>
 
 <div class="card">
-<h3 id="practice-p5"><span class="badge badge-amber">Practice 5 · ★★★</span> Designing shape buckets inside recompile_limit = 8</h3>
+<h3 id="practice-p5">Practice 5. Designing shape buckets inside recompile_limit = 8</h3>
 <p>You serve a model compiled with <code>torch.compile</code>. Request sequence lengths run from 1 to 2048.</p>
 <p>The log repeats lines like these. The format differs by version, so treat them as an example.</p>
 <div class="code-block"><div class="code-header"><span>TORCH_LOGS=recompiles (example)</span><button type="button" class="copy-btn">Copy</button></div><pre><code>Recompiling function forward in model.py:41
@@ -1561,7 +1554,7 @@ def best_buckets(lengths, k):
 </div>
 
 <div class="card">
-<h3 id="practice-p6"><span class="badge badge-amber">Practice 6 · ★★★★</span> Training quietly gets worse: catch two backward bugs with gradcheck</h3>
+<h3 id="practice-p6">Practice 6. Training quietly gets worse: catch two backward bugs with gradcheck</h3>
 <p>A teammate took over the <code>FusedAddRMSNorm</code> of section 4 and sent a pull request. The forward test passes, but the training curve falls more slowly than the reference. The backward code was changed to this:</p>
 <div class="code-block"><div class="code-header"><span>pr_backward.py · code to review (it also runs on CPU)</span><button type="button" class="copy-btn">Copy</button></div><pre><code>def backward(ctx, gy, gh):
     h, rstd, w = ctx.saved_tensors
@@ -1621,7 +1614,7 @@ def best_buckets(lengths, k):
 </div>
 
 <div class="card">
-<h3 id="practice-p7"><span class="badge badge-amber">Practice 7 · ★★★★</span> Coding: a two-pass kernel for when a row does not fit at D = 32768</h3>
+<h3 id="practice-p7">Practice 7. Coding: a two-pass kernel for when a row does not fit at D = 32768</h3>
 <p>You need RMSNorm with a residual add, where M = 8192 and D = 32768, in BF16. If one program instance keeps the whole row in registers, the row takes 128 KiB in FP32. That is over the 64 KiB budget in section 1.3(b).</p>
 <p>So write a two-pass kernel. It sweeps the row in chunks of BLOCK = 4096 columns.</p>
 <p>(a) Find the HBM element count and the time of two strategies. In <strong>store_h</strong>, pass 1 writes h to HBM, and pass 2 reads h back. In <strong>recompute</strong>, pass 2 rereads x and r and recomputes h, while pass 1 still writes h.</p>
