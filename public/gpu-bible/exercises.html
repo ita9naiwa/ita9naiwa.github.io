@@ -1,0 +1,778 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Exercises and practice sets | GPU Engineering Bible</title>
+<link rel="stylesheet" href="styles/book.css">
+</head>
+<body data-chapter="exercises">
+<div class="book-layout">
+  <aside class="sidebar" id="book-sidebar"></aside>
+  <main class="main-content">
+    <div class="chapter-container">
+
+      <header class="chapter-hero" id="top">
+        <div class="hero-meta">
+          <span class="badge badge-blue">Workbook</span>
+          <span class="badge badge-green">14 sets · hand calculations and coding labs</span>
+          <span class="badge badge-purple">3 capstones</span>
+        </div>
+        <h1>Exercises and capstone projects</h1>
+        <p class="lead">You learn GPU programming by doing it. Each chapter has one set of paper calculations, bug hunts, and small coding labs. This page shows three key problems from every set, each with a full solution. You can check your own code with pytest.</p>
+        <p><a href="index.html">Back to the book hub</a></p>
+      </header>
+
+      <div class="objectives-box">
+        <strong>After this workbook you can</strong>
+        <div class="objective-item">Estimate the key quantities by hand and check them in code. These are the roofline (the performance ceiling set by compute and memory) and occupancy (the share of an SM's warp slots that hold resident warps). The other topics are coalescing (merging the memory accesses of one warp), banks (the slots of shared memory), and layouts (the rule that maps an index to an address).</div>
+        <div class="objective-item">Decide with a rule model whether an order of operations has a data race, and explain why a pipeline deadlocks (the stages wait for each other and stop). Then fix both.</div>
+        <div class="objective-item">Write a performance report that keeps measured values apart from assumed values (the capstones).</div>
+      </div>
+
+      <div class="callout callout-warn"><div class="callout-title">The calculation model of this workbook</div>
+        <p>The hand calculations and the Python checks are arithmetic and rule models that run on a CPU. They use the B300 (SM103) constants of this book, because the B300 is the primary reference GPU. Chapter 1 gives the source of each B300 value.</p>
+        <p>The B300 constants are 8 TB/s per GPU of vendor HBM bandwidth (HBM is high-bandwidth memory, and 6.72 TB/s per GPU is measured), 75 TFLOP/s per GPU of FP32, and 2,250 TFLOP/s per GPU of BF16 dense. The GPU has 148 SMs per GPU, 65,536 registers per SM, and a maximum SM clock of 2.032 GHz. A few values are rules of thumb: a link efficiency of 0.8, a kernel launch overhead of 5 µs per launch, and the thresholds for ncu (the NVIDIA Nsight Compute profiler).</p>
+        <p>With these numbers, you can find the bottleneck and estimate run time before you write code. On another GPU, replace these constants with its own measured values. The same formulas still apply.</p></div>
+
+      <div id="colab-bar" class="card" style="margin-bottom:18px;">
+        <strong>Run the companion labs in Google Colab:</strong>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;"><a class="lab-btn" href="https://colab.research.google.com/github/ita9naiwa/ita9naiwa.github.io/blob/main/public/gpu-bible/colab/01_foundations_cuda_gemm.ipynb" target="_blank" rel="noopener">Part I (Ch01–04)</a> <a class="lab-btn" href="https://colab.research.google.com/github/ita9naiwa/ita9naiwa.github.io/blob/main/public/gpu-bible/colab/02_cute_layout_swizzle.ipynb" target="_blank" rel="noopener">Part II (Ch05–06)</a> <a class="lab-btn" href="https://colab.research.google.com/github/ita9naiwa/ita9naiwa.github.io/blob/main/public/gpu-bible/colab/03_hopper_blackwell_async.ipynb" target="_blank" rel="noopener">Part III (Ch07–08)</a> <a class="lab-btn" href="https://colab.research.google.com/github/ita9naiwa/ita9naiwa.github.io/blob/main/public/gpu-bible/colab/04_flash_attention_triton.ipynb" target="_blank" rel="noopener">Part IV (Ch09–10)</a> <a class="lab-btn" href="https://colab.research.google.com/github/ita9naiwa/ita9naiwa.github.io/blob/main/public/gpu-bible/colab/05_profiling_distributed.ipynb" target="_blank" rel="noopener">Part V (Ch11–12)</a> <a class="lab-btn" href="https://colab.research.google.com/github/ita9naiwa/ita9naiwa.github.io/blob/main/public/gpu-bible/colab/06_python_native_cute_dsl_cutile.ipynb" target="_blank" rel="noopener">Part VI (Ch13–14)</a></div>
+      </div>
+
+      <h2 id="how-to">1. How to work through a set</h2>
+      <ol>
+        <li><strong>Solve on paper first.</strong> Open the problem file (<code>exercises/problems/exNN_*.md</code>) and do the hand calculations. Write down your answers, then open <em>Show solution</em> on this page. If you are stuck, read only the hint of the problem.</li>
+        <li><strong>Check with code.</strong> Call the functions in <code>exercises/solutions/exNN_*.py</code>. The comments in each module show the derivation.</li>
+        <li><strong>Build it yourself.</strong> Hide the solution module and write the functions with the same names. Then point the tests at your own code.</li>
+        <li><strong>Compare with the buggy version.</strong> Many sets include a wrong implementation (<code>buggy_*</code>). You must be able to say for which inputs the bug shows up.</li>
+      </ol>
+      <div class="code-block"><div class="code-header"><span>Core sets · ex01–ex12 · from the book root (94 tests)</span><button type="button" class="copy-btn">Copy</button></div>
+<pre><code>python -m pytest -q exercises/test_part1.py             # ex01–ex06 core problems (55 tests)
+python -m pytest -q exercises/test_part2.py             # ex07–ex12 core problems (39 tests)
+python -m pytest -q exercises/test_solutions.py         # cross-check of the whole set (6 tests)
+python -m pytest -q exercises   # everything (465 tests)</code></pre></div>
+      <p class="mini-note"><strong>Everything (core and practice problems):</strong> <code>python -m pytest -q exercises</code>. To check the practice problems of one chapter, name its file, for example <code>python -m pytest -q exercises/test_practice_ch01.py</code>.</p>
+      <p class="mini-note">If pytest is missing, install it with <code>python -m pip install pytest</code>. The solution modules use only NumPy and the Python standard library.</p>
+
+      <h2 id="progress">2. Progress checklist</h2>
+      <p>Your browser stores the checkmarks in <code>localStorage</code>. The sidebar and the book hub show them as progress. Nothing is sent to a server.</p>
+      <div class="dashboard">
+        <div class="progress-ring" id="ex-ring" style="--pct:0"><span class="progress-ring-value" id="ex-ring-val">0%</span></div>
+        <div style="flex:1;min-width:200px;">
+          <div><strong id="ex-count">0 / 17</strong> done <span class="mini-note">(ex01–ex14 + 3 capstones)</span></div>
+          <div class="progress-track" id="ex-track" style="--pct:0"><div class="progress-fill" id="ex-fill"></div></div>
+        </div>
+      </div>
+      <ul class="checklist" id="ex-checklist">
+        <li class="check-row"><input type="checkbox" id="chk-ex01" data-ex-id="ex01"><label for="chk-ex01"><span class="check-title">ex01 · Roofline, arithmetic intensity, occupancy</span><br><span class="check-meta">Chapter 01 · <a href="#ex01">Go to the set</a></span></label></li>
+        <li class="check-row"><input type="checkbox" id="chk-ex02" data-ex-id="ex02"><label for="chk-ex02"><span class="check-title">ex02 · Coalescing, shuffle reduction, scan</span><br><span class="check-meta">Chapter 02 · <a href="#ex02">Go to the set</a></span></label></li>
+        <li class="check-row"><input type="checkbox" id="chk-ex03" data-ex-id="ex03"><label for="chk-ex03"><span class="check-title">ex03 · PTX state spaces, reading SASS, proxy fence</span><br><span class="check-meta">Chapter 03 · <a href="#ex03">Go to the set</a></span></label></li>
+        <li class="check-row"><input type="checkbox" id="chk-ex04" data-ex-id="ex04"><label for="chk-ex04"><span class="check-title">ex04 · GEMM tiling: SMEM, registers, intensity</span><br><span class="check-meta">Chapter 04 · <a href="#ex04">Go to the set</a></span></label></li>
+        <li class="check-row"><input type="checkbox" id="chk-ex05" data-ex-id="ex05"><label for="chk-ex05"><span class="check-title">ex05 · CuTe layout algebra</span><br><span class="check-meta">Chapter 05 · <a href="#ex05">Go to the set</a></span></label></li>
+        <li class="check-row"><input type="checkbox" id="chk-ex06" data-ex-id="ex06"><label for="chk-ex06"><span class="check-title">ex06 · SMEM bank conflicts, padding vs swizzle</span><br><span class="check-meta">Chapter 06 · <a href="#ex06">Go to the set</a></span></label></li>
+        <li class="check-row"><input type="checkbox" id="chk-ex07" data-ex-id="ex07"><label for="chk-ex07"><span class="check-title">ex07 · mbarrier pipelines: stage, phase, deadlock</span><br><span class="check-meta">Chapter 07 · <a href="#ex07">Go to the set</a></span></label></li>
+        <li class="check-row"><input type="checkbox" id="chk-ex08" data-ex-id="ex08"><label for="chk-ex08"><span class="check-title">ex08 · MXFP8 and NVFP4 quantization, TMEM size, WGMMA vs tcgen05</span><br><span class="check-meta">Chapter 08 · <a href="#ex08">Go to the set</a></span></label></li>
+        <li class="check-row"><input type="checkbox" id="chk-ex09" data-ex-id="ex09"><label for="chk-ex09"><span class="check-title">ex09 · Online softmax and FlashAttention</span><br><span class="check-meta">Chapter 09 · <a href="#ex09">Go to the set</a></span></label></li>
+        <li class="check-row"><input type="checkbox" id="chk-ex10" data-ex-id="ex10"><label for="chk-ex10"><span class="check-title">ex10 · HBM traffic of kernel fusion</span><br><span class="check-meta">Chapter 10 · <a href="#ex10">Go to the set</a></span></label></li>
+        <li class="check-row"><input type="checkbox" id="chk-ex11" data-ex-id="ex11"><label for="chk-ex11"><span class="check-title">ex11 · ncu metric triage and determinism audit</span><br><span class="check-meta">Chapter 11 · <a href="#ex11">Go to the set</a></span></label></li>
+        <li class="check-row"><input type="checkbox" id="chk-ex12" data-ex-id="ex12"><label for="chk-ex12"><span class="check-title">ex12 · TP, PP, FSDP memory and traffic sizing, overlap</span><br><span class="check-meta">Chapter 12 · <a href="#ex12">Go to the set</a></span></label></li>
+        <li class="check-row"><input type="checkbox" id="chk-ex13" data-ex-id="ex13"><label for="chk-ex13"><span class="check-title">ex13 · CuTe DSL in Python</span><br><span class="check-meta">Chapter 13 · <a href="#ex13">Go to the set</a></span></label></li>
+        <li class="check-row"><input type="checkbox" id="chk-ex14" data-ex-id="ex14"><label for="chk-ex14"><span class="check-title">ex14 · Python-native CUDA and cuTile</span><br><span class="check-meta">Chapter 14 · <a href="#ex14">Go to the set</a></span></label></li>
+        <li class="check-row"><input type="checkbox" id="chk-cap1" data-ex-id="cap1"><label for="chk-cap1"><span class="check-title">Capstone 1 · A B300 (SM103) GEMM kernel with CuTe (swizzled SMEM and a TMA pipeline)</span><br><span class="check-meta"><a href="#cap1-spec">Go to the specification</a></span></label></li>
+        <li class="check-row"><input type="checkbox" id="chk-cap2" data-ex-id="cap2"><label for="chk-cap2"><span class="check-title">Capstone 2 · A FlashAttention-style fused attention kernel and a profiling report</span><br><span class="check-meta"><a href="#cap2-spec">Go to the specification</a></span></label></li>
+        <li class="check-row"><input type="checkbox" id="chk-cap3" data-ex-id="cap3"><label for="chk-cap3"><span class="check-title">Capstone 3 · A multi-GPU training and serving study (overlap of traffic and compute)</span><br><span class="check-meta"><a href="#cap3-spec">Go to the specification</a></span></label></li>
+      </ul>
+      <div class="filter-bar"><button type="button" class="chip" id="ex-reset">Clear all checkmarks</button></div>
+
+<h2 id="map">3. Map of the sets</h2>
+<div class="toc-grid">
+<a href="#ex01"><span class="num">ex01</span>Roofline, arithmetic intensity, occupancy</a>
+<a href="#ex02"><span class="num">ex02</span>Coalescing, shuffle reduction, scan</a>
+<a href="#ex03"><span class="num">ex03</span>PTX state spaces, reading SASS, proxy fence</a>
+<a href="#ex04"><span class="num">ex04</span>GEMM tiling: SMEM, registers, intensity</a>
+<a href="#ex05"><span class="num">ex05</span>CuTe layout algebra</a>
+<a href="#ex06"><span class="num">ex06</span>SMEM bank conflicts, padding vs swizzle</a>
+<a href="#ex07"><span class="num">ex07</span>mbarrier pipelines: stage, phase, deadlock</a>
+<a href="#ex08"><span class="num">ex08</span>MXFP8 and NVFP4 quantization, TMEM size, WGMMA vs tcgen05</a>
+<a href="#ex09"><span class="num">ex09</span>Online softmax and FlashAttention</a>
+<a href="#ex10"><span class="num">ex10</span>HBM traffic of kernel fusion</a>
+<a href="#ex11"><span class="num">ex11</span>ncu metric triage and determinism audit</a>
+<a href="#ex12"><span class="num">ex12</span>TP, PP, FSDP memory and traffic sizing, overlap</a>
+<a href="#ex13"><span class="num">ex13</span>CuTe DSL in Python</a>
+<a href="#ex14"><span class="num">ex14</span>Python-native CUDA and cuTile</a>
+</div>
+<h2 id="sets">4. Key problems and solutions, set by set</h2>
+<p>Each set shows its three most useful hand calculations with full solutions. The problem files hold more: 6 to 8 core problems (hand calculations, bug hunts, coding) and 7 practice problems (10 in chapter 13). The practice problems of chapter N have the tests in <code>exercises/test_practice_chNN.py</code>. Chapters 5, 6 and 13 also have an extra practice set, linked in the sections below.</p>
+
+<h2 id="ex01">ex01 · Roofline · Arithmetic Intensity · Occupancy</h2>
+<div class="hub-links">
+<span class="badge badge-blue">Chapter 01</span>
+<a class="chip" href="chapters/ch01_gpu_hardware_roofline.html">Chapter: GPU Hardware, SIMT &amp; Roofline</a>
+<a class="chip" href="exercises/problems/ex01_roofline_occupancy.md">Problem file</a>
+<a class="chip" href="exercises/solutions/ex01_roofline_occupancy.py">Solution module</a>
+<a class="chip" href="labs/ch01_roofline_bench.py">Linked lab</a>
+</div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 1</span> <strong>Why SAXPY is memory-bound</strong></div>
+<p>SAXPY is the FP32 kernel <code>y[i] = a*x[i] + y[i]</code>, where a is a constant. Find its arithmetic intensity (AI, the FLOP done for each byte moved). Then find the attainable performance on a B300 with 75 TFLOP/s per GPU of FP32 peak and 8 TB/s per GPU of HBM bandwidth. Also find the share of the FP32 peak that the kernel reaches.</p>
+<details><summary>Show solution</summary>
+<p>The AI tells you whether the kernel waits for math or for memory. A kernel with a low AI is limited by the bytes it moves. The roofline model has two limits, the compute roof and the memory roof.</p>
+<p>Step 1. Each element needs one fused multiply-add (FMA, one instruction that does a multiply and an add). One FMA is 2 FLOP, so the work is 2 FLOP/element.</p>
+<p>Step 2. The kernel reads x (4 B), reads y (4 B), and writes y (4 B). The traffic is 4 + 4 + 4 = 12 B/element.</p>
+<p>Step 3. The AI is 2 FLOP/element ÷ 12 B/element = 0.1667 FLOP/B.</p>
+<p>Step 4. The ridge point is the AI where the two roofs meet. It equals 75 TFLOP/s ÷ 8 TB/s = 9.375 FLOP/B. The kernel AI is far below 9.375 FLOP/B, so the kernel is memory-bound.</p>
+<p>Step 5. The attainable performance is the smaller of the two roofs. That is min(75 TFLOP/s per GPU, 0.1667 FLOP/B × 8 TB/s per GPU) = min(75 TFLOP/s per GPU, 1.333 TFLOP/s per GPU) = <strong>1.333 TFLOP/s per GPU</strong>. Compared with the 75 TFLOP/s per GPU peak, this is 1.333 TFLOP/s per GPU ÷ 75 TFLOP/s per GPU = <strong>1.78 %</strong>.</p>
+<p>Measured on B300: a vector add reaches 6.72 TB/s per GPU at its best run (<a href="chapters/ch01_gpu_hardware_roofline.html#b300-measured">chapter 1</a>). With that roof, the kernel reaches 0.1667 FLOP/B × 6.72 TB/s per GPU = 1.12 TFLOP/s per GPU, which is 1.49 % of the peak. More than 98 % of the FP32 units stay idle, which is normal for a memory-bound kernel.</p>
+<p>Check: 1/6 FLOP/B × 8 TB/s ≈ 1.3333 TFLOP/s.</p>
+</details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 2</span> <strong>Occupancy: which resource is the limit</strong></div>
+<p>Occupancy is the share of warp slots on an SM that hold resident warps (a warp is a group of 32 threads). Each block uses 256 threads, 128 registers per thread, and 48 KiB of shared memory (SMEM). One SM has 65,536 registers, 2,048 threads, and 228 KiB of SMEM. How many blocks stay resident on one SM, what is the occupancy, and which resource is the limit?</p>
+<details><summary>Show solution</summary>
+<p>The resident block count is the smallest of three limits. Each limit divides the SM total by the amount that one block uses. The smallest limit decides the count.</p>
+<p>Threads. 2,048 threads/SM ÷ 256 threads/block = 8 blocks/SM.</p>
+<p>Registers. One block uses 256 threads/block × 128 registers/thread = 32,768 registers/block. Dividing gives 65,536 registers/SM ÷ 32,768 registers/block = 2 blocks/SM.</p>
+<p>SMEM. 228 KiB/SM ÷ 48 KiB/block = 4.75, which rounds down to 4 blocks/SM.</p>
+<p>Result. The smallest limit is <strong>2 blocks/SM</strong>, so registers are the limit. Each block has 256 threads/block ÷ 32 threads/warp = 8 warps/block, so 2 blocks/SM × 8 warps/block = 16 warps/SM. An SM holds at most 64 warps/SM, so the occupancy is 16 warps/SM ÷ 64 warps/SM = <strong>25 %</strong>.</p>
+<p>This simple model leaves out the 1 KiB/block of shared memory that CUDA reserves for each block (also called a CTA, a cooperative thread array). The ex11 set adds that reservation.</p>
+<p>If each thread uses 96 registers/thread instead, one block uses 256 threads/block × 96 registers/thread = 24,576 registers/block. Then 65,536 registers/SM ÷ 24,576 registers/block = 2.67, which still gives 2 blocks/SM. In this idealized arithmetic, 3 blocks/SM need at most 85 registers/thread, because 65,536 registers/SM ÷ (256 threads/block × 85 registers/thread) = 3.01 blocks/SM.</p>
+<p>The block count uses whole-number division, so it changes in steps. The hardware also rounds each register allocation up to a fixed step size (allocation granularity), so the real limit on the B300 can be lower. Use the CUDA occupancy calculator or a compiled register sweep to find the exact threshold.</p>
+<p>A low occupancy does not always mean a slow kernel. If each thread runs several independent instructions at the same time, this is called instruction-level parallelism (ILP). With enough ILP, 25 % occupancy can still fill the memory bandwidth.</p>
+<p>Check: 2 blocks/SM × 8 warps/block ÷ 64 warps/SM = 25 %.</p>
+</details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 3</span> <strong>Little's law: how many loads must be in flight</strong></div>
+<p>DRAM latency is 600 cycles, an assumed value. Little's law says that data in flight equals bandwidth times latency. In flight means requested but not yet returned.</p>
+<p>How many bytes must be in flight to fill 8 TB/s per GPU? Then find how many float4 warp loads (512 B/warp-load) must be in flight on each of the 148 SMs/GPU of the B300.</p>
+<details><summary>Show solution</summary>
+<p>The memory bus stays busy only when enough requests wait at the same time. Little's law gives that count. First convert the latency to seconds.</p>
+<p>Step 1. Latency in ns = cycles ÷ clock in GHz. The maximum SM clock of the B300 is 2.032 GHz, so one cycle is 1 ÷ 2.032 GHz ≈ 0.492 ns. So 600 cycles ÷ 2.032 GHz = 295.28 ns.</p>
+<p>Step 2. Bytes in flight = bandwidth × latency = 8 × 10<sup>12</sup> B/s × 295.28 × 10<sup>-9</sup> s = 2,362,205 B. This is about 2.25 MiB across the whole GPU. With the measured 6.72 TB/s, the value is 1,984,459 B, or about 1.89 MiB. The maximum clock gives the shortest latency, so these values are lower bounds.</p>
+<p>Step 3. Divide by 148 SMs: 2,362,205 B ÷ 148 SM = 15,960.8 B/SM. One float4 load moves 16 B/thread × 32 threads = 512 B/warp-load. So 15,960.8 B/SM ÷ 512 B/warp-load = 31.17, which rounds up to 32 warp-loads/SM.</p>
+<p>Step 4. An SM holds at most 64 warps/SM. With one load for each warp, 32 warps/SM is 50 % of 64. If each warp keeps two loads in flight (ILP of 2), 16 warps/SM is enough, which is 25 % of 64. With the measured 6.72 TB/s, 27 warp-loads/SM are needed, so the numbers stay in this range.</p>
+<p>Check: 2,362,205 B ÷ (148 SM × 512 B/warp-load) = 31.17 warp-loads/SM.</p>
+</details></div>
+<div class="callout callout-tip"><div class="callout-title">Coding lab · <code>roofline_table(kernels, peak_tflops, bw_tbs)</code></div>Take a list of kernels as <code>[(name, flops, bytes)]</code>. Return the AI, the memory-bound or compute-bound label, and the attainable TFLOP/s for each kernel. Bonus: add the SMEM allocation unit to <code>occupancy()</code> and write down how much the result changes.</div>
+<div class="code-block"><div class="code-header"><span>Test run · this set only (from the book root)</span><button type="button" class="copy-btn">Copy</button></div><pre><code>python -m pytest -q exercises/test_part1.py -k ex01</code></pre></div>
+<h2 id="ex02">ex02 · Coalescing · Shuffle Reduction · Scan</h2>
+<div class="hub-links">
+<span class="badge badge-blue">Chapter 02</span>
+<a class="chip" href="chapters/ch02_cuda_core_patterns.html">Chapter: CUDA Core Patterns: Coalescing, Shuffle, Reduce</a>
+<a class="chip" href="exercises/problems/ex02_coalescing_reduction.md">Problem file</a>
+<a class="chip" href="exercises/solutions/ex02_coalescing_reduction.py">Solution module</a>
+<a class="chip" href="labs/ch02_cuda_core_patterns.cu">Linked lab</a>
+</div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 1</span> <strong>Count the sectors and cache lines</strong></div>
+<p>A warp has 32 lanes (one lane for each thread). Lane t reads <code>a[t*stride]</code> from a float array, and the base address is aligned to 128 B. A sector is the 32 B unit of global memory traffic. A cache line is the 128 B unit that holds four sectors. For stride = 1, 2, and 32, and for stride 1 with a start address 16 B off the alignment, find the sectors/warp and the cache lines/warp.</p>
+<details><summary>Show solution</summary>
+<p>Global memory moves whole sectors, so the sectors that the warp touches set the traffic. Cache lines are counted in the same way. The sector number is the byte address ÷ 32 B, rounded down. The line number is the byte address ÷ 128 B, rounded down.</p>
+<table><thead><tr><th>Case</th><th>Byte range (B)</th><th>Sectors (sectors/warp)</th><th>Cache lines (cache lines/warp)</th><th>Efficiency (useful 128 B ÷ moved B)</th></tr></thead><tbody>
+<tr><td>stride 1</td><td>0 to 127</td><td>4</td><td>1</td><td>100 %</td></tr>
+<tr><td>stride 2</td><td>0 to 255 (lane 31 reads bytes 248 to 251, with 8 B between lanes)</td><td>8</td><td>2</td><td>50 %</td></tr>
+<tr><td>stride 32</td><td>0, 128, 256, … 3968 (4 B for each lane)</td><td>32</td><td>32</td><td>12.5 %</td></tr>
+<tr><td>stride 1, start +16 B</td><td>16 to 143</td><td>5 (sectors 0 to 4)</td><td>2</td><td>80 %</td></tr></tbody></table>
+<p>For stride 2, the lanes sit 8 B apart and cover all of 0 to 255 B, so the warp touches 8 sectors. For stride 32, each lane sits in its own cache line, so the warp touches 32 lines.</p>
+<p>In the last row, a shift of 16 B adds one more sector. The cudaMalloc call returns an address aligned to at least 256 B. An offset pointer, such as ptr + 4, does not keep that alignment.</p>
+<p>Check: stride 1 moves 4 sectors × 32 B = 128 B, so the efficiency is 128 B ÷ 128 B = 100 %.</p>
+</details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 2</span> <strong>Follow the five steps of a shuffle reduction</strong></div>
+<p>A shuffle (a warp instruction that moves a register value from one lane to another) passes values between lanes without memory. All 32 lanes hold the value 1. The lanes run <code>__shfl_down_sync</code> with offsets 16, 8, 4, 2, and 1, in that order, and each lane adds the value it reads. What is the value of lane 0 after each step? If the inputs are 1 to 32, what is the final sum?</p>
+<details><summary>Show solution</summary>
+<p>The offset halves at each step. Five steps (log2 32 = 5) combine all 32 values into lane 0. The starting value of every lane is 1.</p>
+<p>Offset 16. Lane 0 adds the value of lane 16, so 1 + 1 = 2. The other lanes do the same step at the same time.</p>
+<p>Offset 8. Lane 0 adds the value of lane 8, so 2 + 2 = 4. Offset 4 gives 8, offset 2 gives 16, and offset 1 gives 32.</p>
+<p>The table follows four lanes: lane 0 (the result), lane 8, lane 16, and lane 31. Lanes 16 to 31 read past the end of the warp at offset 16, so they add their own value at that step. Lane 31 never reads a neighbor, so it doubles its own value at every step.</p>
+<table><thead><tr><th>Step</th><th>Offset</th><th>All ones: lane 0</th><th>lane 8</th><th>lane 16</th><th>lane 31</th><th>Inputs 1 to 32: lane 0</th><th>lane 8</th><th>lane 16</th><th>lane 31</th></tr></thead><tbody>
+<tr><td>Start</td><td>–</td><td>1</td><td>1</td><td>1</td><td>1</td><td>1</td><td>9</td><td>17</td><td>32</td></tr>
+<tr><td>1</td><td>16</td><td>2</td><td>2</td><td>2</td><td>2</td><td>18</td><td>34</td><td>34</td><td>64</td></tr>
+<tr><td>2</td><td>8</td><td>4</td><td>4</td><td>4</td><td>4</td><td>52</td><td>68</td><td>84</td><td>128</td></tr>
+<tr><td>3</td><td>4</td><td>8</td><td>8</td><td>8</td><td>8</td><td>120</td><td>152</td><td>184</td><td>256</td></tr>
+<tr><td>4</td><td>2</td><td>16</td><td>16</td><td>16</td><td>16</td><td>256</td><td>320</td><td>384</td><td>512</td></tr>
+<tr><td>5</td><td>1</td><td>32</td><td>32</td><td>32</td><td>32</td><td>528</td><td>656</td><td>784</td><td>1,024</td></tr></tbody></table>
+<p>The number of values in each partial sum doubles at every step: 1, 2, 4, 8, 16, 32 = 2<sup>5</sup>. With inputs 1 to 32, the total is 32 × 33 ÷ 2 = 528, and lane 0 holds it. A lane that reads past the end of the warp gets its own value back, so its partial sum repeats values. Read the result from lane 0 only. For example, lane 31 adds its own value at all five steps and ends at 32 × 2<sup>5</sup> = 1,024.</p>
+<p>Check: lane 0 holds 1, 2, 4, 8, 16, 32 after each step, and the final sum for inputs 1 to 32 is 528.</p>
+</details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 3</span> <strong>The AoS trap when one field is read</strong></div>
+<p>An array of structures (AoS) keeps all fields of one element together. Here <code>struct P { float x, y, z; }</code> is 12 B, and lane t reads only <code>p[t].x</code> for t from 0 to 31. How many sectors/warp does this read touch, and what is the bandwidth efficiency (useful bytes ÷ moved bytes)? What changes if the data is a structure of arrays (SoA), where each field has its own array?</p>
+<details><summary>Show solution</summary>
+<p>In AoS, the x values sit 12 B apart. The address of lane t is 12 × t B, so lane 31 reads bytes 372 to 375 B.</p>
+<p>The warp touches sectors 0 through floor(372 B ÷ 32 B/sector) = 11, which is <strong>12 sectors/warp</strong>. The traffic is 12 sectors/warp × 32 B/sector = 384 B/warp, while only 32 floats (128 B/warp) are useful. The efficiency is 128 B/warp ÷ 384 B/warp = <strong>33.3 %</strong>.</p>
+<p>In SoA, the 32 x values sit next to each other in one array. The warp reads 128 B, which is 4 sectors/warp, so the efficiency is 100 %. If the kernel also reads y and z, AoS wastes less of each sector. The loss comes from a pass that reads one field only.</p>
+<p>Check: 12 sectors × 32 B = 384 B, and 128 B ÷ 384 B = 33.3 %.</p>
+</details></div>
+<div class="callout callout-tip"><div class="callout-title">Coding lab · <code>shfl_down_trace(vals), block_reduce(vals), warp_inclusive_scan(vals)</code></div>Build the step-by-step state of a 32-lane shuffle reduction. Then write a block sum for 256 threads. Each warp reduces with shuffles, the warp sums go to SMEM, and warp 0 adds them. Also write an inclusive Hillis-Steele scan. Check: <code>block_reduce(range(256)) == 32640</code>.</div>
+<div class="code-block"><div class="code-header"><span>Test run · this set only (from the book root)</span><button type="button" class="copy-btn">Copy</button></div><pre><code>python -m pytest -q exercises/test_part1.py -k ex02</code></pre></div>
+<h2 id="ex03">ex03 · PTX State Spaces · Reading SASS · Proxy Fence</h2>
+<div class="hub-links">
+<span class="badge badge-blue">Chapter 03</span>
+<a class="chip" href="chapters/ch03_ptx_sass_memory_model.html">Chapter: PTX, SASS &amp; the Memory Model</a>
+<a class="chip" href="exercises/problems/ex03_ptx_proxy.md">Problem file</a>
+<a class="chip" href="exercises/solutions/ex03_ptx_proxy.py">Solution module</a>
+<a class="chip" href="labs/ch03_ptx_inline_fence.cu">Linked lab</a>
+</div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 1</span> <strong>Classify the state spaces</strong></div>
+<p>PTX (the portable assembly language of NVIDIA GPUs) puts a state space in each memory instruction. A state space is the memory region that the instruction uses. State the state space of <code>ld.global.nc.v4.f32</code>, <code>st.shared.u32</code>, <code>ld.param.u64</code>, <code>ld.f32</code> (no qualifier), <code>ld.local.f32</code>, and <code>ld.const.f32</code>. For the first instruction, how many bytes move per thread and per warp?</p>
+<details><summary>Show solution</summary>
+<p>The state space is the name among the dot-separated qualifiers of the instruction. If no state space name is present, the instruction uses the generic space. Generic addressing finds the real space at run time from the address.</p>
+<p>The six instructions use the global, shared, param, generic, local, and const spaces, in that order.</p>
+<p>The .v4.f32 qualifier loads four 4 B floats in one instruction. Each thread moves 4 × 4 B = 16 B/thread, which is 128 bit/thread. A warp of 32 threads moves 32 × 16 B = 512 B/warp, which fills four 128 B cache lines. In SASS, the machine code of the GPU, this load appears as LDG.E.128.</p>
+<p>Check: the first instruction moves 16 B/thread and 512 B/warp.</p>
+</details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 2</span> <strong>Is this order free of a data race?</strong></div>
+<p>Threads write one SMEM buffer with <code>st.shared</code>. This write uses the generic proxy (the normal load and store path). Then <code>bar.sync</code> runs, which is a barrier that waits until every thread of the group arrives. Then a TMA store (the tensor memory accelerator, a copy engine) reads the same buffer through the async proxy (the path of asynchronous copies). Is this order safe? If not, fix it.</p>
+<details><summary>Show solution</summary>
+<ol><li>The write uses the generic proxy, and the TMA read uses the async proxy. These are two different paths. The bar.sync orders the threads, but it does not make the writes visible to the other proxy. So a data race can occur in this order.</li>
+<li>The writing threads must run <code>fence.proxy.async.shared::cta</code> before the barrier.</li>
+<li>The safe order is st.shared, then fence.proxy.async.shared::cta, then bar.sync, and then one thread issues the TMA store with <code>cp.async.bulk.tensor</code>.</li>
+<li>Check the other direction too. Before the same buffer is written again after a TMA store, wait with <code>cp.async.bulk.wait_group.read</code> until the SMEM reads finish.</li></ol>
+<p>A TMA load works in the other direction. A thread reads the data after an mbarrier (a barrier in SMEM that counts arrivals and bytes) reports completion through <code>complete_tx</code>. That signal already makes the data visible, so no extra proxy fence is needed. In a kernel that mixes other async instructions, check each direction with the fence.proxy.async rules in the PTX ISA (the PTX reference manual).</p>
+<p>Check: the safe order is st.shared, fence.proxy.async.shared::cta, bar.sync, and then the TMA store.</p>
+</details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 3</span> <strong>expect_tx bytes and the parity</strong></div>
+<p>A BF16 A tile of 128 × 64 and a BF16 B tile of 128 × 64 load into one stage with TMA. How many bytes must <code>mbarrier.arrive.expect_tx</code> register for the stage? Then find the parity for waiting on phase 2 of this mbarrier, where phases are counted from 0. The parity is the lowest bit of the phase number.</p>
+<details><summary>Show solution</summary>
+<p>TMA fills the stage in the background. The mbarrier must know the total number of bytes to expect, and expect_tx sets that total. If the number is wrong, the barrier never opens or opens too early.</p>
+<p>Each BF16 element is 2 B. One tile has 128 × 64 = 8,192 elements, and 8,192 elements × 2 B/element = 16,384 B/tile. The A tile and the B tile together give 2 × 16,384 B = 32,768 B/stage.</p>
+<p>The parity is the phase number modulo 2. Phase 2 gives 2 mod 2 = 0, so the parity bit is 0.</p>
+<p>Check: 32,768 B/stage and parity 0.</p>
+</details></div>
+<div class="callout callout-tip"><div class="callout-title">Coding lab · <code>find_races(seq), insert_missing_syncs(seq)</code></div>Scan a list of accesses to one SMEM buffer. Report each risky pair that lacks a proxy fence or a barrier. Insert the missing tokens just before the second access of the pair. After the insert, <code>find_races</code> must return an empty list.</div>
+<div class="code-block"><div class="code-header"><span>Test run · this set only (from the book root)</span><button type="button" class="copy-btn">Copy</button></div><pre><code>python -m pytest -q exercises/test_part1.py -k ex03</code></pre></div>
+<h2 id="ex04">ex04 · GEMM Tiling: SMEM · Registers · AI</h2>
+<div class="hub-links">
+<span class="badge badge-blue">Chapter 04</span>
+<a class="chip" href="chapters/ch04_gemm_optimization_ladder.html">Chapter: The GEMM Optimization Ladder</a>
+<a class="chip" href="exercises/problems/ex04_gemm_tiling.md">Problem file</a>
+<a class="chip" href="exercises/solutions/ex04_gemm_tiling.py">Solution module</a>
+<a class="chip" href="labs/ch04_gemm_ladder.cu">Linked lab</a>
+</div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 1</span> <strong>SMEM footprint and the maximum stage count</strong></div>
+<p>A CTA tile is the part of the output C that one CTA computes. Here BM = 128, BN = 256, and BK = 64, with FP16 data (2 B/element). A stage holds one copy of the A tile and the B tile in shared memory (SMEM). How many bytes does a 4-stage pipeline use? Does a 5-stage pipeline fit in the 227 KiB/CTA opt-in limit (232,448 B/CTA)?</p>
+<details><summary>Show solution</summary>
+<ol><li>The A tile is 128 × 64 = 8,192 elements. The B tile is 64 × 256 = 16,384 elements. Together they hold 24,576 elements, and 24,576 elements × 2 B/element = 49,152 B/stage.</li>
+<li>A 4-stage pipeline uses 4 stages/CTA × 49,152 B/stage = <strong>196,608 B/CTA</strong> (192 KiB/CTA). This is below 232,448 B/CTA, so it fits.</li>
+<li>A 5-stage pipeline uses 5 stages/CTA × 49,152 B/stage = 245,760 B/CTA. This is more than 232,448 B/CTA, so it does not fit.</li></ol>
+<p>The maximum is 232,448 B/CTA ÷ 49,152 B/stage = 4.73, which rounds down to 4 stages. The CTA also reserves 1 KiB, so the usable part is 231,424 B, and 4.71 still rounds down to 4. If the epilogue (the final step that writes the results) needs its own SMEM, the maximum stage count becomes smaller.</p>
+<p>Check: 4 × 49,152 B = 196,608 B fits, and 5 × 49,152 B = 245,760 B does not.</p>
+</details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 2</span> <strong>How the tile size raises the AI</strong></div>
+<p>The AI of a tile is 2·BM·BN ÷ ((BM + BN)·b), where b is the element size. For FP32, b = 4 B/element. Find the AI in FLOP/B for 1×1, 32×32, 64×64, and 128×128 tiles. Which tile is the first to pass the B300 FP32 ridge point of 9.375 FLOP/B?</p>
+<details><summary>Show solution</summary>
+<p>Each k-tile of size BK multiplies a BM × BK piece of A by a BK × BN piece of B. It does 2·BM·BN·BK FLOP and reads (BM + BN)·BK·b B. The BK factor cancels, so the AI does not depend on BK.</p>
+<table><thead><tr><th>Tile (BM × BN)</th><th>Formula (FLOP ÷ B)</th><th>AI (FLOP/B)</th></tr></thead><tbody><tr><td>1×1</td><td>2 FLOP ÷ (2 × 4 B)</td><td>0.25</td></tr><tr><td>32×32</td><td>2,048 FLOP ÷ (64 × 4 B)</td><td>8</td></tr><tr><td>64×64</td><td>8,192 FLOP ÷ (128 × 4 B)</td><td>16</td></tr><tr><td>128×128</td><td>32,768 FLOP ÷ (256 × 4 B)</td><td>32</td></tr></tbody></table>
+<p>The first tile above the FP32 ridge point of 9.375 FLOP/B is the 64×64 tile, with 16 FLOP/B. The 32×32 tile gives 8 FLOP/B, which is still below the ridge.</p>
+<p>For a BF16 tile of 256×256, the AI is 2 × 256 × 256 FLOP ÷ ((256 + 256) × 2 B) = 128 FLOP/B. The vendor B300 BF16 ridge point is 2,250 TFLOP/s per GPU ÷ 8 TB/s per GPU = 281.3 FLOP/B, so this tile is still memory-bound. Use cluster multicast or a 2-CTA tile to reuse more data.</p>
+<p>Check: the 64×64 tile gives 8,192 FLOP ÷ 512 B = 16 FLOP/B.</p>
+</details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 3</span> <strong>Traffic saved by reuse, and wave count</strong></div>
+<p>A wave is the set of blocks that the SMs run at the same time. Take M = N = K = 4096 in FP32 (4 B/element), with 128×128 tiles. Find the total A and B read traffic in bytes, the traffic of a naive version with no reuse, and the ratio between them. Then find the wave count and the wave efficiency on 148 SMs (the B300), with one block on each SM.</p>
+<details><summary>Show solution</summary>
+<ol><li>The block count is (4096 ÷ 128) × (4096 ÷ 128) = 32 × 32 = 1,024 blocks. One block reads 128 rows of A and 128 columns of B over the full K = 4,096. That is (128 + 128) × 4,096 × 4 B = 4,194,304 B/block.</li>
+<li>The total read traffic is 1,024 blocks × 4,194,304 B/block = 4,294,967,296 B.</li>
+<li>A naive version reads a row of A and a column of B for each output element. That is 2 × 4,096<sup>3</sup> × 4 B = 549,755,813,888 B.</li>
+<li>The ratio is 549,755,813,888 B ÷ 4,294,967,296 B = 128. This equals 2 × BM × BN ÷ (BM + BN) = 2 × 128 × 128 ÷ 256 = 128.</li>
+<li>With one block on each SM, the wave count is ceil(1,024 blocks ÷ 148 blocks/wave) = 7 waves. The last wave holds 1,024 − 6 × 148 = 136 blocks. The wave efficiency is 1,024 blocks ÷ (7 waves × 148 blocks/wave) = 98.84 %.</li></ol>
+<p>With 128×256 tiles, there are 512 blocks. Then the wave count is ceil(512 ÷ 148) = 4, and the efficiency is 512 ÷ (4 × 148) = 86.49 %. The last wave holds only 512 − 3 × 148 = 68 blocks, so the tile choice changes the efficiency.</p>
+<p>Check: 1,024 blocks ÷ (7 × 148) = 98.84 %.</p>
+<p>Measured on B300: the cuBLAS SGEMM reference at M = N = K = 4096 reaches 65,536.0 GFLOP/s (chapter 4, <a href="chapters/ch04_gemm_optimization_ladder.html#b300-measured">section 14.1</a>). That is a compute rate, so it does not change the traffic or the wave count above.</p>
+</details></div>
+<div class="callout callout-tip"><div class="callout-title">Coding lab · <code>tiled_gemm(A, B, BM, BN, BK)</code></div>Write a block-tiled GEMM that matches <code>A @ B</code>. It must also work when M, N, and K are not multiples of the tile sizes. The edge tiles (the partial tiles at the end) must be correct. Compare it with a buggy version that drops the remainder of K, and explain the difference.</div>
+<div class="code-block"><div class="code-header"><span>Test run · this set only (from the book root)</span><button type="button" class="copy-btn">Copy</button></div><pre><code>python -m pytest -q exercises/test_part1.py -k ex04</code></pre></div>
+<h2 id="ex05">ex05 · CuTe layout algebra</h2>
+<div class="hub-links">
+<span class="badge badge-blue">Chapter 05</span>
+<a class="chip" href="chapters/ch05_cute_layout_algebra.html">Chapter: CuTe Layout Algebra</a>
+<a class="chip" href="exercises/problems/ex05_cute_layout.md">Problem file</a>
+<a class="chip" href="exercises/solutions/ex05_cute_layout.py">Solution module</a>
+<a class="chip" href="labs/ch05_cute_layout_cpu.py">Linked lab</a>
+<a class="chip" href="exercises/problems/ex05_extra_practice.md">Extra practice problems</a>
+<a class="chip" href="exercises/solutions/ex05_extra_solutions.md">Extra solutions</a>
+</div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 1</span> <strong>Colex index to coordinate</strong></div>
+<p>Find the coordinate of index 11 in shape (4,3). Then find the hierarchical coordinate of index 11 in shape ((2,2),3). A mode is one axis of a shape. Colex order is column-major order, where the leftmost mode changes fastest.</p>
+<details><summary>Show solution</summary>
+<p><strong>Why use remainders and quotients?</strong> In colex order, the leftmost mode counts from 0 to its size. Then the next mode goes up by 1. So the remainder after dividing by the size of the leftmost mode gives the first coordinate, and the quotient gives the rest.</p>
+<p>For shape (4, 3), index 11 gives (11 % 4, 11 // 4) = (3, 2). The coordinate is <strong>(3, 2)</strong>. For shape ((2, 2), 3), start from the outer result (3, 2). Split the first mode, index 3, with shape (2, 2) as (3 % 2, 3 // 2) = (1, 1). The hierarchical coordinate is <strong>((1, 1), 2)</strong>.</p>
+<p>A common bug uses row-major order, where the rightmost mode changes fastest. For index 5 in shape (4, 3), that bug gives (1, 2). The correct colex answer is (1, 1).</p>
+<p>Check: in shape (4, 3), 3 + 4 × 2 = 11. In ((2, 2), 3), 1 + 1 × 2 + 2 × 4 = 11. Both answers give back index 11.</p></details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 2</span> <strong>Evaluate a layout table</strong></div>
+<p>Layout ((2,2),3):((1,6),2) maps each index from 0 to 11 to an offset. An offset is a position in memory, counted in elements. Find the table of offsets and the cosize. Cosize is the number of memory elements from offset 0 to the largest offset, so it equals the largest offset + 1.</p>
+<details><summary>Show solution</summary>
+<p><strong>Why this formula?</strong> A layout turns an index into colex coordinates. It then multiplies each coordinate by its stride, and it adds the results. For shape ((2, 2), 3), the coordinate ((a, b), c) is (idx % 2, (idx // 2) % 2, idx // 4). So the offset is a × 1 + b × 6 + c × 2.</p>
+<pre><code>idx : 0 1 2 3 4 5 6 7 8 9 10 11
+off : 0 1 6 7 2 3 8 9 4 5 10 11</code></pre>
+<p>Example: index 6 gives (0, 1, 1), so the offset is 0 × 1 + 1 × 6 + 1 × 2 = <strong>8</strong>. The 12 offsets are 0 to 11, and each one appears once. This layout is compact, so its cosize is 11 + 1 = <strong>12</strong>.</p>
+<p>For contrast, layout (4,2):(2,8) has the offsets 0, 2, 4, and so on up to 14. The odd offsets are never used, so its cosize is 15 with gaps.</p>
+<p>Check: the 12 offsets are exactly 0 to 11, so size = 12 and cosize = 12.</p></details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 3</span> <strong>Coalesce, complement, and composition</strong></div>
+<p>(a) Coalesce (2,(1,6)):(1,(6,2)). Coalesce rewrites a layout in its simplest form, with the same mapping. (b) Find complement(6:4, 24). Complement fills the gaps of a layout up to a target size. (c) Find (6,2):(8,2) ∘ (4,3):(3,1). Composition means (A ∘ B)(i) = A(B(i)).</p>
+<details><summary>Show solution</summary>
+<p><strong>(a)</strong> First flatten the nested modes into (2,1,6):(1,6,2). Remove the mode of size 1, which gives (2,6):(1,2). The first mode has size 2 and stride 1, so 2 × 1 = 2. That equals the stride of the second mode, so the two modes join. The result is <strong>12:1</strong>.</p>
+<p><strong>(b)</strong> The layout 6:4 uses the offsets 0, 4, 8, 12, 16, and 20. The block 4:1 covers the offsets 0 to 3, which fills the three empty spots after each used offset. Here 6 × 4 = 24 matches the target size exactly, so the last factor ceil(24 / 24) = 1 is dropped. The answer is <strong>4:1</strong>.</p>
+<p><strong>(c)</strong> Layout B has a tuple shape, so compose each mode of B with A separately. For the first mode 4:3, read A at 0, 3, 6, and 9. A(0) = 0, A(3) = 24, A(6) = 2, and A(9) = 26, which form the layout (2,2):(24,2). For the second mode 3:1, read A at 0, 1, and 2. These give 0, 8, and 16, which is 3:8. Together the answer is <strong>((2,2),3):((24,2),8)</strong>.</p>
+<p>Check: for i = 11, B(11) = 11 and A(11) = 42. The composed layout gives 24 × 1 + 2 × 1 + 8 × 2 = 42, which matches. Check (a) too: 12:1 gives the offsets 0 to 11 in order, as the original layout does.</p></details></div>
+<div class="callout callout-tip"><div class="callout-title">Coding lab · <code>composition(A, B)</code>, <code>complement(L, M)</code>, <code>logical_divide(L, T)</code></div>Write the CuTe operations composition, complement, and logical_divide in plain Python. Check each result by brute force. Every index i must give the same offset as the direct formula, and each complement must cover its range with no gaps and no repeats.</div>
+<div class="code-block"><div class="code-header"><span>Test run · this set only (from the book root)</span><button type="button" class="copy-btn">Copy</button></div><pre><code>python -m pytest -q exercises/test_part1.py -k ex05</code></pre></div>
+<p class="mini-note"><strong>Extra practice set:</strong> problem file <code>exercises/problems/ex05_extra_practice.md</code>, worked solutions <code>exercises/solutions/ex05_extra_solutions.md</code>, and tests <code>python -m pytest -q exercises/test_practice_ch05_extra.py</code>.</p>
+<h2 id="ex06">ex06 · SMEM bank conflicts, padding vs swizzle</h2>
+<div class="hub-links">
+<span class="badge badge-blue">Chapter 06</span>
+<a class="chip" href="chapters/ch06_smem_banks_swizzling.html">Chapter: Shared Memory Banks &amp; Swizzling</a>
+<a class="chip" href="exercises/problems/ex06_swizzle_banks.md">Problem file</a>
+<a class="chip" href="exercises/solutions/ex06_swizzle_banks.py">Solution module</a>
+<a class="chip" href="labs/ch06_swizzle_verifier.py">Linked lab</a>
+<a class="chip" href="exercises/problems/ex06_extra_practice.md">Extra practice problems</a>
+<a class="chip" href="exercises/solutions/ex06_extra_solutions.md">Extra solutions</a>
+</div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 1</span> <strong>Column read, bank conflict, and padding</strong></div>
+<p>A float tile[32][32] sits in SMEM. Lane r reads tile[r][c] for one column c. A bank conflict happens when lanes read different addresses in the same bank. What is the conflict degree (the n-way count) of this read? What is the smallest padding that removes it?</p>
+<details><summary>Show solution</summary>
+<p><strong>Why does the conflict happen?</strong> SMEM has 32 banks, and each bank is 4 B wide. Lane r reads the element at byte address 4 × (32r + c). The bank is (32r + c) mod 32 = c for every lane, so all 32 lanes hit bank c. This is a <strong>32-way bank conflict</strong>.</p>
+<p><strong>Padding.</strong> Add one element to each row, so the row stride becomes 33 elements. Then the bank is (33r + c) mod 32 = (r + c) mod 32. Each lane lands in a different bank, so the degree is <strong>1</strong> (no conflict).</p>
+<p>The cost is one element per row, which is 4 B per row, or 3.125 % of the row. A padded row is 33 × 4 B = 132 B, and 132 is not a multiple of 16 B. So float4 loads and ldmatrix (the warp instruction that loads an SMEM matrix tile into registers), which need 16 B alignment, cannot use this padding. Use a swizzle instead.</p>
+<p>Check: with stride 33, the 32 lanes fill 32 different banks, so the degree is 1.</p></details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 2</span> <strong>Apply Swizzle&lt;3,3,3&gt; by hand</strong></div>
+<p>Unit assumptions: FP16 elements take 2 B each, a row has 64 elements (128 B), and a 16 B chunk holds 8 elements. Offsets count elements. Apply Swizzle&lt;B=3, M=3, S=3&gt; to the element offsets 64, 192, and 448. Find each swizzled offset.</p>
+<details><summary>Show solution</summary>
+<p><strong>What does the swizzle do?</strong> The lowest M = 3 bits (bits 0 to 2) stay unchanged, because they select an FP16 element inside one 16 B chunk. Bits 3 to 5 select the chunk inside a row, and bits 6 to 8 hold the row number. The swizzle XORs bits 6 to 8 into bits 3 to 5 using mask <code>yyy_msk = 7 &lt;&lt; (3 + 3) = 0x1C0</code> and formula <code>offset XOR ((offset &amp; 0x1C0) &gt;&gt; 3)</code>.</p>
+<table><thead><tr><th>Offset (elements)</th><th>offset &amp; 0x1C0</th><th>&gt;&gt; 3</th><th>Swizzled offset (elements)</th></tr></thead><tbody>
+<tr><td>64</td><td>64</td><td>8</td><td><strong>72</strong></td></tr>
+<tr><td>192</td><td>192</td><td>24</td><td><strong>216</strong></td></tr>
+<tr><td>448</td><td>448</td><td>56</td><td><strong>504</strong></td></tr></tbody></table>
+<p>Offsets 64, 192, and 448 are in rows 1, 3, and 7, because each row has 64 elements. The row number moves into the chunk bits, so chunk 0 of row 1 becomes chunk 1.</p>
+<p><strong>Bit trace of offset 448.</strong> 448 = 1 1100 0000 in binary, so yyy (bits 6 to 8) is 111. Shifted right by 3, yyy becomes 0 0011 1000. The XOR gives 1 1100 0000 XOR 0 0011 1000 = 1 1111 1000 = 504.</p>
+<p>Chunk 0 of rows 0 to 7 shows the effect on the banks. Each row has 16 B in chunk 0, which is 4 banks. Before the swizzle, all eight rows use banks 0 to 3, which is an 8-way conflict. After it, the eight rows use eight different groups of 4 banks.</p>
+<table><thead><tr><th>Row</th><th>Offset (elements)</th><th>Byte address before</th><th>Banks before</th><th>Swizzled offset</th><th>Byte address after</th><th>Banks after</th></tr></thead><tbody>
+<tr><td>0</td><td>0</td><td>0</td><td>0 to 3</td><td>0</td><td>0</td><td>0 to 3</td></tr>
+<tr><td>1</td><td>64</td><td>128</td><td>0 to 3</td><td>72</td><td>144</td><td>4 to 7</td></tr>
+<tr><td>2</td><td>128</td><td>256</td><td>0 to 3</td><td>144</td><td>288</td><td>8 to 11</td></tr>
+<tr><td>3</td><td>192</td><td>384</td><td>0 to 3</td><td>216</td><td>432</td><td>12 to 15</td></tr>
+<tr><td>4</td><td>256</td><td>512</td><td>0 to 3</td><td>288</td><td>576</td><td>16 to 19</td></tr>
+<tr><td>5</td><td>320</td><td>640</td><td>0 to 3</td><td>360</td><td>720</td><td>20 to 23</td></tr>
+<tr><td>6</td><td>384</td><td>768</td><td>0 to 3</td><td>432</td><td>864</td><td>24 to 27</td></tr>
+<tr><td>7</td><td>448</td><td>896</td><td>0 to 3</td><td>504</td><td>1008</td><td>28 to 31</td></tr></tbody></table>
+<p>Check: 64 XOR 8 = 72, and 72 is still in row 1, in a different chunk.</p></details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 3</span> <strong>The tile got wider, but the swizzle did not change</strong></div>
+<p>Swizzle&lt;3,3,3&gt; was checked for rows of 64 elements. The same swizzle is now used on an FP16 tile with 128 elements per row (256 B per row). What is the conflict degree of one ldmatrix phase? A phase is the set of 8 rows, each with one 16 B chunk, that the hardware serves in one step. Why does this happen?</p>
+<details><summary>Show solution</summary>
+<p>Row r starts at offset 128 × r, so the row number starts at bit 7. The mask 0x1C0 reads bits 6 to 8 only. So only row bits 0 and 1 (r mod 4) reach the chunk bits, and row r and row r + 4 get the same XOR value.</p>
+<p>A 256 B row wraps the 32 banks × 4 B = 128 B range twice. So rows r and r + 4 already share banks before the swizzle. Because the swizzle gives them the same value too, the phase has <strong>2-way bank conflict</strong>.</p>
+<p><strong>Fix.</strong> Keep M = 3, which keeps 16 B chunks whole. Change only S from 3 to 4, which gives Swizzle&lt;3,3,4&gt;. The mask then covers bits 7 to 9, so all three row bits reach the chunk bits. The conflict degree falls to <strong>1</strong>. The lesson: swizzle parameters depend on the width of the tile.</p>
+<p><strong>Bit trace of row 4.</strong> Row 4 starts at offset 512 = 10 0000 0000 in binary, so bit 9 is set. With S = 3, the mask 0x1C0 covers bits 6 to 8, and none of them is set, so the XOR adds nothing. Row 4 then keeps the banks of row 0. With S = 4, the mask 0x380 covers bits 7 to 9. Bit 9 shifts down to bit 5, which gives 512 XOR 32 = 544. Row 4 then starts in bank 16.</p>
+<p>Check: the answer is 2-way, and the fixed swizzle gives 1-way for the same 8 rows.</p></details></div>
+<div class="callout callout-tip"><div class="callout-title">Coding lab · <code>Swizzle&lt;B,M,S&gt;</code> and ldmatrix phases</div>Write the Swizzle&lt;B,M,S&gt; address map in plain Python, following the apply rule in cutlass/include/cute/swizzle.hpp. Then count the conflict degree of an ldmatrix phase of 8 rows. Without a swizzle, every chunk gives degree 8. With Swizzle&lt;3,3,3&gt;, every chunk gives degree 1.</div>
+<div class="code-block"><div class="code-header"><span>Test run · this set only (from the book root)</span><button type="button" class="copy-btn">Copy</button></div><pre><code>python -m pytest -q exercises/test_part1.py -k ex06</code></pre></div>
+<p class="mini-note"><strong>Extra practice set:</strong> problem file <code>exercises/problems/ex06_extra_practice.md</code>, worked solutions <code>exercises/solutions/ex06_extra_solutions.md</code>, and tests <code>python -m pytest -q exercises/test_practice_ch06_extra.py</code>.</p>
+<h2 id="ex07">ex07 · mbarrier pipelines: stage, phase, deadlock</h2>
+<div class="hub-links">
+<span class="badge badge-blue">Chapter 07</span>
+<a class="chip" href="chapters/ch07_hopper_tma_mbarrier_pipeline.html">Chapter: Hopper TMA, mbarrier &amp; Pipelines</a>
+<a class="chip" href="exercises/problems/ex07_mbarrier_pipeline.md">Problem file</a>
+<a class="chip" href="exercises/solutions/ex07_mbarrier_pipeline.py">Solution module</a>
+<a class="chip" href="labs/ch07_mbarrier_pipeline_sim.py">Linked lab</a>
+</div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 1</span> <strong>Stage and phase</strong></div>
+<p>A circular buffer has S = 4 stages. A stage is one buffer slot in the ring. Find the slot and the phase for iterations k = 11, 13, and 4. The phase is a 0 or 1 bit that an mbarrier (a barrier object in shared memory) flips each time it finishes a pass through the ring.</p>
+<details><summary>Show solution</summary>
+<p><strong>Why use a remainder and a quotient?</strong> With 4 slots, iteration k uses slot k mod 4. The quotient k // 4 counts how many full passes came before. The phase flips on each pass, so phase = (k // 4) mod 2.</p>
+<p>For k = 11: slot = 11 % 4 = 3, and 11 // 4 = 2 is even, so the phase is 0. The result is <strong>(3, 0)</strong>.</p>
+<p>For k = 13: slot = 13 % 4 = 1, and 13 // 4 = 3 is odd, so the phase is 1. The result is <strong>(1, 1)</strong>.</p>
+<p>For k = 4: slot = 4 % 4 = 0, and 4 // 4 = 1 is odd, so the phase is 1. The result is <strong>(0, 1)</strong>.</p>
+<p>Check: slot 3 for k = 11 is the same slot as k = 3 and k = 7, and the phase flips each time that slot comes around.</p></details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 2</span> <strong>When does a full barrier open?</strong></div>
+<p>A full barrier has init_count = 1. It is a barrier that tells the consumers that a tile has arrived. Three events happen in order: arrive_expect_tx(16384), then complete_tx(8192), then complete_tx(8192). The pending count is the number of arrivals still missing. The tx-count is the number of bytes still missing. Find the phase bit after each event.</p>
+<details><summary>Show solution</summary>
+<ol><li><strong>arrive_expect_tx(16384):</strong> The pending count drops from 1 to 0. The tx-count is now 16,384 B, so the barrier does not open. The phase bit is <strong>0</strong>.</li><li><strong>complete_tx(8192):</strong> The tx-count drops to 8,192 B. The pending count is still 0, but the tx-count is not 0. The phase bit is <strong>0</strong>.</li><li><strong>complete_tx(8192):</strong> The tx-count drops to 0. The pending count is also 0, so the phase finishes and flips. The phase bit is <strong>1</strong>.</li></ol>
+<p>The answer is [0, 0, 1]. The phase flips only when the pending count and the tx-count are both 0.</p>
+<p>A new barrier starts in phase 0. A wait on parity 0 returns False, because phase 0 has not finished. A wait on parity 1 returns True at once, because the phase before phase 0 counts as already finished. The producer uses parity 1 on its first empty-barrier wait, so the first pass through the buffer does not block.</p>
+<p>Check: only the last event makes both counters 0, so only the third value is 1.</p></details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 3</span> <strong>How much does a small stage count slow the pipeline?</strong></div>
+<p>A tile load takes t_load = 8 time units. One MMA (matrix multiply) takes t_mma = 2 time units. The units are arbitrary and use the same scale for both. There are 6 tiles. Find the time when the last MMA ends with stages = 8 and with stages = 2. Then find the smallest stage count that hides the load for 100 tiles, and the total time at that count.</p>
+<details><summary>Show solution</summary>
+<p><strong>Rule.</strong> A slot is free only after the MMA that used it ends. So tile k can start its load only after the MMA of tile k − S ends.</p>
+<p><strong>stages = 8.</strong> All 6 loads start at time 0, and the first MMA starts at time 8. The 6 MMAs run one after another, so the last one ends at 8 + 6 × 2 = <strong>20 time units</strong>.</p>
+<p><strong>stages = 2.</strong> Only 2 slots exist, so tile 2 waits for the MMA of tile 0 to end at time 10. The timeline is:</p>
+<ul><li>Tile 0: load 0 to 8, MMA 8 to 10</li><li>Tile 1: load 0 to 8, MMA 10 to 12</li><li>Tile 2: load 10 to 18, MMA 18 to 20</li><li>Tile 3: load 12 to 20, MMA 20 to 22</li><li>Tile 4: load 20 to 28, MMA 28 to 30</li><li>Tile 5: load 22 to 30, MMA 30 to 32</li></ul>
+<p>The last MMA ends at <strong>32 time units</strong>.</p>
+<p><strong>Stages that hide the load.</strong> One load takes 8 time units. In that time, the MMA finishes 8 ÷ 2 = 4 tiles. One more slot holds the tile that the MMA is using now. So the minimum is 4 + 1 = <strong>5 stages</strong>. Then the total time is 8 + 100 × 2 = <strong>208 time units</strong>.</p>
+<p>Check: with 5 stages, every MMA starts as soon as the previous one ends, so 8 + 100 × 2 = 208.</p></details></div>
+<div class="callout callout-tip"><div class="callout-title">Coding lab · mbarrier rules and a producer-consumer ring</div>Simulate the mbarrier rules for the pending count, the tx-count, and the phase. Then run a producer and consumer ring. The default setup finishes with no error. Three wrong setups cause a deadlock or a race: a wrong producer parity, a wrong empty count for the consumer arrivals, and a wrong consumer parity.</div>
+<div class="code-block"><div class="code-header"><span>Test run · this set only (from the book root)</span><button type="button" class="copy-btn">Copy</button></div><pre><code>python -m pytest -q exercises/test_part2.py -k ex07</code></pre></div>
+<h2 id="ex08">ex08 · MXFP8 and NVFP4 quantization, TMEM size, WGMMA vs tcgen05</h2>
+<div class="hub-links">
+<span class="badge badge-blue">Chapter 08</span>
+<a class="chip" href="chapters/ch08_blackwell_tcgen05_tmem_dsl.html">Chapter: Blackwell tcgen05, TMEM &amp; CuTe DSL</a>
+<a class="chip" href="exercises/problems/ex08_nvfp4_tmem.md">Problem file</a>
+<a class="chip" href="exercises/solutions/ex08_nvfp4_tmem.py">Solution module</a>
+<a class="chip" href="labs/ch08_blackwell_nvfp4_tcgen05.py">Linked lab</a>
+</div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 1</span> <strong>E2M1 rounding to nearest even</strong></div>
+<p>E2M1 is a 4-bit float with 1 sign bit, 2 exponent bits, and 1 mantissa bit. List the positive grid of E2M1 values. Then quantize 2.4, 2.5, 5.0, 7.3, −0.2, and 0.75. On an exact tie, round to the neighbor whose code ends in 0 (the even code).</p>
+<details><summary>Show solution</summary>
+<p><strong>Why are there only 8 grid values?</strong> The positive codes use 3 bits. Exponent 00 gives the subnormal values 0 and 0.5. Exponents 01, 10, and 11 give the normal values 1, 1.5, 2, 3, 4, and 6. So the positive grid is 0, 0.5, 1, 1.5, 2, 3, 4, and 6.</p>
+<p>A tie happens when the input sits exactly at the midpoint between two grid values. Then the even code wins. The results are:</p>
+<ul><li>2.4 gives 2, because 2.4 is below the midpoint 2.5.</li><li>2.5 gives 2, because the tie picks code 100 (even) over code 101 (odd).</li><li>5.0 gives 4, because the tie picks code 110 (even) over code 111.</li><li>7.3 gives 6, because values above 6 saturate to the maximum, 6.</li><li>−0.2 gives −0, because |−0.2| = 0.2 is below the midpoint 0.25 between 0 and 0.5.</li><li>0.75 gives 1, because the tie picks code 010 (even) over code 001.</li></ul>
+<p>Check: 2.5 is the midpoint of 2 and 3, and the even code 100 is the value 2.</p></details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 2</span> <strong>MXFP4 and NVFP4 block scales</strong></div>
+<p>A block has amax = 10, where amax is the largest absolute value in the block. MXFP4 uses blocks of 32 elements and an E8M0 scale. E8M0 is an 8-bit scale that holds only a power of 2. NVFP4 uses blocks of 16 elements and an E4M3 scale, which is an 8-bit float with 3 mantissa bits and a maximum of 448. Find the restored value of 10 and its error for each format. Then find the average bits per element for MXFP8, MXFP4, and NVFP4.</p>
+<details><summary>Show solution</summary>
+<p><strong>MXFP4.</strong> The scale is a power of 2. The largest power of 2 in E2M1 is 4 = 2², so the exponent is reduced by 2: scale = 2^(floor(log₂ 10) − 2) = 2^(3 − 2) = 2. Then 10 ÷ 2 = 5, which sits exactly between 4 and 6. The even code wins, so 5 rounds to 4. The restored value is 4 × 2 = <strong>8</strong>, and the error is <strong>2 (20 %)</strong>.</p>
+<p><strong>NVFP4.</strong> The ideal scale is amax ÷ 6 = 10 ÷ 6 = 1.6667, because 6 is the largest E2M1 value. In E4M3, numbers from 1 to 2 are spaced 1/8 = 0.125 apart. The nearest value to 1.6667 is <strong>1.625</strong>. Then 10 ÷ 1.625 ≈ 6.15 saturates to 6, so the restored value is 6 × 1.625 = <strong>9.75</strong>, and the error is <strong>0.25 (2.5 %)</strong>.</p>
+<p><strong>Bits per element.</strong> Add the element bits and the scale bits per block divided by the block size. MXFP8 gives 8 + 8/32 = <strong>8.25 bit/element</strong>. MXFP4 gives 4 + 8/32 = <strong>4.25 bit/element</strong>. NVFP4 gives 4 + 8/16 = <strong>4.5 bit/element</strong>.</p>
+<p>Check: 8 is 2 away from 10, and 9.75 is 0.25 away from 10. So NVFP4 has the smaller error.</p></details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 3</span> <strong>TMEM size</strong></div>
+<p>TMEM (Tensor Memory) is the on-chip memory of one SM. It holds matrix accumulators, and it can also hold some MMA operands and scales. This exercise counts only the accumulators. Each SM has 128 lanes, 512 columns, and 4 B per cell. Find the total capacity in B/SM and KiB/SM. Then find the number of columns that tcgen05.alloc reserves for a 128 × 192 FP32 accumulator. Then find how many accumulators fit at once for N = 128 and for N = 256.</p>
+<details><summary>Show solution</summary>
+<p><strong>Total size.</strong> The capacity is 128 lanes × 512 columns × 4 B/(lane·column) = 262,144 B/SM. That is <strong>256 KiB/SM</strong>.</p>
+<p><strong>Allocated columns.</strong> The accumulator needs 192 columns, one for each of its N values. By default, tcgen05.alloc takes a power of 2 from 32 to 512 columns. The smallest power of 2 that holds 192 is 256. So the allocation is <strong>256 columns</strong>. With the <code>.exclusive</code> qualifier, any multiple of 32 is allowed, so 192 columns fit exactly.</p>
+<p><strong>Accumulators at once.</strong> Each FP32 value takes one column. For N = 128, one accumulator takes 128 columns, so 512 ÷ 128 = <strong>4 accumulators per SM</strong>. For N = 256, one accumulator takes 256 columns, so 512 ÷ 256 = <strong>2 accumulators per SM</strong>.</p>
+<p>Two accumulator buffers let the epilogue (the final step that writes results out) overlap with the MMA of the next tile.</p>
+<p>Check: 4 × 128 = 512 and 2 × 256 = 512, so both cases use all 512 columns.</p></details></div>
+<div class="callout callout-tip"><div class="callout-title">Coding lab · E2M1, E4M3, and NVFP4 quantization</div>Implement E2M1 rounding to nearest even, the E4M3 block scale, and NVFP4 block quantization with blocks of 16. Then check the scale rule. If amax is at most 1,344, doubling every input doubles every restored value. If amax is above 2,688, the scale stops at the E4M3 maximum of 448. Then amax 2,688 and amax 5,376 both restore to 2,688. If amax is below about 0.094, the scale falls into the subnormal range of E4M3, so the doubling rule can fail.</div>
+<div class="code-block"><div class="code-header"><span>Test run · this set only (from the book root)</span><button type="button" class="copy-btn">Copy</button></div><pre><code>python -m pytest -q exercises/test_part2.py -k ex08</code></pre></div>
+<h2 id="ex09">ex09 · Online softmax and FlashAttention</h2>
+<div class="hub-links">
+<span class="badge badge-blue">Chapter 09</span>
+<a class="chip" href="chapters/ch09_flash_attention_sparse.html">Chapter: FlashAttention (FA1 to FA4) &amp; Block-Sparse Attention</a>
+<a class="chip" href="exercises/problems/ex09_online_softmax.md">Problem file</a>
+<a class="chip" href="exercises/solutions/ex09_online_softmax.py">Solution module</a>
+<a class="chip" href="labs/ch09_flash_attention_triton.py">Linked lab</a>
+</div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 1</span> <strong>Online softmax: (m, l) for each tile</strong></div>
+<p>Online softmax is a softmax that reads the scores one tile at a time. A tile is a group of consecutive values. It keeps a running maximum m and a running sum l. For the scores [2, 5, 3, 7, 1, 4] and a tile size of 3, what are (m, l) after tile 1 and after tile 2?</p>
+<details><summary>Show solution</summary>
+<p><strong>Why do we subtract the maximum?</strong> The exponential (exp) of a large score overflows. So the sum uses exp(x − m), where m is the largest score seen so far. When a new tile has a larger maximum, the old sum used the old maximum. We multiply it by e<sup>m_old − m_new</sup> to move it to the new maximum, and then we add the new tile.</p>
+<ol><li>Tile 1, [2, 5, 3]: the maximum is m = 5. The sum is l = e<sup>−3</sup> + e<sup>0</sup> + e<sup>−2</sup> = 0.04979 + 1 + 0.13534 = <strong>1.18512</strong>.</li>
+<li>Tile 2, [7, 1, 4]: the new maximum is m = 7. The factor for the old sum is e<sup>5−7</sup> = e<sup>−2</sup> = 0.13534, so the old sum becomes 1.18512 × 0.13534 = 0.16039. The new tile adds 1 + e<sup>−6</sup> + e<sup>−3</sup> = 1 + 0.00248 + 0.04979 = 1.05227. The new sum is l = 0.16039 + 1.05227 = 1.21266 with these rounded terms, and 1.21265 with the unrounded terms. So l = <strong>1.21265</strong>.</li></ol>
+<p>Check: with the global maximum m = 7, the one-pass sum of exp(x − 7) over all six scores is also 1.21265.</p>
+</details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 2</span> <strong>Two tiles by hand with a scalar V</strong></div>
+<p>Take scores = [0, 2 | 4, 4] and V = [1, 2 | 3, 4], with head dimension 1 and tile size 2. The bar marks the tile boundary. The output O is the running weighted sum of V before the division by l. After tiles 1 and 2, what are (m, l, O), and what is the final output O / l?</p>
+<details><summary>Show solution</summary>
+<p><strong>Why do we divide only once, at the end?</strong> While the tiles run, the full sum l is not known yet. So we add up the numerator O only. When a new maximum appears, l and O both get the same factor α = e<sup>m_old − m_new</sup>. After the last tile, we divide O by l one time.</p>
+<ol><li>Tile 1: m = 2, l = e<sup>−2</sup> + 1, and O = e<sup>−2</sup> · 1 + 1 · 2 = e<sup>−2</sup> + 2.</li>
+<li>Tile 2: the new maximum is m = 4, so α = e<sup>2−4</sup> = e<sup>−2</sup>. Then l = α(e<sup>−2</sup> + 1) + 2 = e<sup>−4</sup> + e<sup>−2</sup> + 2, and O = α(e<sup>−2</sup> + 2) + 1 · 3 + 1 · 4 = e<sup>−4</sup> + 2e<sup>−2</sup> + 7.</li>
+<li>Output: O / l = (0.018316 + 0.270671 + 7) / (0.018316 + 0.135335 + 2) = 7.288987 / 2.153651 = <strong>3.3845</strong>.</li></ol>
+<p>The direct softmax of [0, 2, 4, 4], multiplied by V = [1, 2, 3, 4], gives the same value. The division happens once, after the loop.</p>
+</details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 3</span> <strong>Tiles that a causal mask skips</strong></div>
+<p>A causal mask (a rule that hides every key after the current token) sets those scores to negative infinity. For n = 1024 and square tiles of B = 128, how many tiles must the kernel compute, and what share of all tiles is that?</p>
+<details><summary>Show solution</summary>
+<p><strong>Why can the upper tiles be skipped?</strong> The softmax gives each hidden score a probability of 0. A tile above the diagonal holds only hidden scores, so the kernel does not need to load or compute it.</p>
+<p>The sequence has n = 1,024 tokens. Dividing by B = 128 gives t = 1,024 ÷ 128 = <strong>8 tiles</strong> along each axis. The full grid has 8 × 8 = 64 tiles. The tiles on and below the diagonal number 1 + 2 + … + 8 = t(t + 1) / 2 = <strong>36 tiles</strong>.</p>
+<p>So the kernel computes 36 ÷ 64 = <strong>56.25 %</strong> of the tiles. For large t, the share (t + 1) / (2t) goes to 50 %.</p>
+<p>Check: 36 ÷ 64 = 0.5625, which is 56.25 %.</p>
+</details></div>
+<div class="callout callout-tip"><div class="callout-title">Coding lab · <code>streaming_attention(Q, K, V, block, causal)</code></div>Implement attention that streams K and V in tiles and updates (m, l, O) at each tile. It must match the naive result within 1e-9. Then read three buggy variants and sort each symptom by its cause.</div>
+<div class="code-block"><div class="code-header"><span>Test run · this set only (from the book root)</span><button type="button" class="copy-btn">Copy</button></div><pre><code>python -m pytest -q exercises/test_part2.py -k ex09</code></pre></div>
+<h2 id="ex10">ex10 · HBM traffic of kernel fusion</h2>
+<div class="hub-links">
+<span class="badge badge-blue">Chapter 10</span>
+<a class="chip" href="chapters/ch10_triton_inductor_fusion.html">Chapter: Triton, Inductor &amp; Fusion Design</a>
+<a class="chip" href="exercises/problems/ex10_fusion_traffic.md">Problem file</a>
+<a class="chip" href="exercises/solutions/ex10_fusion_traffic.py">Solution module</a>
+<a class="chip" href="labs/ch10_fused_rmsnorm_triton.py">Linked lab</a>
+</div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 1</span> <strong>HBM bytes of RMSNorm with a residual</strong></div>
+<p>RMSNorm (a layer that divides each row by its root mean square) runs after a residual add. Run the four steps (add, mean square, normalize, scale) as four separate kernels (unfused), and then as one fused kernel. For M = D = 8,192 in BF16, what are the HBM bytes moved and the expected run time at the measured B300 copy bandwidth of 6.22 TB/s per GPU (chapter 1)?</p>
+<details><summary>Show solution</summary>
+<p>The unfused version writes each intermediate tensor to HBM and reads it back. We count the elements that each kernel moves, and then multiply by 2 B per element. M is the number of rows, and D is the row length.</p>
+<ol><li>Residual add: read x and r (2MD), write h (MD). Total <strong>3MD</strong> elements.</li>
+<li>Mean square: read h (MD), write one value per row (M). Total <strong>MD + M</strong> elements.</li>
+<li>Normalize: read h and the row values (MD + M), write the normalized result (MD). Total <strong>2MD + M</strong> elements.</li>
+<li>Scale: read the normalized result and w (MD + D), write y (MD). Total <strong>2MD + D</strong> elements.</li></ol>
+<ul><li>Unfused: 8MD + 2M + D = 536,895,488 elements. At 2 B/element, the traffic is 536,895,488 elements × 2 B/element = <strong>1,073,790,976 B</strong>.</li>
+<li>Fused: read x and r (2MD), read w (D), and write y and h (2MD). That totals 4MD + D = 268,443,648 elements, so the traffic is 268,443,648 elements × 2 B/element = <strong>536,887,296 B</strong>.</li>
+<li>Time = bytes ÷ 6.22 TB/s per GPU. Unfused: <strong>172.6 µs</strong>. Fused: <strong>86.3 µs</strong>. The speedup is <strong>2.00×</strong>.</li></ul>
+<p>Measured on B300: a large copy kernel reaches 6.22 TB/s (<a href="chapters/ch01_gpu_hardware_roofline.html#b300-measured">chapter 1</a>). The times above are a model of this kernel built on that measured rate.</p>
+<p>The gain comes from the removed writes and reads of the intermediate tensors. It does not come from fewer arithmetic operations.</p>
+<p>Check: 536,895,488 elements × 2 B/element = 1,073,790,976 B.</p>
+</details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 2</span> <strong>When fusion does not help: a compute-bound GEMM</strong></div>
+<p>A GEMM (general matrix-matrix multiply) with M = N = K = 8192 in BF16 is followed by a bias add. Fusion puts the bias add into the epilogue, which is the last stage of the GEMM kernel. How much does the total time drop? Use the vendor BF16 peak of 2,250 TFLOP/s per GPU and the measured HBM copy bandwidth of 6.22 TB/s per GPU.</p>
+<details><summary>Show solution</summary>
+<ol><li>Arithmetic intensity (AI) is FLOP per byte of HBM traffic. AI = 2 · 8192³ FLOP ÷ (3 · 8192² · 2 B) = 8192 / 3 ≈ <strong>2,731 FLOP/B</strong>. The ridge point of BF16 is 2,250 TFLOP/s ÷ 8 TB/s = 281.3 FLOP/B, from the vendor peaks. The GEMM is far above the ridge point, so it is compute-bound.</li>
+<li>GEMM time = 2 · 8192³ FLOP ÷ 2,250 TFLOP/s = <strong>488.7 µs</strong>. The bias add reads and writes M · N elements, which is 2 × 8192² × 2 B = 268,435,456 B. At 6.22 TB/s, that takes <strong>43.2 µs</strong>.</li>
+<li>The saving is 43.2 µs ÷ (488.7 µs + 43.2 µs) = <strong>8.1 %</strong>, not 2 times. Fusion removes only the HBM round trip of the separate elementwise kernel.</li></ol>
+<p>With the vendor peak of 8 TB/s instead, the bias add takes 33.6 µs, and the saving is 6.4 %. The GEMM is still compute-bound.</p>
+<p>Measured on B300: a BF16 GEMM with M = N = K = 8,192 reaches 1,770.6 TFLOP/s per GPU at its best run, which is 79 % of the vendor peak (<a href="chapters/ch01_gpu_hardware_roofline.html#b300-measured">chapter 1</a>). At that rate the GEMM takes 2 · 8192³ FLOP ÷ 1,770.6 TFLOP/s = 621.0 µs, and the saving falls to 43.2 µs ÷ 664.2 µs = 6.5 %.</p>
+<p>Check: 43.2 µs ÷ 531.9 µs gives the 8.1 % saving.</p>
+</details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 3</span> <strong>Fusion removes launch overhead at decode</strong></div>
+<p>A decode step (the step that makes one new token) has M = 1 and D = 4096. Assume that each kernel launch costs 5 µs. A kernel launch is the fixed time to start one kernel on the GPU. What are the times of the unfused version with 4 kernels and of the fused version with 1 kernel?</p>
+<details><summary>Show solution</summary>
+<p><strong>Why does launch time dominate here?</strong> The data is tiny. With M = 1 and D = 4,096, the unfused kernels move 8MD + 2M + D = 36,866 elements (73,732 B/step), which takes 0.0119 µs/step at 6.22 TB/s per GPU.</p>
+<p>The fused kernel moves 4MD + D = 20,480 elements (40,960 B/step), which takes 0.0066 µs/step. Fusion saves only about 0.005 µs/step of memory time, so launch overhead dominates.</p>
+<ul><li>Unfused: 4 kernels/step × 5 µs/kernel = <strong>20 µs/step</strong>.</li>
+<li>Fused: 1 kernel/step × 5 µs/kernel = <strong>5 µs/step</strong>.</li></ul>
+<p>The speedup is 4 times. It comes from fewer kernel launches. The byte saving is only about 0.005 µs, so it does not matter at this size. A CUDA graph (a recorded set of kernel launches that replays with one call) removes most of this launch time for small kernels.</p>
+<p>Check: 20 µs ÷ 5 µs = 4, which is the number of kernels in the unfused version.</p>
+</details></div>
+<div class="callout callout-tip"><div class="callout-title">Coding lab · <code>rmsnorm_residual_eager(x, r, w), rmsnorm_residual_fused(x, r, w)</code></div>Use the HBM traffic counter to confirm that both versions give the same result. The counted bytes must match the hand formula exactly.</div>
+<div class="code-block"><div class="code-header"><span>Test run · this set only (from the book root)</span><button type="button" class="copy-btn">Copy</button></div><pre><code>python -m pytest -q exercises/test_part2.py -k ex10</code></pre></div>
+<h2 id="ex11">ex11 · ncu metric triage and a determinism audit</h2>
+<div class="hub-links">
+<span class="badge badge-blue">Chapter 11</span>
+<a class="chip" href="chapters/ch11_profiling_debugging_determinism.html">Chapter: Profiling, Debugging &amp; Determinism</a>
+<a class="chip" href="exercises/problems/ex11_ncu_triage.md">Problem file</a>
+<a class="chip" href="exercises/solutions/ex11_ncu_triage.py">Solution module</a>
+<a class="chip" href="labs/ch11_ncu_profile_playbook.sh">Linked lab</a>
+</div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 1</span> <strong>One-line classification of each kernel</strong></div>
+<p>Triage is a fast first diagnosis from two metrics. SM throughput is the percent of peak compute that the streaming multiprocessor (SM) reaches. DRAM throughput is the percent of peak memory bandwidth that the kernel reaches. Classify each pair (SM %, DRAM %): (12, 87), (85, 30), (18, 22), (75, 80), and (50, 50).</p>
+<details><summary>Show solution</summary>
+<p><strong>Why do we test the low pair first?</strong> When both values are below 40 %, no resource is busy. The kernel then waits on latency, which is the delay of each memory request. If one resource reaches at least 60 %, that resource is the bottleneck. If neither reaches 60 %, the kernel is balanced.</p>
+<p>The rules run in this order, with (SM %, DRAM %) as the input.</p>
+<ol><li>Both values below 40 %: <strong>latency-bound</strong> (a candidate label that needs the check below).</li>
+<li>DRAM at least 60 % and higher than SM: <strong>memory-bound</strong>.</li>
+<li>SM at least 60 % and at least DRAM: <strong>compute-bound</strong>.</li>
+<li>All other cases: <strong>balanced</strong>.</li></ol>
+<ul><li>(12, 87): <strong>memory-bound</strong>. DRAM is at least 60 % and higher than SM.</li>
+<li>(85, 30): <strong>compute-bound</strong>. SM is at least 60 % and higher than DRAM.</li>
+<li>(18, 22): <strong>latency-bound</strong>, a candidate label. Both values are below 40 %.</li>
+<li>(75, 80): <strong>memory-bound</strong>. DRAM is higher and at least 60 %.</li>
+<li>(50, 50): <strong>balanced</strong>. Both values are between 40 % and 60 %.</li></ul>
+<p>As a comparison, the order of the rules matters. The pair (SM 80 %, DRAM 75 %) gives compute-bound, because SM is higher and at least 60 %. The thresholds of 40 % and 60 % are rules of thumb, and you can change them.</p>
+<p>A low pair does not prove that the kernel waits on memory latency. A small grid, too few eligible warps, synchronization, or a chain of dependent instructions can also keep both values low.</p>
+<p>Check the grid size, the eligible warps per scheduler, the stall reasons, and the L1 and L2 throughput to separate these causes. For example, fewer blocks than the 148 SMs/GPU points to too little work, while a high share of Long Scoreboard stalls (waits for global memory) points to memory latency.</p>
+<p>Check: the five labels, in order, are memory-bound, compute-bound, latency-bound, memory-bound, and balanced.</p>
+</details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 2</span> <strong>What limits occupancy</strong></div>
+<p>Occupancy is the share of warp slots on an SM that hold resident warps. The B300 SM limits are 65,536 registers, 228 KiB of shared memory, and 2,048 threads per SM, which is 64 warp slots. Each block also reserves 1 KiB of shared memory for the system. A kernel uses 256 threads per block, 128 registers per thread, and 48 KiB of shared memory per block. How many blocks fit on one SM, which resource limits them, and what is the occupancy?</p>
+<details><summary>Show solution</summary>
+<p>Find how many blocks each resource allows, and then take the smallest number.</p>
+<ul><li>Registers: 256 threads per block × 128 registers per thread = 32,768 registers per block. 65,536 registers per SM ÷ 32,768 registers per block = <strong>2 blocks per SM</strong>.</li>
+<li>Shared memory: 48 KiB per block plus 1 KiB reserved = 49 KiB per block. 228 KiB per SM ÷ 49 KiB per block = 4.65, so <strong>4 blocks per SM</strong>.</li>
+<li>Threads: 2,048 threads per SM ÷ 256 threads per block = <strong>8 blocks per SM</strong>.</li></ul>
+<p>Registers give the smallest limit, so the limiting resource is registers. The SM holds 2 × 256 = 512 resident threads, which is 512 ÷ 32 = 16 warps. The occupancy is 16 ÷ 64 warp slots = <strong>0.25 (25 %)</strong>. The shared memory reserve does not change the limit, and this matches the result of ex01.</p>
+<p>Check: 2 blocks/SM, limited by registers, gives an occupancy of 0.25.</p>
+</details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 3</span> <strong>Coalescing and bank conflict numbers</strong></div>
+<p>A sector is a 32 B unit of global memory traffic. A warp is a group of 32 threads. A bank is one of the 32 parallel 4 B slices of shared memory. (a) For a warp that reads a[tid · stride] from global memory, with 4 B elements, what are the sectors per request for stride 1, 2, 4, and 32? (b) For a shared memory read s[tid · stride], what is the bank conflict degree for stride 1, 2, 3, 4, and 32?</p>
+<details><summary>Show solution</summary>
+<p><strong>(a)</strong> The 32 threads read 4 B values with stride s, spanning 32 × 4 B × s = 128 · s B. Each 32 B sector holds 8 values, so the warp touches 4 · s sectors/request up to the 32-thread cap. The results are <strong>4, 8, 16, and 32 sectors/request</strong>, and stride 32 reaches the maximum.</p>
+<p><strong>(b)</strong> Thread tid reads bank (tid · stride) mod 32, so each hit bank receives gcd(stride, 32) threads/bank. The conflict degrees are <strong>1-way, 2-way, 1-way, 4-way, and 32-way</strong>. An odd stride shares no factor with 32, which is why padding a column to 33 words removes the conflict.</p>
+</details></div>
+<div class="callout callout-tip"><div class="callout-title">Coding lab · <code>triage(t), occupancy_limiter(...), float_sum_distinct_results(...)</code></div>Classify the ncu metric table and pick the fix for each bottleneck. Then count how many different bit patterns a float sum gives when the order of the additions changes.</div>
+<div class="code-block"><div class="code-header"><span>Test run · this set only (from the book root)</span><button type="button" class="copy-btn">Copy</button></div><pre><code>python -m pytest -q exercises/test_part2.py -k ex11</code></pre></div>
+<h2 id="ex12">ex12 · Memory and communication sizing for TP, PP and FSDP, and overlap</h2>
+<div class="hub-links">
+<span class="badge badge-blue">Chapter 12</span>
+<a class="chip" href="chapters/ch12_distributed_systems_capstone.html">Chapter: Distributed Systems &amp; Capstone</a>
+<a class="chip" href="exercises/problems/ex12_parallelism_sizing.md">Problem file</a>
+<a class="chip" href="exercises/solutions/ex12_parallelism_sizing.py">Solution module</a>
+<a class="chip" href="labs/ch12_parallelism_estimator.py">Linked lab</a>
+</div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 1</span> <strong>16 bytes per parameter, and ZeRO</strong></div>
+<p>A 7B model runs with data parallel size dp = 8. DDP keeps a full copy of the training state on each GPU. ZeRO (a method that splits the training state across the GPUs) comes in stages. Leave out the activations. How much memory does each GPU hold for the parameters, the gradients, and the optimizer state with DDP, ZeRO-1, and ZeRO-3 (FSDP, the PyTorch form of ZeRO-3)?</p>
+<details><summary>Show solution</summary>
+<p><strong>Why 16 B/parameter?</strong> Each parameter needs 2 B for its BF16 weight, 2 B for its BF16 gradient, and 12 B for the FP32 master weight and two Adam moments. That totals 2 + 2 + 12 = 16 B/parameter.</p>
+<p>For 7 × 10<sup>9</sup> parameters, the three parts are weights at 14 × 10<sup>9</sup> B (13.0 GiB), gradients at 14 × 10<sup>9</sup> B (13.0 GiB), and optimizer state at 84 × 10<sup>9</sup> B (78.2 GiB). Together they total 112 × 10<sup>9</sup> B ÷ 2<sup>30</sup> B/GiB = 104.3 GiB.</p>
+<ul><li>DDP: every GPU holds all three parts, giving 112 × 10<sup>9</sup> B = <strong>104.3 GiB/GPU</strong>.</li>
+<li>ZeRO-1: only the optimizer state splits across 8 GPUs. Each GPU holds (14 + 14 + 84 ÷ 8) × 10<sup>9</sup> B = 38.5 × 10<sup>9</sup> B = <strong>35.9 GiB/GPU</strong>.</li>
+<li>ZeRO-3: all three parts split across 8 GPUs. Each GPU holds 112 × 10<sup>9</sup> B ÷ 8 = 14 × 10<sup>9</sup> B = <strong>13.0 GiB/GPU</strong>, and each forward and backward pass runs an all-gather to collect the shards.</li></ul>
+<p>A B300 has 268.6 GiB/GPU of HBM, so all three cases fit before activations are counted. Even DDP uses only 104.3 GiB of the 268.6 GiB/GPU.</p>
+</details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 2</span> <strong>Time for a ring all-reduce</strong></div>
+<p>A ring all-reduce (a method where the GPUs pass pieces around a ring, sum them, and give every GPU the full sum) runs on a gradient of 2 GB (2 × 10<sup>9</sup> B, which is 1.8626 GiB) across 8 GPUs. NVLink is the fast link inside one node. InfiniBand (IB) is the network between nodes. What are the bytes that each GPU sends, and how long does the all-reduce take at 720 GB/s over NVLink and at 40 GB/s over IB?</p>
+<details><summary>Show solution</summary>
+<p>The ring has two phases. Reduce-scatter sends ((N − 1) / N) × S per GPU, and all-gather sends the same volume again. Together each GPU sends 2 × ((N − 1) / N) × S.</p>
+<p>For B300 NVLink, the nominal rate is 900 GB/s per GPU per direction (1.8 TB/s per GPU bidirectional, chapter 12). Multiplying by 0.8 efficiency gives 720 GB/s per GPU. For IB, the assumed nominal rate is 50 GB/s per GPU times 0.8 = 40 GB/s per GPU (not a B300 measurement).</p>
+<p>With N = 8 GPUs and S = 2 × 10<sup>9</sup> B (1.86 GiB), each GPU sends 2 × (7 / 8) × 2 × 10<sup>9</sup> B = <strong>3.5 × 10<sup>9</sup> B/GPU (3.26 GiB/GPU)</strong>.</p>
+<ul><li>NVLink: (3.5 × 10<sup>9</sup> B/GPU) ÷ (720 × 10<sup>9</sup> B/s per GPU) = <strong>4.86 ms</strong>.</li>
+<li>IB: (3.5 × 10<sup>9</sup> B/GPU) ÷ (40 × 10<sup>9</sup> B/s per GPU) = <strong>87.5 ms</strong>.</li></ul>
+<p>As N grows, the traffic per GPU approaches 2S = 4 × 10<sup>9</sup> B/GPU (3.73 GiB/GPU), so the run time stays nearly flat for large N.</p>
+</details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 3</span> <strong>Pipeline bubble and overlap</strong></div>
+<p>In 1F1B (a pipeline schedule that alternates one forward and one backward pass), a microbatch is a small part of the batch that flows through the pipeline. (a) With p = 8 stages and m = 32 microbatches, what is the bubble fraction (the idle share of the time)? What is the smallest m that gives a bubble of 5 % or less? (b) A backward pass takes 10 ms per bucket, for 4 buckets. A bucket is a group of gradients that is sent together. The communication of each bucket takes 12 ms, or 6 ms. What is the total time with overlap?</p>
+<details><summary>Show solution</summary>
+<p><strong>(a)</strong> Each stage sits idle for p − 1 slots while the pipeline fills and drains. So the bubble fraction is (p − 1) / (m + p − 1) = 7 / 39 ≈ <strong>0.179 (17.9 %)</strong>. For 5 % or less, 7 / (m + 7) ≤ 0.05 requires m + 7 ≥ 140. So the smallest value is <strong>m = 133</strong>.</p>
+<p><strong>(b)</strong> The communication of a bucket starts when its backward pass ends and the previous communication ends. Each bucket finishes at max(ready time, previous finish) + communication time.</p>
+<ul><li>12 ms per bucket: the buckets are ready at 10, 20, 30, and 40 ms. They finish at 22, 34, 46, and <strong>58 ms</strong>. Without overlap, the total is 40 ms of compute plus 48 ms of communication, which is 88 ms. Here the communication is slower than the compute, so the buckets wait.</li>
+<li>6 ms per bucket: the buckets finish at 16, 26, 36, and <strong>46 ms</strong>. Without overlap, the total is 40 + 24 = 64 ms. Only the last 6 ms of communication stays exposed.</li></ul>
+<p>Check: 7 ÷ 39 = 0.179, which gives the bubble fraction.</p>
+</details></div>
+<div class="callout callout-tip"><div class="callout-title">Coding lab · <code>adam_bytes_per_gpu(...), overlap_times(...), feasible_configs(...)</code></div>Implement the memory per GPU for each ZeRO stage, the overlap time, and a search over (tp, pp, dp) settings. Find every setting that fits a 70B model on 64 GPUs.</div>
+<div class="code-block"><div class="code-header"><span>Test run · this set only (from the book root)</span><button type="button" class="copy-btn">Copy</button></div><pre><code>python -m pytest -q exercises/test_part2.py -k ex12</code></pre></div>
+<h2 id="ex13">ex13 · CuTe DSL in Python: layouts, swizzle banks and SMEM budget</h2>
+<div class="hub-links">
+<span class="badge badge-blue">Chapter 13</span>
+<a class="chip" href="chapters/ch13_cute_dsl_python.html">Chapter: CuTe DSL in Python</a>
+<a class="chip" href="exercises/problems/ex13_cute_dsl_python.md">Problem file</a>
+<a class="chip" href="exercises/solutions/ex13_cute_dsl_python.py">Solution module</a>
+<a class="chip" href="labs/ch13_cute_dsl_python.py">Linked lab</a>
+<a class="chip" href="exercises/problems/ex13_extra_practice.md">Extra practice problems</a>
+<a class="chip" href="exercises/solutions/ex13_extra_solutions.md">Extra solutions</a>
+</div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 1</span> <strong>Index to offset in a layout</strong></div>
+<p>A CuTe layout (a rule that maps coordinates to offsets) splits a 1-D index into coordinates in colex order, where the first coordinate changes fastest. Then it takes the inner product of the coordinates with the strides. A stride is the step that one coordinate adds to the offset. (a) For (4,8):(8,1), what are the coordinate and the offset of index 13? (b) For ((2,2),8):((1,16),2), what is the offset of index 5? (c) With no strides given, what are the strides of make_layout((4, 8))? (d) For (32,32):(32,1), what is the offset of index 229?</p>
+<details><summary>Show solution</summary>
+<p><strong>How do we find the coordinate?</strong> Take the remainder of the index after division by the size of the first mode. That remainder is the first coordinate. Divide the index by that size, and repeat for the next mode. For a nested mode, apply the same rule inside it.</p>
+<p><strong>(a)</strong> Index 13 in shape (4, 8): 13 mod 4 = 1 and integer quotient 13 // 4 = 3, so the coordinate is <strong>(1, 3)</strong>. The offset is 1 × 8 + 3 × 1 = <strong>11</strong>.</p>
+<p><strong>(b)</strong> Index 5 in shape ((2, 2), 3): the outer first mode has size 4, so 5 mod 4 = 1 and 5 // 4 = 1. Splitting 1 inside (2, 2) gives (1 mod 2, 1 // 2) = (1, 0), with inner offset 1 × 1 + 0 × 16 = 1. Adding the second mode offset 1 × 2 = 2 gives <strong>3</strong>.</p>
+<p><strong>(c)</strong> With no strides given, the first mode gets stride 1. The second mode gets the size of the first mode, 4, so the strides are <strong>(1, 4)</strong>.</p>
+<p><strong>(d)</strong> Index 229 in shape (32, 32): 229 mod 32 = 5 and 229 // 32 = 7, so the coordinate is (5, 7). The offset is 5 × 32 + 7 × 1 = <strong>167</strong>.</p>
+<p>Check: index 13 gives offset 11, and index 229 gives offset 167.</p>
+</details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 2</span> <strong>Swizzle and bank counts</strong></div>
+<p>A swizzle Swizzle&lt;B,M,S&gt; maps a word address x to x XOR ((x AND mask) shifted right by S). Here mask = ((1 &lt;&lt; B) − 1) &lt;&lt; (M + S), and XOR means bitwise exclusive or. A bank is the word address mod 32. (a) Apply S&lt;5,0,5&gt; to word 167, which is the element at coordinate (5, 7) of a 32 × 32 FP32 tile. (b) Thread r of 32 threads reads row r of column 0 in that tile. What is the largest number of words that land in one bank with no swizzle, with S&lt;5,0,5&gt;, and with S&lt;5,0,6&gt;?</p>
+<details><summary>Show solution</summary>
+<p><strong>(a)</strong> In binary, word 167 is <code>1010 0111</code> (128 + 32 + 4 + 2 + 1), which sets bits 0, 1, 2, 5, and 7. For S&lt;5,0,5&gt;, the mask covers bits 5 to 9, which hold <code>00101</code> = 5. Shifting right by 5 gives 5, so 167 XOR 5 = <strong>162</strong>.</p>
+<p><strong>(b)</strong> Without a swizzle, thread r reads word 32r, which always lands in bank 0. All 32 threads hit bank 0, so the largest count is <strong>32 words/bank</strong>.</p>
+<p>With S&lt;5,0,5&gt;, bits 5 to 9 of 32r equal r and XOR into bank bits 0 to 4, so each thread lands in its own bank (<strong>1 word/bank</strong>). With S&lt;5,0,6&gt;, bits 6 to 10 of 32r equal r // 2, so two threads share each bank (<strong>2 words/bank</strong>).</p>
+<p>Check: the three counts 32, 1, and 2 follow from the bank rule. Without a swizzle, all 32 threads share one bank.</p>
+</details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Hand calc 3</span> <strong>GEMM SMEM budget and stage count</strong></div>
+<p>The official dense GEMM example sets the number of stages as (cap − (occupancy + 1) · (1,024 + c_bytes)) ÷ ab_bytes. Here cap = 232,448 B per block, and occupancy = 1. Kernel K2a uses a 128 × 128 × 64 FP16 tile with a C buffer of 2 × 8,192 B and a 128 B barrier region. (a) What are the bytes per stage, the number of stages, and the total SMEM? (b) How many CTAs fit on one SM with 233,472 B, when each CTA reserves 1,024 B? (c) For K4, with no C buffer and a 256 B barrier region, how many stages fit, and what is the total SMEM? (d) What is the SMEM FLOP/B per K tile?</p>
+<details><summary>Show solution</summary>
+<p><strong>(a)</strong> Tile A uses 128 × 64 elements × 2 B/element = 16,384 B, and tile B uses the same, so one stage takes <strong>32,768 B/stage</strong>. The stage count is (232,448 B/CTA − 2 × (1,024 B + 16,384 B)) ÷ 32,768 B/stage = 197,632 B/CTA ÷ 32,768 B/stage = 6.03, which rounds down to <strong>6 stages</strong>. Total SMEM is 128 B + 16,384 B + 6 stages × 32,768 B/stage = <strong>213,120 B/CTA</strong> (208.1 KiB/CTA).</p>
+<p><strong>(b)</strong> Adding the 1,024 B/CTA reservation gives 213,120 B/CTA + 1,024 B/CTA = 214,144 B/CTA. Dividing the SM total gives 233,472 B/SM ÷ 214,144 B/CTA = 1.09, so <strong>1 CTA/SM</strong> fits.</p>
+<p><strong>(c)</strong> Kernel K4 has no C buffer, so the stage count is (232,448 B/CTA − 2 × 1,024 B) ÷ 32,768 B/stage = 230,400 B/CTA ÷ 32,768 B/stage = 7.03, which gives <strong>7 stages</strong>. Total SMEM is 256 B + 7 stages × 32,768 B/stage = <strong>229,632 B/CTA</strong> (224.25 KiB/CTA).</p>
+<p><strong>(d)</strong> One K tile performs 2 × 128 × 128 × 64 = 2,097,152 FLOP and loads 32,768 B. The SMEM arithmetic intensity is 2,097,152 FLOP ÷ 32,768 B = <strong>64 FLOP/B</strong>.</p>
+<p>Check: 213,120 B/CTA is less than the limit of 232,448 B/CTA.</p>
+</details></div>
+<div class="callout callout-tip"><div class="callout-title">Coding lab · the CPU checks of this set</div>Implement the numeric rules of this set in plain Python, with no GPU. Each rule must give the same integers as the hand calculations above.</div>
+<div class="code-block"><div class="code-header"><span>Test run · this set only (from the book root)</span><button type="button" class="copy-btn">Copy</button></div><pre><code>python -m pytest -q exercises/test_practice_ch13.py</code></pre></div>
+<p class="mini-note"><strong>Extra practice set:</strong> problem file <code>exercises/problems/ex13_extra_practice.md</code>, worked solutions <code>exercises/solutions/ex13_extra_solutions.md</code>, and tests <code>python -m pytest -q exercises/test_practice_ch13_extra.py</code>.</p>
+<h2 id="ex14">ex14 · Python-native CUDA: cuTile, cuda.core, Helion and TileLang</h2>
+<div class="hub-links">
+<span class="badge badge-blue">Chapter 14</span>
+<a class="chip" href="chapters/ch14_python_native_cuda_cutile.html">Chapter: Python-Native CUDA: cuTile, cuda.core, Helion &amp; TileLang</a>
+<a class="chip" href="exercises/problems/ex14_python_native_cuda.md">Problem file</a>
+<a class="chip" href="exercises/solutions/ex14_python_native_cuda.py">Solution module</a>
+<a class="chip" href="exercises/solutions/practice_ch14.py">Practice solutions</a>
+<a class="chip" href="labs/ch14_python_native_cuda.py">Linked lab</a>
+</div>
+<p>The problem file holds the core problems and the practice problems of chapter 14. The three cards below restate practice problems 2, 3, and 4 of the chapter, and their solutions come from the same practice section. Solve each card on paper before you open its solution. The <a href="chapters/ch14_python_native_cuda_cutile.html#practice">Practice problems</a> section of the chapter holds the full set of eleven problems.</p>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Practice 2</span> <strong>Two ncu reports of the same kernel: which version moves bytes faster, and what limits the slower one?</strong></div>
+<p>Two Nsight Compute (ncu) reports profile the same fused add and RMSNorm kernel at D = 4096. The first report is the Triton version, and the second is the cuTile port. The Triton report shows 67.13 MB read and 20.94 MB written from DRAM, a duration of 28.67 µs, a DRAM throughput of 40.12 %, 77 registers per thread, and a theoretical occupancy of 37.50 %, with 128 threads per block. The cuTile report shows 67.15 MB read and 24.84 MB written, a duration of 112.67 µs, a DRAM throughput of 10.65 %, a memory throughput of 816.49 GB/s, 255 registers per thread, and a theoretical occupancy of 12.50 %, with 256 threads per block. (a) For each report, add the two DRAM byte counts, divide by the duration, and compare with the memory throughput line. (b) Compute the ratio of the two durations. (c) Compute the occupancy of each kernel from the register count and the block size, and name the difference that the reports show.</p>
+<details><summary>Show solution</summary>
+<p>Start with the units. ncu prints the DRAM bytes in MB, where 1 MB is 10<sup>6</sup> B, and the duration in µs. One MB per µs is exactly 1 TB/s, so you can divide the two numbers directly.</p>
+<p><strong>(a)</strong> Triton reads 67.13 MB (64.0 MiB) and writes 20.94 MB (20.0 MiB), totaling 88.07 MB (84.0 MiB). Dividing 88.07 MB by 28.67 µs gives <strong>3.07 TB/s per GPU</strong>, matching the Triton report.</p>
+<p>cuTile reads 67.15 MB (64.0 MiB) and writes 24.84 MB (23.7 MiB), totaling 91.99 MB (87.7 MiB). Dividing 91.99 MB by 112.67 µs gives 0.8165 TB/s per GPU, or <strong>816.5 GB/s per GPU</strong>, matching the reported 816.49 GB/s per GPU.</p>
+<p><strong>(b)</strong> Dividing the durations gives 112.67 µs ÷ 28.67 µs = <strong>3.93×</strong>. Under ncu, the cuTile kernel takes nearly four times as long.</p>
+<p><strong>(c)</strong> The DRAM traffic is almost the same (cuTile writes 3.90 MB, or 3.72 MiB, more), so byte volume does not explain the gap. A B300 SM has 65,536 registers/SM and 2,048 threads/SM. Triton uses 77 registers/thread × 128 threads/block = 9,856 registers/block, so 65,536 registers/SM ÷ 9,856 registers/block = 6.6 gives 6 blocks/SM, or 768 threads/SM ÷ 2,048 threads/SM = <strong>37.5 %</strong>.</p>
+<p>cuTile uses 255 registers/thread × 256 threads/block = 65,280 registers/block, so only 1 block/SM fits, giving 256 threads/SM ÷ 2,048 threads/SM = <strong>12.5 %</strong>. cuTile has one-third as many resident threads (10.65 % vs 40.12 % DRAM throughput), so occupancy is the first hypothesis to test rather than a proven cause.</p>
+</details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Practice 3</span> <strong>Count the 16-byte loads: map the three Python load lines to SASS</strong></div>
+<p>The Triton kernel loads x, r, and w with three <code>tl.load</code> calls on lines 19 to 21 of the kernel file. The SASS dump of the same kernel holds the load instructions. The three Python lines are:</p>
+<div class="code-block"><div class="code-header"><span>kernels/k2p_add_rmsnorm_pair.py (lines 19 to 21)</span></div>
+<pre><code>    x = tl.load(X + row * D + cols, mask=m, other=0.0).to(tl.float32)
+    r = tl.load(R + row * D + cols, mask=m, other=0.0).to(tl.float32)
+    w = tl.load(W + cols, mask=m, other=0.0).to(tl.float32)</code></pre></div>
+<p>(a) The kernel uses BLOCK = 4,096 and 128 threads/block. How many elements does one thread load for one tensor? (b) One 16 B global load (<code>LDG.E.128</code>) moves 8 BF16 values. How many <code>LDG.E.128</code> instructions does one thread issue for one tensor, and for all three tensors? (c) The SASS dump below lists twelve <code>LDG.E.128</code> instructions. Match your count from part (b) to those lines (eight belong to <code>x</code> and <code>r</code>, and four belong to <code>w</code>).</p>
+<div class="code-block"><div class="code-header"><span>SASS dump of the Triton D = 4096 kernel: the 12 LDG.E.128 lines (dump line numbers)</span></div>
+<pre><code>68:         /*01c0*/              @!P1 LDG.E.128 R36, desc[UR8][R2.64] ;
+71:         /*01e0*/              @!P1 LDG.E.128 R4, desc[UR8][R30.64] ;
+78:         /*0220*/              @!P4 LDG.E.128 R8, desc[UR8][R2.64+0x800] ;
+80:         /*0230*/              @!P4 LDG.E.128 R32, desc[UR8][R30.64+0x800] ;
+87:         /*0270*/              @!P3 LDG.E.128 R12, desc[UR8][R2.64+0x1000] ;
+89:         /*0280*/              @!P3 LDG.E.128 R24, desc[UR8][R30.64+0x1000] ;
+96:         /*02c0*/              @!P2 LDG.E.128 R16, desc[UR8][R2.64+0x1800] ;
+98:         /*02d0*/              @!P2 LDG.E.128 R20, desc[UR8][R30.64+0x1800] ;
+326:         /*0b50*/              @!P1 LDG.E.128 R20, desc[UR8][R70.64] ;
+341:         /*0bd0*/              @!P4 LDG.E.128 R24, desc[UR8][R70.64+0x800] ;
+356:         /*0c60*/              @!P3 LDG.E.128 R28, desc[UR8][R70.64+0x1000] ;
+357:         /*0c70*/              @!P2 LDG.E.128 R32, desc[UR8][R70.64+0x1800] ;</code></pre></div>
+<details><summary>Show solution</summary>
+<p>Start from the data layout before you read the SASS dump.</p>
+<p><strong>(a)</strong> One block covers all 4,096 columns of a row. Each thread loads 4,096 elements/block ÷ 128 threads/block = <strong>32 elements/thread</strong> per tensor.</p>
+<p><strong>(b)</strong> One <code>LDG.E.128</code> moves 16 B, and one BF16 value takes 2 B, so each instruction loads 16 B/instruction ÷ 2 B/element = 8 elements/instruction. One tensor needs 32 elements/thread ÷ 8 elements/instruction = <strong>4 instructions/thread</strong>, and all three tensors need 3 × 4 = <strong>12 instructions/thread</strong>.</p>
+<p><strong>(c)</strong> In the SASS dump above, <code>x</code> uses lines 68, 78, 87, and 96, <code>r</code> uses lines 71, 80, 89, and 98, and <code>w</code> uses lines 326, 341, 356, and 357. That totals 4 + 4 + 4 = <strong>12 lines</strong>, matching part (b).</p>
+<p>The PTX of the same kernel shows the same loads before the SASS. It has 12 <code>ld.global.v4.b32</code> instructions, and each one moves the same 16 bytes.</p>
+<p>Check: 4 + 4 + 4 = 12 SASS lines match the 12 loads per thread.</p>
+</details></div>
+<div class="card drill"><div class="drill-head"><span class="badge badge-amber">Practice 4</span> <strong>A register change that does not double the occupancy</strong></div>
+<p>A teammate says that lowering the Triton kernel from 77 to 64 registers per thread will double the occupancy at D = 4096. The block size stays at 128 threads. The D = 5000 Triton report uses 203 registers, and its block size is also 128 threads. (a) Compute the blocks per SM and the theoretical occupancy at 77 registers. (b) Compute the same values at 64 registers, and check the claim of the teammate. (c) Compute the blocks per SM and the occupancy at 203 registers, the D = 5000 case.</p>
+<details><summary>Show solution</summary>
+<p>Occupancy is the resident threads divided by 2048 threads per SM. The number of blocks that fit comes from the registers, and each block adds its threads. The formula ignores the register allocation granularity, so it is an estimate that matches the ncu values for these cases.</p>
+<p>The SM has 65,536 registers. Each block needs the registers per thread times 128 threads.</p>
+<p><strong>(a)</strong> At 77 registers/thread, one block needs 77 registers/thread × 128 threads/block = 9,856 registers/block. Dividing gives 65,536 registers/SM ÷ 9,856 registers/block = 6.65, so <strong>6 blocks/SM</strong> fit (768 threads/SM ÷ 2,048 threads/SM = <strong>37.5 %</strong>), matching the Triton D = 4096 report.</p>
+<p><strong>(b)</strong> At 64 registers/thread, one block needs 64 registers/thread × 128 threads/block = 8,192 registers/block. Dividing gives 65,536 registers/SM ÷ 8,192 registers/block = <strong>8 blocks/SM</strong> (1,024 threads/SM ÷ 2,048 threads/SM = <strong>50 %</strong>). Occupancy rises by 50 % ÷ 37.5 % = 1.33×, so the claim of doubling is wrong.</p>
+<p><strong>(c)</strong> At 203 registers/thread, one block needs 203 registers/thread × 128 threads/block = 25,984 registers/block. Dividing gives 65,536 registers/SM ÷ 25,984 registers/block = 2.52, so <strong>2 blocks/SM</strong> fit (256 threads/SM ÷ 2,048 threads/SM = <strong>12.5 %</strong>), matching the D = 5000 report.</p></details></div>
+<div class="code-block"><div class="code-header"><span>Test run · this set only (from the book root)</span><button type="button" class="copy-btn">Copy</button></div><pre><code>python -m pytest -q exercises/test_practice_ch14.py</code></pre></div>
+<h2 id="rubric">5. Self-assessment rubric</h2>
+<p>After each set, pick the cell in each row that is closest to your level. If the five rows add up to 5–9 points, or if any row has 1 point, read the chapter again and repeat the hand calculations.</p>
+<div class="table-wrap"><table class="rubric-table"><thead><tr><th>Area</th><th>1 · Starting</th><th>2 · Understanding</th><th>3 · Fluent</th><th>4 · Expert</th></tr></thead><tbody>
+<tr><td>Hand-calculation accuracy</td><td>You often get units or formulas wrong and never check the answer.</td><td>The formula is right, but units or rounding go wrong.</td><td>Most answers are right, and you check them with code.</td><td>You see a slip from the order of magnitude of the result alone.</td></tr>
+<tr><td>Model to hardware</td><td>You know the formulas but cannot say which resource limit applies.</td><td>You name the bottleneck, but without supporting numbers.</td><td>You link the bottleneck and the fix with numbers.</td><td>You state your assumptions and predict when the model breaks.</td></tr>
+<tr><td>Coding labs (tests pass)</td><td>Fewer than half of the tests pass.</td><td>Most tests pass, but edge cases fail.</td><td>All tests pass, and you can explain the difference to the buggy version.</td><td>You add your own brute-force and property-based checks.</td></tr>
+<tr><td>Debugging</td><td>You describe the symptom but not the cause.</td><td>You find the line that causes the bug.</td><td>You give the cause, the way to reproduce it, and the fix.</td><td>You predict where the same kind of bug can appear and add a check against it.</td></tr>
+<tr><td>Communication</td><td>You list result numbers only.</td><td>You include some tables or figures.</td><td>You separate assumptions, measurement setup, and limits.</td><td>Another person can reproduce your result with one command.</td></tr>
+</tbody></table></div>
+<div class="callout callout-info"><div class="callout-title">Reading your score</div>The five scores add up to a total. 5–9 points: review the chapter and repeat the hand calculations. 10–15 points: you are ready for a capstone. 16–20 points: you can stretch a project to a topic of your own.</div>
+<h2 id="capstone">6. Three capstone projects</h2>
+<p>Pick one project. Capstone 1 takes about 5 weeks, and Capstones 2 and 3 take about 3 to 4 weeks.</p>
+<p>Every project follows one rule: <strong>keep measured values apart from assumed values</strong>. Mark every unmeasured value as an assumption, and record the GPU, driver, CUDA version, and reproduction command for every measured number. Without a GPU, finish the design, sizing, and CPU oracle, and mark the GPU part as "not done".</p>
+<span id="cap1"></span><div class="card capstone" id="cap1-spec"><h3>Capstone 1 · A B300 (SM103) GEMM kernel with CuTe (swizzled SMEM and a TMA pipeline)</h3>
+<p><strong>Goal.</strong> Build a BF16 GEMM kernel from CuTe and CUTLASS parts on a B300 (sm_103a, with TMA, mbarrier, and tcgen05 with TMEM). The kernel must reach at least 80 % of the cuBLAS throughput on the same GPU. The project joins three earlier ideas in one kernel: the <strong>tile and SMEM sizing of ex04</strong>, the <strong>layout and swizzle of ex05 and ex06</strong>, and the <strong>mbarrier pipeline of ex07</strong>.</p>
+<p><strong>Chapters to use:</strong> <a href="chapters/ch04_gemm_optimization_ladder.html">CH04</a> (tile and register design) · <a href="chapters/ch05_cute_layout_algebra.html">CH05</a> (TiledMMA and TiledCopy layouts) · <a href="chapters/ch06_smem_banks_swizzling.html">CH06</a> (choice of swizzle) · <a href="chapters/ch07_hopper_tma_mbarrier_pipeline.html">CH07</a> (TMA and the mbarrier pipeline) · <a href="chapters/ch08_blackwell_tcgen05_tmem_dsl.html">CH08</a> (tcgen05 and TMEM on the B300) · <a href="chapters/ch11_profiling_debugging_determinism.html">CH11</a> (checks with ncu)</p>
+<h4>Milestones</h4><ol><li>M1 (1 week) Design document: BM, BN, BK, the number of stages, the SMEM footprint (by hand, as in ex04), the register budget, the expected arithmetic intensity, and the position on the roofline.</li><li>M2 (1 week) CPU oracle: use the ex05 and ex06 modules to choose the SMEM layout and swizzle of the A and B tiles. Write a script that proves every ldmatrix phase is 1-way.</li><li>M3 (2 weeks) Working kernel: a TMA load (with a TensorMap), then the mbarrier full/empty pipeline, then tcgen05 with TMEM on a B300, then the epilogue (<code>fence.proxy.async</code>, then a TMA store). Compare with PyTorch <code>A @ B</code> on small sizes.</li><li>M4 (1 week) Tune and profile: sweep the number of stages, try warp specialization, and optionally cluster multicast. Record bank conflicts, TMA waits, and tensor pipe use with ncu.</li></ol>
+<h4>What to hand in</h4><ul><li>The kernel source (.cu or CuTe DSL .py) and one command to build and run it</li><li>design.md: the hand-calculation table (SMEM, intensity, wave quantization, which is the partly filled last wave when the block count is not a multiple of the SM count) and the reason for each choice</li><li>An accuracy report: the maximum absolute and relative error over a sweep of M, N, K and data types</li><li>A performance table: TFLOP/s against size, the percentage of cuBLAS, and the key ncu metrics as a screenshot or a CSV</li><li>A retrospective: the three main bottlenecks you found and the ncu evidence for each</li></ul>
+<h4>Pass criteria</h4><ul><li>At least 80 % of the cuBLAS throughput (TFLOP/s) on the same GPU, for a BF16 GEMM with M = N = K = 8,192. For reference, chapter 4 measured cuBLAS at 1,524.1 TFLOP/s for M = N = K = 4,096 on a B300. If you miss the target, explain the largest gap with ncu evidence.</li><li>Shared memory bank conflicts near zero after the swizzle. Check the sum of <em>L1 Wavefronts Shared Excessive</em> on the ncu Source page (see ch06). The raw metric names (for example <code>l1tex__data_bank_conflicts_*</code>) change between ncu versions, so list them first with <code>ncu --query-metrics</code>.</li><li><strong>Numerical accuracy:</strong> with BF16 inputs and FP32 accumulation, |C − C_ref| ≤ atol + rtol × |C_ref| must hold (rtol = 1e-2, atol = 1e-3, the same rule as <code>np.allclose</code>). When the output is near zero, the relative error divides by a tiny number, so keep the absolute tolerance atol as well.</li><li><strong>Defect and reproducibility check:</strong> a single NaN or Inf in the result is an immediate failure. Fix the seed of the random inputs and record it. Pass 8 matrix sizes, including sizes that are not a multiple of the tile size.</li></ul></div>
+<span id="cap2"></span><div class="card capstone" id="cap2-spec"><h3>Capstone 2 · A FlashAttention-style fused attention kernel and a profiling report</h3>
+<p><strong>Goal.</strong> Write a fused attention forward kernel (backward is optional) in Triton or CuTe DSL. Then write a profiling report that compares the speed you predicted with the speed you measured. Use the <strong>online softmax formula of ex09</strong> and the <strong>HBM traffic model of ex10</strong> for the prediction.</p>
+<p><strong>Chapters to use:</strong> <a href="chapters/ch09_flash_attention_sparse.html">CH09</a> (online softmax, tiling, causal masks) · <a href="chapters/ch10_triton_inductor_fusion.html">CH10</a> (Triton fusion) · <a href="chapters/ch11_profiling_debugging_determinism.html">CH11</a> (ncu, nsys, determinism) · <a href="chapters/ch07_hopper_tma_mbarrier_pipeline.html">CH07</a> (TMA and pipelines, advanced) · <a href="chapters/ch01_gpu_hardware_roofline.html">CH01</a> (roofline)</p>
+<h4>Milestones</h4><ol><li>M1 (3 days) NumPy reference: extend the <code>streaming_attention</code> function of ex09 into a reference that supports GQA (grouped-query attention), causal masks, and masks for variable lengths. Add tests.</li><li>M2 (1 week) Triton forward kernel: tune BLOCK_M and BLOCK_N, skip tiles under the causal mask (ex09 problem 5), and store the logsumexp.</li><li>M3 (1 week) Performance model: compute the theoretical lower bound of the time from the HBM bytes (Q, K, V, O, L) and the FLOP. Make a table of the gap to the measured time.</li><li>M4 (1 week) Profiling report: check tensor pipe use, stall reasons, and register spills with ncu. Repeat the optimization at least twice and compare the numbers before and after.</li><li>M5 (optional) Backward kernel: rebuild P from the logsumexp (ex09 problem 7) and check dQ, dK, and dV.</li></ol>
+<h4>What to hand in</h4><ul><li>The attention kernel source and unit tests (maximum absolute error against the naive version)</li><li>profile_report.md: the roofline position, the stall analysis (in the table form of the ex11 triage), and the before-and-after table</li><li>A determinism check: run the same input 100 times and test whether every bit is equal. If not, give the cause and a remedy.</li><li>The command to reproduce: the environment (GPU, Triton, PyTorch versions) and a one-line run script</li></ul>
+<h4>Pass criteria</h4><ul><li>At least 60 % of the throughput (TFLOP/s) of PyTorch SDPA (scaled dot-product attention, flash backend) for sequence lengths of 4,096–16,384 tokens, head dimension d = 128, and BF16. If you miss it, include a cause analysis.</li><li>A maximum absolute error against the naive version of at most 1e-2 (BF16) and 1e-5 (against an FP32 reference). With a causal mask, the number of compute tiles must be about t(t+1)/2.</li><li>Memory: measure that the extra activation memory grows as O(n) with the sequence length, so the P matrix is never stored.</li></ul></div>
+<span id="cap3"></span><div class="card capstone" id="cap3-spec"><h3>Capstone 3 · A multi-GPU training and serving study (overlap of traffic and compute)</h3>
+<p><strong>Goal.</strong> Write a parallelism design that fits a 70B-class model on any GPU cluster. Build the design with the <strong>sizing model of ex12</strong>. Then measure and analyze the overlap of communication and compute in a setup you can reach (2 to 8 GPUs, or a simulation). Without hardware, do a model-based study with a small CPU experiment on gloo, and say so in the report.</p>
+<p><strong>Chapters to use:</strong> <a href="chapters/ch12_distributed_systems_capstone.html">CH12</a> (TP, PP, FSDP, CP, EP, and overlap) · <a href="chapters/ch01_gpu_hardware_roofline.html">CH01</a> (bandwidth and roofline) · <a href="chapters/ch11_profiling_debugging_determinism.html">CH11</a> (nsys timelines, determinism) · <a href="chapters/ch10_triton_inductor_fusion.html">CH10</a> (fusion and CUDA graphs)</p>
+<h4>Milestones</h4><ol><li>M1 (3 days) A table of memory and traffic: the memory per GPU for each ZeRO stage, the TP all-reduce bytes per layer, the PP bubble, and the EP all-to-all bytes. Put the assumptions (bandwidth and efficiency) at the top of the table.</li><li>M2 (1 week) A configuration explorer: extend the <code>feasible_configs</code> function of ex12. It must filter the (tp, pp, dp, cp, ep) candidates by the memory limit and rank them with a step-time model.</li><li>M3 (1 week) An overlap experiment: change the gradient bucket size of PyTorch DDP or FSDP and measure how much communication hides behind the backward pass (nsys timeline or CUDA events). Without a GPU, use gloo and a simulation.</li><li>M4 (1 week) An inference study: show with the roofline that decode is memory-bound. Then describe the throughput and latency trade-off between TP serving and replicated serving.</li></ol>
+<h4>What to hand in</h4><ul><li>system_study.md: a table of configuration candidates, and the numbers behind the chosen and the rejected options</li><li>The estimator code and unit tests (at least 3 hand calculations as assertions)</li><li>The overlap measurement log or timeline capture, and an analysis of the exposed communication time</li><li>A section on limits: where the model can be wrong (topology, NCCL algorithm, latency α)</li></ul>
+<h4>Pass criteria</h4><ul><li>Split the difference between the model and the measured step time into its parts and explain each part. Aim for an error within 30 %, and give the cause when you miss it.</li><li>Check whether overlap cuts the exposed communication time by at least 30 % compared with the serial run, and state the measuring environment. If it does not, analyze why.</li><li>Give a source for every external specification number (NVLink and IB bandwidth and so on). Write each effective rate as nominal bandwidth × efficiency.</li><li>Hand in one reproduction command that includes the environment variables.</li></ul></div>
+<div class="callout callout-tip"><div class="callout-title">Which one to pick</div>Pick capstone 1 if kernel-level speed attracts you. Pick capstone 2 for algorithms and profiling. Pick capstone 3 for system design and cost estimates. Capstones 1 and 2 both use the pipeline ideas of chapter 7, so doing both gives a large gain.</div>
+
+      <div id="chapter-footer-slot"></div>
+    </div>
+  </main>
+</div>
+
+<script>
+(function () {
+  const rows = Array.from(document.querySelectorAll("#ex-checklist .check-row"));
+  const total = rows.length;
+  function api() { return window.GPUBible; }
+  function render() {
+    const g = api();
+    if (!g) return;
+    const done = g.getExerciseDone();
+    let n = 0;
+    rows.forEach(function (row) {
+      const box = row.querySelector("input[type=checkbox]");
+      const on = Boolean(done[box.dataset.exId]);
+      box.checked = on;
+      row.classList.toggle("done", on);
+      if (on) n++;
+    });
+    const pct = Math.round((n / total) * 100);
+    document.getElementById("ex-count").textContent = n + " / " + total;
+    document.getElementById("ex-ring-val").textContent = pct + "%";
+    document.getElementById("ex-ring").style.setProperty("--pct", pct);
+    document.getElementById("ex-track").style.setProperty("--pct", pct);
+    document.getElementById("ex-fill").style.width = pct + "%";
+  }
+  rows.forEach(function (row) {
+    const box = row.querySelector("input[type=checkbox]");
+    box.addEventListener("change", function () {
+      const g = api();
+      if (g) g.setExerciseDone(box.dataset.exId, box.checked);
+      render();
+    });
+  });
+  document.getElementById("ex-reset").addEventListener("click", function () {
+    const g = api();
+    if (!g) return;
+    rows.forEach(function (row) {
+      const box = row.querySelector("input[type=checkbox]");
+      g.setExerciseDone(box.dataset.exId, false);
+    });
+    render();
+  });
+  document.addEventListener("gpubible:progress", render);
+  document.addEventListener("DOMContentLoaded", render);
+  if (document.readyState !== "loading") render();
+})();
+</script>
+<script src="scripts/book.js"></script>
+</body>
+</html>
