@@ -98,7 +98,7 @@ body { overflow-x: hidden; }
         <label class="chk"><input type="checkbox" id="q-bwd"> I train the model, so I also need the backward pass</label>
         <label class="chk"><input type="checkbox" id="q-peak"> The kernel is compute-bound and needs control at the TMA and tcgen05 level</label>
         <label class="chk"><input type="checkbox" id="q-port"> Portability across GPU generations or vendors matters</label>
-        <label class="chk"><input type="checkbox" id="q-cpp"> My team knows C++/CUTLASS</label>
+        <label class="chk"><input type="checkbox" id="q-cpp"> Needs an unwrapped C++ driver ABI or special-register inline PTX</label>
         <div id="q-out"></div>
       </div></div>
 
@@ -173,12 +173,12 @@ body { overflow-x: hidden; }
 
   // ---------- Framework selection matrix (the scores are the editors' judgment in this book, not measurements) ----------
   const CRITERIA = ["Performance ceiling", "Development speed", "Memory/pipeline control", "Easy autograd/compile integration", "Portability (architecture, vendor)", "Debugging and maintenance"];
-  const TOOLS = ["PyTorch eager", "torch.compile", "Triton", "CuTe DSL", "CUTLASS / CUDA C++"];
+  const TOOLS = ["PyTorch eager", "torch.compile", "Triton", "CuTe Python (CuTe DSL)", "C++ / inline PTX"];
   const SCORES = [          // tool × criterion (1–5)
     [2, 5, 1, 5, 5, 5],
     [3, 4, 1, 4, 4, 3],
     [4, 4, 3, 3, 3, 3],
-    [5, 3, 5, 3, 2, 3],
+    [5, 3, 5, 3, 3, 3],
     [5, 1, 5, 2, 2, 2]
   ];
   // Weighted mean score = Σ w_j·s_ij / Σ w_j.  The 'required performance ceiling' (minPerf) is a hard constraint: a tool whose performance score is lower goes to the back of the ranking.
@@ -203,12 +203,12 @@ body { overflow-x: hidden; }
     }
     const bound = a.bound !== undefined ? a.bound : (a.memBound ? "memory" : "compute");   // also compatible with the old call (memBound)
     if (!bound) {
-      steps.push("1) The bottleneck is not known yet, so profile first (Chapter 11). Do not choose a tool before the bottleneck is known.");
+      steps.push("1) The bottleneck is not known yet, so profile first (nsys / ncu, Chapter 5). Do not choose a tool before the bottleneck is known.");
       return { primary: "Profile first", steps: steps, notes: notes };
     }
     if (bound === "launch") {
-      steps.push("1) Launch-bound: the kernel count sets the time. Fusion and CUDA Graph, which cut the kernel count, are the cure (1.3(a)).");
-      steps.push("2) Pass mode=\"reduce-overhead\" to torch.compile to add the CUDA Graph step.");
+      steps.push("1) Launch-bound: kernel dispatch sets the time. Fusion and torch.cuda.CUDAGraph cut the launch count (§1.4(a)).");
+      steps.push("2) Capture a single-GPU torch.cuda.CUDAGraph or pass mode=\"reduce-overhead\" to torch.compile.");
       notes.push("Check that there are no graph breaks and no recompiles (TORCH_LOGS=graph_breaks,recompiles). CUDA Graph fits best when the shape is fixed.");
       return { primary: "torch.compile(mode=\"reduce-overhead\") + CUDA Graph", steps: steps, notes: notes };
     }
@@ -218,22 +218,29 @@ body { overflow-x: hidden; }
         notes.push("Check that there are no graph breaks and no recompiles (TORCH_LOGS=graph_breaks,recompiles).");
         return { primary: "torch.compile", steps: steps, notes: notes };
       }
-      steps.push("2) torch.compile cannot make the fusion you want, so write a Triton kernel yourself.");
-      if (a.needBackward) {
-        steps.push("3) For training you also need backward: torch.autograd.Function (or torch.library.custom_op + register_autograd).");
-        notes.push("To use it together with compile, look at custom_op + register_fake.");
+      if (a.portable) {
+        steps.push("2) torch.compile misses the fusion and cross-vendor portability matters, so write a Triton block kernel.");
+      } else {
+        steps.push("2) torch.compile misses the fusion: write a single-pass CuTe Python (@cute.kernel + 128-bit TiledCopy) or Triton kernel.");
       }
-      notes.push("Write a test that compares forward and backward with a reference implementation.");
-      return { primary: a.needBackward ? "Triton + autograd bridge (custom_op)" : "Triton", steps: steps, notes: notes };
+      if (a.needBackward) {
+        steps.push("3) Wrap the kernel in torch.library.custom_op + register_fake + torch.autograd.Function (§4).");
+      }
+      notes.push("Verify forward and backward against a float64 reference across ragged tail shapes.");
+      const memTool = a.portable ? "Triton" : "CuTe Python (or Triton)";
+      return { primary: a.needBackward ? memTool + " + custom_op autograd bridge" : memTool, steps: steps, notes: notes };
     }
     // compute-bound
     steps.push("2) Compute-bound: the bottleneck is Tensor Core utilization and the pipeline.");
     if (a.needBackward) notes.push("For training, the tool you choose also needs a backward kernel and a reference test (section 4). A kernel you write yourself needs an autograd bridge.");
     if (a.needPeakTensorCore) {
-      if (a.portable) { steps.push("3) If portability matters, try Triton tl.dot first and go lower only if it is not enough."); return { primary: "Triton (tl.dot) → CuTe DSL if not enough", steps: steps, notes: notes }; }
-      steps.push("3) The goal is performance close to the peak and you need control of TMA/tcgen05/warp specialization, so use CuTe DSL or CUTLASS/CUDA C++.");
-      notes.push(a.teamCpp ? "If you know C++, use CUTLASS/CUDA C++. Otherwise start with CuTe DSL (Python)." : "If you know little C++, start with CuTe DSL (Python).");
-      return { primary: a.teamCpp ? "CUTLASS / CUDA C++ (or CuTe DSL)" : "CuTe DSL", steps: steps, notes: notes };
+      if (a.portable) { steps.push("3) If portability matters, try Triton tl.dot first and move to CuTe Python if utilization falls short."); return { primary: "Triton (tl.dot) → CuTe Python (CuTe DSL)", steps: steps, notes: notes }; }
+      steps.push("3) Near-peak Blackwell performance needs explicit TMA, mbarrier, warp specialization, tcgen05, and TMEM control in CuTe Python (CuTe DSL).");
+      if (a.teamCpp) {
+        notes.push("Drop to C++ or inline PTX only for the isolated unwrapped driver ABI or special-register probe.");
+        return { primary: "CuTe Python (CuTe DSL) + targeted inline PTX / C++ ABI", steps: steps, notes: notes };
+      }
+      return { primary: "CuTe Python (CuTe DSL)", steps: steps, notes: notes };
     }
     steps.push("3) If you do not need much control, use a library GEMM + epilogue fusion (bias/activation) first.");
     return { primary: "Library GEMM + epilogue fusion (torch.compile / Triton)", steps: steps, notes: notes };
@@ -245,7 +252,17 @@ body { overflow-x: hidden; }
   // ======================= UI =======================
   const $ = function (id) { return document.getElementById(id); };
   const GPUS = { B300: { bw: 8.0, peak: 2250 }, H100: { bw: 3.35, peak: 989 }, A100: { bw: 2.039, peak: 312 } };
-  function fmtB(b) { return b >= 1e8 ? (b / 1e9).toFixed(3) + " GB" : b >= 1e6 ? (b / 1e6).toFixed(2) + " MB" : (b / 1e3).toFixed(1) + " kB"; }
+  function fmtB(b) {
+    if (b >= 2 * 1024 * 1024 * 1024) return (b / (1024 * 1024 * 1024)).toFixed(2) + " GiB";
+    if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + " MiB";
+    if (b >= 1024) return (b / 1024).toFixed(1) + " KiB";
+    return b + " B";
+  }
+  function fmtBDual(b) {
+    if (b >= 1e9) return fmtB(b) + " (" + (b / 1e9).toFixed(3) + " GB)";
+    if (b >= 1e6) return fmtB(b) + " (" + (b / 1e6).toFixed(1) + " MB)";
+    return fmtB(b);
+  }
   function fmtT(us) { return us >= 1000 ? (us / 1000).toFixed(2) + " ms" : us.toFixed(1) + " µs"; }
   function esc(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
   const PRESETS = {
@@ -292,8 +309,8 @@ body { overflow-x: hidden; }
     $("f-t-u").textContent = fmtT(r.tUnfused); $("f-t-f").textContent = fmtT(r.tFused);
     $("f-speed").textContent = r.speedup.toFixed(2) + "×";
     const mx = r.unfusedBytes;
-    $("f-bars").innerHTML = bar("unfused (" + r.kernels + " kernels)", r.unfusedReads, r.unfusedWrites, mx, fmtB(r.unfusedBytes)) +
-      bar("fused (1 kernel)" + (!r.refetch ? "" : " · the row does not fit in registers, so a re-read is included"), r.fusedReads, r.fusedWrites, mx, fmtB(r.fusedBytes)) +
+    $("f-bars").innerHTML = bar("unfused (" + r.kernels + " kernels)", r.unfusedReads, r.unfusedWrites, mx, fmtBDual(r.unfusedBytes)) +
+      bar("fused (1 kernel)" + (!r.refetch ? "" : " · the row does not fit in registers, so a re-read is included"), r.fusedReads, r.fusedWrites, mx, fmtBDual(r.fusedBytes)) +
       '<div class="mini-note">Blue = HBM reads, red = HBM writes. Time = kernel count × launch + bytes/(efficiency × bandwidth). Looking at the bandwidth term only: unfused ' + fmtT(r.bwTimeUnfused) + ' → fused ' + fmtT(r.bwTimeFused) + '.</div>';
     $("f-note").textContent = (r.speedup > r.byteRatio * 1.1 ? "Because of the launch term, the speedup (" + r.speedup.toFixed(2) + "×) is larger than the byte ratio (" + r.byteRatio.toFixed(2) + "×). With small tensors the kernel count dominates. " : "") + (!r.refetch ? "" : "At this size the whole row is over the register budget, so the fused kernel also reads " + (o.kind === "adaln" || o.kind === "gifchain" ? "x" : "h") + " once more. ") + "The model is an ideal upper bound (it does not include L2 hits, overlap or real kernel efficiency).";
   }
@@ -305,10 +322,11 @@ body { overflow-x: hidden; }
     CRITERIA.forEach(function (_, i) { $("wv-" + i).textContent = w[i]; });
     const mn = readMin(); $("wv-min").textContent = mn;
     const r = rankTools(w, mn);
+    const SHORT_CRIT = ["Ceiling", "Dev speed", "Pipeline ctrl", "Autograd/compile", "Portability", "Maintenance"];
     $("m-bars").innerHTML = r.map(function (x, i) {
-      return '<div style="display:flex;align-items:center;gap:8px;margin:5px 0;font-size:13.5px;"><span style="width:150px;' + (!x.meets ? "color:var(--subtle);text-decoration:line-through;" : i === 0 ? "font-weight:700;color:var(--green);" : "") + '">' + (i + 1) + '. ' + x.tool + (x.meets ? "" : " (below the performance floor)") + '</span><div style="flex:1;background:var(--surface-2);border-radius:6px;height:16px;overflow:hidden;"><div style="width:' + (x.score / 5 * 100) + '%;height:100%;background:' + (!x.meets ? "var(--border-strong)" : i === 0 ? "var(--green)" : "var(--blue)") + ';"></div></div><span style="width:44px;text-align:right;font-family:var(--font-mono);">' + x.score.toFixed(2) + '</span></div>';
+      return '<div style="display:flex;align-items:center;gap:8px;margin:5px 0;font-size:13.5px;"><span style="width:185px;' + (!x.meets ? "color:var(--subtle);text-decoration:line-through;" : i === 0 ? "font-weight:700;color:var(--green);" : "") + '">' + (i + 1) + '. ' + x.tool + (x.meets ? "" : " (below floor)") + '</span><div style="flex:1;background:var(--surface-2);border-radius:6px;height:16px;overflow:hidden;"><div style="width:' + (x.score / 5 * 100) + '%;height:100%;background:' + (!x.meets ? "var(--border-strong)" : i === 0 ? "var(--green)" : "var(--blue)") + ';"></div></div><span style="width:44px;text-align:right;font-family:var(--font-mono);">' + x.score.toFixed(2) + '</span></div>';
     }).join("");
-    let t = '<table><thead><tr><th>Tool \ criterion</th>' + CRITERIA.map(function (c, j) { return "<th>" + c + "<br><span class='mini-note'>weight " + w[j] + "</span></th>"; }).join("") + '</tr></thead><tbody>';
+    let t = '<table><thead><tr><th>Tool / criterion</th>' + SHORT_CRIT.map(function (c, j) { return "<th>" + c + "<br><span class='mini-note'>w=" + w[j] + "</span></th>"; }).join("") + '</tr></thead><tbody>';
     TOOLS.forEach(function (tool, i) { t += "<tr><td><strong>" + tool + "</strong></td>" + SCORES[i].map(function (s) { return "<td>" + "●".repeat(s) + "<span style='color:var(--border-strong)'>" + "●".repeat(5 - s) + "</span></td>"; }).join("") + "</tr>"; });
     $("m-table").innerHTML = t + "</tbody></table>";
   }

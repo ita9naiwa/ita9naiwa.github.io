@@ -49,7 +49,7 @@ body { overflow-x: hidden; }
         <div id="p-hist"></div>
         <div class="lab-sub">Bytes moved per state space</div>
         <div id="p-spaces"></div>
-        <div class="lab-sub">Classified instruction list</div>
+        <div class="lab-sub">Classified instruction list (PTX → SM103 SASS)</div>
         <div id="p-listing" class="scroll-x"></div>
 
         <div class="lab-sub">(B) Generic / async proxy fence timeline</div>
@@ -353,7 +353,7 @@ body { overflow-x: hidden; }
   st.global.f32 [%rd7], %f3;
 EXIT:
   ret;
-}`, "The hand-written vec_add PTX (comments left out). 12 B / 1 FLOP gives the same AI as vector add in ch01."],
+}`, "Scalar vec_add PTX (12 B global traffic / 1 FLOP = 0.083 FLOP/B; inspect live output via CUTE_DSL_KEEP=ir,ptx,sass)."],
     nc4: [`.reg .b64 %rd<4>;
 .reg .f32 %f<8>;
 .reg .pred %p<1>;
@@ -363,7 +363,7 @@ fma.rn.f32 %f0, %f0, %f4, %f0;
 fma.rn.f32 %f1, %f1, %f5, %f1;
 fma.rn.f32 %f2, %f2, %f6, %f2;
 fma.rn.f32 %f3, %f3, %f7, %f3;
-st.global.v4.f32 [%rd3], {%f0, %f1, %f2, %f3};`, "Short teaching PTX (it follows the ptxas input format but is not nvcc -ptx output): two 16 B vector loads (ld.global.nc.v4), one st, four fma."],
+st.global.v4.f32 [%rd3], {%f0, %f1, %f2, %f3};`, "Short teaching PTX (as inspected via CUTE_DSL_KEEP=ir,ptx,sass on a 128-bit CopyUniversalOp kernel): two 16 B vector loads (ld.global.nc.v4), four fma, one 16 B store."],
     cpasync: [`.reg .b32 %r<4>;
 .reg .b64 %rd<2>;
 .reg .f32 %f<1>;
@@ -372,7 +372,7 @@ cp.async.cg.shared.global.L2::128B [%r1], [%rd1], 16;
 cp.async.commit_group;
 cp.async.wait_group 0;
 bar.sync 0;
-ld.shared.f32 %f0, [%r0];`, "Short example that uses the spelling of CUTLASS cute/arch/copy_sm80.hpp (cp.async.cg.shared.global.L2::128B, commit_group, wait_group). global→shared, 16 B ×2."],
+ld.shared.f32 %f0, [%r0];`, "PTX emitted for CuTe Python cpasync.CopyG2SOp + arch.cp_async_commit_group() / cp_async_wait_group(0) + arch.sync_threads(): global→shared, 16 B ×2."],
     mbar: [`.reg .b32 %r<4>;
 .reg .b64 %rd<2>;
 .reg .pred %p<2>;
@@ -387,7 +387,7 @@ mbarrier.try_wait.parity.shared::cta.b64 %p1, [%r0], 0;
 fence.proxy.async.shared::cta;
 cp.async.bulk.global.shared::cta.bulk_group [%rd1], [%r1], 4096;
 cp.async.bulk.commit_group;
-cp.async.bulk.wait_group.read 0;`, "A flow joined from the spelling in CUTLASS barrier.h and copy_sm90_tma.hpp. (The fence after the mbarrier wait is a placeholder for the case where you read, modify, and send the tile out again.)"]
+cp.async.bulk.wait_group.read 0;`, "PTX round-trip for CuTe Python arch.mbarrier_* + cpasync.CopyBulkTensorTileG2SOp / S2GOp + arch.fence_view_async_shared() on a 4,096 B tile."]
   };
   const OP_PRESETS = {
     good: "# Correct epilogue: everyone writes, then each thread fences, then barrier, then one thread stores, then wait until the read is done\nST all\nFENCE all\nBAR\nBULK_STORE\nBULK_WAIT",
@@ -405,6 +405,46 @@ cp.async.bulk.wait_group.read 0;`, "A flow joined from the spelling in CUTLASS b
 
   function fmt(x, d) { return isFinite(x) ? x.toFixed(d === undefined ? 2 : d) : "–"; }
   function esc(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+  function sassHint(i) {
+    const sp = spaceOf(i), vw = vecWidth(i), b = bytesOf(i), bits = b ? "." + (b * 8) : "";
+    if (i.op === "ld") {
+      if (sp === "param") return "LDC / UR (const/uniform)";
+      if (sp === "shared") return "LDS" + (b > 4 ? bits : "");
+      if (sp === "global") return "LDG.E" + (i.mods.indexOf("nc") >= 0 ? ".CONSTANT" : "") + (vw > 1 ? bits : "");
+      return "LD" + bits;
+    }
+    if (i.op === "st") {
+      if (sp === "shared") return "STS" + (b > 4 ? bits : "");
+      if (sp === "global") return "STG.E" + (vw > 1 ? bits : "");
+      return "ST" + bits;
+    }
+    if (i.op === "cp" && i.mods[0] === "async") {
+      if (i.mods.indexOf("bulk") >= 0) {
+        if (i.mods.indexOf("commit_group") >= 0) return "UBLKCP.COMMIT";
+        if (i.mods.indexOf("wait_group") >= 0) return "DEPBAR.LE (bulk read)";
+        return i.mods.indexOf("global") === 2 ? "UTMASTG / UBLKCP.S2G" : "UTMALDG / UBLKCP.G2S";
+      }
+      if (i.mods.indexOf("commit_group") >= 0) return "DEPBAR / LDGDEPBAR";
+      if (i.mods.indexOf("wait_group") >= 0) return "DEPBAR.LE";
+      return "LDGSTS.E.BYPASS.128";
+    }
+    if (i.op === "mbarrier") {
+      if (i.mods[0] === "init") return "MBARRIER.INIT";
+      if (i.mods.indexOf("expect_tx") >= 0) return "SYNCS.ARRIVES.TRANS64";
+      if (i.mods.indexOf("try_wait") >= 0) return "SYNCS.PHASECHK.TRYWAIT";
+      return "SYNCS.*";
+    }
+    if (i.op === "fence") return i.mods.indexOf("proxy") >= 0 ? "FENCE.VIEW.ASYNC.S" : "MEMBAR / FENCE";
+    if (i.op === "bar") return "BAR.SYNC";
+    if (i.op === "mov") return /%(tid|ctaid|ntid|laneid)/.test(i.operands) ? "S2R R, SR_*" : "MOV";
+    if (i.op === "mad" || i.op === "mul") return i.mods.indexOf("wide") >= 0 ? "IMAD.WIDE" : "IMAD";
+    if (i.op === "add" || i.op === "sub") return /^f/.test(typeOf(i) || "") ? "FADD" : "IADD3";
+    if (i.op === "fma") return "FFMA";
+    if (i.op === "setp") return "ISETP";
+    if (i.op === "bra") return (i.pred ? "@P " : "") + "BRA / EXIT";
+    if (i.op === "ret" || i.op === "exit") return "EXIT";
+    return i.op.toUpperCase();
+  }
 
   function renderPTX() {
     const a = analyze($("ptx-src").value);
@@ -422,7 +462,14 @@ cp.async.bulk.wait_group.read 0;`, "A flow joined from the spelling in CUTLASS b
     $("p-hist").innerHTML = h;
     let sp = ""; Object.keys(a.spaceBytes).forEach(function (k) { sp += '<span class="badge badge-blue" style="margin-right:6px;">' + k + ' ' + a.spaceBytes[k] + ' B/thread</span>'; });
     $("p-spaces").innerHTML = sp || '<span class="mini-note">no memory instruction</span>';
-    $("p-listing").innerHTML = a.instrs.map(function (i) { const c = category(i); return '<div style="font-family:var(--font-mono);font-size:12.5px;"><span style="display:inline-block;width:86px;color:' + (CAT_COLOR[c] || "var(--muted)") + ';">' + c + '</span>' + esc(i.text) + '</div>'; }).join("");
+    $("p-listing").innerHTML = a.instrs.map(function (i) {
+      const c = category(i);
+      const ptxStr = (i.pred ? i.pred + " " : "") + i.text;
+      return '<div style="display:flex;gap:10px;font-family:var(--font-mono);font-size:12.5px;padding:1px 0;">' +
+        '<span style="flex:0 0 84px;color:' + (CAT_COLOR[c] || "var(--muted)") + ';">' + c + '</span>' +
+        '<span style="flex:1 1 auto;">' + esc(ptxStr) + '</span>' +
+        '<span style="flex:0 0 210px;color:var(--muted);">→ ' + esc(sassHint(i)) + '</span></div>';
+    }).join("");
   }
 
   function renderOps() {

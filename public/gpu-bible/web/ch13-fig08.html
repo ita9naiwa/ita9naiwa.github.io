@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>(A) Layout Explorer: shape:stride → Python, C++, offset table</title>
+<title>(A) Layout Explorer: shape:stride → CuTe Python, MLIR !cute.layout, offset table</title>
 <link rel="stylesheet" href="book.css">
 <style>
-/* Page-local styles for chapter 13 (only rules that book.css does not have). All colors use the book.css variables, so both dark and light themes work. */
+/* Page-local styles for Chapter 12 (ch13 semantic ID; only rules that book.css does not have). All colors use the book.css variables, so both dark and light themes work. */
  .c13-svg { width: 100%; height: auto; color: var(--text); }
  .c13-mono { font-family: var(--font-mono); }
  .c13-small { font-size: 0.86em; color: var(--muted); }
@@ -46,7 +46,7 @@ body { overflow-x: hidden; }
 </head>
 <body>
 <div id="ch13-fig08"><div class="lab-box">
-        <div class="lab-header"><span class="lab-title">(A) Layout Explorer: shape:stride → Python, C++, offset table</span></div>
+        <div class="lab-header"><span class="lab-title">(A) Layout Explorer: shape:stride → CuTe Python, MLIR !cute.layout, offset table</span></div>
         <div class="lab-controls">
           <div class="control-group">
             <label for="c13-lay">Layout (shape:stride, leave out the stride for colex compact)</label>
@@ -142,8 +142,8 @@ body { overflow-x: hidden; }
           </div>
           <div id="c13-g-bar" style="display:flex;height:26px;margin-top:12px;border:1px solid var(--border);border-radius:6px;overflow:hidden"></div>
           <div class="c13-readout" id="c13-g-out">–</div>
-          <p class="c13-small">The SMEM limit per block is 232,448 B (227 KiB, from the ch07 table). One SM has 233,472 B of SMEM (228 KiB, ncu "Shared Memory Configuration Size 233.47 Kbyte"). The driver reserves 1,024 B (1 KiB) per CTA (ncu "Driver Shared Memory Per Block 1.02 Kbyte").</p>
-          <p class="c13-small">One SM has 512 TMEM columns. The allocation is a power of 2 from 32 to 512 (ch08 section 3 and the PTX ISA entry for tcgen05.alloc).</p>
+          <p class="c13-small">The SMEM limit per block is 232,448 B (227 KiB/CTA). One SM has 233,472 B of SMEM (228 KiB/SM, ncu "Shared Memory Configuration Size 233.47 Kbyte"). The driver reserves 1,024 B (1 KiB) per CTA (ncu "Driver Shared Memory Per Block 1.02 Kbyte").</p>
+          <p class="c13-small">One SM has 512 TMEM columns (256 KiB/SM). Each allocation is a power of 2 from 32 to 512 columns (PTX ISA tcgen05.alloc).</p>
           <p class="c13-small">The stage formula and the 1,024 B for mbar_helpers come from the official dense_gemm.py example. The barrier region is an estimate fitted to the measured offsets: 128 B for K2a and 256 B for K2b and K4.</p>
         </div>
       </div></div>
@@ -225,12 +225,6 @@ body { overflow-x: hidden; }
     for (var i = 0; i < x.length; i++) { parts.push(cute(x[i])); }
     return "(" + parts.join(",") + ")";
   }
-  function cpp(x, kind) {
-    if (isInt(x)) { return "Int<" + x + ">{}"; }
-    var parts = [];
-    for (var i = 0; i < x.length; i++) { parts.push(cpp(x[i], kind)); }
-    return "make_" + kind + "(" + parts.join(", ") + ")";
-  }
   function parseLayout(text) {
     var t = String(text).replace(/\s+/g, "");
     var k = t.indexOf(":");
@@ -248,7 +242,7 @@ body { overflow-x: hidden; }
     var m = /^(\d+),(\d+),(\d+)$/.exec(t);
     if (!m) { throw new Error("write the swizzle as three integers B,M,S (example: 5,0,5)"); }
     var B = +m[1], M = +m[2], S = +m[3];
-    if (S < B) { throw new Error("Swizzle<B,M,S> needs S ≥ B (input S=" + S + ", B=" + B + ")"); }
+    if (S < B) { throw new Error("cute.make_swizzle(B, M, S) needs S ≥ B (input S=" + S + ", B=" + B + ")"); }
     return { B: B, M: M, S: S };
   }
   function applySwz(z, x) {
@@ -285,10 +279,10 @@ body { overflow-x: hidden; }
 
       lines.push("Layout      " + layoutText(L) + "   (size " + N + ", cosize " + (maxOff(L) + 1) + ")");
       lines.push("Python      layout = cute.make_layout(" + py(L.shape) + (L.explicit ? ", stride=" + py(L.stride) : "") + ")");
-      lines.push("C++ CuTe    auto layout = make_layout(" + cpp(L.shape, "shape") + (L.explicit ? ", " + cpp(L.stride, "stride") : "") + ");");
+      lines.push("MLIR        !cute.layout<\"" + layoutText(L) + "\">");
       if (swz) {
         lines.push("Python      swz = cute.make_composed_layout(cute.make_swizzle(" + swz.B + ", " + swz.M + ", " + swz.S + "), 0, layout)");
-        lines.push("C++ CuTe    auto swz = composition(Swizzle<" + swz.B + "," + swz.M + "," + swz.S + ">{}, layout);");
+        lines.push("MLIR        !cute.composed_layout<\"S<" + swz.B + "," + swz.M + "," + swz.S + "> o 0 o " + layoutText(L) + "\">");
       }
 
       var tile = null, tcrd = null;
@@ -303,12 +297,11 @@ body { overflow-x: hidden; }
         if (tcrd[0] < 0 || tcrd[0] >= nt0 || tcrd[1] < 0 || tcrd[1] >= nt1) { throw new Error("the tile coordinate must be in the range (0..." + (nt0 - 1) + ", 0..." + (nt1 - 1) + ")"); }
         var start = idx2off(tcrd[0] * tile[0], L.shape[0], L.stride[0]) + idx2off(tcrd[1] * tile[1], L.shape[1], L.stride[1]);
         lines.push("Python      t = cute.local_tile(tensor, " + py(tile) + ", " + py(tcrd) + ")");
-        lines.push("C++ CuTe    auto t = local_tile(tensor, make_tile(Int<" + tile[0] + ">{}, Int<" + tile[1] + ">{}), make_coord(" + tcrd[0] + ", " + tcrd[1] + "));");
         var zd = "((" + tile[0] + "," + tile[1] + "),(" + nt0 + "," + nt1 + "))";
         if (isInt(L.shape[0]) && isInt(L.shape[1])) {
           var d0 = L.stride[0], d1 = L.stride[1];
           zd += ":((" + d0 + "," + d1 + "),(" + (tile[0] * d0) + "," + (tile[1] * d1) + "))";
-          lines.push("tile layout (" + tile[0] + "," + tile[1] + "):(" + d0 + "," + d1 + ")  start offset " + start + (swz ? "  (before swizzle)" : ""));
+          lines.push("MLIR tile   !cute.layout<\"(" + tile[0] + "," + tile[1] + "):(" + d0 + "," + d1 + ")\">  start offset " + start + (swz ? "  (before swizzle)" : ""));
         } else {
           lines.push("tile start offset " + start + (swz ? "  (before swizzle)" : ""));
         }
@@ -323,7 +316,7 @@ body { overflow-x: hidden; }
         lines.push("offset = " + off + (swz ? "  → after swizzle " + applySwz(swz, off) : ""));
         if (swz) {
           var mask = ((1 << swz.B) - 1) << (swz.M + swz.S);
-          lines.push("  Swizzle<" + swz.B + "," + swz.M + "," + swz.S + ">: " + off + " XOR ((" + off + " & " + mask + ") >> " + swz.S + ") = " + off + " XOR " + ((off & mask) >> swz.S) + " = " + applySwz(swz, off));
+          lines.push("  make_swizzle(" + swz.B + ", " + swz.M + ", " + swz.S + ") (S<" + swz.B + "," + swz.M + "," + swz.S + ">): " + off + " XOR ((" + off + " & " + mask + ") >> " + swz.S + ") = " + off + " XOR " + ((off & mask) >> swz.S) + " = " + applySwz(swz, off));
         }
       }
 
@@ -378,7 +371,7 @@ body { overflow-x: hidden; }
     var mCta = p.M / p.cg, nCta = p.N / p.cg;
     var a = mCta * p.K * p.eb, b = nCta * p.K * p.eb;
     var sf = p.eb === 0.5 ? (mCta + nCta) * p.K / 16 : 0;
-    var sfCols = p.eb === 0.5 ? (p.K / 16) * (1 + Math.ceil(nCta / 128)) : 0;   // E8M0 scale columns: SFA K/16, SFB K/16 per 128 of N (ch08 section 3.2)
+    var sfCols = p.eb === 0.5 ? (p.K / 16) * (1 + Math.ceil(nCta / 128)) : 0;   // E8M0 scale columns: SFA K/16, SFB K/16 per 128 of N (Chapter 9 / ch08 section 3.2)
     var ab = a + b + sf;
     var cStage = mCta * 32 * 2;
     var cBytes = p.epi === "tma" ? 2 * cStage : 0;
@@ -407,7 +400,7 @@ body { overflow-x: hidden; }
     k6: { M: 128, N: 128, K: 64, eb: "2", cg: "1", stages: "auto", epi: "none", acc: 1, fmha: true },
     big: { M: 128, N: 256, K: 128, eb: "2", cg: "1", stages: "4", epi: "tma", acc: 2 }
   };
-  var presetNow = "";   // the preset on screen; any input change clears it
+  var presetNow = "k2a";   // matches initial <option value="k2a" selected>; any input change clears it
 
   function renderGemm() {
     var out = $("c13-g-out");
@@ -477,7 +470,7 @@ body { overflow-x: hidden; }
     lines.push("TMEM: " + p.N + " × " + p.acc + " stage" + (r.sfCols ? " + " + r.sfCols + " scale-factor" : "") + " = " + r.colsNeed + " columns → allocate " + r.colsAlloc + " (a power of 2 from 32 to 512), CTA per SM " + r.ctaTmem);
     lines.push("SMEM FLOP/B per K tile = 2 × " + r.mCta + " × " + p.N + " × " + p.K + " / " + fmt(r.ab) + " = " + (Math.round(r.flopPerB * 10) / 10));
     if (!r.fits) { lines.push("✗ This setting goes over the SMEM limit per block. Reduce the stages or the tile."); }
-    if (p.eb === 0.5) { lines.push("Block-scale mode: the scale factors take " + r.sfCols + " TMEM columns (SFA " + (p.K / 16) + " + SFB " + (r.sfCols - p.K / 16) + " for K = " + p.K + " and N = " + p.N + "; ch08 section 3.2)."); }
+    if (p.eb === 0.5) { lines.push("Block-scale mode: the scale factors take " + r.sfCols + " TMEM columns (SFA " + (p.K / 16) + " + SFB " + (r.sfCols - p.K / 16) + " for K = " + p.K + " and N = " + p.N + ", 1 col per 16 K elements)."); }
     if (presetNow === "k5b") { lines.push("Measured on B300 (K5b): 226,304 B of dynamic SMEM (ncu 226.30 Kbyte). The model is 2.1 % lower, because the scale-factor ring and helpers are not modelled."); }
     out.textContent = lines.join("\n");
   }

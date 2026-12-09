@@ -52,7 +52,7 @@ body { overflow-x: hidden; }
         <option value="prefill116b">2. 116B MoE Prefill (T=8192, E=128, K=8, 2-CTA 256×256)</option>
         <option value="swapab4">3. Swap-AB Decode (T=4, MMA_N=16 vs tile_M=128)</option>
         <option value="overflow548">4. TMEM Overflow Trap (2×256 + 36 = 548 &gt; 512 cols)</option>
-        <option value="ex3skew">5. Worked Ex. 3 Skewed 8-Expert (M_post_pad 1,536 vs 1,072)</option>
+        <option value="ex3skew">5. §3.2 Skewed 8-Expert (M_post_pad 1,536 vs 1,072)</option>
       </select>
     </div>
   </div>
@@ -76,7 +76,7 @@ body { overflow-x: hidden; }
         <option value="uniform">Uniform coupon-collector</option>
         <option value="zipf12">Zipf skew (α = 1.2)</option>
         <option value="single">Single-hot expert collapse</option>
-        <option value="ex3_exact">Worked Ex. 3 exact [310,0,45,...]</option>
+        <option value="ex3_exact">§3.2 Skewed exact [310,0,45,...]</option>
       </select></div>
     <div class="control-group"><label for="c15-dtype">Precision format</label>
       <select class="lab-select" id="c15-dtype">
@@ -147,7 +147,7 @@ body { overflow-x: hidden; }
 
   <div class="c15-charts">
     <div class="c15-panel">
-      <div class="c15-sec-hdr"><span>(A) Per-Expert Token Histogram &amp; Sentinel (-1) Tile Padding</span><span id="c15-hist-sub" style="font-weight:500;color:#4b5563"></span></div>
+      <div class="c15-sec-hdr"><span>(A) Per-Expert Token Histogram &amp; Sentinel (R) Tile Padding</span><span id="c15-hist-sub" style="font-weight:500;color:#4b5563"></span></div>
       <div id="c15-hist-svg"></div>
     </div>
     <div class="c15-panel">
@@ -294,6 +294,7 @@ body { overflow-x: hidden; }
     var aiFC2 = flopsFC2 / (eAct * 1.0 * H * I * dt.bytes + actBytesFC2);
 
     var memUs = (totalBytes / (B300_BW_GBPS * 1e9)) * 1e6;
+    var wtUs = (wBytesLayer / (B300_BW_GBPS * 1e9)) * 1e6;
     var compLogicalUs = (flopsTotal / (dt.roof * 1e12)) * 1e6;
     var compPaddedUs = ((6.0 * mPostPad * H * I) / (dt.roof * 1e12)) * 1e6;
     var ridge = dt.roof / (B300_BW_GBPS / 1000.0);
@@ -306,7 +307,7 @@ body { overflow-x: hidden; }
       totalParamsB: totalParams / 1e9, stackGiB: stackGiB,
       wMiB: wBytesLayer / 1048576.0, totalMiB: totalBytes / 1048576.0,
       ai: aiCombined, aiW: aiWeightOnly, aiFC1: aiFC1, aiFC2: aiFC2,
-      memUs: memUs, compLogicalUs: compLogicalUs, compPaddedUs: compPaddedUs,
+      memUs: memUs, wtUs: wtUs, compLogicalUs: compLogicalUs, compPaddedUs: compPaddedUs,
       floorUs: Math.max(memUs, compPaddedUs), ridge: ridge, attTflops: attTflops,
       dt: dt, bound: aiCombined >= ridge ? "Compute-Bound" : ((dtypeKey === "nvfp4" && aiCombined >= 636.6) ? "Compute-Bound (Grouped; Epilogue-Limited vs Dense)" : "Memory-Bound"),
       int32Overflow: int32Overflow
@@ -400,7 +401,7 @@ body { overflow-x: hidden; }
       }
       svg += '<text x="' + (x + w / 2).toFixed(1) + '" y="' + (by + 13) + '" font-size="9" font-family="monospace" text-anchor="middle" fill="#374151">e' + e + "</text>";
     }
-    svg += '<text x="' + ((lx + rx) / 2).toFixed(1) + '" y="218" font-size="10" text-anchor="middle" fill="#4b5563">Solid: valid tokens | Hatched: sentinel (-1) pad to tile=' + sel.tileM + "</text>";
+    svg += '<text x="' + ((lx + rx) / 2).toFixed(1) + '" y="218" font-size="10" text-anchor="middle" fill="#4b5563">Solid: valid tokens | Hatched: sentinel (R) pad to tile=' + sel.tileM + "</text>";
     svg += "</svg>";
     $("c15-hist-sub").textContent = "first " + nShow + " of " + sel.counts.length + " experts";
     $("c15-hist-svg").innerHTML = svg;
@@ -501,7 +502,7 @@ body { overflow-x: hidden; }
     $("c15-s-cap").textContent = sel.totalParamsB.toFixed(2) + "B MoE params (" + (fitsB300 ? ("free KV: " + (B300_HBM_GIB - sel.stackGiB).toFixed(2) + " GiB") : "EXCEEDS 1× B300 268.6 GiB!") + ")";
 
     $("c15-v-tok").textContent = sel.R.toLocaleString("en-US") + " / " + sel.mPostPad.toLocaleString("en-US") + " / " + sel.mAlloc.toLocaleString("en-US");
-    $("c15-s-tok").textContent = "Sentinel (-1): +" + sel.padExtra.toLocaleString("en-US") + " (" + sel.padPct.toFixed(1) + "% pad)" + (sel.int32Overflow ? " · INT64 REQ!" : " · int32 ok");
+    $("c15-s-tok").textContent = "Sentinel (R): +" + sel.padExtra.toLocaleString("en-US") + " (" + sel.padPct.toFixed(1) + "% pad)" + (sel.int32Overflow ? " · cutlass.Int64 req!" : " · Int32 ok");
 
     if (tm.overflow > 0) {
       $("c15-v-tmem").textContent = tm.totalCols + " / 512 cols (OVERFLOW)";
@@ -513,7 +514,7 @@ body { overflow-x: hidden; }
 
     var speedupBf = bf.floorUs / Math.max(sel.floorUs, 1e-6);
     $("c15-v-roof").textContent = sel.floorUs.toFixed(1) + " µs (" + speedupBf.toFixed(2) + "× vs BF16)";
-    $("c15-s-roof").textContent = "AI " + sel.ai.toFixed(2) + " FLOP/B (" + sel.bound + "; ridge " + sel.ridge.toFixed(0) + ")";
+    $("c15-s-roof").textContent = "Full AI " + sel.ai.toFixed(2) + " FLOP/B · wt-only " + sel.wtUs.toFixed(1) + " µs (AI " + sel.aiW.toFixed(2) + ")";
 
     $("c15-tmem-detail").textContent =
       tm.accStages + "×" + tm.mmaN + " Acc (" + tm.accCols + "c) + SFA (" + tm.sfaCols + "c) + SFB (" + tm.sfbCols + "c) = " + tm.totalCols + " cols";
@@ -527,11 +528,11 @@ body { overflow-x: hidden; }
     } else if (sel.int32Overflow) {
       banner.className = "c15-banner warn";
       banner.textContent = "POINTER OVERFLOW GUARD: M_alloc × 2I = " + Math.round(sel.mAlloc * 2 * params.I).toLocaleString("en-US") +
-        " > 2^31 − 1. Gather/SwiGLU kernels MUST cast row index to int64_t before multiplying by 2I!";
+        " > 2^31 − 1. Gather/SwiGLU kernels MUST cast row index to cutlass.Int64 before multiplying by 2I!";
     } else {
       banner.className = "c15-banner";
-      banner.textContent = sel.bound + " on B300: AI = " + sel.ai.toFixed(2) + " FLOP/B (FC1 " + sel.aiFC1.toFixed(1) +
-        ", FC2 " + sel.aiFC2.toFixed(1) + ", weight-only " + sel.aiW.toFixed(1) + " FLOP/B) · Streamed weights = " + sel.wMiB.toFixed(1) + " MiB/layer.";
+      banner.textContent = sel.bound + " on B300: full-traffic " + sel.floorUs.toFixed(1) + " µs @ AI " + sel.ai.toFixed(2) +
+        " FLOP/B | weight-only floor " + sel.wtUs.toFixed(1) + " µs @ AI " + sel.aiW.toFixed(2) + " FLOP/B (" + sel.wMiB.toFixed(1) + " MiB/layer).";
     }
 
     renderTmemSvg(tm);

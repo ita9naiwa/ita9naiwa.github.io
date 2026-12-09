@@ -70,7 +70,7 @@ body { overflow-x: hidden; }
         <div class="lab-sub">(B) Coalescing and bank conflict calculator</div>
         <div class="lab-controls">
           <div class="control-group"><label for="c-stride">stride (elements per lane)</label><input class="lab-input" type="number" id="c-stride" value="2" min="1" max="64"></div>
-          <div class="control-group"><label for="c-elem">element size (B/element)</label><select class="lab-select" id="c-elem"><option value="4" selected>4 (float)</option><option value="8">8 (float2)</option><option value="16">16 (float4)</option></select></div>
+          <div class="control-group"><label for="c-elem">element size (B/element)</label><select class="lab-select" id="c-elem"><option value="4" selected>4 (FP32, 4 B)</option><option value="8">8 (2×FP32, 8 B)</option><option value="16">16 (4×FP32, 16 B)</option></select></div>
         </div>
         <div class="lab-grid">
           <div class="stat-card"><div class="stat-value" id="c-sec">–</div><div class="stat-label">sectors/request</div></div>
@@ -125,9 +125,9 @@ body { overflow-x: hidden; }
   const STALLS = {   // Names are the Nsight Compute 'Warp State' stall reasons. The fix keys match the exercise solution.
     long_scoreboard: { fix: "prefetch_cp_async_or_improve_locality", desc: "waiting for a result from L1TEX (global or local memory)", todo: "prefetch with cp.async or TMA, reuse data (tiling), check coalescing, raise request parallelism (vector loads and ILP)" },
     short_scoreboard: { fix: "reduce_smem_sfu_dependency", desc: "waiting for a MIO operation (shared memory or a special math function)", todo: "check bank conflicts, cut the number of shared memory accesses, break dependencies with ILP" },
-    barrier: { fix: "fix_sync_imbalance_or_use_warp_specialization", desc: "waiting at __syncthreads() for the other warps in the CTA", todo: "remove the work imbalance between warps, cut the number of barriers, use warp specialization (ch07)" },
+    barrier: { fix: "fix_sync_imbalance_or_use_warp_specialization", desc: "waiting at cute.arch.sync_threads() (bar.sync) for the other warps in the CTA", todo: "remove the work imbalance between warps, cut the number of barriers, or use producer/consumer warp specialization" },
     mio_throttle: { fix: "reduce_smem_instructions_vectorize", desc: "the MIO instruction queue is full (too many shared memory or special instructions)", todo: "vectorize shared memory accesses (LDS.128), cut the instruction count" },
-    lg_throttle: { fix: "vectorize_global_loads", desc: "the local or global memory instruction queue is full", todo: "group loads and stores wider (float4), remove local memory (spills)" },
+    lg_throttle: { fix: "vectorize_global_loads", desc: "the local or global memory instruction queue is full", todo: "widen loads and stores (16 B CopyUniversalOp / TiledCopy), remove local memory (spills)" },
     math_pipe_throttle: { fix: "use_tensor_cores_or_lower_precision", desc: "the math pipe is saturated (compute-bound)", todo: "use Tensor Cores, lower precision (BF16 or FP8), remove unneeded math" },
     wait: { fix: "increase_ilp", desc: "waiting for a fixed-latency dependency", todo: "add independent instructions (ILP), unroll loops" },
     no_instructions: { fix: "check_icache_branching", desc: "waiting to fetch instructions or an instruction cache miss (a very short kernel, or a jump over a large code block)", todo: "reduce excessive unrolling and code size, merge very short kernels or enlarge the grid" },
@@ -147,18 +147,18 @@ body { overflow-x: hidden; }
     return { kind: kind, fix: top ? top.fix : "unknown" };
   }
   const FIXES = {
-    fuse_kernels_or_cuda_graph: { cause: "The kernel is so short that launch and sync overhead can set the run time.", next: ["In the nsys timeline, count the gaps between kernels and the number of launches", "Fuse adjacent kernels (ch10) or group the launches with a CUDA Graph", "After fusing, measure again with the same method"] },
-    fix_coalescing: { cause: "The addresses of one warp are scattered, so the warp fetches more 32 B sectors than it needs (sectors per request is above the ideal value of 4).", next: ["Remap the index so that adjacent lanes read adjacent addresses (threadIdx.x maps to the contiguous axis)", "Check the SoA or AoS layout and use vector loads", "Measure again and check that sectors per request drops to 4"] },
-    reduce_bytes_fuse_or_compress: { cause: "DRAM bandwidth is saturated and the address pattern is normal: the bytes moved set the run time.", next: ["Fuse intermediate tensors to remove HBM round trips (ch10)", "Reduce the bytes with lower precision or compression", "Compute the byte ratio first: it predicts the speedup"] },
-    prefetch_cp_async_or_improve_locality: { cause: "Stalls waiting for L1TEX (global memory) results are the top stall.", next: ["Check occupancy and its limiter (registers or SMEM)", "Issue loads early with cp.async or TMA (ch03, ch07)", "Raise the number of loads in flight per thread and the vector width to keep more bytes in flight (ch01, Little's law)"] },
+    fuse_kernels_or_cuda_graph: { cause: "The kernel is so short that launch and sync overhead can set the run time.", next: ["In the nsys timeline, count the gaps between kernels and the number of launches", "Fuse adjacent operators into one @cute.kernel or group the launches with torch.cuda.CUDAGraph", "After fusing, measure again with the same method"] },
+    fix_coalescing: { cause: "The addresses of one warp are scattered, so the warp fetches more 32 B sectors than it needs (sectors per request is above the ideal value of 4).", next: ["Remap the index so adjacent lanes read adjacent addresses (tidx = cute.arch.thread_idx()[0] maps to the stride-1 axis)", "Convert AoS to SoA layout and use 128-bit TiledCopy vector loads", "Measure again and check that sectors per request drops to 4"] },
+    reduce_bytes_fuse_or_compress: { cause: "DRAM bandwidth is saturated and the address pattern is normal: the bytes moved set the run time.", next: ["Fuse intermediate tensors to remove HBM round trips", "Reduce the bytes with lower precision or compression", "Compute the byte ratio first: it predicts the speedup"] },
+    prefetch_cp_async_or_improve_locality: { cause: "Stalls waiting for L1TEX (global memory) results are the top stall.", next: ["Check occupancy and its limiter (registers or SMEM)", "Issue loads early with cp.async or TMA pipelining", "Raise per-thread loads in flight and vector width (16 B CopyUniversalOp) to satisfy Little's law"] },
     use_tensor_cores_or_lower_precision: { cause: "Stalls on the math pipe are the top stall.", next: ["Check in the SASS that the Tensor Core path is used", "Consider BF16 or FP8 and verify the accuracy", "Remove unneeded math and recomputation"] },
-    reduce_smem_sfu_dependency: { cause: "Waiting for shared memory or special function results takes a large share.", next: ["Count and measure bank conflicts (the gcd rule)", "Swizzle or pad the layout (ch06)", "Hide the wait with ILP"] },
-    fix_sync_imbalance_or_use_warp_specialization: { cause: "Waiting at barriers takes a large share: the work is uneven between warps, or the barriers are too frequent.", next: ["Even out the work per warp", "Cut the number and scope of barriers", "Use producer and consumer warp specialization (ch07)"] },
+    reduce_smem_sfu_dependency: { cause: "Waiting for shared memory or special function results takes a large share.", next: ["Count and measure bank conflicts (the gcd rule)", "Compose cute.make_swizzle(B, M, S) onto the SMEM layout", "Hide the wait with ILP"] },
+    fix_sync_imbalance_or_use_warp_specialization: { cause: "Waiting at barriers takes a large share: the work is uneven between warps, or the barriers are too frequent.", next: ["Even out the work per warp", "Cut the number and scope of cute.arch.sync_threads() barriers", "Use producer and consumer warp specialization"] },
     reduce_smem_instructions_vectorize: { cause: "The MIO queue is full: there are too many shared memory instructions.", next: ["Use vector accesses such as LDS.128", "Review the structure that reuses shared memory"] },
-    vectorize_global_loads: { cause: "The LSU queue is full: global loads and stores are split into too many small instructions.", next: ["Vectorize with float4 (ch02)", "Remove local memory use (spills, LDL and STL in the SASS)"] },
+    vectorize_global_loads: { cause: "The LSU queue is full: global loads and stores are split into too many small instructions.", next: ["Vectorize to 128-bit (16 B) CopyUniversalOp / TiledCopy", "Remove local memory use (spills, LDL and STL in the SASS)"] },
     increase_ilp: { cause: "Waiting on fixed-latency dependencies: too few independent instructions.", next: ["Unroll loops and add independent accumulators", "Raise occupancy to hide the wait with other warps"] },
     check_icache_branching: { cause: "Delay in fetching instructions.", next: ["Check for excessive unrolling", "Simplify the branch structure"] },
-    reduce_divergence_simplify_branches: { cause: "Delay in resolving branches, or divergence.", next: ["Make branches uniform across each warp (ch01)", "Use predicates for short branches"] },
+    reduce_divergence_simplify_branches: { cause: "Delay in resolving branches, or divergence.", next: ["Make branches uniform across each warp", "Use predicates for short branches"] },
     none_issue_slots_busy: { cause: "Not a stall: the issue slots are busy.", next: ["Look at the other stall entries"] },
     unknown: { cause: "The input does not show a bottleneck stall.", next: ["Start by collecting the Warp State section"] }
   };
@@ -201,7 +201,7 @@ body { overflow-x: hidden; }
     for (let i = 0; i < n; i++) { const g = Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r()); x[i] = f32(g * Math.pow(10, -3 + 6 * (n > 1 ? i / (n - 1) : 0))); }
     return x;
   }
-  function seqSumF32(x, order) { let s = 0; for (let i = 0; i < x.length; i++) s = f32(s + x[order ? order[i] : i]); return s; }     // float32 accumulation (imitates the arrival order of atomicAdd)
+  function seqSumF32(x, order) { let s = 0; for (let i = 0; i < x.length; i++) s = f32(s + x[order ? order[i] : i]); return s; }     // float32 accumulation (imitates the arrival order of cute.arch.atomic_add)
   function treeSumF32(x) { let v = Float32Array.from(x); while (v.length > 1) { const m = Math.ceil(v.length / 2), w = new Float32Array(m); for (let i = 0; i < m; i++) w[i] = f32(v[2 * i] + (2 * i + 1 < v.length ? v[2 * i + 1] : 0)); v = w; } return v[0]; }
   function exactSum(x) { let s = 0; for (let i = 0; i < x.length; i++) s += x[i]; return s; }       // float64 accumulation = effectively the reference value for float32 input
   function bitsOf(v) { const b = new DataView(new ArrayBuffer(4)); b.setFloat32(0, v); return b.getInt32(0); }
@@ -324,7 +324,7 @@ body { overflow-x: hidden; }
     $("e-distinct").textContent = r.distinct; $("e-ulp").textContent = r.maxUlp; $("e-rel").textContent = r.relErrSeq.toExponential(2);
     $("e-tree").textContent = r.treeSame ? "two calls give identical bits ✓" : "differ ✗"; $("e-tree").style.color = r.treeSame ? "var(--green)" : "var(--rose)";
     $("e-treerel").textContent = r.relErrTree.toExponential(2);
-    $("e-verdict").textContent = r.distinct > 1 ? "Changing the order changes the result bits, so an atomicAdd-style reduction is nondeterministic" : "With this input and trial count, every run happened to match (try a larger n or trials)";
+    $("e-verdict").textContent = r.distinct > 1 ? "Changing the order changes the result bits, so a cute.arch.atomic_add reduction is nondeterministic" : "With this input and trial count, every run happened to match (try a larger n or trials)";
   }
 
   function applyPreset(k) {
