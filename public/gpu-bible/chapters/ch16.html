@@ -8,7 +8,7 @@
 </head>
 <body>
 <button id="sidebar-toggle" type="button" aria-label="Toggle chapter list">&#9776;</button><aside class="sidebar" id="sidebar"><a class="home" href="../index.html">GPU Engineering Bible</a><ul><li class="part">Part I · Foundations</li><li><a href="ch01.html"><span class="num">01</span><span class="t">GPU Hardware, SIMT & Roofline</span></a></li><li><a href="ch02.html"><span class="num">02</span><span class="t">CUDA Core Patterns: Coalescing, Shuffle, Reduce</span></a></li><li><a href="ch03.html"><span class="num">03</span><span class="t">PTX, SASS & the Memory Model</span></a></li><li class="part">Part II · GEMM, CuTe & SMEM</li><li><a href="ch04.html"><span class="num">04</span><span class="t">The GEMM Optimization Ladder</span></a></li><li><a href="ch05.html"><span class="num">05</span><span class="t">CuTe Layout Algebra</span></a></li><li><a href="ch06.html"><span class="num">06</span><span class="t">Shared Memory Banks & Swizzling</span></a></li><li class="part">Part III · Hopper & Blackwell</li><li><a href="ch07.html"><span class="num">07</span><span class="t">Hopper TMA, mbarrier & Pipelines</span></a></li><li><a href="ch08.html"><span class="num">08</span><span class="t">Blackwell tcgen05, TMEM & CuTe DSL</span></a></li><li class="part">Part IV · Modern AI Kernels</li><li><a href="ch09.html"><span class="num">09</span><span class="t">FlashAttention (FA1 to FA4) & Block-Sparse Attention</span></a></li><li><a href="ch10.html"><span class="num">10</span><span class="t">Triton, Inductor & Fusion Design</span></a></li><li class="part">Part V · Production Systems</li><li><a href="ch11.html"><span class="num">11</span><span class="t">Profiling, Debugging & Determinism</span></a></li><li><a href="ch12.html"><span class="num">12</span><span class="t">Distributed Systems & Capstone</span></a></li><li class="part">Part VI · Python-Native GPU Programming</li><li><a href="ch13.html"><span class="num">13</span><span class="t">CuTe DSL in Python</span></a></li><li><a href="ch14.html"><span class="num">14</span><span class="t">Python-Native CUDA: cuTile, cuda.core, Helion & TileLang</span></a></li><li class="part">Part VII · Frontier Kernels & Compilers</li><li><a href="ch15.html"><span class="num">15</span><span class="t">MoE, NVFP4 & Grouped GEMM</span></a></li><li class="current"><details open><summary><a href="ch16.html"><span class="num">16</span><span class="t">Megakernels & Persistent Scheduling</span></a></summary><ul><li><a href="#ch16:why-persistent">1. Why Kernel Boundaries Hurt: Launch Bubbles, Stragglers, and the Pre-Blackwell Dilemma</a></li><li><a href="#ch16:clc">2. Blackwell Cluster Launch Control (CLC): Hardware Work Stealing in PTX and SASS</a></li><li><a href="#ch16:stream-k">3. Orthogonal Load Balancing: Whole-Tile CLC vs Reduction-Split Stream-K</a></li><li><a href="#ch16:cross-cta-sync">4. Cross-CTA Synchronization and GPU-Scope Memory Consistency in L2</a></li><li><a href="#ch16:megakernel-arch">5. Architecting a Transformer Layer Megakernel on B300</a></li><li><a href="#ch16:register-cliff">6. Defeating the Megakernel Register Cliff: TMEM and Asymmetric setmaxnreg</a></li><li><a href="#ch16:pitfalls">7. When Not to Write a Megakernel: Batch Crossover, Maintainability, and Failure Modes</a></li><li><a href="#ch16:lab">8. Interactive Lab: CLC, Stream-K, and Megakernel Pipeline Simulator</a></li><li><a href="#ch16:quiz">9. Self-Check</a></li><li><a href="#ch16:labs-drills">10. Labs &amp; B300 Measurements</a></li><li><a href="#ch16:practice">11. Practice Problems</a></li><li><a href="#ch16:summary">12. Summary and Bridge to Chapter 17</a></li><li><a href="#ch16:further">13. Further Reading</a></li></ul></details></li><li><a href="ch17.html"><span class="num">17</span><span class="t">GPU Compiler Internals</span></a></li><li class="part">Library</li><li><a href="../cheatsheet.html"><span class="t">Must-Remember Cheat Sheet</span></a></li><li><a href="../references.html"><span class="t">References (Verified Library)</span></a></li><li><a href="../exercises.html"><span class="t">Exercises & Capstone Projects</span></a></li></ul></aside><main class="book">
-<nav class="pager"><a rel="prev" href="ch15.html">&larr; MoE, NVFP4 & Grouped GEMM</a><a href="../index.html">Contents</a><a rel="next" href="ch17.html">GPU Compiler Internals &rarr;</a></nav><section id="ch16" class="level1">
+<nav class="pager"><a rel="prev" href="ch15.html"><span class="dir">&larr; Previous</span><span class="t">MoE, NVFP4 & Grouped GEMM</span></a><a class="contents" href="../index.html">Contents</a><a rel="next" href="ch17.html"><span class="dir">Next &rarr;</span><span class="t">GPU Compiler Internals</span></a></nav><section id="ch16" class="level1">
 <h1><span class="chapter-number">Chapter 16</span> <span
 class="chapter-title">Megakernels &amp; Persistent Scheduling on
 Blackwell</span></h1>
@@ -185,7 +185,7 @@ hardware grid scheduler via <strong>Cluster Launch Control
 clusters</h3>
 <p>With CLC, the host launches the <em>full logical grid</em> of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>
-clusters, just like a Non-Persistent kernel. The first wave of resident
+clusters, as in a Non-Persistent kernel. The first wave of resident
 clusters executes its initial hardware-assigned
 <code>{blockIdx.x, blockIdx.y, blockIdx.z}</code> at zero scheduler
 cost. Before exiting, an elected thread in CTA 0 of a running cluster
@@ -198,16 +198,6 @@ the request, the running cluster reuses its already-allocated TMEM,
 cluster’s tile; if the queue is empty or a higher-priority stream needs
 the SM, the hardware declines (<code>is_canceled == 0</code>) and the
 cluster exits cleanly, yielding the SM immediately.</p>
-<figure>
-<img src="../web/ch16-clc-steal.gif"
-alt="Cluster Launch Control, schematic: the host launches the full grid, a resident cluster issues try_cancel, the hardware hands it the next pending cluster in a 16-byte response, and an empty queue or a higher-priority stream makes the request return is_canceled == 0. The HTML edition animates the steps." />
-<figcaption aria-hidden="true">Cluster Launch Control, schematic: the
-host launches the full grid, a resident cluster issues
-<code>try_cancel</code>, the hardware hands it the next pending cluster
-in a 16-byte response, and an empty queue or a higher-priority stream
-makes the request return <code>is_canceled == 0</code>. The HTML edition
-animates the steps.</figcaption>
-</figure>
 <figure id="ch16-fig02">
 <img src="../web/ch16-fig02.gif"
 alt="Figure 2. Blackwell Cluster Launch Control (CLC) work-stealing pipeline and preemption flow on SM103: CTA 0 issues UGETNEXTWORKID.BROADCAST, hardware cancels a pending cluster from the grid queue and multicasts the 16-byte response to all peer CTAs, and high-priority stream arrival causes is_canceled = 0 so victim clusters yield cleanly." />
@@ -247,36 +237,42 @@ Before recycling the shared-memory response buffer for the next
 <code>FENCE.VIEW.ASYNC.S</code>, <a href="ch03.html#ch03:proxy">chapter 3,
 section 7</a>) prior to arriving on the empty <code>mbarrier</code>,
 because <code>UGETNEXTWORKID.BROADCAST</code> writes through the async
-proxy while <code>query_cancel</code> reads through the generic
-proxy.</p>
-<div class="sourceCode" id="cb396" data-language="C++"
+proxy while <code>query_cancel</code> reads through the generic proxy.
+Because <code>cute.arch.inline_ptx</code> in
+<code>nvidia-cutlass-dsl 4.9.0</code> does not replace raw C++
+<code>asm volatile</code> register-constraint teaching for the two CLC
+undefined-behavior rules, the hardware-level listing below stays in CUDA
+C++/PTX while section <a href="#ch16:clc-pipeline"
+data-reference-type="ref" data-reference="ch16:clc-pipeline">2.3</a>
+shows the CuTe Python scheduler wrapper.</p>
+<div class="sourceCode" id="cb403" data-language="C++"
 data-caption="SM103 Blackwell CLC work-stealing loop with proxy fence and UB-safe query (labs/ch16/exp1\_clc\_vs\_schedulers\_b300.cu)."><pre
-class="sourceCode c++"><code class="sourceCode cpp"><span id="cb396-1"><a href="#cb396-1" aria-hidden="true" tabindex="-1"></a><span class="co">// Issue async cancel from elected thread in CTA 0 (cluster rank 0)</span></span>
-<span id="cb396-2"><a href="#cb396-2" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> <span class="op">(</span>warp_id <span class="op">==</span> <span class="dv">4</span> <span class="op">&amp;&amp;</span> elect_thr <span class="op">&amp;&amp;</span> cluster_rank <span class="op">==</span> <span class="dv">0</span><span class="op">)</span> <span class="op">{</span></span>
-<span id="cb396-3"><a href="#cb396-3" aria-hidden="true" tabindex="-1"></a>  cute<span class="op">::</span>set_barrier_transaction_bytes<span class="op">(</span>ss<span class="op">.</span>clc_mbar<span class="op">,</span> <span class="dv">16</span><span class="op">);</span></span>
-<span id="cb396-4"><a href="#cb396-4" aria-hidden="true" tabindex="-1"></a>  <span class="dt">uint32_t</span> smem_resp <span class="op">=</span> cute<span class="op">::</span>cast_smem_ptr_to_uint<span class="op">(&amp;</span>ss<span class="op">.</span>clc_resp<span class="op">);</span></span>
-<span id="cb396-5"><a href="#cb396-5" aria-hidden="true" tabindex="-1"></a>  <span class="dt">uint32_t</span> smem_mbar <span class="op">=</span> cute<span class="op">::</span>cast_smem_ptr_to_uint<span class="op">(&amp;</span>ss<span class="op">.</span>clc_mbar<span class="op">);</span></span>
-<span id="cb396-6"><a href="#cb396-6" aria-hidden="true" tabindex="-1"></a>  <span class="kw">asm</span> <span class="at">volatile</span><span class="op">(</span></span>
-<span id="cb396-7"><a href="#cb396-7" aria-hidden="true" tabindex="-1"></a>      <span class="st">&quot;clusterlaunchcontrol.try_cancel.async.shared::cta&quot;</span></span>
-<span id="cb396-8"><a href="#cb396-8" aria-hidden="true" tabindex="-1"></a>      <span class="st">&quot;.mbarrier::complete_tx::bytes.multicast::cluster::all.b128 [%0], [%1];</span><span class="sc">\n</span><span class="st">&quot;</span></span>
-<span id="cb396-9"><a href="#cb396-9" aria-hidden="true" tabindex="-1"></a>      <span class="op">::</span> <span class="st">&quot;r&quot;</span><span class="op">(</span>smem_resp<span class="op">),</span> <span class="st">&quot;r&quot;</span><span class="op">(</span>smem_mbar<span class="op">)</span> <span class="op">:</span> <span class="st">&quot;memory&quot;</span><span class="op">);</span></span>
-<span id="cb396-10"><a href="#cb396-10" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span>
-<span id="cb396-11"><a href="#cb396-11" aria-hidden="true" tabindex="-1"></a><span class="co">// Wait for 16-byte response, guard query_cancel by predicate (UB Rule 1)</span></span>
-<span id="cb396-12"><a href="#cb396-12" aria-hidden="true" tabindex="-1"></a>cute<span class="op">::</span>wait_barrier<span class="op">(</span>ss<span class="op">.</span>clc_mbar<span class="op">,</span> clc_phase<span class="op">);</span></span>
-<span id="cb396-13"><a href="#cb396-13" aria-hidden="true" tabindex="-1"></a>clc_phase <span class="op">^=</span> <span class="dv">1</span><span class="op">;</span></span>
-<span id="cb396-14"><a href="#cb396-14" aria-hidden="true" tabindex="-1"></a><span class="dt">uint32_t</span> ok <span class="op">=</span> <span class="dv">0</span><span class="op">,</span> nx <span class="op">=</span> <span class="dv">0</span><span class="op">;</span></span>
-<span id="cb396-15"><a href="#cb396-15" aria-hidden="true" tabindex="-1"></a><span class="kw">asm</span> <span class="at">volatile</span><span class="op">(</span></span>
-<span id="cb396-16"><a href="#cb396-16" aria-hidden="true" tabindex="-1"></a>    <span class="st">&quot;{</span><span class="sc">\n</span><span class="st">&quot;</span></span>
-<span id="cb396-17"><a href="#cb396-17" aria-hidden="true" tabindex="-1"></a>    <span class="st">&quot;  .reg .pred p_ok;</span><span class="sc">\n</span><span class="st">&quot;</span></span>
-<span id="cb396-18"><a href="#cb396-18" aria-hidden="true" tabindex="-1"></a>    <span class="st">&quot;  .reg .b128 resp;</span><span class="sc">\n</span><span class="st">&quot;</span></span>
-<span id="cb396-19"><a href="#cb396-19" aria-hidden="true" tabindex="-1"></a>    <span class="st">&quot;  ld.shared.v4.b32 resp, [%2];</span><span class="sc">\n</span><span class="st">&quot;</span></span>
-<span id="cb396-20"><a href="#cb396-20" aria-hidden="true" tabindex="-1"></a>    <span class="st">&quot;  clusterlaunchcontrol.query_cancel.is_canceled.pred.b128 p_ok, resp;</span><span class="sc">\n</span><span class="st">&quot;</span></span>
-<span id="cb396-21"><a href="#cb396-21" aria-hidden="true" tabindex="-1"></a>    <span class="st">&quot;  selp.u32 %0, 1, 0, p_ok;</span><span class="sc">\n</span><span class="st">&quot;</span></span>
-<span id="cb396-22"><a href="#cb396-22" aria-hidden="true" tabindex="-1"></a>    <span class="st">&quot;  @p_ok clusterlaunchcontrol.query_cancel.get_first_ctaid::x.b32.b128 %1, resp;</span><span class="sc">\n</span><span class="st">&quot;</span></span>
-<span id="cb396-23"><a href="#cb396-23" aria-hidden="true" tabindex="-1"></a>    <span class="st">&quot;}</span><span class="sc">\n</span><span class="st">&quot;</span></span>
-<span id="cb396-24"><a href="#cb396-24" aria-hidden="true" tabindex="-1"></a>    <span class="op">:</span> <span class="st">&quot;=r&quot;</span><span class="op">(</span>ok<span class="op">),</span> <span class="st">&quot;=r&quot;</span><span class="op">(</span>nx<span class="op">)</span> <span class="op">:</span> <span class="st">&quot;r&quot;</span><span class="op">(</span>cute<span class="op">::</span>cast_smem_ptr_to_uint<span class="op">(&amp;</span>ss<span class="op">.</span>clc_resp<span class="op">)));</span></span>
-<span id="cb396-25"><a href="#cb396-25" aria-hidden="true" tabindex="-1"></a><span class="co">// Generic-to-async proxy fence before next try_cancel overwrites ss.clc_resp</span></span>
-<span id="cb396-26"><a href="#cb396-26" aria-hidden="true" tabindex="-1"></a><span class="kw">asm</span> <span class="at">volatile</span><span class="op">(</span><span class="st">&quot;fence.proxy.async.shared::cta;&quot;</span> <span class="op">:::</span> <span class="st">&quot;memory&quot;</span><span class="op">);</span></span></code></pre></div>
+class="sourceCode c++"><code class="sourceCode cpp"><span id="cb403-1"><a href="#cb403-1" aria-hidden="true" tabindex="-1"></a><span class="co">// Issue async cancel from elected thread in CTA 0 (cluster rank 0)</span></span>
+<span id="cb403-2"><a href="#cb403-2" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> <span class="op">(</span>warp_id <span class="op">==</span> <span class="dv">4</span> <span class="op">&amp;&amp;</span> elect_thr <span class="op">&amp;&amp;</span> cluster_rank <span class="op">==</span> <span class="dv">0</span><span class="op">)</span> <span class="op">{</span></span>
+<span id="cb403-3"><a href="#cb403-3" aria-hidden="true" tabindex="-1"></a>  cute<span class="op">::</span>set_barrier_transaction_bytes<span class="op">(</span>ss<span class="op">.</span>clc_mbar<span class="op">,</span> <span class="dv">16</span><span class="op">);</span></span>
+<span id="cb403-4"><a href="#cb403-4" aria-hidden="true" tabindex="-1"></a>  <span class="dt">uint32_t</span> smem_resp <span class="op">=</span> cute<span class="op">::</span>cast_smem_ptr_to_uint<span class="op">(&amp;</span>ss<span class="op">.</span>clc_resp<span class="op">);</span></span>
+<span id="cb403-5"><a href="#cb403-5" aria-hidden="true" tabindex="-1"></a>  <span class="dt">uint32_t</span> smem_mbar <span class="op">=</span> cute<span class="op">::</span>cast_smem_ptr_to_uint<span class="op">(&amp;</span>ss<span class="op">.</span>clc_mbar<span class="op">);</span></span>
+<span id="cb403-6"><a href="#cb403-6" aria-hidden="true" tabindex="-1"></a>  <span class="kw">asm</span> <span class="at">volatile</span><span class="op">(</span></span>
+<span id="cb403-7"><a href="#cb403-7" aria-hidden="true" tabindex="-1"></a>      <span class="st">&quot;clusterlaunchcontrol.try_cancel.async.shared::cta&quot;</span></span>
+<span id="cb403-8"><a href="#cb403-8" aria-hidden="true" tabindex="-1"></a>      <span class="st">&quot;.mbarrier::complete_tx::bytes.multicast::cluster::all.b128 [%0], [%1];</span><span class="sc">\n</span><span class="st">&quot;</span></span>
+<span id="cb403-9"><a href="#cb403-9" aria-hidden="true" tabindex="-1"></a>      <span class="op">::</span> <span class="st">&quot;r&quot;</span><span class="op">(</span>smem_resp<span class="op">),</span> <span class="st">&quot;r&quot;</span><span class="op">(</span>smem_mbar<span class="op">)</span> <span class="op">:</span> <span class="st">&quot;memory&quot;</span><span class="op">);</span></span>
+<span id="cb403-10"><a href="#cb403-10" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span>
+<span id="cb403-11"><a href="#cb403-11" aria-hidden="true" tabindex="-1"></a><span class="co">// Wait for 16-byte response, guard query_cancel by predicate (UB Rule 1)</span></span>
+<span id="cb403-12"><a href="#cb403-12" aria-hidden="true" tabindex="-1"></a>cute<span class="op">::</span>wait_barrier<span class="op">(</span>ss<span class="op">.</span>clc_mbar<span class="op">,</span> clc_phase<span class="op">);</span></span>
+<span id="cb403-13"><a href="#cb403-13" aria-hidden="true" tabindex="-1"></a>clc_phase <span class="op">^=</span> <span class="dv">1</span><span class="op">;</span></span>
+<span id="cb403-14"><a href="#cb403-14" aria-hidden="true" tabindex="-1"></a><span class="dt">uint32_t</span> ok <span class="op">=</span> <span class="dv">0</span><span class="op">,</span> nx <span class="op">=</span> <span class="dv">0</span><span class="op">;</span></span>
+<span id="cb403-15"><a href="#cb403-15" aria-hidden="true" tabindex="-1"></a><span class="kw">asm</span> <span class="at">volatile</span><span class="op">(</span></span>
+<span id="cb403-16"><a href="#cb403-16" aria-hidden="true" tabindex="-1"></a>    <span class="st">&quot;{</span><span class="sc">\n</span><span class="st">&quot;</span></span>
+<span id="cb403-17"><a href="#cb403-17" aria-hidden="true" tabindex="-1"></a>    <span class="st">&quot;  .reg .pred p_ok;</span><span class="sc">\n</span><span class="st">&quot;</span></span>
+<span id="cb403-18"><a href="#cb403-18" aria-hidden="true" tabindex="-1"></a>    <span class="st">&quot;  .reg .b128 resp;</span><span class="sc">\n</span><span class="st">&quot;</span></span>
+<span id="cb403-19"><a href="#cb403-19" aria-hidden="true" tabindex="-1"></a>    <span class="st">&quot;  ld.shared.v4.b32 resp, [%2];</span><span class="sc">\n</span><span class="st">&quot;</span></span>
+<span id="cb403-20"><a href="#cb403-20" aria-hidden="true" tabindex="-1"></a>    <span class="st">&quot;  clusterlaunchcontrol.query_cancel.is_canceled.pred.b128 p_ok, resp;</span><span class="sc">\n</span><span class="st">&quot;</span></span>
+<span id="cb403-21"><a href="#cb403-21" aria-hidden="true" tabindex="-1"></a>    <span class="st">&quot;  selp.u32 %0, 1, 0, p_ok;</span><span class="sc">\n</span><span class="st">&quot;</span></span>
+<span id="cb403-22"><a href="#cb403-22" aria-hidden="true" tabindex="-1"></a>    <span class="st">&quot;  @p_ok clusterlaunchcontrol.query_cancel.get_first_ctaid::x.b32.b128 %1, resp;</span><span class="sc">\n</span><span class="st">&quot;</span></span>
+<span id="cb403-23"><a href="#cb403-23" aria-hidden="true" tabindex="-1"></a>    <span class="st">&quot;}</span><span class="sc">\n</span><span class="st">&quot;</span></span>
+<span id="cb403-24"><a href="#cb403-24" aria-hidden="true" tabindex="-1"></a>    <span class="op">:</span> <span class="st">&quot;=r&quot;</span><span class="op">(</span>ok<span class="op">),</span> <span class="st">&quot;=r&quot;</span><span class="op">(</span>nx<span class="op">)</span> <span class="op">:</span> <span class="st">&quot;r&quot;</span><span class="op">(</span>cute<span class="op">::</span>cast_smem_ptr_to_uint<span class="op">(&amp;</span>ss<span class="op">.</span>clc_resp<span class="op">)));</span></span>
+<span id="cb403-25"><a href="#cb403-25" aria-hidden="true" tabindex="-1"></a><span class="co">// Generic-to-async proxy fence before next try_cancel overwrites ss.clc_resp</span></span>
+<span id="cb403-26"><a href="#cb403-26" aria-hidden="true" tabindex="-1"></a><span class="kw">asm</span> <span class="at">volatile</span><span class="op">(</span><span class="st">&quot;fence.proxy.async.shared::cta;&quot;</span> <span class="op">:::</span> <span class="st">&quot;memory&quot;</span><span class="op">);</span></span></code></pre></div>
 <p>PTX ISA 9.5 enforces two strict undefined-behavior (UB) rules on
 CLC:</p>
 <ol>
@@ -347,7 +343,81 @@ on B300,
 of PyTorch cuBLASLt’s
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>,</mo><mn>682.0</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> TFLOP/s</mtext></mrow></mrow><annotation encoding="application/x-tex">1{,}682.0\text{ TFLOP/s}</annotation></semantics></math>
 in <code>labs/ch16/logs/exp1_schedulers.log</code>), and Triton exposes
-it via <code>clc=True</code> in persistent matmul kernels.</p>
+it via <code>clc=True</code> in persistent matmul kernels. In CuTe
+Python, <code>arch.clock64()</code> and <code>arch.smid()</code> read
+hardware cycle counters and SM IDs for persistent-kernel telemetry,
+while <code>cutlass.utils.ClcDynamicPersistentTileScheduler</code> wraps
+Blackwell’s Cluster Launch Control
+(<code>clusterlaunchcontrol.try_cancel</code>) work-stealing loop
+together with the generic-to-async proxy fence.</p>
+<div class="sourceCode" id="cb404" data-language="Python"
+data-caption="CuTe Python CLC dynamic persistent scheduler with PipelineClcFetchAsync, arch.clock64(), and arch.smid() telemetry (labs/ch16/ch16\_clc\_scheduler\_cute\_b300.py)."><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb404-1"><a href="#cb404-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.struct</span></span>
+<span id="cb404-2"><a href="#cb404-2" aria-hidden="true" tabindex="-1"></a><span class="kw">class</span> ClcSharedStorage:</span>
+<span id="cb404-3"><a href="#cb404-3" aria-hidden="true" tabindex="-1"></a>    clc_mbar: cute.struct.MemRange[cutlass.Int64, <span class="dv">2</span>]</span>
+<span id="cb404-4"><a href="#cb404-4" aria-hidden="true" tabindex="-1"></a>    clc_resp: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, <span class="dv">4</span>], <span class="dv">16</span>]</span>
+<span id="cb404-5"><a href="#cb404-5" aria-hidden="true" tabindex="-1"></a>    tile_buf: cute.struct.Align[cute.struct.MemRange[cutlass.Int8, <span class="dv">120</span> <span class="op">*</span> <span class="dv">1024</span>], <span class="dv">128</span>]</span>
+<span id="cb404-6"><a href="#cb404-6" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb404-7"><a href="#cb404-7" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb404-8"><a href="#cb404-8" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> clc_dynamic_telemetry_kernel(</span>
+<span id="cb404-9"><a href="#cb404-9" aria-hidden="true" tabindex="-1"></a>    g_out: cute.Tensor, g_iters: cute.Tensor, g_sm: cute.Tensor,</span>
+<span id="cb404-10"><a href="#cb404-10" aria-hidden="true" tabindex="-1"></a>    g_cycles: cute.Tensor, g_steal: cute.Tensor, g_visit: cute.Tensor,</span>
+<span id="cb404-11"><a href="#cb404-11" aria-hidden="true" tabindex="-1"></a>    sched_params: utils.ClcDynamicPersistentTileSchedulerParams,</span>
+<span id="cb404-12"><a href="#cb404-12" aria-hidden="true" tabindex="-1"></a>):</span>
+<span id="cb404-13"><a href="#cb404-13" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb404-14"><a href="#cb404-14" aria-hidden="true" tabindex="-1"></a>    warp_idx <span class="op">=</span> cute.arch.make_warp_uniform(cute.arch.warp_idx())</span>
+<span id="cb404-15"><a href="#cb404-15" aria-hidden="true" tabindex="-1"></a>    storage <span class="op">=</span> memory.SmemAllocator().allocate(ClcSharedStorage)</span>
+<span id="cb404-16"><a href="#cb404-16" aria-hidden="true" tabindex="-1"></a>    clc_pipe <span class="op">=</span> pipeline.PipelineClcFetchAsync.create(</span>
+<span id="cb404-17"><a href="#cb404-17" aria-hidden="true" tabindex="-1"></a>        barrier_storage<span class="op">=</span>storage.clc_mbar.data_ptr(), num_stages<span class="op">=</span><span class="dv">1</span>,</span>
+<span id="cb404-18"><a href="#cb404-18" aria-hidden="true" tabindex="-1"></a>        producer_group<span class="op">=</span>pipeline.CooperativeGroup(pipeline.Agent.Thread),</span>
+<span id="cb404-19"><a href="#cb404-19" aria-hidden="true" tabindex="-1"></a>        consumer_group<span class="op">=</span>pipeline.CooperativeGroup(pipeline.Agent.Thread, <span class="dv">128</span>),</span>
+<span id="cb404-20"><a href="#cb404-20" aria-hidden="true" tabindex="-1"></a>        tx_count<span class="op">=</span><span class="dv">16</span>, cta_layout_vmnk<span class="op">=</span>cute.make_layout((<span class="dv">1</span>, <span class="dv">1</span>, <span class="dv">1</span>, <span class="dv">1</span>)),</span>
+<span id="cb404-21"><a href="#cb404-21" aria-hidden="true" tabindex="-1"></a>    )</span>
+<span id="cb404-22"><a href="#cb404-22" aria-hidden="true" tabindex="-1"></a>    prod_state <span class="op">=</span> pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, <span class="dv">1</span>)</span>
+<span id="cb404-23"><a href="#cb404-23" aria-hidden="true" tabindex="-1"></a>    cons_state <span class="op">=</span> pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, <span class="dv">1</span>)</span>
+<span id="cb404-24"><a href="#cb404-24" aria-hidden="true" tabindex="-1"></a>    sched <span class="op">=</span> utils.ClcDynamicPersistentTileScheduler.create(</span>
+<span id="cb404-25"><a href="#cb404-25" aria-hidden="true" tabindex="-1"></a>        sched_params, cute.arch.block_idx(), cute.arch.grid_dim(),</span>
+<span id="cb404-26"><a href="#cb404-26" aria-hidden="true" tabindex="-1"></a>        storage.clc_resp.data_ptr(),</span>
+<span id="cb404-27"><a href="#cb404-27" aria-hidden="true" tabindex="-1"></a>    )</span>
+<span id="cb404-28"><a href="#cb404-28" aria-hidden="true" tabindex="-1"></a>    work <span class="op">=</span> sched.initial_work_tile_info()</span>
+<span id="cb404-29"><a href="#cb404-29" aria-hidden="true" tabindex="-1"></a>    step <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>)</span>
+<span id="cb404-30"><a href="#cb404-30" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> work.is_valid_tile:</span>
+<span id="cb404-31"><a href="#cb404-31" aria-hidden="true" tabindex="-1"></a>        tile_id <span class="op">=</span> work.tile_idx[<span class="dv">0</span>]</span>
+<span id="cb404-32"><a href="#cb404-32" aria-hidden="true" tabindex="-1"></a>        t0 <span class="op">=</span> cute.arch.clock64()</span>
+<span id="cb404-33"><a href="#cb404-33" aria-hidden="true" tabindex="-1"></a>        sm <span class="op">=</span> cute.arch.smid()</span>
+<span id="cb404-34"><a href="#cb404-34" aria-hidden="true" tabindex="-1"></a>        <span class="co"># ... execute variable-work tile_id (g_iters[tile_id] steps) ...</span></span>
+<span id="cb404-35"><a href="#cb404-35" aria-hidden="true" tabindex="-1"></a>        t1 <span class="op">=</span> cute.arch.clock64()</span>
+<span id="cb404-36"><a href="#cb404-36" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb404-37"><a href="#cb404-37" aria-hidden="true" tabindex="-1"></a>            g_sm[tile_id], g_cycles[tile_id], g_steal[tile_id] <span class="op">=</span> sm, t1 <span class="op">-</span> t0, step</span>
+<span id="cb404-38"><a href="#cb404-38" aria-hidden="true" tabindex="-1"></a>            g_visit[tile_id] <span class="op">=</span> g_visit[tile_id] <span class="op">+</span> cutlass.Int32(<span class="dv">1</span>)</span>
+<span id="cb404-39"><a href="#cb404-39" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> warp_idx <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb404-40"><a href="#cb404-40" aria-hidden="true" tabindex="-1"></a>            clc_pipe.producer_acquire(prod_state)</span>
+<span id="cb404-41"><a href="#cb404-41" aria-hidden="true" tabindex="-1"></a>            sched.advance_to_next_work(clc_pipe.producer_get_barrier(prod_state))</span>
+<span id="cb404-42"><a href="#cb404-42" aria-hidden="true" tabindex="-1"></a>        prod_state.advance()</span>
+<span id="cb404-43"><a href="#cb404-43" aria-hidden="true" tabindex="-1"></a>        clc_pipe.consumer_wait(cons_state)</span>
+<span id="cb404-44"><a href="#cb404-44" aria-hidden="true" tabindex="-1"></a>        work <span class="op">=</span> sched.get_current_work()        <span class="co"># decodes 128b response + proxy fence</span></span>
+<span id="cb404-45"><a href="#cb404-45" aria-hidden="true" tabindex="-1"></a>        clc_pipe.consumer_release(cons_state)</span>
+<span id="cb404-46"><a href="#cb404-46" aria-hidden="true" tabindex="-1"></a>        cons_state.advance()</span>
+<span id="cb404-47"><a href="#cb404-47" aria-hidden="true" tabindex="-1"></a>        step <span class="op">=</span> step <span class="op">+</span> cutlass.Int32(<span class="dv">1</span>)</span></code></pre></div>
+<p>On B300
+(<code>labs/ch16/logs/ch16_clc_scheduler_cute_b300.log</code>), running
+this kernel on 512 clustered ragged tiles (120 KiB SMEM/CTA
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>⇒</mo><annotation encoding="application/x-tex">\Rightarrow</annotation></semantics></math>
+1 resident CTA/SM across all 148 SMs) matches the static persistent CuTe
+Python baseline with
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>0.0</mn><annotation encoding="application/x-tex">0.0</annotation></semantics></math>
+max error and visits every tile once: 148 tiles execute in the initial
+wave, 364 tiles are dynamically stolen by CLC
+(<code>arch.clock64()</code> medians
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mo>,</mo><mn>133</mn></mrow><annotation encoding="application/x-tex">3{,}133</annotation></semantics></math>
+vs
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>36</mn><mo>,</mo><mn>899</mn></mrow><annotation encoding="application/x-tex">36{,}899</annotation></semantics></math>
+cycles for short vs straggler tiles), and median latency drops from
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>78.14</mn><mspace width="0.222em"></mspace><mi>μ</mi><mtext mathvariant="normal">s</mtext></mrow><annotation encoding="application/x-tex">78.14\ \mu\text{s}</annotation></semantics></math>
+(static persistent) to
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>55.42</mn><mspace width="0.222em"></mspace><mi>μ</mi><mtext mathvariant="normal">s</mtext></mrow><annotation encoding="application/x-tex">55.42\ \mu\text{s}</annotation></semantics></math>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.41</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">1.41\times</annotation></semantics></math>
+speedup).</p>
 <div class="practice quickdrill">
 <div class="practice-title">
 <p><strong>Quick Drill 2 · ★★</strong> Spot Two Undefined-Behavior Bugs
@@ -464,10 +534,10 @@ writes its FP32 partial tile to its own L2 workspace slot
 for each remainder tile waits once until all peer slices arrive, sums
 partials in fixed ordinal order
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>c</mi><mn>0</mn></msub><mo>,</mo><msub><mi>c</mi><mn>0</mn></msub><mo>+</mo><mn>1</mn><mo>,</mo><mi>…</mi><mo>,</mo><mtext mathvariant="normal">blockIdx.x</mtext><mo>−</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">c_0, c_0 + 1, \dots, \text{blockIdx.x} - 1</annotation></semantics></math>,
-and writes BF16 to <code>D</code>. Crucially, if a CTA spans two
-remainder tiles (its first slice finishes tile
+and writes BF16 to <code>D</code>. When a CTA spans two remainder tiles
+(finishing tile
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>s</mi><annotation encoding="application/x-tex">s</annotation></semantics></math>
-while its second slice starts tile
+and starting tile
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>s</mi><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">s+1</annotation></semantics></math>),
 executing the non-final slice
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>s</mi><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">s+1</annotation></semantics></math>
@@ -819,19 +889,23 @@ the previous step.</p>
 lane reads) measured <strong>100.0000% stale/corrupt reads</strong>
 under relaxed <code>atom.add</code> + L1 <code>.ca</code> loads, and
 <strong>0 / 236,800,000 corrupt reads</strong> under GPU-scope
-release–acquire PTX:</p>
-<div class="sourceCode" id="cb397" data-language="C++"
+release–acquire PTX: This listing remains in CUDA C++ inline PTX because
+<code>cute.arch.inline_ptx</code> in
+<code>nvidia-cutlass-dsl 4.9.0</code> does not replace raw C++
+<code>asm volatile</code> teaching for GPU-scope memory-ordering
+instructions and <code>nanosleep.u32</code> backoff.</p>
+<div class="sourceCode" id="cb405" data-language="C++"
 data-caption="Sound SM103 cross-SM handoff: MEMBAR.ALL.GPU + REDG.E.ADD.STRONG.GPU paired with LDG.E.STRONG.GPU + CCTL.IVALL (labs/ch16/exp2\_cross\_cta\_sync\_b300.cu)."><pre
-class="sourceCode c++"><code class="sourceCode cpp"><span id="cb397-1"><a href="#cb397-1" aria-hidden="true" tabindex="-1"></a><span class="co">// Producer CTA: wait for async TMA stores (if used), then release-increment counter</span></span>
-<span id="cb397-2"><a href="#cb397-2" aria-hidden="true" tabindex="-1"></a><span class="co">// For TMA stores: asm volatile(&quot;cp.async.bulk.wait_group 0;&quot; ::: &quot;memory&quot;);</span></span>
-<span id="cb397-3"><a href="#cb397-3" aria-hidden="true" tabindex="-1"></a><span class="kw">asm</span> <span class="at">volatile</span><span class="op">(</span><span class="st">&quot;red.release.gpu.global.add.u32 [%0], 1;&quot;</span> <span class="op">::</span> <span class="st">&quot;l&quot;</span><span class="op">(</span>chunk_ctr<span class="op">)</span> <span class="op">:</span> <span class="st">&quot;memory&quot;</span><span class="op">);</span></span>
-<span id="cb397-4"><a href="#cb397-4" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb397-5"><a href="#cb397-5" aria-hidden="true" tabindex="-1"></a><span class="co">// Consumer CTA: acquire-poll counter with nanosleep backoff to avoid L2 polling storms</span></span>
-<span id="cb397-6"><a href="#cb397-6" aria-hidden="true" tabindex="-1"></a><span class="dt">uint32_t</span> seen <span class="op">=</span> <span class="dv">0</span><span class="op">;</span></span>
-<span id="cb397-7"><a href="#cb397-7" aria-hidden="true" tabindex="-1"></a><span class="cf">do</span> <span class="op">{</span></span>
-<span id="cb397-8"><a href="#cb397-8" aria-hidden="true" tabindex="-1"></a>  <span class="kw">asm</span> <span class="at">volatile</span><span class="op">(</span><span class="st">&quot;ld.global.acquire.gpu.u32 %0, [%1];&quot;</span> <span class="op">:</span> <span class="st">&quot;=r&quot;</span><span class="op">(</span>seen<span class="op">)</span> <span class="op">:</span> <span class="st">&quot;l&quot;</span><span class="op">(</span>chunk_ctr<span class="op">));</span></span>
-<span id="cb397-9"><a href="#cb397-9" aria-hidden="true" tabindex="-1"></a>  <span class="cf">if</span> <span class="op">(</span>seen <span class="op">&lt;</span> expected<span class="op">)</span> <span class="kw">asm</span> <span class="at">volatile</span><span class="op">(</span><span class="st">&quot;nanosleep.u32 20;&quot;</span><span class="op">);</span></span>
-<span id="cb397-10"><a href="#cb397-10" aria-hidden="true" tabindex="-1"></a><span class="op">}</span> <span class="cf">while</span> <span class="op">(</span>seen <span class="op">&lt;</span> expected<span class="op">);</span></span></code></pre></div>
+class="sourceCode c++"><code class="sourceCode cpp"><span id="cb405-1"><a href="#cb405-1" aria-hidden="true" tabindex="-1"></a><span class="co">// Producer CTA: wait for async TMA stores (if used), then release-increment counter</span></span>
+<span id="cb405-2"><a href="#cb405-2" aria-hidden="true" tabindex="-1"></a><span class="co">// For TMA stores: asm volatile(&quot;cp.async.bulk.wait_group 0;&quot; ::: &quot;memory&quot;);</span></span>
+<span id="cb405-3"><a href="#cb405-3" aria-hidden="true" tabindex="-1"></a><span class="kw">asm</span> <span class="at">volatile</span><span class="op">(</span><span class="st">&quot;red.release.gpu.global.add.u32 [%0], 1;&quot;</span> <span class="op">::</span> <span class="st">&quot;l&quot;</span><span class="op">(</span>chunk_ctr<span class="op">)</span> <span class="op">:</span> <span class="st">&quot;memory&quot;</span><span class="op">);</span></span>
+<span id="cb405-4"><a href="#cb405-4" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb405-5"><a href="#cb405-5" aria-hidden="true" tabindex="-1"></a><span class="co">// Consumer CTA: acquire-poll counter with nanosleep backoff to avoid L2 polling storms</span></span>
+<span id="cb405-6"><a href="#cb405-6" aria-hidden="true" tabindex="-1"></a><span class="dt">uint32_t</span> seen <span class="op">=</span> <span class="dv">0</span><span class="op">;</span></span>
+<span id="cb405-7"><a href="#cb405-7" aria-hidden="true" tabindex="-1"></a><span class="cf">do</span> <span class="op">{</span></span>
+<span id="cb405-8"><a href="#cb405-8" aria-hidden="true" tabindex="-1"></a>  <span class="kw">asm</span> <span class="at">volatile</span><span class="op">(</span><span class="st">&quot;ld.global.acquire.gpu.u32 %0, [%1];&quot;</span> <span class="op">:</span> <span class="st">&quot;=r&quot;</span><span class="op">(</span>seen<span class="op">)</span> <span class="op">:</span> <span class="st">&quot;l&quot;</span><span class="op">(</span>chunk_ctr<span class="op">));</span></span>
+<span id="cb405-9"><a href="#cb405-9" aria-hidden="true" tabindex="-1"></a>  <span class="cf">if</span> <span class="op">(</span>seen <span class="op">&lt;</span> expected<span class="op">)</span> <span class="kw">asm</span> <span class="at">volatile</span><span class="op">(</span><span class="st">&quot;nanosleep.u32 20;&quot;</span><span class="op">);</span></span>
+<span id="cb405-10"><a href="#cb405-10" aria-hidden="true" tabindex="-1"></a><span class="op">}</span> <span class="cf">while</span> <span class="op">(</span>seen <span class="op">&lt;</span> expected<span class="op">);</span></span></code></pre></div>
 <p>Verified SM103 SASS in
 <code>labs/ch16/logs/exp2_cross_cta_sync.log</code> confirms
 <code>red.release.gpu.global.add.u32</code> emits
@@ -1098,11 +1172,11 @@ and
 on Llama-3.1-8B at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mtext mathvariant="normal">kv</mtext></msub><mo>=</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">S_{\text{kv}} = 4096</annotation></semantics></math>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>366.20</mn><mo>→</mo><mn>342.56</mn><mspace width="0.222em"></mspace><mi>μ</mi><mtext mathvariant="normal">s</mtext></mrow><annotation encoding="application/x-tex">366.20 \to 342.56\ \mu\text{s}</annotation></semantics></math>).
-Crucially, at
+At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>B</mi><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">B = 4</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>B</mi><mo>=</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">B = 16</annotation></semantics></math>,
-<code>EVICT_FIRST</code> on weights <em>slows</em> execution
+however, <code>EVICT_FIRST</code> on weights <em>slows</em> execution
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>571.55</mn><mo>→</mo><mn>620.06</mn><mspace width="0.222em"></mspace><mi>μ</mi><mtext mathvariant="normal">s</mtext></mrow><annotation encoding="application/x-tex">571.55 \to 620.06\ \mu\text{s}</annotation></semantics></math>
 on 8B at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>B</mi><mo>=</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">B = 16</annotation></semantics></math>,
@@ -1110,8 +1184,8 @@ on 8B at
 <code>Persist16MiB</code>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>619.19</mn><mspace width="0.222em"></mspace><mi>μ</mi><mtext mathvariant="normal">s</mtext></mrow><annotation encoding="application/x-tex">619.19\ \mu\text{s}</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.923</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">0.923\times</annotation></semantics></math>)
-because once multiple tokens reuse weight rows across warps, premature
-eviction destroys intra-step weight reuse.</p>
+because multi-token weight reuse across warps is lost under premature
+eviction.</p>
 <div class="practice quickdrill">
 <div class="practice-title">
 <p><strong>Quick Drill 8 · ★</strong> Single-Layer Weight Residency in
@@ -1335,10 +1409,10 @@ overhead:</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mi>B</mi><mo>*</mo></msup><mo>=</mo><mfrac><mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">CG</mtext></msub><mo>−</mo><msub><mi>t</mi><mtext mathvariant="normal">MK</mtext></msub><mo stretchy="false" form="postfix">)</mo><mo>⋅</mo><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub></mrow><mrow><msub><mi>F</mi><mtext mathvariant="normal">layer</mtext></msub><mrow><mo stretchy="true" form="prefix">(</mo><mfrac><mn>1</mn><msub><mi>η</mi><mtext mathvariant="normal">MK</mtext></msub></mfrac><mo>−</mo><mfrac><mn>1</mn><msub><mi>η</mi><mtext mathvariant="normal">CG</mtext></msub></mfrac><mo stretchy="true" form="postfix">)</mo></mrow></mrow></mfrac><mi>.</mi></mrow><annotation encoding="application/x-tex">\begin{equation}
 B^* = \frac{(t_{\text{CG}} - t_{\text{MK}})\cdot P_{\text{peak}}}{F_{\text{layer}}\left(\frac{1}{\eta_{\text{MK}}} - \frac{1}{\eta_{\text{CG}}}\right)}.
 \end{equation}</annotation></semantics></math></p>
-<p>Our Experiment 4 B300 measurements
-(<code>labs/ch16/logs/exp4_layer_megakernel.log</code>) underscore an
-even sharper engineering rule: <em>fusing without Tensor Cores loses to
-CUDA Graphs immediately</em>. At
+<p>Experiment 4 on B300
+(<code>labs/ch16/logs/exp4_layer_megakernel.log</code>) shows a sharper
+rule: <em>fusing without Tensor Cores loses to CUDA Graphs
+immediately</em>. At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>B</mi><mo>=</mo><mn>1</mn><mo>,</mo><msub><mi>S</mi><mtext mathvariant="normal">kv</mtext></msub><mo>=</mo><mn>512</mn></mrow><annotation encoding="application/x-tex">B = 1, S_{\text{kv}} = 512</annotation></semantics></math>
 on Llama-3.2-1B, our pedagogical SIMT persistent megakernel beats
 PyTorch Eager
@@ -1434,9 +1508,8 @@ Verified in <code>exercises/solutions/practice_ch16.py</code>
 <section id="ch16:lab" class="level2">
 <h2>8. Interactive Lab: CLC, Stream-K, and Megakernel Pipeline
 Simulator</h2>
-<p>Explore how wave quantization, busy-SM preemption, L2 weight
-residency, and batch-size crossover interact on B300’s 148 SMs using the
-interactive schedule explorer below.</p>
+<p>Explore wave quantization, busy-SM preemption, L2 weight residency,
+and batch-size crossover on B300’s 148 SMs:</p>
 <figure id="ch16-fig06" class="lab">
 <iframe class="lab-frame" data-lab="ch16-fig06" src="../web/ch16-fig06.html" title="Figure 6. Interactive CLC, Stream-K &amp; Transformer Megakernel Schedule Explorer" scrolling="no"></iframe>
 <figcaption><strong>Figure 6.</strong> Interactive CLC, Stream-K &amp;
@@ -1556,14 +1629,15 @@ consumer warps inside the 65,536-register SM ceiling.</p>
 <p>All Chapter 16 sources, runners, CPU scheduler oracles, and kept logs
 live under <code>labs/ch16/</code>. To reproduce the CPU unit tests and
 scheduler oracle locally:</p>
-<div class="sourceCode" id="cb398" data-language="bash"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb398-1"><a href="#cb398-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="at">-m</span> pytest <span class="at">-q</span> exercises/test_practice_ch16.py</span>
-<span id="cb398-2"><a href="#cb398-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> labs/ch16/ch16_scheduler_oracle_cpu.py</span></code></pre></div>
+<div class="sourceCode" id="cb406" data-language="bash"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb406-1"><a href="#cb406-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="at">-m</span> pytest <span class="at">-q</span> exercises/test_practice_ch16.py</span>
+<span id="cb406-2"><a href="#cb406-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> labs/ch16/ch16_scheduler_oracle_cpu.py</span></code></pre></div>
 <p>To reproduce all five B300 experiments on a single NVIDIA B300
 GPU:</p>
-<div class="sourceCode" id="cb399" data-language="bash"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb399-1"><a href="#cb399-1" aria-hidden="true" tabindex="-1"></a><span class="fu">bash</span> labs/ch16/run_ch16_b300_part_a.sh   <span class="co"># Exp 1 + Exp 2 + Exp 3</span></span>
-<span id="cb399-2"><a href="#cb399-2" aria-hidden="true" tabindex="-1"></a><span class="fu">bash</span> labs/ch16/run_ch16_b300_part_b.sh   <span class="co"># Exp 4 + Exp 5</span></span></code></pre></div>
+<div class="sourceCode" id="cb407" data-language="bash"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb407-1"><a href="#cb407-1" aria-hidden="true" tabindex="-1"></a><span class="fu">bash</span> labs/ch16/run_ch16_b300_part_a.sh   <span class="co"># Exp 1 + Exp 2 + Exp 3</span></span>
+<span id="cb407-2"><a href="#cb407-2" aria-hidden="true" tabindex="-1"></a><span class="fu">bash</span> labs/ch16/run_ch16_b300_part_b.sh   <span class="co"># Exp 4 + Exp 5</span></span>
+<span id="cb407-3"><a href="#cb407-3" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> labs/ch16/ch16_clc_scheduler_cute_b300.py  <span class="co"># CuTe Python CLC + clock64/smid</span></span></code></pre></div>
 <section id="ch16:b300-measured" class="level3">
 <h3>10.1 Measured on NVIDIA B300</h3>
 <p>All measurements below were captured on a single <strong>NVIDIA B300
@@ -1919,23 +1993,53 @@ measured.</p>
 <section id="ch16:further" class="level2">
 <h2>13. Further Reading</h2>
 <div class="refcards">
-<p><span>NVIDIA CUDA C++ Programming Guide v13.5</span><span>§4.14 Work
-Stealing with Cluster Launch Control; §4.5 Programmatic Dependent
-Launch; L2 Persisting Access Policy Window.</span><span><a
-href="https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cluster-launch-control.html"
-class="uri">https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cluster-launch-control.html</a></span></p>
-<p><span>Hazy Research (2025)</span><span>Look Ma, No Bubbles! Designing
-a Low-Latency Megakernel for Llama-1B: 640-thread warp-specialized
-bytecode interpreter and paged SMEM allocator.</span><span><a
-href="https://hazyresearch.stanford.edu/blog/2025-05-27-no-bubbles"
-class="uri">https://hazyresearch.stanford.edu/blog/2025-05-27-no-bubbles</a></span></p>
-<p><span>Osama et al. (PPoPP 2023)</span><span>Stream-K: Work-Centric
-Parallel Decomposition for Dense Matrix-Matrix Multiplication on the
-GPU.</span><span><a href="https://arxiv.org/abs/2301.03598"
-class="uri">https://arxiv.org/abs/2301.03598</a></span></p>
+<div class="refentry">
+<p><a
+href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html"><strong>PTX
+ISA 9.5</strong></a> (NVIDIA)</p>
+<p>§8.6 Memory Consistency &amp; Proxies; §9.7.15.18–19
+<code>clusterlaunchcontrol.try_cancel</code> and
+<code>query_cancel</code>; <code>setmaxnreg</code>.</p>
+</div>
+<div class="refentry">
+<p><a
+href="https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cluster-launch-control.html"><strong>CUDA
+C++ Programming Guide v13.5</strong></a> (NVIDIA)</p>
+<p>§4.14 Work Stealing with Cluster Launch Control; §4.5 Programmatic
+Dependent Launch; L2 Persisting Access Policy Window.</p>
+</div>
+<div class="refentry">
+<p><a href="https://github.com/NVIDIA/cutlass"><strong>CUTLASS Blackwell
+CLC &amp; Stream-K</strong></a> (NVIDIA)</p>
+<p>SM100/SM103 tile schedulers (<code>sm100_tile_scheduler.hpp</code>,
+<code>sm100_tile_scheduler_stream_k.hpp</code>) and CuTe DSL
+<code>dense_gemm_persistent_dynamic.py</code>.</p>
+</div>
+<div class="refentry">
+<p><a
+href="https://hazyresearch.stanford.edu/blog/2025-05-27-no-bubbles"><strong>Look
+Ma, No Bubbles! Designing a Low-Latency Megakernel for
+Llama-1B</strong></a> (Hazy Research (2025))</p>
+<p>640-thread warp-specialized bytecode interpreter and paged SMEM
+allocator.</p>
+</div>
+<div class="refentry">
+<p><a
+href="https://github.com/mirage-project/mirage/tree/mpk"><strong>Mirage
+Persistent Kernel (MPK)</strong></a> (CMU Catalyst (2025))</p>
+<p>Compiling LLMs into a MegaKernel via SM-partitioned worker/scheduler
+task graphs.</p>
+</div>
+<div class="refentry">
+<p><a
+href="https://arxiv.org/abs/2301.03598"><strong>Stream-K</strong></a>
+(Osama et al. (PPoPP 2023))</p>
+<p>Work-Centric Parallel Decomposition for Dense Matrix-Matrix
+Multiplication on the GPU.</p>
+</div>
 </div>
 </section>
-</section><nav class="pager"><a rel="prev" href="ch15.html">&larr; MoE, NVFP4 & Grouped GEMM</a><a href="../index.html">Contents</a><a rel="next" href="ch17.html">GPU Compiler Internals &rarr;</a></nav>
+</section><nav class="pager"><a rel="prev" href="ch15.html"><span class="dir">&larr; Previous</span><span class="t">MoE, NVFP4 & Grouped GEMM</span></a><a class="contents" href="../index.html">Contents</a><a rel="next" href="ch17.html"><span class="dir">Next &rarr;</span><span class="t">GPU Compiler Internals</span></a></nav>
 </main>
 <script src="../nav.js"></script>
 </body>

@@ -8,7 +8,7 @@
 </head>
 <body>
 <button id="sidebar-toggle" type="button" aria-label="Toggle chapter list">&#9776;</button><aside class="sidebar" id="sidebar"><a class="home" href="../index.html">GPU Engineering Bible</a><ul><li class="part">Part I · Foundations</li><li><a href="ch01.html"><span class="num">01</span><span class="t">GPU Hardware, SIMT & Roofline</span></a></li><li><a href="ch02.html"><span class="num">02</span><span class="t">CUDA Core Patterns: Coalescing, Shuffle, Reduce</span></a></li><li><a href="ch03.html"><span class="num">03</span><span class="t">PTX, SASS & the Memory Model</span></a></li><li class="part">Part II · GEMM, CuTe & SMEM</li><li><a href="ch04.html"><span class="num">04</span><span class="t">The GEMM Optimization Ladder</span></a></li><li><a href="ch05.html"><span class="num">05</span><span class="t">CuTe Layout Algebra</span></a></li><li><a href="ch06.html"><span class="num">06</span><span class="t">Shared Memory Banks & Swizzling</span></a></li><li class="part">Part III · Hopper & Blackwell</li><li><a href="ch07.html"><span class="num">07</span><span class="t">Hopper TMA, mbarrier & Pipelines</span></a></li><li><a href="ch08.html"><span class="num">08</span><span class="t">Blackwell tcgen05, TMEM & CuTe DSL</span></a></li><li class="part">Part IV · Modern AI Kernels</li><li><a href="ch09.html"><span class="num">09</span><span class="t">FlashAttention (FA1 to FA4) & Block-Sparse Attention</span></a></li><li><a href="ch10.html"><span class="num">10</span><span class="t">Triton, Inductor & Fusion Design</span></a></li><li class="part">Part V · Production Systems</li><li><a href="ch11.html"><span class="num">11</span><span class="t">Profiling, Debugging & Determinism</span></a></li><li class="current"><details open><summary><a href="ch12.html"><span class="num">12</span><span class="t">Distributed Systems & Capstone</span></a></summary><ul><li><a href="#ch12:network-roofline">1. The roofline of the link: communication time is bytes divided by bandwidth</a></li><li><a href="#ch12:collectives">2. Collective communication and the cost of a ring algorithm</a></li><li><a href="#ch12:nccl-nvshmem">3. NCCL and NVSHMEM: two programming models</a></li><li><a href="#ch12:memory">4. Memory per parameter: start with 16 bytes</a></li><li><a href="#ch12:overlap">5. Overlapping communication and compute: the gain is the time you hide</a></li><li><a href="#ch12:inference">6. Inference systems: decode is memory-bound</a></li><li><a href="#ch12:capstone">7. The 3 to 5 week capstones and the 12-week review</a></li><li><a href="#ch12:lab">8. Interactive lab: comm-compute overlap and a parallelism memory and bandwidth estimator</a></li><li><a href="#ch12:quiz">9. Self-check</a></li><li><a href="#ch12:drills">10. Drills and exercises</a></li><li><a href="#ch12:practice">11. Practice problems</a></li><li><a href="#ch12:summary">12. Summary</a></li><li><a href="#ch12:bridge">13. Bridge to the next chapter</a></li><li><a href="#ch12:further">14. Further reading</a></li></ul></details></li><li class="part">Part VI · Python-Native GPU Programming</li><li><a href="ch13.html"><span class="num">13</span><span class="t">CuTe DSL in Python</span></a></li><li><a href="ch14.html"><span class="num">14</span><span class="t">Python-Native CUDA: cuTile, cuda.core, Helion & TileLang</span></a></li><li class="part">Part VII · Frontier Kernels & Compilers</li><li><a href="ch15.html"><span class="num">15</span><span class="t">MoE, NVFP4 & Grouped GEMM</span></a></li><li><a href="ch16.html"><span class="num">16</span><span class="t">Megakernels & Persistent Scheduling</span></a></li><li><a href="ch17.html"><span class="num">17</span><span class="t">GPU Compiler Internals</span></a></li><li class="part">Library</li><li><a href="../cheatsheet.html"><span class="t">Must-Remember Cheat Sheet</span></a></li><li><a href="../references.html"><span class="t">References (Verified Library)</span></a></li><li><a href="../exercises.html"><span class="t">Exercises & Capstone Projects</span></a></li></ul></aside><main class="book">
-<nav class="pager"><a rel="prev" href="ch11.html">&larr; Profiling, Debugging & Determinism</a><a href="../index.html">Contents</a><a rel="next" href="ch13.html">CuTe DSL in Python &rarr;</a></nav><section id="ch12" class="level1">
+<nav class="pager"><a rel="prev" href="ch11.html"><span class="dir">&larr; Previous</span><span class="t">Profiling, Debugging & Determinism</span></a><a class="contents" href="../index.html">Contents</a><a rel="next" href="ch13.html"><span class="dir">Next &rarr;</span><span class="t">CuTe DSL in Python</span></a></nav><section id="ch12" class="level1">
 <h1><span class="chapter-number">Chapter 12</span> <span
 class="chapter-title">Multi-GPU Scaling (NVLink/NVSwitch/RDMA, NCCL vs
 NVSHMEM, TP/PP/CP/FSDP/EP Overlap), Inference (KV
@@ -1147,53 +1147,57 @@ persistent kernels.</p>
 a PyTorch launcher that starts one process per GPU) · excerpt; full
 program: labs/ch12_ddp_fsdp_b300.py</p>
 </div>
-<div class="sourceCode" id="cb220"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb220-1"><a href="#cb220-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> os, torch, torch.distributed <span class="im">as</span> dist</span>
-<span id="cb220-2"><a href="#cb220-2" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> torch.nn.parallel <span class="im">import</span> DistributedDataParallel <span class="im">as</span> DDP</span>
-<span id="cb220-3"><a href="#cb220-3" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> torch.distributed.fsdp <span class="im">import</span> fully_shard          <span class="co"># FSDP2: shard the parameters along dim 0 (spread across the GPUs) (equivalent to ZeRO-3)</span></span>
-<span id="cb220-4"><a href="#cb220-4" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb220-5"><a href="#cb220-5" aria-hidden="true" tabindex="-1"></a>dist.init_process_group(<span class="st">&quot;nccl&quot;</span>)                          <span class="co"># GPU backend is NCCL (PyTorch docs: best performance for GPU training, supports IB/GPUDirect)</span></span>
-<span id="cb220-6"><a href="#cb220-6" aria-hidden="true" tabindex="-1"></a>local <span class="op">=</span> <span class="bu">int</span>(os.environ[<span class="st">&quot;LOCAL_RANK&quot;</span>])<span class="op">;</span> torch.cuda.set_device(local)</span>
-<span id="cb220-7"><a href="#cb220-7" aria-hidden="true" tabindex="-1"></a>model <span class="op">=</span> build_model().cuda()</span>
-<span id="cb220-8"><a href="#cb220-8" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb220-9"><a href="#cb220-9" aria-hidden="true" tabindex="-1"></a>USE_FSDP <span class="op">=</span> <span class="va">True</span></span>
-<span id="cb220-10"><a href="#cb220-10" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> USE_FSDP:</span>
-<span id="cb220-11"><a href="#cb220-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> block <span class="kw">in</span> model.layers:                           <span class="co"># shard per layer: all-gather right before forward, reshard right after (split again, keep only the own share)</span></span>
-<span id="cb220-12"><a href="#cb220-12" aria-hidden="true" tabindex="-1"></a>        fully_shard(block)</span>
-<span id="cb220-13"><a href="#cb220-13" aria-hidden="true" tabindex="-1"></a>    fully_shard(model)</span>
-<span id="cb220-14"><a href="#cb220-14" aria-hidden="true" tabindex="-1"></a><span class="cf">else</span>:</span>
-<span id="cb220-15"><a href="#cb220-15" aria-hidden="true" tabindex="-1"></a>    <span class="co"># DDP: during backward, gather gradients into buckets (default 25 MiB) and all-reduce them, overlapping with compute (the FIFO model of section 5.1)</span></span>
-<span id="cb220-16"><a href="#cb220-16" aria-hidden="true" tabindex="-1"></a>    model <span class="op">=</span> DDP(model, device_ids<span class="op">=</span>[local], bucket_cap_mb<span class="op">=</span><span class="dv">25</span>)</span>
-<span id="cb220-17"><a href="#cb220-17" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb220-18"><a href="#cb220-18" aria-hidden="true" tabindex="-1"></a>opt <span class="op">=</span> torch.optim.AdamW(model.parameters(), lr<span class="op">=</span><span class="fl">1e-4</span>)</span>
-<span id="cb220-19"><a href="#cb220-19" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> batch <span class="kw">in</span> loader:</span>
-<span id="cb220-20"><a href="#cb220-20" aria-hidden="true" tabindex="-1"></a>    loss <span class="op">=</span> model(batch).mean()</span>
-<span id="cb220-21"><a href="#cb220-21" aria-hidden="true" tabindex="-1"></a>    loss.backward()                                      <span class="co"># reduce-scatter / all-reduce overlap with backward</span></span>
-<span id="cb220-22"><a href="#cb220-22" aria-hidden="true" tabindex="-1"></a>    opt.step()<span class="op">;</span> opt.zero_grad(set_to_none<span class="op">=</span><span class="va">True</span>)</span></code></pre></div>
+<div class="sourceCode" id="cb226"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb226-1"><a href="#cb226-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> os, torch, torch.distributed <span class="im">as</span> dist</span>
+<span id="cb226-2"><a href="#cb226-2" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> torch.nn.parallel <span class="im">import</span> DistributedDataParallel <span class="im">as</span> DDP</span>
+<span id="cb226-3"><a href="#cb226-3" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> torch.distributed.fsdp <span class="im">import</span> fully_shard          <span class="co"># FSDP2: shard the parameters along dim 0 (spread across the GPUs) (equivalent to ZeRO-3)</span></span>
+<span id="cb226-4"><a href="#cb226-4" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb226-5"><a href="#cb226-5" aria-hidden="true" tabindex="-1"></a>dist.init_process_group(<span class="st">&quot;nccl&quot;</span>)                          <span class="co"># GPU backend is NCCL (PyTorch docs: best performance for GPU training, supports IB/GPUDirect)</span></span>
+<span id="cb226-6"><a href="#cb226-6" aria-hidden="true" tabindex="-1"></a>local <span class="op">=</span> <span class="bu">int</span>(os.environ[<span class="st">&quot;LOCAL_RANK&quot;</span>])<span class="op">;</span> torch.cuda.set_device(local)</span>
+<span id="cb226-7"><a href="#cb226-7" aria-hidden="true" tabindex="-1"></a>model <span class="op">=</span> build_model().cuda()</span>
+<span id="cb226-8"><a href="#cb226-8" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb226-9"><a href="#cb226-9" aria-hidden="true" tabindex="-1"></a>USE_FSDP <span class="op">=</span> <span class="va">True</span></span>
+<span id="cb226-10"><a href="#cb226-10" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> USE_FSDP:</span>
+<span id="cb226-11"><a href="#cb226-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> block <span class="kw">in</span> model.layers:                           <span class="co"># shard per layer: all-gather right before forward, reshard right after (split again, keep only the own share)</span></span>
+<span id="cb226-12"><a href="#cb226-12" aria-hidden="true" tabindex="-1"></a>        fully_shard(block)</span>
+<span id="cb226-13"><a href="#cb226-13" aria-hidden="true" tabindex="-1"></a>    fully_shard(model)</span>
+<span id="cb226-14"><a href="#cb226-14" aria-hidden="true" tabindex="-1"></a><span class="cf">else</span>:</span>
+<span id="cb226-15"><a href="#cb226-15" aria-hidden="true" tabindex="-1"></a>    <span class="co"># DDP: during backward, gather gradients into buckets (default 25 MiB) and all-reduce them, overlapping with compute (the FIFO model of section 5.1)</span></span>
+<span id="cb226-16"><a href="#cb226-16" aria-hidden="true" tabindex="-1"></a>    model <span class="op">=</span> DDP(model, device_ids<span class="op">=</span>[local], bucket_cap_mb<span class="op">=</span><span class="dv">25</span>)</span>
+<span id="cb226-17"><a href="#cb226-17" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb226-18"><a href="#cb226-18" aria-hidden="true" tabindex="-1"></a>opt <span class="op">=</span> torch.optim.AdamW(model.parameters(), lr<span class="op">=</span><span class="fl">1e-4</span>)</span>
+<span id="cb226-19"><a href="#cb226-19" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> batch <span class="kw">in</span> loader:</span>
+<span id="cb226-20"><a href="#cb226-20" aria-hidden="true" tabindex="-1"></a>    loss <span class="op">=</span> model(batch).mean()</span>
+<span id="cb226-21"><a href="#cb226-21" aria-hidden="true" tabindex="-1"></a>    loss.backward()                                      <span class="co"># reduce-scatter / all-reduce overlap with backward</span></span>
+<span id="cb226-22"><a href="#cb226-22" aria-hidden="true" tabindex="-1"></a>    opt.step()<span class="op">;</span> opt.zero_grad(set_to_none<span class="op">=</span><span class="va">True</span>)</span></code></pre></div>
 </div>
+<p>The next two listings stay in CUDA C++ because NCCL’s host collective
+API (<code>ncclAllReduce</code>) and NVSHMEM’s device-side remote-memory
+API (<code>nvshmem_float_p</code>, <code>nvshmem_fence</code>) are C/C++
+libraries without CuTe DSL Python wrappers.</p>
 <div class="code-block">
 <div class="code-title">
 <p>nccl_allreduce.cu · one process per rank (recommended) · excerpt;
 full program: labs/ch12_nccl_allreduce_b300.cu</p>
 </div>
-<div class="sourceCode" id="cb221"><pre
-class="sourceCode c++"><code class="sourceCode cpp"><span id="cb221-1"><a href="#cb221-1" aria-hidden="true" tabindex="-1"></a><span class="pp">#include </span><span class="im">&lt;nccl.h&gt;</span></span>
-<span id="cb221-2"><a href="#cb221-2" aria-hidden="true" tabindex="-1"></a><span class="co">// Assumption: the launcher (MPI = a standard library that starts several processes and lets them talk; torchrun = PyTorch&#39;s multi-process launcher; and so on) passes the ncclUniqueId to every rank (how it passes it is outside this code)</span></span>
-<span id="cb221-3"><a href="#cb221-3" aria-hidden="true" tabindex="-1"></a><span class="dt">ncclComm_t</span> comm<span class="op">;</span></span>
-<span id="cb221-4"><a href="#cb221-4" aria-hidden="true" tabindex="-1"></a>ncclCommInitRank<span class="op">(&amp;</span>comm<span class="op">,</span> nranks<span class="op">,</span> id<span class="op">,</span> rank<span class="op">);</span>              <span class="co">// several ncclCommInitRank calls can be grouped with ncclGroupStart/End (one process that manages several GPUs does this in the NCCL examples)</span></span>
-<span id="cb221-5"><a href="#cb221-5" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb221-6"><a href="#cb221-6" aria-hidden="true" tabindex="-1"></a><span class="dt">float</span> <span class="op">*</span>sendbuf<span class="op">,</span> <span class="op">*</span>recvbuf<span class="op">;</span>                                <span class="co">// device memory, count floats</span></span>
-<span id="cb221-7"><a href="#cb221-7" aria-hidden="true" tabindex="-1"></a>cudaMalloc<span class="op">(&amp;</span>sendbuf<span class="op">,</span> count <span class="op">*</span> <span class="kw">sizeof</span><span class="op">(</span><span class="dt">float</span><span class="op">));</span></span>
-<span id="cb221-8"><a href="#cb221-8" aria-hidden="true" tabindex="-1"></a>cudaMalloc<span class="op">(&amp;</span>recvbuf<span class="op">,</span> count <span class="op">*</span> <span class="kw">sizeof</span><span class="op">(</span><span class="dt">float</span><span class="op">));</span></span>
-<span id="cb221-9"><a href="#cb221-9" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb221-10"><a href="#cb221-10" aria-hidden="true" tabindex="-1"></a><span class="co">// Issued in stream order: runs after earlier kernels in the same stream (for example, backward) finish</span></span>
-<span id="cb221-11"><a href="#cb221-11" aria-hidden="true" tabindex="-1"></a>ncclAllReduce<span class="op">(</span>sendbuf<span class="op">,</span> recvbuf<span class="op">,</span> count<span class="op">,</span> ncclFloat<span class="op">,</span> ncclSum<span class="op">,</span> comm<span class="op">,</span> stream<span class="op">);</span></span>
-<span id="cb221-12"><a href="#cb221-12" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb221-13"><a href="#cb221-13" aria-hidden="true" tabindex="-1"></a><span class="co">// To start several collectives at once (docs: the whole group starts at the last call of ncclGroupEnd)</span></span>
-<span id="cb221-14"><a href="#cb221-14" aria-hidden="true" tabindex="-1"></a>ncclGroupStart<span class="op">();</span></span>
-<span id="cb221-15"><a href="#cb221-15" aria-hidden="true" tabindex="-1"></a>ncclAllReduce<span class="op">(</span>g0<span class="op">,</span> g0<span class="op">,</span> n0<span class="op">,</span> ncclFloat<span class="op">,</span> ncclSum<span class="op">,</span> comm<span class="op">,</span> stream<span class="op">);</span></span>
-<span id="cb221-16"><a href="#cb221-16" aria-hidden="true" tabindex="-1"></a>ncclAllReduce<span class="op">(</span>g1<span class="op">,</span> g1<span class="op">,</span> n1<span class="op">,</span> ncclFloat<span class="op">,</span> ncclSum<span class="op">,</span> comm<span class="op">,</span> stream<span class="op">);</span></span>
-<span id="cb221-17"><a href="#cb221-17" aria-hidden="true" tabindex="-1"></a>ncclGroupEnd<span class="op">();</span></span></code></pre></div>
+<div class="sourceCode" id="cb227"><pre
+class="sourceCode c++"><code class="sourceCode cpp"><span id="cb227-1"><a href="#cb227-1" aria-hidden="true" tabindex="-1"></a><span class="pp">#include </span><span class="im">&lt;nccl.h&gt;</span></span>
+<span id="cb227-2"><a href="#cb227-2" aria-hidden="true" tabindex="-1"></a><span class="co">// Assumption: the launcher (MPI = a standard library that starts several processes and lets them talk; torchrun = PyTorch&#39;s multi-process launcher; and so on) passes the ncclUniqueId to every rank (how it passes it is outside this code)</span></span>
+<span id="cb227-3"><a href="#cb227-3" aria-hidden="true" tabindex="-1"></a><span class="dt">ncclComm_t</span> comm<span class="op">;</span></span>
+<span id="cb227-4"><a href="#cb227-4" aria-hidden="true" tabindex="-1"></a>ncclCommInitRank<span class="op">(&amp;</span>comm<span class="op">,</span> nranks<span class="op">,</span> id<span class="op">,</span> rank<span class="op">);</span>              <span class="co">// several ncclCommInitRank calls can be grouped with ncclGroupStart/End (one process that manages several GPUs does this in the NCCL examples)</span></span>
+<span id="cb227-5"><a href="#cb227-5" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb227-6"><a href="#cb227-6" aria-hidden="true" tabindex="-1"></a><span class="dt">float</span> <span class="op">*</span>sendbuf<span class="op">,</span> <span class="op">*</span>recvbuf<span class="op">;</span>                                <span class="co">// device memory, count floats</span></span>
+<span id="cb227-7"><a href="#cb227-7" aria-hidden="true" tabindex="-1"></a>cudaMalloc<span class="op">(&amp;</span>sendbuf<span class="op">,</span> count <span class="op">*</span> <span class="kw">sizeof</span><span class="op">(</span><span class="dt">float</span><span class="op">));</span></span>
+<span id="cb227-8"><a href="#cb227-8" aria-hidden="true" tabindex="-1"></a>cudaMalloc<span class="op">(&amp;</span>recvbuf<span class="op">,</span> count <span class="op">*</span> <span class="kw">sizeof</span><span class="op">(</span><span class="dt">float</span><span class="op">));</span></span>
+<span id="cb227-9"><a href="#cb227-9" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb227-10"><a href="#cb227-10" aria-hidden="true" tabindex="-1"></a><span class="co">// Issued in stream order: runs after earlier kernels in the same stream (for example, backward) finish</span></span>
+<span id="cb227-11"><a href="#cb227-11" aria-hidden="true" tabindex="-1"></a>ncclAllReduce<span class="op">(</span>sendbuf<span class="op">,</span> recvbuf<span class="op">,</span> count<span class="op">,</span> ncclFloat<span class="op">,</span> ncclSum<span class="op">,</span> comm<span class="op">,</span> stream<span class="op">);</span></span>
+<span id="cb227-12"><a href="#cb227-12" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb227-13"><a href="#cb227-13" aria-hidden="true" tabindex="-1"></a><span class="co">// To start several collectives at once (docs: the whole group starts at the last call of ncclGroupEnd)</span></span>
+<span id="cb227-14"><a href="#cb227-14" aria-hidden="true" tabindex="-1"></a>ncclGroupStart<span class="op">();</span></span>
+<span id="cb227-15"><a href="#cb227-15" aria-hidden="true" tabindex="-1"></a>ncclAllReduce<span class="op">(</span>g0<span class="op">,</span> g0<span class="op">,</span> n0<span class="op">,</span> ncclFloat<span class="op">,</span> ncclSum<span class="op">,</span> comm<span class="op">,</span> stream<span class="op">);</span></span>
+<span id="cb227-16"><a href="#cb227-16" aria-hidden="true" tabindex="-1"></a>ncclAllReduce<span class="op">(</span>g1<span class="op">,</span> g1<span class="op">,</span> n1<span class="op">,</span> ncclFloat<span class="op">,</span> ncclSum<span class="op">,</span> comm<span class="op">,</span> stream<span class="op">);</span></span>
+<span id="cb227-17"><a href="#cb227-17" aria-hidden="true" tabindex="-1"></a>ncclGroupEnd<span class="op">();</span></span></code></pre></div>
 </div>
 <div class="code-block">
 <div class="code-title">
@@ -1201,21 +1205,21 @@ class="sourceCode c++"><code class="sourceCode cpp"><span id="cb221-1"><a href="
 needs nvshmem · excerpt; full program:
 labs/ch12_nvshmem_ring_b300.cu</p>
 </div>
-<div class="sourceCode" id="cb222"><pre
-class="sourceCode c++"><code class="sourceCode cpp"><span id="cb222-1"><a href="#cb222-1" aria-hidden="true" tabindex="-1"></a><span class="pp">#include </span><span class="im">&lt;nvshmem.h&gt;</span></span>
-<span id="cb222-2"><a href="#cb222-2" aria-hidden="true" tabindex="-1"></a><span class="pp">#include </span><span class="im">&lt;nvshmemx.h&gt;</span></span>
-<span id="cb222-3"><a href="#cb222-3" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb222-4"><a href="#cb222-4" aria-hidden="true" tabindex="-1"></a>__global__ <span class="dt">void</span> ring_put<span class="op">(</span><span class="dt">float</span><span class="op">*</span> sym_buf<span class="op">,</span> <span class="dt">int</span> n<span class="op">)</span> <span class="op">{</span></span>
-<span id="cb222-5"><a href="#cb222-5" aria-hidden="true" tabindex="-1"></a>    <span class="dt">int</span> me <span class="op">=</span> nvshmem_my_pe<span class="op">(),</span> npes <span class="op">=</span> nvshmem_n_pes<span class="op">();</span></span>
-<span id="cb222-6"><a href="#cb222-6" aria-hidden="true" tabindex="-1"></a>    <span class="dt">int</span> peer <span class="op">=</span> <span class="op">(</span>me <span class="op">+</span> <span class="dv">1</span><span class="op">)</span> <span class="op">%</span> npes<span class="op">;</span>                          <span class="co">// right neighbor in the ring</span></span>
-<span id="cb222-7"><a href="#cb222-7" aria-hidden="true" tabindex="-1"></a>    <span class="dt">int</span> i <span class="op">=</span> blockIdx<span class="op">.</span>x <span class="op">*</span> blockDim<span class="op">.</span>x <span class="op">+</span> threadIdx<span class="op">.</span>x<span class="op">;</span></span>
-<span id="cb222-8"><a href="#cb222-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> <span class="op">(</span>i <span class="op">&lt;</span> n<span class="op">)</span></span>
-<span id="cb222-9"><a href="#cb222-9" aria-hidden="true" tabindex="-1"></a>        nvshmem_float_p<span class="op">(</span>sym_buf <span class="op">+</span> n <span class="op">+</span> i<span class="op">,</span> sym_buf<span class="op">[</span>i<span class="op">],</span> peer<span class="op">);</span>   <span class="co">// writes directly into the neighbor&#39;s symmetric heap, no host involvement</span></span>
-<span id="cb222-10"><a href="#cb222-10" aria-hidden="true" tabindex="-1"></a>    nvshmem_fence<span class="op">();</span>                                     <span class="co">// orders the remote writes (visibility covers only the PE pair; NVSHMEM API docs, same source as section 3)</span></span>
-<span id="cb222-11"><a href="#cb222-11" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span>
-<span id="cb222-12"><a href="#cb222-12" aria-hidden="true" tabindex="-1"></a><span class="co">// host: nvshmem_init(); sym_buf = nvshmem_malloc(2*n*sizeof(float));</span></span>
-<span id="cb222-13"><a href="#cb222-13" aria-hidden="true" tabindex="-1"></a><span class="co">//        cudaStream_t stream; cudaStreamCreate(&amp;stream);   // an explicit stream instead of the legacy default stream (0)</span></span>
-<span id="cb222-14"><a href="#cb222-14" aria-hidden="true" tabindex="-1"></a><span class="co">//        ring_put&lt;&lt;&lt;grid, block, 0, stream&gt;&gt;&gt;(sym_buf, n); nvshmemx_barrier_all_on_stream(stream);</span></span></code></pre></div>
+<div class="sourceCode" id="cb228"><pre
+class="sourceCode c++"><code class="sourceCode cpp"><span id="cb228-1"><a href="#cb228-1" aria-hidden="true" tabindex="-1"></a><span class="pp">#include </span><span class="im">&lt;nvshmem.h&gt;</span></span>
+<span id="cb228-2"><a href="#cb228-2" aria-hidden="true" tabindex="-1"></a><span class="pp">#include </span><span class="im">&lt;nvshmemx.h&gt;</span></span>
+<span id="cb228-3"><a href="#cb228-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb228-4"><a href="#cb228-4" aria-hidden="true" tabindex="-1"></a>__global__ <span class="dt">void</span> ring_put<span class="op">(</span><span class="dt">float</span><span class="op">*</span> sym_buf<span class="op">,</span> <span class="dt">int</span> n<span class="op">)</span> <span class="op">{</span></span>
+<span id="cb228-5"><a href="#cb228-5" aria-hidden="true" tabindex="-1"></a>    <span class="dt">int</span> me <span class="op">=</span> nvshmem_my_pe<span class="op">(),</span> npes <span class="op">=</span> nvshmem_n_pes<span class="op">();</span></span>
+<span id="cb228-6"><a href="#cb228-6" aria-hidden="true" tabindex="-1"></a>    <span class="dt">int</span> peer <span class="op">=</span> <span class="op">(</span>me <span class="op">+</span> <span class="dv">1</span><span class="op">)</span> <span class="op">%</span> npes<span class="op">;</span>                          <span class="co">// right neighbor in the ring</span></span>
+<span id="cb228-7"><a href="#cb228-7" aria-hidden="true" tabindex="-1"></a>    <span class="dt">int</span> i <span class="op">=</span> blockIdx<span class="op">.</span>x <span class="op">*</span> blockDim<span class="op">.</span>x <span class="op">+</span> threadIdx<span class="op">.</span>x<span class="op">;</span></span>
+<span id="cb228-8"><a href="#cb228-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> <span class="op">(</span>i <span class="op">&lt;</span> n<span class="op">)</span></span>
+<span id="cb228-9"><a href="#cb228-9" aria-hidden="true" tabindex="-1"></a>        nvshmem_float_p<span class="op">(</span>sym_buf <span class="op">+</span> n <span class="op">+</span> i<span class="op">,</span> sym_buf<span class="op">[</span>i<span class="op">],</span> peer<span class="op">);</span>   <span class="co">// writes directly into the neighbor&#39;s symmetric heap, no host involvement</span></span>
+<span id="cb228-10"><a href="#cb228-10" aria-hidden="true" tabindex="-1"></a>    nvshmem_fence<span class="op">();</span>                                     <span class="co">// orders the remote writes (visibility covers only the PE pair; NVSHMEM API docs, same source as section 3)</span></span>
+<span id="cb228-11"><a href="#cb228-11" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span>
+<span id="cb228-12"><a href="#cb228-12" aria-hidden="true" tabindex="-1"></a><span class="co">// host: nvshmem_init(); sym_buf = nvshmem_malloc(2*n*sizeof(float));</span></span>
+<span id="cb228-13"><a href="#cb228-13" aria-hidden="true" tabindex="-1"></a><span class="co">//        cudaStream_t stream; cudaStreamCreate(&amp;stream);   // an explicit stream instead of the legacy default stream (0)</span></span>
+<span id="cb228-14"><a href="#cb228-14" aria-hidden="true" tabindex="-1"></a><span class="co">//        ring_put&lt;&lt;&lt;grid, block, 0, stream&gt;&gt;&gt;(sym_buf, n); nvshmemx_barrier_all_on_stream(stream);</span></span></code></pre></div>
 </div>
 <p>All three excerpts exchange neighbor/group data at different levels:
 PyTorch <code>DDP</code> packs backward gradients into
@@ -2628,18 +2632,18 @@ all-gather during current compute.</p>
 <p>overlap_fifo.py · overlap time calculation (plain Python, runs on any
 CPU)</p>
 </div>
-<div class="sourceCode" id="cb223"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb223-1"><a href="#cb223-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> overlap_times(compute, comm):</span>
-<span id="cb223-2"><a href="#cb223-2" aria-hidden="true" tabindex="-1"></a>    <span class="co">&quot;&quot;&quot;compute[i], comm[i]: backward compute and communication time of bucket i. The communication stream is a FIFO.&quot;&quot;&quot;</span></span>
-<span id="cb223-3"><a href="#cb223-3" aria-hidden="true" tabindex="-1"></a>    ready <span class="op">=</span> finish <span class="op">=</span> <span class="fl">0.0</span></span>
-<span id="cb223-4"><a href="#cb223-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> c, k <span class="kw">in</span> <span class="bu">zip</span>(compute, comm):</span>
-<span id="cb223-5"><a href="#cb223-5" aria-hidden="true" tabindex="-1"></a>        ready <span class="op">+=</span> c                              <span class="co"># time when gradient i is ready</span></span>
-<span id="cb223-6"><a href="#cb223-6" aria-hidden="true" tabindex="-1"></a>        finish <span class="op">=</span> <span class="bu">max</span>(ready, finish) <span class="op">+</span> k         <span class="co"># starts only after the earlier transfer ends</span></span>
-<span id="cb223-7"><a href="#cb223-7" aria-hidden="true" tabindex="-1"></a>    serial <span class="op">=</span> <span class="bu">sum</span>(compute) <span class="op">+</span> <span class="bu">sum</span>(comm)</span>
-<span id="cb223-8"><a href="#cb223-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> serial, <span class="bu">max</span>(<span class="bu">sum</span>(compute), finish)    <span class="co"># (serial, overlapped)</span></span>
-<span id="cb223-9"><a href="#cb223-9" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb223-10"><a href="#cb223-10" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(overlap_times([<span class="dv">10</span>] <span class="op">*</span> <span class="dv">4</span>, [<span class="dv">12</span>] <span class="op">*</span> <span class="dv">4</span>))        <span class="co"># (88, 58.0)  communication is longer</span></span>
-<span id="cb223-11"><a href="#cb223-11" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(overlap_times([<span class="dv">10</span>] <span class="op">*</span> <span class="dv">4</span>, [<span class="dv">6</span>] <span class="op">*</span> <span class="dv">4</span>))         <span class="co"># (64, 46.0)  only the last bucket&#39;s communication is exposed</span></span></code></pre></div>
+<div class="sourceCode" id="cb229"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb229-1"><a href="#cb229-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> overlap_times(compute, comm):</span>
+<span id="cb229-2"><a href="#cb229-2" aria-hidden="true" tabindex="-1"></a>    <span class="co">&quot;&quot;&quot;compute[i], comm[i]: backward compute and communication time of bucket i. The communication stream is a FIFO.&quot;&quot;&quot;</span></span>
+<span id="cb229-3"><a href="#cb229-3" aria-hidden="true" tabindex="-1"></a>    ready <span class="op">=</span> finish <span class="op">=</span> <span class="fl">0.0</span></span>
+<span id="cb229-4"><a href="#cb229-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> c, k <span class="kw">in</span> <span class="bu">zip</span>(compute, comm):</span>
+<span id="cb229-5"><a href="#cb229-5" aria-hidden="true" tabindex="-1"></a>        ready <span class="op">+=</span> c                              <span class="co"># time when gradient i is ready</span></span>
+<span id="cb229-6"><a href="#cb229-6" aria-hidden="true" tabindex="-1"></a>        finish <span class="op">=</span> <span class="bu">max</span>(ready, finish) <span class="op">+</span> k         <span class="co"># starts only after the earlier transfer ends</span></span>
+<span id="cb229-7"><a href="#cb229-7" aria-hidden="true" tabindex="-1"></a>    serial <span class="op">=</span> <span class="bu">sum</span>(compute) <span class="op">+</span> <span class="bu">sum</span>(comm)</span>
+<span id="cb229-8"><a href="#cb229-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> serial, <span class="bu">max</span>(<span class="bu">sum</span>(compute), finish)    <span class="co"># (serial, overlapped)</span></span>
+<span id="cb229-9"><a href="#cb229-9" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb229-10"><a href="#cb229-10" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(overlap_times([<span class="dv">10</span>] <span class="op">*</span> <span class="dv">4</span>, [<span class="dv">12</span>] <span class="op">*</span> <span class="dv">4</span>))        <span class="co"># (88, 58.0)  communication is longer</span></span>
+<span id="cb229-11"><a href="#cb229-11" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(overlap_times([<span class="dv">10</span>] <span class="op">*</span> <span class="dv">4</span>, [<span class="dv">6</span>] <span class="op">*</span> <span class="dv">4</span>))         <span class="co"># (64, 46.0)  only the last bucket&#39;s communication is exposed</span></span></code></pre></div>
 </div>
 <p>Here <code>ready += c</code> tracks cumulative sequential compute,
 <code>finish = max(ready, finish) + k</code> advances the FIFO
@@ -2870,18 +2874,18 @@ FasterTransformer and Orca.</p>
 <p>kv_budget.py · KV cache size and decode floor on B300 (plain Python,
 runs on any CPU)</p>
 </div>
-<div class="sourceCode" id="cb224"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb224-1"><a href="#cb224-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> kv_bytes_per_token(layers, kv_heads, head_dim, bpe<span class="op">=</span><span class="dv">2</span>):</span>
-<span id="cb224-2"><a href="#cb224-2" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="dv">2</span> <span class="op">*</span> bpe <span class="op">*</span> kv_heads <span class="op">*</span> head_dim <span class="op">*</span> layers           <span class="co"># K and V: two tensors</span></span>
-<span id="cb224-3"><a href="#cb224-3" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb224-4"><a href="#cb224-4" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> decode_floor_ms(weight_bytes, kv_bytes_total, bw_tbs<span class="op">=</span><span class="fl">6.7207</span>):</span>
-<span id="cb224-5"><a href="#cb224-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> (weight_bytes <span class="op">+</span> kv_bytes_total) <span class="op">/</span> (bw_tbs <span class="op">*</span> <span class="fl">1e12</span>) <span class="op">*</span> <span class="fl">1e3</span>   <span class="co"># one step reads the weights and the KV once; 6.7207 TB/s = measured B300 HBM peak</span></span>
-<span id="cb224-6"><a href="#cb224-6" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb224-7"><a href="#cb224-7" aria-hidden="true" tabindex="-1"></a>tok <span class="op">=</span> kv_bytes_per_token(layers<span class="op">=</span><span class="dv">40</span>, kv_heads<span class="op">=</span><span class="dv">40</span>, head_dim<span class="op">=</span><span class="dv">128</span>)      <span class="co"># OPT-13B like: 2*2*40*128*40 = 819,200</span></span>
-<span id="cb224-8"><a href="#cb224-8" aria-hidden="true" tabindex="-1"></a>seq <span class="op">=</span> <span class="dv">2048</span> <span class="op">*</span> tok                                                     <span class="co"># 1,677,721,600 B = 1.56 GiB (1.68 GB)</span></span>
-<span id="cb224-9"><a href="#cb224-9" aria-hidden="true" tabindex="-1"></a>free <span class="op">=</span> <span class="fl">288.4e9</span> <span class="op">-</span> <span class="fl">26e9</span>                                                <span class="co"># B300 device 275040 MiB = 288.4 GB, minus 13B bf16 weights (26 GB)</span></span>
-<span id="cb224-10"><a href="#cb224-10" aria-hidden="true" tabindex="-1"></a>n <span class="op">=</span> <span class="bu">int</span>(free <span class="op">//</span> seq)                                                 <span class="co"># 156</span></span>
-<span id="cb224-11"><a href="#cb224-11" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(tok, seq, n, decode_floor_ms(<span class="fl">26e9</span>, n <span class="op">*</span> seq))                   <span class="co"># 819200 1677721600 156 42.81... ms</span></span></code></pre></div>
+<div class="sourceCode" id="cb230"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb230-1"><a href="#cb230-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> kv_bytes_per_token(layers, kv_heads, head_dim, bpe<span class="op">=</span><span class="dv">2</span>):</span>
+<span id="cb230-2"><a href="#cb230-2" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="dv">2</span> <span class="op">*</span> bpe <span class="op">*</span> kv_heads <span class="op">*</span> head_dim <span class="op">*</span> layers           <span class="co"># K and V: two tensors</span></span>
+<span id="cb230-3"><a href="#cb230-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb230-4"><a href="#cb230-4" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> decode_floor_ms(weight_bytes, kv_bytes_total, bw_tbs<span class="op">=</span><span class="fl">6.7207</span>):</span>
+<span id="cb230-5"><a href="#cb230-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> (weight_bytes <span class="op">+</span> kv_bytes_total) <span class="op">/</span> (bw_tbs <span class="op">*</span> <span class="fl">1e12</span>) <span class="op">*</span> <span class="fl">1e3</span>   <span class="co"># one step reads the weights and the KV once; 6.7207 TB/s = measured B300 HBM peak</span></span>
+<span id="cb230-6"><a href="#cb230-6" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb230-7"><a href="#cb230-7" aria-hidden="true" tabindex="-1"></a>tok <span class="op">=</span> kv_bytes_per_token(layers<span class="op">=</span><span class="dv">40</span>, kv_heads<span class="op">=</span><span class="dv">40</span>, head_dim<span class="op">=</span><span class="dv">128</span>)      <span class="co"># OPT-13B like: 2*2*40*128*40 = 819,200</span></span>
+<span id="cb230-8"><a href="#cb230-8" aria-hidden="true" tabindex="-1"></a>seq <span class="op">=</span> <span class="dv">2048</span> <span class="op">*</span> tok                                                     <span class="co"># 1,677,721,600 B = 1.56 GiB (1.68 GB)</span></span>
+<span id="cb230-9"><a href="#cb230-9" aria-hidden="true" tabindex="-1"></a>free <span class="op">=</span> <span class="fl">288.4e9</span> <span class="op">-</span> <span class="fl">26e9</span>                                                <span class="co"># B300 device 275040 MiB = 288.4 GB, minus 13B bf16 weights (26 GB)</span></span>
+<span id="cb230-10"><a href="#cb230-10" aria-hidden="true" tabindex="-1"></a>n <span class="op">=</span> <span class="bu">int</span>(free <span class="op">//</span> seq)                                                 <span class="co"># 156</span></span>
+<span id="cb230-11"><a href="#cb230-11" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(tok, seq, n, decode_floor_ms(<span class="fl">26e9</span>, n <span class="op">*</span> seq))                   <span class="co"># 819200 1677721600 156 42.81... ms</span></span></code></pre></div>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
@@ -3008,24 +3012,29 @@ drops from 899.7 µs to <strong>467.3 µs</strong> (<strong>1.93×
 faster</strong>).</p>
 <p>CUDA Graphs follow three phases—stream capture (or explicit node
 construction), <code>cudaGraphInstantiate</code>, and repeated
-<code>cudaGraphLaunch</code> replay:</p>
+<code>cudaGraphLaunch</code> replay: This excerpt stays in CUDA C++
+because <code>cudaGraph_t</code> and <code>cudaStreamBeginCapture</code>
+are CUDA Runtime C APIs without CuTe DSL wrappers; in Python, PyTorch
+exposes the same capture/replay lifecycle via
+<code>torch.cuda.CUDAGraph</code> (used in
+<code>labs/ch12_inference_and_overlap_b300.py</code>).</p>
 <div class="code-block">
 <div class="code-title">
 <p>graph_decode.cu · a decode step as a CUDA Graph · B300 (sm_103a)
 excerpt</p>
 </div>
-<div class="sourceCode" id="cb225"><pre
-class="sourceCode c++"><code class="sourceCode cpp"><span id="cb225-1"><a href="#cb225-1" aria-hidden="true" tabindex="-1"></a><span class="dt">cudaGraph_t</span> graph<span class="op">;</span> <span class="dt">cudaGraphExec_t</span> exec<span class="op">;</span></span>
-<span id="cb225-2"><a href="#cb225-2" aria-hidden="true" tabindex="-1"></a>cudaStreamBeginCapture<span class="op">(</span>stream<span class="op">,</span> cudaStreamCaptureModeGlobal<span class="op">);</span>   <span class="co">// the legacy default stream (used when the stream argument is omitted) cannot be captured (CUDA docs)</span></span>
-<span id="cb225-3"><a href="#cb225-3" aria-hidden="true" tabindex="-1"></a>  decode_layer_kernels<span class="op">&lt;&lt;&lt;</span>grid<span class="op">,</span> block<span class="op">,</span> <span class="dv">0</span><span class="op">,</span> stream<span class="op">&gt;&gt;&gt;(...);</span>       <span class="co">// records hundreds of small kernels on the stream during capture</span></span>
-<span id="cb225-4"><a href="#cb225-4" aria-hidden="true" tabindex="-1"></a>  ncclAllReduce<span class="op">(</span>buf<span class="op">,</span> buf<span class="op">,</span> n<span class="op">,</span> ncclBfloat16<span class="op">,</span> ncclSum<span class="op">,</span> comm<span class="op">,</span> stream<span class="op">);</span>   <span class="co">// NCCL 2.9+ can be captured, one GPU per process recommended</span></span>
-<span id="cb225-5"><a href="#cb225-5" aria-hidden="true" tabindex="-1"></a>cudaStreamEndCapture<span class="op">(</span>stream<span class="op">,</span> <span class="op">&amp;</span>graph<span class="op">);</span></span>
-<span id="cb225-6"><a href="#cb225-6" aria-hidden="true" tabindex="-1"></a>cudaGraphInstantiate<span class="op">(&amp;</span>exec<span class="op">,</span> graph<span class="op">,</span> <span class="dv">0</span><span class="op">);</span>                         <span class="co">// about hundreds of µs: once only</span></span>
-<span id="cb225-7"><a href="#cb225-7" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb225-8"><a href="#cb225-8" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> <span class="op">(</span><span class="dt">int</span> step <span class="op">=</span> <span class="dv">0</span><span class="op">;</span> step <span class="op">&lt;</span> num_steps<span class="op">;</span> <span class="op">++</span>step<span class="op">)</span> <span class="op">{</span></span>
-<span id="cb225-9"><a href="#cb225-9" aria-hidden="true" tabindex="-1"></a>    <span class="co">// copy the inputs (tokens, positions, block table) into the fixed-address buffers that the graph points to</span></span>
-<span id="cb225-10"><a href="#cb225-10" aria-hidden="true" tabindex="-1"></a>    cudaGraphLaunch<span class="op">(</span>exec<span class="op">,</span> stream<span class="op">);</span>                               <span class="co">// hundreds of kernels with one launch</span></span>
-<span id="cb225-11"><a href="#cb225-11" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<div class="sourceCode" id="cb231"><pre
+class="sourceCode c++"><code class="sourceCode cpp"><span id="cb231-1"><a href="#cb231-1" aria-hidden="true" tabindex="-1"></a><span class="dt">cudaGraph_t</span> graph<span class="op">;</span> <span class="dt">cudaGraphExec_t</span> exec<span class="op">;</span></span>
+<span id="cb231-2"><a href="#cb231-2" aria-hidden="true" tabindex="-1"></a>cudaStreamBeginCapture<span class="op">(</span>stream<span class="op">,</span> cudaStreamCaptureModeGlobal<span class="op">);</span>   <span class="co">// the legacy default stream (used when the stream argument is omitted) cannot be captured (CUDA docs)</span></span>
+<span id="cb231-3"><a href="#cb231-3" aria-hidden="true" tabindex="-1"></a>  decode_layer_kernels<span class="op">&lt;&lt;&lt;</span>grid<span class="op">,</span> block<span class="op">,</span> <span class="dv">0</span><span class="op">,</span> stream<span class="op">&gt;&gt;&gt;(...);</span>       <span class="co">// records hundreds of small kernels on the stream during capture</span></span>
+<span id="cb231-4"><a href="#cb231-4" aria-hidden="true" tabindex="-1"></a>  ncclAllReduce<span class="op">(</span>buf<span class="op">,</span> buf<span class="op">,</span> n<span class="op">,</span> ncclBfloat16<span class="op">,</span> ncclSum<span class="op">,</span> comm<span class="op">,</span> stream<span class="op">);</span>   <span class="co">// NCCL 2.9+ can be captured, one GPU per process recommended</span></span>
+<span id="cb231-5"><a href="#cb231-5" aria-hidden="true" tabindex="-1"></a>cudaStreamEndCapture<span class="op">(</span>stream<span class="op">,</span> <span class="op">&amp;</span>graph<span class="op">);</span></span>
+<span id="cb231-6"><a href="#cb231-6" aria-hidden="true" tabindex="-1"></a>cudaGraphInstantiate<span class="op">(&amp;</span>exec<span class="op">,</span> graph<span class="op">,</span> <span class="dv">0</span><span class="op">);</span>                         <span class="co">// about hundreds of µs: once only</span></span>
+<span id="cb231-7"><a href="#cb231-7" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb231-8"><a href="#cb231-8" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> <span class="op">(</span><span class="dt">int</span> step <span class="op">=</span> <span class="dv">0</span><span class="op">;</span> step <span class="op">&lt;</span> num_steps<span class="op">;</span> <span class="op">++</span>step<span class="op">)</span> <span class="op">{</span></span>
+<span id="cb231-9"><a href="#cb231-9" aria-hidden="true" tabindex="-1"></a>    <span class="co">// copy the inputs (tokens, positions, block table) into the fixed-address buffers that the graph points to</span></span>
+<span id="cb231-10"><a href="#cb231-10" aria-hidden="true" tabindex="-1"></a>    cudaGraphLaunch<span class="op">(</span>exec<span class="op">,</span> stream<span class="op">);</span>                               <span class="co">// hundreds of kernels with one launch</span></span>
+<span id="cb231-11"><a href="#cb231-11" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
@@ -3832,11 +3841,11 @@ env DIST_BACKEND=gloo torchrun --standalone --nproc_per_node=4 labs/ch12_ddp_fsd
 <div class="code-title">
 <p>NCCL C program · 1 rank · labs/ch12_nccl_allreduce_b300.cu</p>
 </div>
-<div class="sourceCode" id="cb228"><pre
-class="sourceCode c++"><code class="sourceCode cpp"><span id="cb228-1"><a href="#cb228-1" aria-hidden="true" tabindex="-1"></a><span class="er">$</span> <span class="op">./</span>build<span class="op">/</span>ch12_nccl_allreduce <span class="dv">0</span> <span class="dv">1</span> <span class="er">$</span>T<span class="op">/</span>u1<span class="op">.</span>bin</span>
-<span id="cb228-2"><a href="#cb228-2" aria-hidden="true" tabindex="-1"></a>rank <span class="dv">0</span><span class="op">/</span><span class="dv">1</span> gpu <span class="dv">0</span><span class="op">:</span> allreduce fp32 <span class="dv">256</span> MiB max<span class="op">|</span>err<span class="op">|=</span><span class="fl">0.0e+00</span><span class="op">;</span> group<span class="op">(</span><span class="dv">2</span> collectives<span class="op">)</span> max<span class="op">|</span>err<span class="op">|=</span><span class="fl">0.0e+00</span><span class="op">;</span> graph<span class="op">-</span>captured kernel<span class="op">+</span>allreduce bf16 max<span class="op">|</span>err<span class="op">|=</span><span class="fl">0.0e+00</span> <span class="op">-&gt;</span> PASS</span>
-<span id="cb228-3"><a href="#cb228-3" aria-hidden="true" tabindex="-1"></a>rank <span class="dv">0</span> timing<span class="op">:</span> allreduce fp32 <span class="dv">256</span> MiB<span class="op">/</span>rank x1 ranks<span class="op">:</span> median <span class="fl">0.088</span> ms <span class="op">[</span>min <span class="fl">0.087</span><span class="op">,</span> max <span class="fl">0.090</span><span class="op">]</span> <span class="op">-&gt;</span> algbw <span class="fl">3043.8</span> GB<span class="op">/</span>s<span class="op">,</span> busbw <span class="fl">0.0</span> GB<span class="op">/</span>s <span class="op">(</span>busbw <span class="op">=</span> <span class="dv">2</span><span class="op">(</span>N<span class="op">-</span><span class="dv">1</span><span class="op">)/</span>N<span class="op">*</span>S<span class="op">/</span>t<span class="op">)</span></span>
-<span id="cb228-4"><a href="#cb228-4" aria-hidden="true" tabindex="-1"></a><span class="op">[</span>exit<span class="op">=</span><span class="dv">0</span><span class="op">]</span></span></code></pre></div>
+<div class="sourceCode" id="cb234"><pre
+class="sourceCode c++"><code class="sourceCode cpp"><span id="cb234-1"><a href="#cb234-1" aria-hidden="true" tabindex="-1"></a><span class="er">$</span> <span class="op">./</span>build<span class="op">/</span>ch12_nccl_allreduce <span class="dv">0</span> <span class="dv">1</span> <span class="er">$</span>T<span class="op">/</span>u1<span class="op">.</span>bin</span>
+<span id="cb234-2"><a href="#cb234-2" aria-hidden="true" tabindex="-1"></a>rank <span class="dv">0</span><span class="op">/</span><span class="dv">1</span> gpu <span class="dv">0</span><span class="op">:</span> allreduce fp32 <span class="dv">256</span> MiB max<span class="op">|</span>err<span class="op">|=</span><span class="fl">0.0e+00</span><span class="op">;</span> group<span class="op">(</span><span class="dv">2</span> collectives<span class="op">)</span> max<span class="op">|</span>err<span class="op">|=</span><span class="fl">0.0e+00</span><span class="op">;</span> graph<span class="op">-</span>captured kernel<span class="op">+</span>allreduce bf16 max<span class="op">|</span>err<span class="op">|=</span><span class="fl">0.0e+00</span> <span class="op">-&gt;</span> PASS</span>
+<span id="cb234-3"><a href="#cb234-3" aria-hidden="true" tabindex="-1"></a>rank <span class="dv">0</span> timing<span class="op">:</span> allreduce fp32 <span class="dv">256</span> MiB<span class="op">/</span>rank x1 ranks<span class="op">:</span> median <span class="fl">0.088</span> ms <span class="op">[</span>min <span class="fl">0.087</span><span class="op">,</span> max <span class="fl">0.090</span><span class="op">]</span> <span class="op">-&gt;</span> algbw <span class="fl">3043.8</span> GB<span class="op">/</span>s<span class="op">,</span> busbw <span class="fl">0.0</span> GB<span class="op">/</span>s <span class="op">(</span>busbw <span class="op">=</span> <span class="dv">2</span><span class="op">(</span>N<span class="op">-</span><span class="dv">1</span><span class="op">)/</span>N<span class="op">*</span>S<span class="op">/</span>t<span class="op">)</span></span>
+<span id="cb234-4"><a href="#cb234-4" aria-hidden="true" tabindex="-1"></a><span class="op">[</span>exit<span class="op">=</span><span class="dv">0</span><span class="op">]</span></span></code></pre></div>
 </div>
 <p>At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">N = 1</annotation></semantics></math>,
@@ -3847,11 +3856,11 @@ class="sourceCode c++"><code class="sourceCode cpp"><span id="cb228-1"><a href="
 <p>NCCL C program · 4 ranks on the same GPU ·
 labs/ch12_nccl_allreduce_b300.cu</p>
 </div>
-<div class="sourceCode" id="cb229"><pre
-class="sourceCode c++"><code class="sourceCode cpp"><span id="cb229-1"><a href="#cb229-1" aria-hidden="true" tabindex="-1"></a><span class="er">$</span> <span class="cf">for</span> r in <span class="dv">0</span> <span class="dv">1</span> <span class="dv">2</span> <span class="dv">3</span><span class="op">;</span> <span class="cf">do</span> <span class="op">./</span>build<span class="op">/</span>ch12_nccl_allreduce <span class="er">$</span>r <span class="dv">4</span> <span class="er">$</span>T<span class="op">/</span>u4<span class="op">.</span>bin <span class="op">&amp;</span> done<span class="op">;</span> wait</span>
-<span id="cb229-2"><a href="#cb229-2" aria-hidden="true" tabindex="-1"></a>NCCL WARN Duplicate GPU detected <span class="op">:</span> rank <span class="dv">1</span> <span class="kw">and</span> rank <span class="dv">0</span> both on CUDA device <span class="dv">9</span><span class="er">a000</span></span>
-<span id="cb229-3"><a href="#cb229-3" aria-hidden="true" tabindex="-1"></a>NCCL error invalid usage <span class="op">(</span>run with NCCL_DEBUG<span class="op">=</span>WARN <span class="cf">for</span> details<span class="op">)</span> at <span class="op">../</span>labs<span class="op">/</span>ch12_nccl_allreduce_b300<span class="op">.</span>cu<span class="op">:</span><span class="dv">40</span></span>
-<span id="cb229-4"><a href="#cb229-4" aria-hidden="true" tabindex="-1"></a><span class="op">(</span>ranks <span class="dv">2</span> <span class="kw">and</span> <span class="dv">3</span> print the same error<span class="op">)</span></span></code></pre></div>
+<div class="sourceCode" id="cb235"><pre
+class="sourceCode c++"><code class="sourceCode cpp"><span id="cb235-1"><a href="#cb235-1" aria-hidden="true" tabindex="-1"></a><span class="er">$</span> <span class="cf">for</span> r in <span class="dv">0</span> <span class="dv">1</span> <span class="dv">2</span> <span class="dv">3</span><span class="op">;</span> <span class="cf">do</span> <span class="op">./</span>build<span class="op">/</span>ch12_nccl_allreduce <span class="er">$</span>r <span class="dv">4</span> <span class="er">$</span>T<span class="op">/</span>u4<span class="op">.</span>bin <span class="op">&amp;</span> done<span class="op">;</span> wait</span>
+<span id="cb235-2"><a href="#cb235-2" aria-hidden="true" tabindex="-1"></a>NCCL WARN Duplicate GPU detected <span class="op">:</span> rank <span class="dv">1</span> <span class="kw">and</span> rank <span class="dv">0</span> both on CUDA device <span class="dv">9</span><span class="er">a000</span></span>
+<span id="cb235-3"><a href="#cb235-3" aria-hidden="true" tabindex="-1"></a>NCCL error invalid usage <span class="op">(</span>run with NCCL_DEBUG<span class="op">=</span>WARN <span class="cf">for</span> details<span class="op">)</span> at <span class="op">../</span>labs<span class="op">/</span>ch12_nccl_allreduce_b300<span class="op">.</span>cu<span class="op">:</span><span class="dv">40</span></span>
+<span id="cb235-4"><a href="#cb235-4" aria-hidden="true" tabindex="-1"></a><span class="op">(</span>ranks <span class="dv">2</span> <span class="kw">and</span> <span class="dv">3</span> print the same error<span class="op">)</span></span></code></pre></div>
 </div>
 <p>NCCL requires dedicated GPUs per rank
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>≥</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">\ge 2</annotation></semantics></math>
@@ -3860,21 +3869,21 @@ GPUs for multi-rank runs).</p>
 <div class="code-title">
 <p>NVSHMEM ring program · 1 PE · labs/ch12_nvshmem_ring_b300.cu</p>
 </div>
-<div class="sourceCode" id="cb230"><pre
-class="sourceCode c++"><code class="sourceCode cpp"><span id="cb230-1"><a href="#cb230-1" aria-hidden="true" tabindex="-1"></a><span class="er">$</span> NVSHMEM_BOOTSTRAP<span class="op">=</span>UID <span class="op">./</span>build<span class="op">/</span>ch12_nvshmem_ring <span class="dv">0</span> <span class="dv">1</span> <span class="er">$</span>T<span class="op">/</span>n1<span class="op">.</span>bin</span>
-<span id="cb230-2"><a href="#cb230-2" aria-hidden="true" tabindex="-1"></a>PE <span class="dv">0</span><span class="op">/</span><span class="dv">1</span> gpu <span class="dv">0</span><span class="op">:</span> received from PE <span class="dv">0</span><span class="op">,</span> max<span class="op">|</span>err<span class="op">|</span> <span class="op">=</span> <span class="fl">0.000e+00</span> <span class="op">-&gt;</span> PASS <span class="op">|</span> ring_put<span class="op">+</span>barrier n<span class="op">=</span><span class="dv">1048576</span> floats <span class="op">(</span><span class="fl">4.0</span> MiB sent per PE<span class="op">):</span> median <span class="fl">0.021</span> ms <span class="op">[</span>min <span class="fl">0.020</span><span class="op">,</span> max <span class="fl">0.041</span><span class="op">]</span> <span class="op">-&gt;</span> <span class="fl">198.3</span> GB<span class="op">/</span>s per PE</span>
-<span id="cb230-3"><a href="#cb230-3" aria-hidden="true" tabindex="-1"></a><span class="op">[</span>exit<span class="op">=</span><span class="dv">0</span><span class="op">]</span></span></code></pre></div>
+<div class="sourceCode" id="cb236"><pre
+class="sourceCode c++"><code class="sourceCode cpp"><span id="cb236-1"><a href="#cb236-1" aria-hidden="true" tabindex="-1"></a><span class="er">$</span> NVSHMEM_BOOTSTRAP<span class="op">=</span>UID <span class="op">./</span>build<span class="op">/</span>ch12_nvshmem_ring <span class="dv">0</span> <span class="dv">1</span> <span class="er">$</span>T<span class="op">/</span>n1<span class="op">.</span>bin</span>
+<span id="cb236-2"><a href="#cb236-2" aria-hidden="true" tabindex="-1"></a>PE <span class="dv">0</span><span class="op">/</span><span class="dv">1</span> gpu <span class="dv">0</span><span class="op">:</span> received from PE <span class="dv">0</span><span class="op">,</span> max<span class="op">|</span>err<span class="op">|</span> <span class="op">=</span> <span class="fl">0.000e+00</span> <span class="op">-&gt;</span> PASS <span class="op">|</span> ring_put<span class="op">+</span>barrier n<span class="op">=</span><span class="dv">1048576</span> floats <span class="op">(</span><span class="fl">4.0</span> MiB sent per PE<span class="op">):</span> median <span class="fl">0.021</span> ms <span class="op">[</span>min <span class="fl">0.020</span><span class="op">,</span> max <span class="fl">0.041</span><span class="op">]</span> <span class="op">-&gt;</span> <span class="fl">198.3</span> GB<span class="op">/</span>s per PE</span>
+<span id="cb236-3"><a href="#cb236-3" aria-hidden="true" tabindex="-1"></a><span class="op">[</span>exit<span class="op">=</span><span class="dv">0</span><span class="op">]</span></span></code></pre></div>
 </div>
 <div class="code-block">
 <div class="code-title">
 <p>NVSHMEM ring program · 4 PEs on the same GPU ·
 labs/ch12_nvshmem_ring_b300.cu</p>
 </div>
-<div class="sourceCode" id="cb231"><pre
-class="sourceCode c++"><code class="sourceCode cpp"><span id="cb231-1"><a href="#cb231-1" aria-hidden="true" tabindex="-1"></a><span class="er">$</span> <span class="cf">for</span> r in <span class="dv">0</span> <span class="dv">1</span> <span class="dv">2</span> <span class="dv">3</span><span class="op">;</span> <span class="cf">do</span> NVSHMEM_BOOTSTRAP<span class="op">=</span>UID <span class="op">./</span>build<span class="op">/</span>ch12_nvshmem_ring <span class="er">$</span>r <span class="dv">4</span> <span class="er">$</span>T<span class="op">/</span>n4<span class="op">.</span>bin <span class="op">&amp;</span> done<span class="op">;</span> wait</span>
-<span id="cb231-2"><a href="#cb231-2" aria-hidden="true" tabindex="-1"></a>team_internal_nvls<span class="op">.</span>cpp<span class="op">:</span><span class="dv">174</span><span class="op">:</span> non<span class="op">-</span>zero status<span class="op">:</span> <span class="dv">999</span> cuMulticastAddDevice failed</span>
-<span id="cb231-3"><a href="#cb231-3" aria-hidden="true" tabindex="-1"></a>team_internal<span class="op">.</span>cpp<span class="op">:</span><span class="dv">841</span><span class="op">:</span> non<span class="op">-</span>zero status<span class="op">:</span> <span class="dv">7</span> NVLS resource initialization failed <span class="cf">for</span> team ID<span class="op">:</span> <span class="dv">0</span></span>
-<span id="cb231-4"><a href="#cb231-4" aria-hidden="true" tabindex="-1"></a><span class="op">(</span>the same lines repeat <span class="cf">for</span> the other PEs<span class="op">,</span> <span class="kw">and</span> the ring never runs<span class="op">)</span></span></code></pre></div>
+<div class="sourceCode" id="cb237"><pre
+class="sourceCode c++"><code class="sourceCode cpp"><span id="cb237-1"><a href="#cb237-1" aria-hidden="true" tabindex="-1"></a><span class="er">$</span> <span class="cf">for</span> r in <span class="dv">0</span> <span class="dv">1</span> <span class="dv">2</span> <span class="dv">3</span><span class="op">;</span> <span class="cf">do</span> NVSHMEM_BOOTSTRAP<span class="op">=</span>UID <span class="op">./</span>build<span class="op">/</span>ch12_nvshmem_ring <span class="er">$</span>r <span class="dv">4</span> <span class="er">$</span>T<span class="op">/</span>n4<span class="op">.</span>bin <span class="op">&amp;</span> done<span class="op">;</span> wait</span>
+<span id="cb237-2"><a href="#cb237-2" aria-hidden="true" tabindex="-1"></a>team_internal_nvls<span class="op">.</span>cpp<span class="op">:</span><span class="dv">174</span><span class="op">:</span> non<span class="op">-</span>zero status<span class="op">:</span> <span class="dv">999</span> cuMulticastAddDevice failed</span>
+<span id="cb237-3"><a href="#cb237-3" aria-hidden="true" tabindex="-1"></a>team_internal<span class="op">.</span>cpp<span class="op">:</span><span class="dv">841</span><span class="op">:</span> non<span class="op">-</span>zero status<span class="op">:</span> <span class="dv">7</span> NVLS resource initialization failed <span class="cf">for</span> team ID<span class="op">:</span> <span class="dv">0</span></span>
+<span id="cb237-4"><a href="#cb237-4" aria-hidden="true" tabindex="-1"></a><span class="op">(</span>the same lines repeat <span class="cf">for</span> the other PEs<span class="op">,</span> <span class="kw">and</span> the ring never runs<span class="op">)</span></span></code></pre></div>
 </div>
 <p>NVLS multicast initialization likewise rejects multiple PEs sharing
 one GPU.</p>
@@ -3883,39 +3892,39 @@ one GPU.</p>
 <p>DDP · 4 gloo ranks on the same GPU · labs/ch12_ddp_fsdp_b300.py
 ddp</p>
 </div>
-<div class="sourceCode" id="cb232"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb232-1"><a href="#cb232-1" aria-hidden="true" tabindex="-1"></a>$ env DIST_BACKEND<span class="op">=</span>gloo torchrun <span class="op">--</span>standalone <span class="op">--</span>nproc_per_node<span class="op">=</span><span class="dv">4</span> labs<span class="op">/</span>ch12_ddp_fsdp_b300.py ddp</span>
-<span id="cb232-2"><a href="#cb232-2" aria-hidden="true" tabindex="-1"></a>[rank <span class="dv">0</span><span class="op">/</span><span class="dv">4</span>] DDP <span class="dv">5</span> steps, <span class="kw">global</span> batch <span class="dv">64</span>, H<span class="op">=</span><span class="dv">1024</span>, layers<span class="op">=</span><span class="dv">4</span>, fp32: <span class="bu">max</span><span class="op">|</span>param <span class="op">-</span> single<span class="op">-</span>GPU reference<span class="op">|</span> <span class="op">=</span> <span class="fl">2.445e-07</span> <span class="op">-&gt;</span> PASS<span class="op">;</span> step ms median <span class="fl">107.22</span> [<span class="bu">min</span> <span class="fl">102.83</span>, <span class="bu">max</span> <span class="fl">172.46</span>] (steps <span class="fl">2..5</span>)</span>
-<span id="cb232-3"><a href="#cb232-3" aria-hidden="true" tabindex="-1"></a>(ranks <span class="dv">1</span> to <span class="dv">3</span> <span class="bu">print</span> the same check)</span>
-<span id="cb232-4"><a href="#cb232-4" aria-hidden="true" tabindex="-1"></a>[exit<span class="op">=</span><span class="dv">0</span>]</span></code></pre></div>
+<div class="sourceCode" id="cb238"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb238-1"><a href="#cb238-1" aria-hidden="true" tabindex="-1"></a>$ env DIST_BACKEND<span class="op">=</span>gloo torchrun <span class="op">--</span>standalone <span class="op">--</span>nproc_per_node<span class="op">=</span><span class="dv">4</span> labs<span class="op">/</span>ch12_ddp_fsdp_b300.py ddp</span>
+<span id="cb238-2"><a href="#cb238-2" aria-hidden="true" tabindex="-1"></a>[rank <span class="dv">0</span><span class="op">/</span><span class="dv">4</span>] DDP <span class="dv">5</span> steps, <span class="kw">global</span> batch <span class="dv">64</span>, H<span class="op">=</span><span class="dv">1024</span>, layers<span class="op">=</span><span class="dv">4</span>, fp32: <span class="bu">max</span><span class="op">|</span>param <span class="op">-</span> single<span class="op">-</span>GPU reference<span class="op">|</span> <span class="op">=</span> <span class="fl">2.445e-07</span> <span class="op">-&gt;</span> PASS<span class="op">;</span> step ms median <span class="fl">107.22</span> [<span class="bu">min</span> <span class="fl">102.83</span>, <span class="bu">max</span> <span class="fl">172.46</span>] (steps <span class="fl">2..5</span>)</span>
+<span id="cb238-3"><a href="#cb238-3" aria-hidden="true" tabindex="-1"></a>(ranks <span class="dv">1</span> to <span class="dv">3</span> <span class="bu">print</span> the same check)</span>
+<span id="cb238-4"><a href="#cb238-4" aria-hidden="true" tabindex="-1"></a>[exit<span class="op">=</span><span class="dv">0</span>]</span></code></pre></div>
 </div>
 <p>(Host-side gloo staging explains the ≈107 ms step time.)</p>
 <div class="code-block">
 <div class="code-title">
 <p>DDP · 1 rank, NCCL · labs/ch12_ddp_fsdp_b300.py ddp</p>
 </div>
-<div class="sourceCode" id="cb233"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb233-1"><a href="#cb233-1" aria-hidden="true" tabindex="-1"></a>$ torchrun <span class="op">--</span>standalone <span class="op">--</span>nproc_per_node<span class="op">=</span><span class="dv">1</span> labs<span class="op">/</span>ch12_ddp_fsdp_b300.py ddp</span>
-<span id="cb233-2"><a href="#cb233-2" aria-hidden="true" tabindex="-1"></a>[rank <span class="dv">0</span><span class="op">/</span><span class="dv">1</span>] DDP <span class="dv">5</span> steps, <span class="kw">global</span> batch <span class="dv">64</span>, H<span class="op">=</span><span class="dv">1024</span>, layers<span class="op">=</span><span class="dv">4</span>, fp32: <span class="bu">max</span><span class="op">|</span>param <span class="op">-</span> single<span class="op">-</span>GPU reference<span class="op">|</span> <span class="op">=</span> <span class="fl">0.000e+00</span> <span class="op">-&gt;</span> PASS<span class="op">;</span> step ms median <span class="fl">2.44</span> [<span class="bu">min</span> <span class="fl">2.29</span>, <span class="bu">max</span> <span class="fl">3.78</span>] (steps <span class="fl">2..5</span>)</span>
-<span id="cb233-3"><a href="#cb233-3" aria-hidden="true" tabindex="-1"></a>[exit<span class="op">=</span><span class="dv">0</span>]</span></code></pre></div>
+<div class="sourceCode" id="cb239"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb239-1"><a href="#cb239-1" aria-hidden="true" tabindex="-1"></a>$ torchrun <span class="op">--</span>standalone <span class="op">--</span>nproc_per_node<span class="op">=</span><span class="dv">1</span> labs<span class="op">/</span>ch12_ddp_fsdp_b300.py ddp</span>
+<span id="cb239-2"><a href="#cb239-2" aria-hidden="true" tabindex="-1"></a>[rank <span class="dv">0</span><span class="op">/</span><span class="dv">1</span>] DDP <span class="dv">5</span> steps, <span class="kw">global</span> batch <span class="dv">64</span>, H<span class="op">=</span><span class="dv">1024</span>, layers<span class="op">=</span><span class="dv">4</span>, fp32: <span class="bu">max</span><span class="op">|</span>param <span class="op">-</span> single<span class="op">-</span>GPU reference<span class="op">|</span> <span class="op">=</span> <span class="fl">0.000e+00</span> <span class="op">-&gt;</span> PASS<span class="op">;</span> step ms median <span class="fl">2.44</span> [<span class="bu">min</span> <span class="fl">2.29</span>, <span class="bu">max</span> <span class="fl">3.78</span>] (steps <span class="fl">2..5</span>)</span>
+<span id="cb239-3"><a href="#cb239-3" aria-hidden="true" tabindex="-1"></a>[exit<span class="op">=</span><span class="dv">0</span>]</span></code></pre></div>
 </div>
 <div class="code-block">
 <div class="code-title">
 <p>FSDP · 1 rank, NCCL · labs/ch12_ddp_fsdp_b300.py fsdp</p>
 </div>
-<div class="sourceCode" id="cb234"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb234-1"><a href="#cb234-1" aria-hidden="true" tabindex="-1"></a>$ torchrun <span class="op">--</span>standalone <span class="op">--</span>nproc_per_node<span class="op">=</span><span class="dv">1</span> labs<span class="op">/</span>ch12_ddp_fsdp_b300.py fsdp</span>
-<span id="cb234-2"><a href="#cb234-2" aria-hidden="true" tabindex="-1"></a>[rank <span class="dv">0</span><span class="op">/</span><span class="dv">1</span>] FSDP <span class="dv">5</span> steps, <span class="kw">global</span> batch <span class="dv">64</span>, H<span class="op">=</span><span class="dv">1024</span>, layers<span class="op">=</span><span class="dv">4</span>, fp32: <span class="bu">max</span><span class="op">|</span>param <span class="op">-</span> single<span class="op">-</span>GPU reference<span class="op">|</span> <span class="op">=</span> <span class="fl">0.000e+00</span> <span class="op">-&gt;</span> PASS<span class="op">;</span> step ms median <span class="fl">5.50</span> [<span class="bu">min</span> <span class="fl">5.47</span>, <span class="bu">max</span> <span class="fl">5.81</span>] (steps <span class="fl">2..5</span>)</span>
-<span id="cb234-3"><a href="#cb234-3" aria-hidden="true" tabindex="-1"></a>[exit<span class="op">=</span><span class="dv">0</span>]</span></code></pre></div>
+<div class="sourceCode" id="cb240"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb240-1"><a href="#cb240-1" aria-hidden="true" tabindex="-1"></a>$ torchrun <span class="op">--</span>standalone <span class="op">--</span>nproc_per_node<span class="op">=</span><span class="dv">1</span> labs<span class="op">/</span>ch12_ddp_fsdp_b300.py fsdp</span>
+<span id="cb240-2"><a href="#cb240-2" aria-hidden="true" tabindex="-1"></a>[rank <span class="dv">0</span><span class="op">/</span><span class="dv">1</span>] FSDP <span class="dv">5</span> steps, <span class="kw">global</span> batch <span class="dv">64</span>, H<span class="op">=</span><span class="dv">1024</span>, layers<span class="op">=</span><span class="dv">4</span>, fp32: <span class="bu">max</span><span class="op">|</span>param <span class="op">-</span> single<span class="op">-</span>GPU reference<span class="op">|</span> <span class="op">=</span> <span class="fl">0.000e+00</span> <span class="op">-&gt;</span> PASS<span class="op">;</span> step ms median <span class="fl">5.50</span> [<span class="bu">min</span> <span class="fl">5.47</span>, <span class="bu">max</span> <span class="fl">5.81</span>] (steps <span class="fl">2..5</span>)</span>
+<span id="cb240-3"><a href="#cb240-3" aria-hidden="true" tabindex="-1"></a>[exit<span class="op">=</span><span class="dv">0</span>]</span></code></pre></div>
 </div>
 <div class="code-block">
 <div class="code-title">
 <p>FSDP · 4 gloo ranks on the same GPU · labs/ch12_ddp_fsdp_b300.py
 fsdp</p>
 </div>
-<div class="sourceCode" id="cb235"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb235-1"><a href="#cb235-1" aria-hidden="true" tabindex="-1"></a>$ env DIST_BACKEND<span class="op">=</span>gloo torchrun <span class="op">--</span>standalone <span class="op">--</span>nproc_per_node<span class="op">=</span><span class="dv">4</span> labs<span class="op">/</span>ch12_ddp_fsdp_b300.py fsdp</span>
-<span id="cb235-2"><a href="#cb235-2" aria-hidden="true" tabindex="-1"></a>E1207 <span class="dv">0</span><span class="er">5</span>:<span class="dv">27</span>:<span class="dv">0</span><span class="er">9</span> torch<span class="op">/</span>distributed<span class="op">/</span>elastic<span class="op">/</span>multiprocessing<span class="op">/</span>api.py:<span class="dv">1002</span>] failed (exitcode: <span class="op">-</span><span class="dv">11</span>) local_rank: <span class="dv">3</span> of binary: python</span></code></pre></div>
+<div class="sourceCode" id="cb241"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb241-1"><a href="#cb241-1" aria-hidden="true" tabindex="-1"></a>$ env DIST_BACKEND<span class="op">=</span>gloo torchrun <span class="op">--</span>standalone <span class="op">--</span>nproc_per_node<span class="op">=</span><span class="dv">4</span> labs<span class="op">/</span>ch12_ddp_fsdp_b300.py fsdp</span>
+<span id="cb241-2"><a href="#cb241-2" aria-hidden="true" tabindex="-1"></a>E1207 <span class="dv">0</span><span class="er">5</span>:<span class="dv">27</span>:<span class="dv">0</span><span class="er">9</span> torch<span class="op">/</span>distributed<span class="op">/</span>elastic<span class="op">/</span>multiprocessing<span class="op">/</span>api.py:<span class="dv">1002</span>] failed (exitcode: <span class="op">-</span><span class="dv">11</span>) local_rank: <span class="dv">3</span> of binary: python</span></code></pre></div>
 </div>
 <p>Single-rank NCCL FSDP passes trivially (0.000e+00), whereas 4-rank
 gloo FSDP on one GPU segfaults (exit −11; multi-rank sharding requires
@@ -3926,11 +3935,11 @@ GPUs).</p>
 <p>all-reduce benchmark · 4 gloo ranks, FP32 sum ·
 labs/ch12_ddp_fsdp_b300.py allreduce</p>
 </div>
-<div class="sourceCode" id="cb236"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb236-1"><a href="#cb236-1" aria-hidden="true" tabindex="-1"></a>$ env DIST_BACKEND<span class="op">=</span>gloo torchrun <span class="op">--</span>standalone <span class="op">--</span>nproc_per_node<span class="op">=</span><span class="dv">4</span> labs<span class="op">/</span>ch12_ddp_fsdp_b300.py allreduce</span>
-<span id="cb236-2"><a href="#cb236-2" aria-hidden="true" tabindex="-1"></a>      size   median us    <span class="bu">min</span> us    <span class="bu">max</span> us  algbw GB<span class="op">/</span>s  busbw GB<span class="op">/</span>s</span>
-<span id="cb236-3"><a href="#cb236-3" aria-hidden="true" tabindex="-1"></a>  <span class="dv">16000000</span>     <span class="fl">11662.0</span>   <span class="fl">10553.5</span>   <span class="fl">14697.0</span>        <span class="fl">1.37</span>        <span class="fl">2.06</span></span>
-<span id="cb236-4"><a href="#cb236-4" aria-hidden="true" tabindex="-1"></a>result check (every element <span class="op">==</span> N(N<span class="op">+</span><span class="dv">1</span>)<span class="op">/</span><span class="dv">2</span>): PASS</span></code></pre></div>
+<div class="sourceCode" id="cb242"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb242-1"><a href="#cb242-1" aria-hidden="true" tabindex="-1"></a>$ env DIST_BACKEND<span class="op">=</span>gloo torchrun <span class="op">--</span>standalone <span class="op">--</span>nproc_per_node<span class="op">=</span><span class="dv">4</span> labs<span class="op">/</span>ch12_ddp_fsdp_b300.py allreduce</span>
+<span id="cb242-2"><a href="#cb242-2" aria-hidden="true" tabindex="-1"></a>      size   median us    <span class="bu">min</span> us    <span class="bu">max</span> us  algbw GB<span class="op">/</span>s  busbw GB<span class="op">/</span>s</span>
+<span id="cb242-3"><a href="#cb242-3" aria-hidden="true" tabindex="-1"></a>  <span class="dv">16000000</span>     <span class="fl">11662.0</span>   <span class="fl">10553.5</span>   <span class="fl">14697.0</span>        <span class="fl">1.37</span>        <span class="fl">2.06</span></span>
+<span id="cb242-4"><a href="#cb242-4" aria-hidden="true" tabindex="-1"></a>result check (every element <span class="op">==</span> N(N<span class="op">+</span><span class="dv">1</span>)<span class="op">/</span><span class="dv">2</span>): PASS</span></code></pre></div>
 </div>
 <p>(Host-staged gloo row derived in section <a
 href="#ch12:algbw-and-busbw-making-the-numbers-c"
@@ -4626,24 +4635,24 @@ s of backward.</p>
 <div class="code-title">
 <p>Bucket sweep (plain Python, CPU)</p>
 </div>
-<div class="sourceCode" id="cb237"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb237-1"><a href="#cb237-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> math</span>
-<span id="cb237-2"><a href="#cb237-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb237-3"><a href="#cb237-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> bucket_overlap(total, bucket, n, bw, alpha, backward):</span>
-<span id="cb237-4"><a href="#cb237-4" aria-hidden="true" tabindex="-1"></a>    nb <span class="op">=</span> math.ceil(total <span class="op">/</span> bucket)                      <span class="co"># number of buckets</span></span>
-<span id="cb237-5"><a href="#cb237-5" aria-hidden="true" tabindex="-1"></a>    b <span class="op">=</span> total <span class="op">/</span> nb                                      <span class="co"># real size of one bucket</span></span>
-<span id="cb237-6"><a href="#cb237-6" aria-hidden="true" tabindex="-1"></a>    comm <span class="op">=</span> <span class="dv">2</span> <span class="op">*</span> (n <span class="op">-</span> <span class="dv">1</span>) <span class="op">*</span> alpha <span class="op">+</span> <span class="dv">2</span> <span class="op">*</span> (n <span class="op">-</span> <span class="dv">1</span>) <span class="op">/</span> n <span class="op">*</span> b <span class="op">/</span> bw   <span class="co"># latency + transfer (formula t(b))</span></span>
-<span id="cb237-7"><a href="#cb237-7" aria-hidden="true" tabindex="-1"></a>    slice_ <span class="op">=</span> backward <span class="op">/</span> nb                              <span class="co"># backward time that makes one bucket</span></span>
-<span id="cb237-8"><a href="#cb237-8" aria-hidden="true" tabindex="-1"></a>    ready <span class="op">=</span> finish <span class="op">=</span> <span class="fl">0.0</span></span>
-<span id="cb237-9"><a href="#cb237-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(nb):</span>
-<span id="cb237-10"><a href="#cb237-10" aria-hidden="true" tabindex="-1"></a>        ready <span class="op">+=</span> slice_                                 <span class="co"># time when the i-th gradient is ready</span></span>
-<span id="cb237-11"><a href="#cb237-11" aria-hidden="true" tabindex="-1"></a>        finish <span class="op">=</span> <span class="bu">max</span>(ready, finish) <span class="op">+</span> comm              <span class="co"># waits for the earlier communication (FIFO, section 5.1)</span></span>
-<span id="cb237-12"><a href="#cb237-12" aria-hidden="true" tabindex="-1"></a>    total_time <span class="op">=</span> <span class="bu">max</span>(backward, finish)</span>
-<span id="cb237-13"><a href="#cb237-13" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> nb, comm, total_time <span class="op">-</span> backward              <span class="co"># (number of buckets, comm per bucket, exposed time)</span></span>
-<span id="cb237-14"><a href="#cb237-14" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb237-15"><a href="#cb237-15" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> mb <span class="kw">in</span> (<span class="dv">1</span>, <span class="dv">5</span>, <span class="dv">25</span>, <span class="dv">100</span>, <span class="dv">500</span>, <span class="dv">2000</span>):</span>
-<span id="cb237-16"><a href="#cb237-16" aria-hidden="true" tabindex="-1"></a>    nb, c, exposed <span class="op">=</span> bucket_overlap(<span class="fl">2e9</span>, mb <span class="op">*</span> <span class="fl">1e6</span>, <span class="dv">16</span>, <span class="fl">40e9</span>, <span class="fl">10e-6</span>, <span class="fl">0.4</span>)</span>
-<span id="cb237-17"><a href="#cb237-17" aria-hidden="true" tabindex="-1"></a>    <span class="bu">print</span>(<span class="ss">f&quot;</span><span class="sc">{</span>mb<span class="sc">:5d}</span><span class="ss"> MB  buckets=</span><span class="sc">{</span>nb<span class="sc">:5d}</span><span class="ss">  comm_each=</span><span class="sc">{</span>c<span class="op">*</span><span class="fl">1e3</span><span class="sc">:8.3f}</span><span class="ss"> ms  exposed=</span><span class="sc">{</span>exposed<span class="op">*</span><span class="fl">1e3</span><span class="sc">:8.2f}</span><span class="ss"> ms&quot;</span>)</span></code></pre></div>
+<div class="sourceCode" id="cb243"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb243-1"><a href="#cb243-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> math</span>
+<span id="cb243-2"><a href="#cb243-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb243-3"><a href="#cb243-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> bucket_overlap(total, bucket, n, bw, alpha, backward):</span>
+<span id="cb243-4"><a href="#cb243-4" aria-hidden="true" tabindex="-1"></a>    nb <span class="op">=</span> math.ceil(total <span class="op">/</span> bucket)                      <span class="co"># number of buckets</span></span>
+<span id="cb243-5"><a href="#cb243-5" aria-hidden="true" tabindex="-1"></a>    b <span class="op">=</span> total <span class="op">/</span> nb                                      <span class="co"># real size of one bucket</span></span>
+<span id="cb243-6"><a href="#cb243-6" aria-hidden="true" tabindex="-1"></a>    comm <span class="op">=</span> <span class="dv">2</span> <span class="op">*</span> (n <span class="op">-</span> <span class="dv">1</span>) <span class="op">*</span> alpha <span class="op">+</span> <span class="dv">2</span> <span class="op">*</span> (n <span class="op">-</span> <span class="dv">1</span>) <span class="op">/</span> n <span class="op">*</span> b <span class="op">/</span> bw   <span class="co"># latency + transfer (formula t(b))</span></span>
+<span id="cb243-7"><a href="#cb243-7" aria-hidden="true" tabindex="-1"></a>    slice_ <span class="op">=</span> backward <span class="op">/</span> nb                              <span class="co"># backward time that makes one bucket</span></span>
+<span id="cb243-8"><a href="#cb243-8" aria-hidden="true" tabindex="-1"></a>    ready <span class="op">=</span> finish <span class="op">=</span> <span class="fl">0.0</span></span>
+<span id="cb243-9"><a href="#cb243-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(nb):</span>
+<span id="cb243-10"><a href="#cb243-10" aria-hidden="true" tabindex="-1"></a>        ready <span class="op">+=</span> slice_                                 <span class="co"># time when the i-th gradient is ready</span></span>
+<span id="cb243-11"><a href="#cb243-11" aria-hidden="true" tabindex="-1"></a>        finish <span class="op">=</span> <span class="bu">max</span>(ready, finish) <span class="op">+</span> comm              <span class="co"># waits for the earlier communication (FIFO, section 5.1)</span></span>
+<span id="cb243-12"><a href="#cb243-12" aria-hidden="true" tabindex="-1"></a>    total_time <span class="op">=</span> <span class="bu">max</span>(backward, finish)</span>
+<span id="cb243-13"><a href="#cb243-13" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> nb, comm, total_time <span class="op">-</span> backward              <span class="co"># (number of buckets, comm per bucket, exposed time)</span></span>
+<span id="cb243-14"><a href="#cb243-14" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb243-15"><a href="#cb243-15" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> mb <span class="kw">in</span> (<span class="dv">1</span>, <span class="dv">5</span>, <span class="dv">25</span>, <span class="dv">100</span>, <span class="dv">500</span>, <span class="dv">2000</span>):</span>
+<span id="cb243-16"><a href="#cb243-16" aria-hidden="true" tabindex="-1"></a>    nb, c, exposed <span class="op">=</span> bucket_overlap(<span class="fl">2e9</span>, mb <span class="op">*</span> <span class="fl">1e6</span>, <span class="dv">16</span>, <span class="fl">40e9</span>, <span class="fl">10e-6</span>, <span class="fl">0.4</span>)</span>
+<span id="cb243-17"><a href="#cb243-17" aria-hidden="true" tabindex="-1"></a>    <span class="bu">print</span>(<span class="ss">f&quot;</span><span class="sc">{</span>mb<span class="sc">:5d}</span><span class="ss"> MB  buckets=</span><span class="sc">{</span>nb<span class="sc">:5d}</span><span class="ss">  comm_each=</span><span class="sc">{</span>c<span class="op">*</span><span class="fl">1e3</span><span class="sc">:8.3f}</span><span class="ss"> ms  exposed=</span><span class="sc">{</span>exposed<span class="op">*</span><span class="fl">1e3</span><span class="sc">:8.2f}</span><span class="ss"> ms&quot;</span>)</span></code></pre></div>
 </div>
 <p><strong>Result: running this code gives the same bucket counts,
 communication times, and exposed times as the table in (b).</strong></p>
@@ -5194,15 +5203,15 @@ differ. A shorter list fills its missing positions with MISSING.</p>
 <div class="code-title">
 <p>Collective check (plain Python, CPU)</p>
 </div>
-<div class="sourceCode" id="cb239"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb239-1"><a href="#cb239-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> first_collective_mismatch(seqs):</span>
-<span id="cb239-2"><a href="#cb239-2" aria-hidden="true" tabindex="-1"></a>    <span class="co"># seqs: rank -&gt; [(op, bytes), ...]. Returns the first position where the ranks&#39; calls differ, as (position, call of each rank).</span></span>
-<span id="cb239-3"><a href="#cb239-3" aria-hidden="true" tabindex="-1"></a>    longest <span class="op">=</span> <span class="bu">max</span>(<span class="bu">len</span>(v) <span class="cf">for</span> v <span class="kw">in</span> seqs.values())</span>
-<span id="cb239-4"><a href="#cb239-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> i <span class="kw">in</span> <span class="bu">range</span>(longest):</span>
-<span id="cb239-5"><a href="#cb239-5" aria-hidden="true" tabindex="-1"></a>        row <span class="op">=</span> {r: (v[i] <span class="cf">if</span> i <span class="op">&lt;</span> <span class="bu">len</span>(v) <span class="cf">else</span> <span class="st">&quot;MISSING&quot;</span>) <span class="cf">for</span> r, v <span class="kw">in</span> seqs.items()}</span>
-<span id="cb239-6"><a href="#cb239-6" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> <span class="bu">len</span>(<span class="bu">set</span>(row.values())) <span class="op">&gt;</span> <span class="dv">1</span>:               <span class="co"># the calls differ between ranks</span></span>
-<span id="cb239-7"><a href="#cb239-7" aria-hidden="true" tabindex="-1"></a>            <span class="cf">return</span> i, row</span>
-<span id="cb239-8"><a href="#cb239-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="va">None</span></span></code></pre></div>
+<div class="sourceCode" id="cb245"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb245-1"><a href="#cb245-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> first_collective_mismatch(seqs):</span>
+<span id="cb245-2"><a href="#cb245-2" aria-hidden="true" tabindex="-1"></a>    <span class="co"># seqs: rank -&gt; [(op, bytes), ...]. Returns the first position where the ranks&#39; calls differ, as (position, call of each rank).</span></span>
+<span id="cb245-3"><a href="#cb245-3" aria-hidden="true" tabindex="-1"></a>    longest <span class="op">=</span> <span class="bu">max</span>(<span class="bu">len</span>(v) <span class="cf">for</span> v <span class="kw">in</span> seqs.values())</span>
+<span id="cb245-4"><a href="#cb245-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> i <span class="kw">in</span> <span class="bu">range</span>(longest):</span>
+<span id="cb245-5"><a href="#cb245-5" aria-hidden="true" tabindex="-1"></a>        row <span class="op">=</span> {r: (v[i] <span class="cf">if</span> i <span class="op">&lt;</span> <span class="bu">len</span>(v) <span class="cf">else</span> <span class="st">&quot;MISSING&quot;</span>) <span class="cf">for</span> r, v <span class="kw">in</span> seqs.items()}</span>
+<span id="cb245-6"><a href="#cb245-6" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> <span class="bu">len</span>(<span class="bu">set</span>(row.values())) <span class="op">&gt;</span> <span class="dv">1</span>:               <span class="co"># the calls differ between ranks</span></span>
+<span id="cb245-7"><a href="#cb245-7" aria-hidden="true" tabindex="-1"></a>            <span class="cf">return</span> i, row</span>
+<span id="cb245-8"><a href="#cb245-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="va">None</span></span></code></pre></div>
 </div>
 <p>With three normal call lists (20 calls each) and the call list of
 rank 3 (16 calls), the function returns
@@ -5261,13 +5270,13 @@ ranks from the book root, and compare the last lines.</p>
 <p>labs/ch12_desync_b300.py · B300 · 4 gloo ranks · last lines of each
 run</p>
 </div>
-<div class="sourceCode" id="cb241"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb241-1"><a href="#cb241-1" aria-hidden="true" tabindex="-1"></a>$ DIST_BACKEND<span class="op">=</span>gloo torchrun <span class="op">--</span>standalone <span class="op">--</span>nproc_per_node<span class="op">=</span><span class="dv">4</span> labs<span class="op">/</span>ch12_desync_b300.py bug</span>
-<span id="cb241-2"><a href="#cb241-2" aria-hidden="true" tabindex="-1"></a>[rank <span class="dv">3</span>] finished loop, completed <span class="dv">4</span> gradient <span class="bu">all</span><span class="op">-</span>reduces</span>
-<span id="cb241-3"><a href="#cb241-3" aria-hidden="true" tabindex="-1"></a>[rank2]: <span class="pp">RuntimeError</span>: [...<span class="op">/</span>gloo<span class="op">/</span>transport<span class="op">/</span>tcp<span class="op">/</span>unbound_buffer.cc:<span class="dv">78</span>] Timed out waiting <span class="dv">20000</span><span class="er">ms</span> <span class="cf">for</span> recv operation to complete</span>
-<span id="cb241-4"><a href="#cb241-4" aria-hidden="true" tabindex="-1"></a>$ DIST_BACKEND<span class="op">=</span>gloo torchrun <span class="op">--</span>standalone <span class="op">--</span>nproc_per_node<span class="op">=</span><span class="dv">4</span> labs<span class="op">/</span>ch12_desync_b300.py fixed</span>
-<span id="cb241-5"><a href="#cb241-5" aria-hidden="true" tabindex="-1"></a>[rank <span class="dv">0</span>] finished loop, completed <span class="dv">4</span> gradient <span class="bu">all</span><span class="op">-</span>reduces</span>
-<span id="cb241-6"><a href="#cb241-6" aria-hidden="true" tabindex="-1"></a>PASS: <span class="bu">all</span> ranks finished</span></code></pre></div>
+<div class="sourceCode" id="cb247"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb247-1"><a href="#cb247-1" aria-hidden="true" tabindex="-1"></a>$ DIST_BACKEND<span class="op">=</span>gloo torchrun <span class="op">--</span>standalone <span class="op">--</span>nproc_per_node<span class="op">=</span><span class="dv">4</span> labs<span class="op">/</span>ch12_desync_b300.py bug</span>
+<span id="cb247-2"><a href="#cb247-2" aria-hidden="true" tabindex="-1"></a>[rank <span class="dv">3</span>] finished loop, completed <span class="dv">4</span> gradient <span class="bu">all</span><span class="op">-</span>reduces</span>
+<span id="cb247-3"><a href="#cb247-3" aria-hidden="true" tabindex="-1"></a>[rank2]: <span class="pp">RuntimeError</span>: [...<span class="op">/</span>gloo<span class="op">/</span>transport<span class="op">/</span>tcp<span class="op">/</span>unbound_buffer.cc:<span class="dv">78</span>] Timed out waiting <span class="dv">20000</span><span class="er">ms</span> <span class="cf">for</span> recv operation to complete</span>
+<span id="cb247-4"><a href="#cb247-4" aria-hidden="true" tabindex="-1"></a>$ DIST_BACKEND<span class="op">=</span>gloo torchrun <span class="op">--</span>standalone <span class="op">--</span>nproc_per_node<span class="op">=</span><span class="dv">4</span> labs<span class="op">/</span>ch12_desync_b300.py fixed</span>
+<span id="cb247-5"><a href="#cb247-5" aria-hidden="true" tabindex="-1"></a>[rank <span class="dv">0</span>] finished loop, completed <span class="dv">4</span> gradient <span class="bu">all</span><span class="op">-</span>reduces</span>
+<span id="cb247-6"><a href="#cb247-6" aria-hidden="true" tabindex="-1"></a>PASS: <span class="bu">all</span> ranks finished</span></code></pre></div>
 </div>
 <p>The bug run stops after about 31 s, when gloo’s own 20000 ms timeout
 fires. The fixed run ends with PASS on every rank.</p>
@@ -5348,11 +5357,11 @@ data-reference="ch12:fitting-a-70b-model-onto-64-gpus">4.6</a>: 4 B ×
 shard + 12 B × shard/dp + 20 ×
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>10</mn><mn>9</mn></msup><annotation encoding="application/x-tex">10^{9}</annotation></semantics></math>
 B.</p>
-<p>The step time has four parts: step = t<sub>pipe</sub> + the exposed
-reduce-scatter + the exposed all-gather + TP
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mtext mathvariant="normal">step</mtext></msub><mo>=</mo><msub><mi>t</mi><mtext mathvariant="normal">pipe</mtext></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">RS,exp</mtext></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">AG,exp</mtext></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">TP</mtext></msub></mrow><annotation encoding="application/x-tex">t_{\text{step}} = t_{\text{pipe}} + t_{\text{RS,exp}} + t_{\text{AG,exp}} + t_{\text{TP}}</annotation></semantics></math>).
-The t<sub>pipe</sub> includes forward and backward, and backward is 2/3
-of t<sub>pipe</sub>.</p>
+<p>The step time sums four parts:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mtext mathvariant="normal">step</mtext></msub><mo>=</mo><msub><mi>t</mi><mtext mathvariant="normal">pipe</mtext></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">RS,exp</mtext></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">AG,exp</mtext></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">TP</mtext></msub></mrow><annotation encoding="application/x-tex">t_{\text{step}} = t_{\text{pipe}} + t_{\text{RS,exp}} + t_{\text{AG,exp}} + t_{\text{TP}}</annotation></semantics></math>
+(pipeline time plus exposed reduce-scatter, exposed all-gather, and
+tensor-parallel communication). The t<sub>pipe</sub> includes forward
+and backward, and backward is 2/3 of t<sub>pipe</sub>.</p>
 <p><strong>(a)</strong> The goal is the step time of the team’s choice,
 (8, 1, 8), because every other layout is compared with it. Find each
 part of the step time, then add them.</p>
@@ -5678,8 +5687,9 @@ targeted fixes.</p></li>
 <li><p>Size distributed training and inference memory, collectives, and
 overlap from bytes and bandwidth.</p></li>
 </ul>
-<p>Part VI applies this exact hardware stack inside Python-native kernel
-DSLs: Chapter 13 (<a href="ch13.html#ch13">CuTe DSL in Python</a>) and Chapter 14
+<p>Part VI synthesizes the compiler and ecosystem layer behind these
+kernels: Chapter 13 (<a href="ch13.html#ch13">CuTe DSL internals, MLIR
+compilation, and zero-overhead PyTorch integration</a>) and Chapter 14
 (<a href="ch14.html#ch14">Python-native CUDA: cuTile, cuda.core, Helion and
 TileLang</a>). Review any shaky calculation via the section <a
 href="#ch12:retro" data-reference-type="ref"
@@ -5778,7 +5788,7 @@ data-reference="ch12:cuda-graphs-the-fix-when-many-small-">6.4</a>).</p>
 </div>
 </div>
 </section>
-</section><nav class="pager"><a rel="prev" href="ch11.html">&larr; Profiling, Debugging & Determinism</a><a href="../index.html">Contents</a><a rel="next" href="ch13.html">CuTe DSL in Python &rarr;</a></nav>
+</section><nav class="pager"><a rel="prev" href="ch11.html"><span class="dir">&larr; Previous</span><span class="t">Profiling, Debugging & Determinism</span></a><a class="contents" href="../index.html">Contents</a><a rel="next" href="ch13.html"><span class="dir">Next &rarr;</span><span class="t">CuTe DSL in Python</span></a></nav>
 </main>
 <script src="../nav.js"></script>
 </body>

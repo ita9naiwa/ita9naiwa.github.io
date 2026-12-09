@@ -8,7 +8,7 @@
 </head>
 <body>
 <button id="sidebar-toggle" type="button" aria-label="Toggle chapter list">&#9776;</button><aside class="sidebar" id="sidebar"><a class="home" href="../index.html">GPU Engineering Bible</a><ul><li class="part">Part I · Foundations</li><li><a href="ch01.html"><span class="num">01</span><span class="t">GPU Hardware, SIMT & Roofline</span></a></li><li><a href="ch02.html"><span class="num">02</span><span class="t">CUDA Core Patterns: Coalescing, Shuffle, Reduce</span></a></li><li><a href="ch03.html"><span class="num">03</span><span class="t">PTX, SASS & the Memory Model</span></a></li><li class="part">Part II · GEMM, CuTe & SMEM</li><li><a href="ch04.html"><span class="num">04</span><span class="t">The GEMM Optimization Ladder</span></a></li><li><a href="ch05.html"><span class="num">05</span><span class="t">CuTe Layout Algebra</span></a></li><li><a href="ch06.html"><span class="num">06</span><span class="t">Shared Memory Banks & Swizzling</span></a></li><li class="part">Part III · Hopper & Blackwell</li><li><a href="ch07.html"><span class="num">07</span><span class="t">Hopper TMA, mbarrier & Pipelines</span></a></li><li><a href="ch08.html"><span class="num">08</span><span class="t">Blackwell tcgen05, TMEM & CuTe DSL</span></a></li><li class="part">Part IV · Modern AI Kernels</li><li class="current"><details open><summary><a href="ch09.html"><span class="num">09</span><span class="t">FlashAttention (FA1 to FA4) & Block-Sparse Attention</span></a></summary><ul><li><a href="#ch09:memory-bound">1. Starting point: why attention is memory-bound</a></li><li><a href="#ch09:online-softmax">2. Online softmax: a softmax that eats one tile at a time</a></li><li><a href="#ch09:fa1">3. FlashAttention-1: tiling and recomputation</a></li><li><a href="#ch09:fa2">4. FlashAttention-2: how to split the work</a></li><li><a href="#ch09:fa3">5. FlashAttention-3: using Hopper’s asynchronous hardware</a></li><li><a href="#ch09:fa4">6. FlashAttention-4: Blackwell and asymmetric scaling</a></li><li><a href="#ch09:sparse">7. Block-Sparse Attention: The Same Kernel with Fewer Tiles</a></li><li><a href="#ch09:pitfalls">8. Numerical Pitfalls and a Practical Checklist</a></li><li><a href="#ch09:lab">9. Interactive lab: Online Softmax &amp; Tile Streaming Simulator</a></li><li><a href="#ch09:quiz">10. Self-check</a></li><li><a href="#ch09:labs-drills">11. Labs &amp; Exercises</a></li><li><a href="#ch09:practice">Practice problems</a></li><li><a href="#ch09:summary">12. Summary and the bridge to the next chapter</a></li><li><a href="#ch09:further">13. Further reading</a></li></ul></details></li><li><a href="ch10.html"><span class="num">10</span><span class="t">Triton, Inductor & Fusion Design</span></a></li><li class="part">Part V · Production Systems</li><li><a href="ch11.html"><span class="num">11</span><span class="t">Profiling, Debugging & Determinism</span></a></li><li><a href="ch12.html"><span class="num">12</span><span class="t">Distributed Systems & Capstone</span></a></li><li class="part">Part VI · Python-Native GPU Programming</li><li><a href="ch13.html"><span class="num">13</span><span class="t">CuTe DSL in Python</span></a></li><li><a href="ch14.html"><span class="num">14</span><span class="t">Python-Native CUDA: cuTile, cuda.core, Helion & TileLang</span></a></li><li class="part">Part VII · Frontier Kernels & Compilers</li><li><a href="ch15.html"><span class="num">15</span><span class="t">MoE, NVFP4 & Grouped GEMM</span></a></li><li><a href="ch16.html"><span class="num">16</span><span class="t">Megakernels & Persistent Scheduling</span></a></li><li><a href="ch17.html"><span class="num">17</span><span class="t">GPU Compiler Internals</span></a></li><li class="part">Library</li><li><a href="../cheatsheet.html"><span class="t">Must-Remember Cheat Sheet</span></a></li><li><a href="../references.html"><span class="t">References (Verified Library)</span></a></li><li><a href="../exercises.html"><span class="t">Exercises & Capstone Projects</span></a></li></ul></aside><main class="book">
-<nav class="pager"><a rel="prev" href="ch08.html">&larr; Blackwell tcgen05, TMEM & CuTe DSL</a><a href="../index.html">Contents</a><a rel="next" href="ch10.html">Triton, Inductor & Fusion Design &rarr;</a></nav><section id="ch09" class="level1">
+<nav class="pager"><a rel="prev" href="ch08.html"><span class="dir">&larr; Previous</span><span class="t">Blackwell tcgen05, TMEM & CuTe DSL</span></a><a class="contents" href="../index.html">Contents</a><a rel="next" href="ch10.html"><span class="dir">Next &rarr;</span><span class="t">Triton, Inductor & Fusion Design</span></a></nav><section id="ch09" class="level1">
 <h1><span class="chapter-number">Chapter 9</span> <span
 class="chapter-title">FlashAttention 1 to 4 &amp; Block-Sparse
 Attention</span></h1>
@@ -592,61 +592,173 @@ output sign to −0.0138.</p>
 <div class="code-title">
 <p>online_attention.py · one query row, scalar V · needs only NumPy</p>
 </div>
-<div class="sourceCode" id="cb162"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb162-1"><a href="#cb162-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> numpy <span class="im">as</span> np</span>
-<span id="cb162-2"><a href="#cb162-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb162-3"><a href="#cb162-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> online_attention_row(s, v, tile):</span>
-<span id="cb162-4"><a href="#cb162-4" aria-hidden="true" tabindex="-1"></a>    <span class="co">&quot;&quot;&quot;Feed the scores s (N,) and values v (N,) of one query row through tiles of size tile. Returns the output and the log-sum L = m + log(l).&quot;&quot;&quot;</span></span>
-<span id="cb162-5"><a href="#cb162-5" aria-hidden="true" tabindex="-1"></a>    m, l, O <span class="op">=</span> <span class="op">-</span>np.inf, <span class="fl">0.0</span>, <span class="fl">0.0</span>                      <span class="co"># nothing seen yet</span></span>
-<span id="cb162-6"><a href="#cb162-6" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> j <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">0</span>, <span class="bu">len</span>(s), tile):</span>
-<span id="cb162-7"><a href="#cb162-7" aria-hidden="true" tabindex="-1"></a>        sj, vj <span class="op">=</span> s[j:j <span class="op">+</span> tile], v[j:j <span class="op">+</span> tile]</span>
-<span id="cb162-8"><a href="#cb162-8" aria-hidden="true" tabindex="-1"></a>        m_new <span class="op">=</span> <span class="bu">max</span>(m, sj.<span class="bu">max</span>())</span>
-<span id="cb162-9"><a href="#cb162-9" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> m_new <span class="op">==</span> <span class="op">-</span>np.inf:                          <span class="co"># the whole tile is masked (-inf): leave the state alone</span></span>
-<span id="cb162-10"><a href="#cb162-10" aria-hidden="true" tabindex="-1"></a>            <span class="cf">continue</span></span>
-<span id="cb162-11"><a href="#cb162-11" aria-hidden="true" tabindex="-1"></a>        alpha <span class="op">=</span> <span class="fl">0.0</span> <span class="cf">if</span> m <span class="op">==</span> <span class="op">-</span>np.inf <span class="cf">else</span> np.exp(m <span class="op">-</span> m_new)   <span class="co"># avoid (-inf) - (-inf) = NaN</span></span>
-<span id="cb162-12"><a href="#cb162-12" aria-hidden="true" tabindex="-1"></a>        p <span class="op">=</span> np.exp(sj <span class="op">-</span> m_new)                        <span class="co"># weights of this tile (relative to the new max)</span></span>
-<span id="cb162-13"><a href="#cb162-13" aria-hidden="true" tabindex="-1"></a>        l <span class="op">=</span> alpha <span class="op">*</span> l <span class="op">+</span> p.<span class="bu">sum</span>()                       <span class="co"># move the running sum to the new reference point and add this tile</span></span>
-<span id="cb162-14"><a href="#cb162-14" aria-hidden="true" tabindex="-1"></a>        O <span class="op">=</span> alpha <span class="op">*</span> O <span class="op">+</span> p <span class="op">@</span> vj                        <span class="co"># the running weighted sum moves with the same alpha</span></span>
-<span id="cb162-15"><a href="#cb162-15" aria-hidden="true" tabindex="-1"></a>        m <span class="op">=</span> m_new</span>
-<span id="cb162-16"><a href="#cb162-16" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> (O <span class="op">/</span> l <span class="cf">if</span> l <span class="op">&gt;</span> <span class="dv">0</span> <span class="cf">else</span> <span class="fl">0.0</span>), (m <span class="op">+</span> np.log(l) <span class="cf">if</span> l <span class="op">&gt;</span> <span class="dv">0</span> <span class="cf">else</span> <span class="op">-</span>np.inf)</span>
-<span id="cb162-17"><a href="#cb162-17" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb162-18"><a href="#cb162-18" aria-hidden="true" tabindex="-1"></a>s <span class="op">=</span> np.array([<span class="fl">1.</span>, <span class="fl">3.</span>, <span class="fl">2.</span>, <span class="fl">5.</span>])<span class="op">;</span> v <span class="op">=</span> np.array([<span class="fl">2.</span>, <span class="op">-</span><span class="fl">1.</span>, <span class="fl">4.</span>, <span class="fl">0.5</span>])</span>
-<span id="cb162-19"><a href="#cb162-19" aria-hidden="true" tabindex="-1"></a>out, L <span class="op">=</span> online_attention_row(s, v, tile<span class="op">=</span><span class="dv">2</span>)</span>
-<span id="cb162-20"><a href="#cb162-20" aria-hidden="true" tabindex="-1"></a>w <span class="op">=</span> np.exp(s <span class="op">-</span> s.<span class="bu">max</span>())<span class="op">;</span> <span class="bu">print</span>(out, (w <span class="op">/</span> w.<span class="bu">sum</span>()) <span class="op">@</span> v)      <span class="co"># 0.49894076..., 0.49894076...</span></span></code></pre></div>
+<div class="sourceCode" id="cb166"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb166-1"><a href="#cb166-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> numpy <span class="im">as</span> np</span>
+<span id="cb166-2"><a href="#cb166-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb166-3"><a href="#cb166-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> online_attention_row(s, v, tile):</span>
+<span id="cb166-4"><a href="#cb166-4" aria-hidden="true" tabindex="-1"></a>    <span class="co">&quot;&quot;&quot;Feed the scores s (N,) and values v (N,) of one query row through tiles of size tile. Returns the output and the log-sum L = m + log(l).&quot;&quot;&quot;</span></span>
+<span id="cb166-5"><a href="#cb166-5" aria-hidden="true" tabindex="-1"></a>    m, l, O <span class="op">=</span> <span class="op">-</span>np.inf, <span class="fl">0.0</span>, <span class="fl">0.0</span>                      <span class="co"># nothing seen yet</span></span>
+<span id="cb166-6"><a href="#cb166-6" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> j <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">0</span>, <span class="bu">len</span>(s), tile):</span>
+<span id="cb166-7"><a href="#cb166-7" aria-hidden="true" tabindex="-1"></a>        sj, vj <span class="op">=</span> s[j:j <span class="op">+</span> tile], v[j:j <span class="op">+</span> tile]</span>
+<span id="cb166-8"><a href="#cb166-8" aria-hidden="true" tabindex="-1"></a>        m_new <span class="op">=</span> <span class="bu">max</span>(m, sj.<span class="bu">max</span>())</span>
+<span id="cb166-9"><a href="#cb166-9" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> m_new <span class="op">==</span> <span class="op">-</span>np.inf:                          <span class="co"># the whole tile is masked (-inf): leave the state alone</span></span>
+<span id="cb166-10"><a href="#cb166-10" aria-hidden="true" tabindex="-1"></a>            <span class="cf">continue</span></span>
+<span id="cb166-11"><a href="#cb166-11" aria-hidden="true" tabindex="-1"></a>        alpha <span class="op">=</span> <span class="fl">0.0</span> <span class="cf">if</span> m <span class="op">==</span> <span class="op">-</span>np.inf <span class="cf">else</span> np.exp(m <span class="op">-</span> m_new)   <span class="co"># avoid (-inf) - (-inf) = NaN</span></span>
+<span id="cb166-12"><a href="#cb166-12" aria-hidden="true" tabindex="-1"></a>        p <span class="op">=</span> np.exp(sj <span class="op">-</span> m_new)                        <span class="co"># weights of this tile (relative to the new max)</span></span>
+<span id="cb166-13"><a href="#cb166-13" aria-hidden="true" tabindex="-1"></a>        l <span class="op">=</span> alpha <span class="op">*</span> l <span class="op">+</span> p.<span class="bu">sum</span>()                       <span class="co"># move the running sum to the new reference point and add this tile</span></span>
+<span id="cb166-14"><a href="#cb166-14" aria-hidden="true" tabindex="-1"></a>        O <span class="op">=</span> alpha <span class="op">*</span> O <span class="op">+</span> p <span class="op">@</span> vj                        <span class="co"># the running weighted sum moves with the same alpha</span></span>
+<span id="cb166-15"><a href="#cb166-15" aria-hidden="true" tabindex="-1"></a>        m <span class="op">=</span> m_new</span>
+<span id="cb166-16"><a href="#cb166-16" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> (O <span class="op">/</span> l <span class="cf">if</span> l <span class="op">&gt;</span> <span class="dv">0</span> <span class="cf">else</span> <span class="fl">0.0</span>), (m <span class="op">+</span> np.log(l) <span class="cf">if</span> l <span class="op">&gt;</span> <span class="dv">0</span> <span class="cf">else</span> <span class="op">-</span>np.inf)</span>
+<span id="cb166-17"><a href="#cb166-17" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb166-18"><a href="#cb166-18" aria-hidden="true" tabindex="-1"></a>s <span class="op">=</span> np.array([<span class="fl">1.</span>, <span class="fl">3.</span>, <span class="fl">2.</span>, <span class="fl">5.</span>])<span class="op">;</span> v <span class="op">=</span> np.array([<span class="fl">2.</span>, <span class="op">-</span><span class="fl">1.</span>, <span class="fl">4.</span>, <span class="fl">0.5</span>])</span>
+<span id="cb166-19"><a href="#cb166-19" aria-hidden="true" tabindex="-1"></a>out, L <span class="op">=</span> online_attention_row(s, v, tile<span class="op">=</span><span class="dv">2</span>)</span>
+<span id="cb166-20"><a href="#cb166-20" aria-hidden="true" tabindex="-1"></a>w <span class="op">=</span> np.exp(s <span class="op">-</span> s.<span class="bu">max</span>())<span class="op">;</span> <span class="bu">print</span>(out, (w <span class="op">/</span> w.<span class="bu">sum</span>()) <span class="op">@</span> v)      <span class="co"># 0.49894076..., 0.49894076...</span></span></code></pre></div>
 </div>
+<div class="code-block">
+<div class="code-title">
+<p>flash_fwd_cute.py · CuTe Python primary teaching kernel (non-causal,
+one head) · verified on B300 in labs/ch09_flash_fwd_cute_b300.py</p>
+</div>
+<div class="sourceCode" id="cb167"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb167-1"><a href="#cb167-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass, cutlass.cute <span class="im">as</span> cute</span>
+<span id="cb167-2"><a href="#cb167-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb167-3"><a href="#cb167-3" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb167-4"><a href="#cb167-4" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> flash_fwd_cute(</span>
+<span id="cb167-5"><a href="#cb167-5" aria-hidden="true" tabindex="-1"></a>    gQ: cute.Tensor, gK: cute.Tensor, gV: cute.Tensor,</span>
+<span id="cb167-6"><a href="#cb167-6" aria-hidden="true" tabindex="-1"></a>    gO: cute.Tensor, gL: cute.Tensor,</span>
+<span id="cb167-7"><a href="#cb167-7" aria-hidden="true" tabindex="-1"></a>    N: cutlass.Int32, scale: cutlass.Float32,</span>
+<span id="cb167-8"><a href="#cb167-8" aria-hidden="true" tabindex="-1"></a>    D: cutlass.Constexpr[<span class="bu">int</span>], BM: cutlass.Constexpr[<span class="bu">int</span>], BN: cutlass.Constexpr[<span class="bu">int</span>],</span>
+<span id="cb167-9"><a href="#cb167-9" aria-hidden="true" tabindex="-1"></a>):</span>
+<span id="cb167-10"><a href="#cb167-10" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()                       <span class="co"># one thread = one query row inside the CTA</span></span>
+<span id="cb167-11"><a href="#cb167-11" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()                        <span class="co"># one CTA = BM query rows (FA2 loop order)</span></span>
+<span id="cb167-12"><a href="#cb167-12" aria-hidden="true" tabindex="-1"></a>    row <span class="op">=</span> bidx <span class="op">*</span> BM <span class="op">+</span> tidx</span>
+<span id="cb167-13"><a href="#cb167-13" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb167-14"><a href="#cb167-14" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
+<span id="cb167-15"><a href="#cb167-15" aria-hidden="true" tabindex="-1"></a>    sK <span class="op">=</span> smem.allocate_tensor(cutlass.Float16, cute.make_layout((BN, D), stride<span class="op">=</span>(D, <span class="dv">1</span>)), <span class="dv">16</span>)</span>
+<span id="cb167-16"><a href="#cb167-16" aria-hidden="true" tabindex="-1"></a>    sV <span class="op">=</span> smem.allocate_tensor(cutlass.Float16, cute.make_layout((BN, D), stride<span class="op">=</span>(D, <span class="dv">1</span>)), <span class="dv">16</span>)</span>
+<span id="cb167-17"><a href="#cb167-17" aria-hidden="true" tabindex="-1"></a>    rQ <span class="op">=</span> cute.make_rmem_tensor(cute.make_layout((D,)), cutlass.Float32)</span>
+<span id="cb167-18"><a href="#cb167-18" aria-hidden="true" tabindex="-1"></a>    rO <span class="op">=</span> cute.make_rmem_tensor(cute.make_layout((D,)), cutlass.Float32)</span>
+<span id="cb167-19"><a href="#cb167-19" aria-hidden="true" tabindex="-1"></a>    rS <span class="op">=</span> cute.make_rmem_tensor(cute.make_layout((BN,)), cutlass.Float32)</span>
+<span id="cb167-20"><a href="#cb167-20" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb167-21"><a href="#cb167-21" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> d <span class="kw">in</span> cutlass.range_constexpr(D):</span>
+<span id="cb167-22"><a href="#cb167-22" aria-hidden="true" tabindex="-1"></a>        rQ[d] <span class="op">=</span> cutlass.Float32(gQ[row, d]) <span class="cf">if</span> row <span class="op">&lt;</span> N <span class="cf">else</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
+<span id="cb167-23"><a href="#cb167-23" aria-hidden="true" tabindex="-1"></a>        rO[d] <span class="op">=</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
+<span id="cb167-24"><a href="#cb167-24" aria-hidden="true" tabindex="-1"></a>    m_i, l_i <span class="op">=</span> cutlass.Float32(<span class="op">-</span><span class="fl">1.0e38</span>), cutlass.Float32(<span class="fl">0.0</span>)  <span class="co"># FP32 running max and exp sum</span></span>
+<span id="cb167-25"><a href="#cb167-25" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb167-26"><a href="#cb167-26" aria-hidden="true" tabindex="-1"></a>    start <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>)</span>
+<span id="cb167-27"><a href="#cb167-27" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> start <span class="op">&lt;</span> N:                                          <span class="co"># stream K/V tiles through SMEM</span></span>
+<span id="cb167-28"><a href="#cb167-28" aria-hidden="true" tabindex="-1"></a>        k_row <span class="op">=</span> start <span class="op">+</span> tidx</span>
+<span id="cb167-29"><a href="#cb167-29" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> tidx <span class="op">&lt;</span> BN:</span>
+<span id="cb167-30"><a href="#cb167-30" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> d <span class="kw">in</span> cutlass.range_constexpr(D):</span>
+<span id="cb167-31"><a href="#cb167-31" aria-hidden="true" tabindex="-1"></a>                <span class="cf">if</span> k_row <span class="op">&lt;</span> N:</span>
+<span id="cb167-32"><a href="#cb167-32" aria-hidden="true" tabindex="-1"></a>                    sK[tidx, d], sV[tidx, d] <span class="op">=</span> gK[k_row, d], gV[k_row, d]</span>
+<span id="cb167-33"><a href="#cb167-33" aria-hidden="true" tabindex="-1"></a>                <span class="cf">else</span>:</span>
+<span id="cb167-34"><a href="#cb167-34" aria-hidden="true" tabindex="-1"></a>                    sK[tidx, d], sV[tidx, d] <span class="op">=</span> cutlass.Float16(<span class="fl">0.0</span>), cutlass.Float16(<span class="fl">0.0</span>)</span>
+<span id="cb167-35"><a href="#cb167-35" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()</span>
+<span id="cb167-36"><a href="#cb167-36" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb167-37"><a href="#cb167-37" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> row <span class="op">&lt;</span> N:</span>
+<span id="cb167-38"><a href="#cb167-38" aria-hidden="true" tabindex="-1"></a>            tile_max <span class="op">=</span> cutlass.Float32(<span class="op">-</span><span class="fl">1.0e38</span>)</span>
+<span id="cb167-39"><a href="#cb167-39" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> <span class="bu">range</span>(BN):</span>
+<span id="cb167-40"><a href="#cb167-40" aria-hidden="true" tabindex="-1"></a>                <span class="cf">if</span> start <span class="op">+</span> j <span class="op">&lt;</span> N:</span>
+<span id="cb167-41"><a href="#cb167-41" aria-hidden="true" tabindex="-1"></a>                    dot <span class="op">=</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
+<span id="cb167-42"><a href="#cb167-42" aria-hidden="true" tabindex="-1"></a>                    <span class="cf">for</span> d <span class="kw">in</span> cutlass.range_constexpr(D):</span>
+<span id="cb167-43"><a href="#cb167-43" aria-hidden="true" tabindex="-1"></a>                        dot <span class="op">=</span> dot <span class="op">+</span> rQ[d] <span class="op">*</span> cutlass.Float32(sK[j, d])</span>
+<span id="cb167-44"><a href="#cb167-44" aria-hidden="true" tabindex="-1"></a>                    s_val <span class="op">=</span> dot <span class="op">*</span> scale</span>
+<span id="cb167-45"><a href="#cb167-45" aria-hidden="true" tabindex="-1"></a>                    rS[j] <span class="op">=</span> s_val</span>
+<span id="cb167-46"><a href="#cb167-46" aria-hidden="true" tabindex="-1"></a>                    <span class="cf">if</span> s_val <span class="op">&gt;</span> tile_max:</span>
+<span id="cb167-47"><a href="#cb167-47" aria-hidden="true" tabindex="-1"></a>                        tile_max <span class="op">=</span> s_val</span>
+<span id="cb167-48"><a href="#cb167-48" aria-hidden="true" tabindex="-1"></a>                <span class="cf">else</span>:</span>
+<span id="cb167-49"><a href="#cb167-49" aria-hidden="true" tabindex="-1"></a>                    rS[j] <span class="op">=</span> cutlass.Float32(<span class="op">-</span><span class="fl">1.0e38</span>)</span>
+<span id="cb167-50"><a href="#cb167-50" aria-hidden="true" tabindex="-1"></a>            m_new <span class="op">=</span> m_i <span class="cf">if</span> m_i <span class="op">&gt;</span> tile_max <span class="cf">else</span> tile_max</span>
+<span id="cb167-51"><a href="#cb167-51" aria-hidden="true" tabindex="-1"></a>            alpha <span class="op">=</span> cute.math.exp(m_i <span class="op">-</span> m_new) <span class="cf">if</span> l_i <span class="op">&gt;</span> cutlass.Float32(<span class="fl">0.0</span>) <span class="cf">else</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
+<span id="cb167-52"><a href="#cb167-52" aria-hidden="true" tabindex="-1"></a>            l_i <span class="op">=</span> l_i <span class="op">*</span> alpha</span>
+<span id="cb167-53"><a href="#cb167-53" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> d <span class="kw">in</span> cutlass.range_constexpr(D):</span>
+<span id="cb167-54"><a href="#cb167-54" aria-hidden="true" tabindex="-1"></a>                rO[d] <span class="op">=</span> rO[d] <span class="op">*</span> alpha</span>
+<span id="cb167-55"><a href="#cb167-55" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> <span class="bu">range</span>(BN):</span>
+<span id="cb167-56"><a href="#cb167-56" aria-hidden="true" tabindex="-1"></a>                <span class="cf">if</span> start <span class="op">+</span> j <span class="op">&lt;</span> N:</span>
+<span id="cb167-57"><a href="#cb167-57" aria-hidden="true" tabindex="-1"></a>                    p <span class="op">=</span> cute.math.exp(rS[j] <span class="op">-</span> m_new)</span>
+<span id="cb167-58"><a href="#cb167-58" aria-hidden="true" tabindex="-1"></a>                    l_i <span class="op">=</span> l_i <span class="op">+</span> p</span>
+<span id="cb167-59"><a href="#cb167-59" aria-hidden="true" tabindex="-1"></a>                    <span class="cf">for</span> d <span class="kw">in</span> cutlass.range_constexpr(D):</span>
+<span id="cb167-60"><a href="#cb167-60" aria-hidden="true" tabindex="-1"></a>                        rO[d] <span class="op">=</span> rO[d] <span class="op">+</span> p <span class="op">*</span> cutlass.Float32(sV[j, d])</span>
+<span id="cb167-61"><a href="#cb167-61" aria-hidden="true" tabindex="-1"></a>            m_i <span class="op">=</span> m_new</span>
+<span id="cb167-62"><a href="#cb167-62" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()</span>
+<span id="cb167-63"><a href="#cb167-63" aria-hidden="true" tabindex="-1"></a>        start <span class="op">=</span> start <span class="op">+</span> BN</span>
+<span id="cb167-64"><a href="#cb167-64" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb167-65"><a href="#cb167-65" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> row <span class="op">&lt;</span> N:</span>
+<span id="cb167-66"><a href="#cb167-66" aria-hidden="true" tabindex="-1"></a>        l_safe <span class="op">=</span> l_i <span class="cf">if</span> l_i <span class="op">&gt;</span> cutlass.Float32(<span class="fl">0.0</span>) <span class="cf">else</span> cutlass.Float32(<span class="fl">1.0</span>)</span>
+<span id="cb167-67"><a href="#cb167-67" aria-hidden="true" tabindex="-1"></a>        inv_l <span class="op">=</span> cutlass.Float32(<span class="fl">1.0</span>) <span class="op">/</span> l_safe</span>
+<span id="cb167-68"><a href="#cb167-68" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> d <span class="kw">in</span> cutlass.range_constexpr(D):</span>
+<span id="cb167-69"><a href="#cb167-69" aria-hidden="true" tabindex="-1"></a>            gO[row, d] <span class="op">=</span> cutlass.Float16(rO[d] <span class="op">*</span> inv_l)</span>
+<span id="cb167-70"><a href="#cb167-70" aria-hidden="true" tabindex="-1"></a>        gL[row] <span class="op">=</span> m_i <span class="op">+</span> cute.math.log(l_safe)                 <span class="co"># logsumexp read by backward</span></span></code></pre></div>
+</div>
+<p>In CuTe Python (<code>labs/ch09_flash_fwd_cute_b300.py</code>), each
+CTA owns <code>BM = 64</code> query rows (one thread per row), stages
+<code>BN = 32</code> rows of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
+and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>V</mi><annotation encoding="application/x-tex">V</annotation></semantics></math>
+into shared memory via <code>SmemAllocator</code> and
+<code>sync_threads</code>, and keeps
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>r</mi><mi>Q</mi></mrow><annotation encoding="application/x-tex">rQ</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>r</mi><mi>O</mi></mrow><annotation encoding="application/x-tex">rO</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>r</mi><mi>S</mi></mrow><annotation encoding="application/x-tex">rS</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>m</mi><mi>i</mi></msub><annotation encoding="application/x-tex">m_i</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>l</mi><mi>i</mi></msub><annotation encoding="application/x-tex">l_i</annotation></semantics></math>,
+and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>L</mi><mo>=</mo><msub><mi>m</mi><mi>i</mi></msub><mo>+</mo><mrow><mi mathvariant="normal">ln</mi><mo>&#8289;</mo></mrow><msub><mi>l</mi><mi>i</mi></msub></mrow><annotation encoding="application/x-tex">L = m_i + \ln l_i</annotation></semantics></math>
+in FP32 registers while
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>S</mi><annotation encoding="application/x-tex">S</annotation></semantics></math>
+never leaves on-chip storage. Measured on B300
+(<code>nvidia-cutlass-dsl 4.9.0</code>, log
+<code>labs/ch09_evidence/raw/ch09_flash_fwd_cute_b300.log</code>), this
+scalar teaching kernel passes at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>1</mn><mo>,</mo><mn>000</mn><mo>,</mo><mn>1</mn><mo>,</mo><mn>024</mn><mo>,</mo><mn>4</mn><mo>,</mo><mn>096</mn></mrow><annotation encoding="application/x-tex">N = 1{,}000, 1{,}024, 4{,}096</annotation></semantics></math>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">d = 64</annotation></semantics></math>,
+FP16,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">|</mo><mi>O</mi><mo>−</mo><msub><mi>O</mi><mtext mathvariant="normal">fp64</mtext></msub><mo stretchy="false" form="prefix">|</mo><mo>≤</mo><mn>1.05</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>4</mn></mrow></msup></mrow><annotation encoding="application/x-tex">\max|O - O_{\text{fp64}}| \le 1.05 \times 10^{-4}</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">|</mo><mi>L</mi><mo>−</mo><msub><mi>L</mi><mtext mathvariant="normal">fp64</mtext></msub><mo stretchy="false" form="prefix">|</mo><mo>≤</mo><mn>3.51</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>6</mn></mrow></msup></mrow><annotation encoding="application/x-tex">\max|L - L_{\text{fp64}}| \le 3.51 \times 10^{-6}</annotation></semantics></math>)
+with medians 428.72 µs, 430.65 µs, and 1,692.08 µs (2.54 TFLOP/s at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>4</mn><mo>,</mo><mn>096</mn></mrow><annotation encoding="application/x-tex">N = 4{,}096</annotation></semantics></math>)
+because its inner dot products execute on SIMT FP32 FMAs rather than
+Tensor Cores. For comparison, the same algorithm in block-level Triton
+lowers <code>tl.dot</code> directly to Tensor Cores, showing why
+production Blackwell FlashAttention-4 (section <a href="#ch09:fa4"
+data-reference-type="ref" data-reference="ch09:fa4">6</a>) combines CuTe
+Python’s explicit SMEM/register control with <code>tcgen05.mma</code>
+and TMEM:</p>
 <div class="code-block">
 <div class="code-title">
 <p>flash_fwd_sketch.py · teaching sketch (non-causal, one head) · the
 same kernel runs on B300 in labs/ch09_flash_fwd_chapter_b300.py</p>
 </div>
-<div class="sourceCode" id="cb163"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb163-1"><a href="#cb163-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> triton, triton.language <span class="im">as</span> tl</span>
-<span id="cb163-2"><a href="#cb163-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb163-3"><a href="#cb163-3" aria-hidden="true" tabindex="-1"></a><span class="at">@triton.jit</span></span>
-<span id="cb163-4"><a href="#cb163-4" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> flash_fwd(Q, K, V, O, L, stride_m, N, scale, D: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr):</span>
-<span id="cb163-5"><a href="#cb163-5" aria-hidden="true" tabindex="-1"></a>    pid <span class="op">=</span> tl.program_id(<span class="dv">0</span>)                                    <span class="co"># one program = one block of query rows (the FA2 loop order)</span></span>
-<span id="cb163-6"><a href="#cb163-6" aria-hidden="true" tabindex="-1"></a>    offs_m <span class="op">=</span> pid <span class="op">*</span> BM <span class="op">+</span> tl.arange(<span class="dv">0</span>, BM)</span>
-<span id="cb163-7"><a href="#cb163-7" aria-hidden="true" tabindex="-1"></a>    offs_d <span class="op">=</span> tl.arange(<span class="dv">0</span>, D)</span>
-<span id="cb163-8"><a href="#cb163-8" aria-hidden="true" tabindex="-1"></a>    q <span class="op">=</span> tl.load(Q <span class="op">+</span> offs_m[:, <span class="va">None</span>] <span class="op">*</span> stride_m <span class="op">+</span> offs_d[<span class="va">None</span>, :], mask<span class="op">=</span>offs_m[:, <span class="va">None</span>] <span class="op">&lt;</span> N, other<span class="op">=</span><span class="fl">0.0</span>)</span>
-<span id="cb163-9"><a href="#cb163-9" aria-hidden="true" tabindex="-1"></a>    m_i <span class="op">=</span> tl.full([BM], <span class="bu">float</span>(<span class="st">&quot;-inf&quot;</span>), tl.float32)           <span class="co"># running max (kept in FP32)</span></span>
-<span id="cb163-10"><a href="#cb163-10" aria-hidden="true" tabindex="-1"></a>    l_i <span class="op">=</span> tl.zeros([BM], tl.float32)                         <span class="co"># running sum of exp (kept in FP32)</span></span>
-<span id="cb163-11"><a href="#cb163-11" aria-hidden="true" tabindex="-1"></a>    acc <span class="op">=</span> tl.zeros([BM, D], tl.float32)                      <span class="co"># running weighted sum (kept in FP32)</span></span>
-<span id="cb163-12"><a href="#cb163-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> start <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">0</span>, N, BN):                            <span class="co"># load K/V tiles into SRAM in order</span></span>
-<span id="cb163-13"><a href="#cb163-13" aria-hidden="true" tabindex="-1"></a>        offs_n <span class="op">=</span> start <span class="op">+</span> tl.arange(<span class="dv">0</span>, BN)</span>
-<span id="cb163-14"><a href="#cb163-14" aria-hidden="true" tabindex="-1"></a>        k <span class="op">=</span> tl.load(K <span class="op">+</span> offs_n[<span class="va">None</span>, :] <span class="op">*</span> stride_m <span class="op">+</span> offs_d[:, <span class="va">None</span>], mask<span class="op">=</span>offs_n[<span class="va">None</span>, :] <span class="op">&lt;</span> N, other<span class="op">=</span><span class="fl">0.0</span>)</span>
-<span id="cb163-15"><a href="#cb163-15" aria-hidden="true" tabindex="-1"></a>        v <span class="op">=</span> tl.load(V <span class="op">+</span> offs_n[:, <span class="va">None</span>] <span class="op">*</span> stride_m <span class="op">+</span> offs_d[<span class="va">None</span>, :], mask<span class="op">=</span>offs_n[:, <span class="va">None</span>] <span class="op">&lt;</span> N, other<span class="op">=</span><span class="fl">0.0</span>)</span>
-<span id="cb163-16"><a href="#cb163-16" aria-hidden="true" tabindex="-1"></a>        s <span class="op">=</span> tl.dot(q, k) <span class="op">*</span> scale                             <span class="co"># [BM, BN] scores: S exists only in registers or shared memory</span></span>
-<span id="cb163-17"><a href="#cb163-17" aria-hidden="true" tabindex="-1"></a>        s <span class="op">=</span> tl.where(offs_n[<span class="va">None</span>, :] <span class="op">&lt;</span> N, s, <span class="bu">float</span>(<span class="st">&quot;-inf&quot;</span>))   <span class="co"># mask columns outside the sequence with -inf</span></span>
-<span id="cb163-18"><a href="#cb163-18" aria-hidden="true" tabindex="-1"></a>        m_new <span class="op">=</span> tl.maximum(m_i, tl.<span class="bu">max</span>(s, <span class="dv">1</span>))</span>
-<span id="cb163-19"><a href="#cb163-19" aria-hidden="true" tabindex="-1"></a>        m_safe <span class="op">=</span> tl.where(m_new <span class="op">==</span> <span class="bu">float</span>(<span class="st">&quot;-inf&quot;</span>), <span class="fl">0.0</span>, m_new)   <span class="co"># avoid (-inf) - (-inf) = NaN in a fully masked row</span></span>
-<span id="cb163-20"><a href="#cb163-20" aria-hidden="true" tabindex="-1"></a>        alpha <span class="op">=</span> tl.exp(m_i <span class="op">-</span> m_safe)                         <span class="co"># 0 when m_i is -inf</span></span>
-<span id="cb163-21"><a href="#cb163-21" aria-hidden="true" tabindex="-1"></a>        p <span class="op">=</span> tl.exp(s <span class="op">-</span> m_safe[:, <span class="va">None</span>])</span>
-<span id="cb163-22"><a href="#cb163-22" aria-hidden="true" tabindex="-1"></a>        l_i <span class="op">=</span> l_i <span class="op">*</span> alpha <span class="op">+</span> tl.<span class="bu">sum</span>(p, <span class="dv">1</span>)</span>
-<span id="cb163-23"><a href="#cb163-23" aria-hidden="true" tabindex="-1"></a>        acc <span class="op">=</span> acc <span class="op">*</span> alpha[:, <span class="va">None</span>] <span class="op">+</span> tl.dot(p.to(v.dtype), v)</span>
-<span id="cb163-24"><a href="#cb163-24" aria-hidden="true" tabindex="-1"></a>        m_i <span class="op">=</span> m_new</span>
-<span id="cb163-25"><a href="#cb163-25" aria-hidden="true" tabindex="-1"></a>    l_safe <span class="op">=</span> tl.where(l_i <span class="op">==</span> <span class="fl">0.0</span>, <span class="fl">1.0</span>, l_i)                  <span class="co"># empty row gives output 0</span></span>
-<span id="cb163-26"><a href="#cb163-26" aria-hidden="true" tabindex="-1"></a>    tl.store(O <span class="op">+</span> offs_m[:, <span class="va">None</span>] <span class="op">*</span> stride_m <span class="op">+</span> offs_d[<span class="va">None</span>, :], (acc <span class="op">/</span> l_safe[:, <span class="va">None</span>]).to(O.dtype.element_ty), mask<span class="op">=</span>offs_m[:, <span class="va">None</span>] <span class="op">&lt;</span> N)</span>
-<span id="cb163-27"><a href="#cb163-27" aria-hidden="true" tabindex="-1"></a>    tl.store(L <span class="op">+</span> offs_m, m_i <span class="op">+</span> tl.log(l_safe), mask<span class="op">=</span>offs_m <span class="op">&lt;</span> N)   <span class="co"># logsumexp that the backward pass reads</span></span></code></pre></div>
+<div class="sourceCode" id="cb168"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb168-1"><a href="#cb168-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> triton, triton.language <span class="im">as</span> tl</span>
+<span id="cb168-2"><a href="#cb168-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb168-3"><a href="#cb168-3" aria-hidden="true" tabindex="-1"></a><span class="at">@triton.jit</span></span>
+<span id="cb168-4"><a href="#cb168-4" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> flash_fwd(Q, K, V, O, L, stride_m, N, scale, D: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr):</span>
+<span id="cb168-5"><a href="#cb168-5" aria-hidden="true" tabindex="-1"></a>    pid <span class="op">=</span> tl.program_id(<span class="dv">0</span>)                                    <span class="co"># one program = one block of query rows (the FA2 loop order)</span></span>
+<span id="cb168-6"><a href="#cb168-6" aria-hidden="true" tabindex="-1"></a>    offs_m <span class="op">=</span> pid <span class="op">*</span> BM <span class="op">+</span> tl.arange(<span class="dv">0</span>, BM)</span>
+<span id="cb168-7"><a href="#cb168-7" aria-hidden="true" tabindex="-1"></a>    offs_d <span class="op">=</span> tl.arange(<span class="dv">0</span>, D)</span>
+<span id="cb168-8"><a href="#cb168-8" aria-hidden="true" tabindex="-1"></a>    q <span class="op">=</span> tl.load(Q <span class="op">+</span> offs_m[:, <span class="va">None</span>] <span class="op">*</span> stride_m <span class="op">+</span> offs_d[<span class="va">None</span>, :], mask<span class="op">=</span>offs_m[:, <span class="va">None</span>] <span class="op">&lt;</span> N, other<span class="op">=</span><span class="fl">0.0</span>)</span>
+<span id="cb168-9"><a href="#cb168-9" aria-hidden="true" tabindex="-1"></a>    m_i <span class="op">=</span> tl.full([BM], <span class="bu">float</span>(<span class="st">&quot;-inf&quot;</span>), tl.float32)           <span class="co"># running max (kept in FP32)</span></span>
+<span id="cb168-10"><a href="#cb168-10" aria-hidden="true" tabindex="-1"></a>    l_i <span class="op">=</span> tl.zeros([BM], tl.float32)                         <span class="co"># running sum of exp (kept in FP32)</span></span>
+<span id="cb168-11"><a href="#cb168-11" aria-hidden="true" tabindex="-1"></a>    acc <span class="op">=</span> tl.zeros([BM, D], tl.float32)                      <span class="co"># running weighted sum (kept in FP32)</span></span>
+<span id="cb168-12"><a href="#cb168-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> start <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">0</span>, N, BN):                            <span class="co"># load K/V tiles into SRAM in order</span></span>
+<span id="cb168-13"><a href="#cb168-13" aria-hidden="true" tabindex="-1"></a>        offs_n <span class="op">=</span> start <span class="op">+</span> tl.arange(<span class="dv">0</span>, BN)</span>
+<span id="cb168-14"><a href="#cb168-14" aria-hidden="true" tabindex="-1"></a>        k <span class="op">=</span> tl.load(K <span class="op">+</span> offs_n[<span class="va">None</span>, :] <span class="op">*</span> stride_m <span class="op">+</span> offs_d[:, <span class="va">None</span>], mask<span class="op">=</span>offs_n[<span class="va">None</span>, :] <span class="op">&lt;</span> N, other<span class="op">=</span><span class="fl">0.0</span>)</span>
+<span id="cb168-15"><a href="#cb168-15" aria-hidden="true" tabindex="-1"></a>        v <span class="op">=</span> tl.load(V <span class="op">+</span> offs_n[:, <span class="va">None</span>] <span class="op">*</span> stride_m <span class="op">+</span> offs_d[<span class="va">None</span>, :], mask<span class="op">=</span>offs_n[:, <span class="va">None</span>] <span class="op">&lt;</span> N, other<span class="op">=</span><span class="fl">0.0</span>)</span>
+<span id="cb168-16"><a href="#cb168-16" aria-hidden="true" tabindex="-1"></a>        s <span class="op">=</span> tl.dot(q, k) <span class="op">*</span> scale                             <span class="co"># [BM, BN] scores: S exists only in registers or shared memory</span></span>
+<span id="cb168-17"><a href="#cb168-17" aria-hidden="true" tabindex="-1"></a>        s <span class="op">=</span> tl.where(offs_n[<span class="va">None</span>, :] <span class="op">&lt;</span> N, s, <span class="bu">float</span>(<span class="st">&quot;-inf&quot;</span>))   <span class="co"># mask columns outside the sequence with -inf</span></span>
+<span id="cb168-18"><a href="#cb168-18" aria-hidden="true" tabindex="-1"></a>        m_new <span class="op">=</span> tl.maximum(m_i, tl.<span class="bu">max</span>(s, <span class="dv">1</span>))</span>
+<span id="cb168-19"><a href="#cb168-19" aria-hidden="true" tabindex="-1"></a>        m_safe <span class="op">=</span> tl.where(m_new <span class="op">==</span> <span class="bu">float</span>(<span class="st">&quot;-inf&quot;</span>), <span class="fl">0.0</span>, m_new)   <span class="co"># avoid (-inf) - (-inf) = NaN in a fully masked row</span></span>
+<span id="cb168-20"><a href="#cb168-20" aria-hidden="true" tabindex="-1"></a>        alpha <span class="op">=</span> tl.exp(m_i <span class="op">-</span> m_safe)                         <span class="co"># 0 when m_i is -inf</span></span>
+<span id="cb168-21"><a href="#cb168-21" aria-hidden="true" tabindex="-1"></a>        p <span class="op">=</span> tl.exp(s <span class="op">-</span> m_safe[:, <span class="va">None</span>])</span>
+<span id="cb168-22"><a href="#cb168-22" aria-hidden="true" tabindex="-1"></a>        l_i <span class="op">=</span> l_i <span class="op">*</span> alpha <span class="op">+</span> tl.<span class="bu">sum</span>(p, <span class="dv">1</span>)</span>
+<span id="cb168-23"><a href="#cb168-23" aria-hidden="true" tabindex="-1"></a>        acc <span class="op">=</span> acc <span class="op">*</span> alpha[:, <span class="va">None</span>] <span class="op">+</span> tl.dot(p.to(v.dtype), v)</span>
+<span id="cb168-24"><a href="#cb168-24" aria-hidden="true" tabindex="-1"></a>        m_i <span class="op">=</span> m_new</span>
+<span id="cb168-25"><a href="#cb168-25" aria-hidden="true" tabindex="-1"></a>    l_safe <span class="op">=</span> tl.where(l_i <span class="op">==</span> <span class="fl">0.0</span>, <span class="fl">1.0</span>, l_i)                  <span class="co"># empty row gives output 0</span></span>
+<span id="cb168-26"><a href="#cb168-26" aria-hidden="true" tabindex="-1"></a>    tl.store(O <span class="op">+</span> offs_m[:, <span class="va">None</span>] <span class="op">*</span> stride_m <span class="op">+</span> offs_d[<span class="va">None</span>, :], (acc <span class="op">/</span> l_safe[:, <span class="va">None</span>]).to(O.dtype.element_ty), mask<span class="op">=</span>offs_m[:, <span class="va">None</span>] <span class="op">&lt;</span> N)</span>
+<span id="cb168-27"><a href="#cb168-27" aria-hidden="true" tabindex="-1"></a>    tl.store(L <span class="op">+</span> offs_m, m_i <span class="op">+</span> tl.log(l_safe), mask<span class="op">=</span>offs_m <span class="op">&lt;</span> N)   <span class="co"># logsumexp that the backward pass reads</span></span></code></pre></div>
 </div>
 <p>In Triton (<a href="ch10.html#ch10:triton">Chapter 10, section 2</a>), each
 program instance processes one <code>BM</code>-row query tile via
@@ -795,22 +907,22 @@ so lower HBM traffic outweighs the extra matmul FLOPs:</p>
 <p>recompute_p.py · Restore P from L, then build dS from δ (NumPy, small
 sizes)</p>
 </div>
-<div class="sourceCode" id="cb164"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb164-1"><a href="#cb164-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> numpy <span class="im">as</span> np</span>
-<span id="cb164-2"><a href="#cb164-2" aria-hidden="true" tabindex="-1"></a>rng <span class="op">=</span> np.random.default_rng(<span class="dv">0</span>)</span>
-<span id="cb164-3"><a href="#cb164-3" aria-hidden="true" tabindex="-1"></a>N, d <span class="op">=</span> <span class="dv">6</span>, <span class="dv">4</span></span>
-<span id="cb164-4"><a href="#cb164-4" aria-hidden="true" tabindex="-1"></a>Q, K, V, dO <span class="op">=</span> (rng.standard_normal((N, d)) <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">4</span>))</span>
-<span id="cb164-5"><a href="#cb164-5" aria-hidden="true" tabindex="-1"></a>S <span class="op">=</span> Q <span class="op">@</span> K.T <span class="op">/</span> np.sqrt(d)</span>
-<span id="cb164-6"><a href="#cb164-6" aria-hidden="true" tabindex="-1"></a>m <span class="op">=</span> S.<span class="bu">max</span>(<span class="dv">1</span>, keepdims<span class="op">=</span><span class="va">True</span>)<span class="op">;</span> l <span class="op">=</span> np.exp(S <span class="op">-</span> m).<span class="bu">sum</span>(<span class="dv">1</span>, keepdims<span class="op">=</span><span class="va">True</span>)</span>
-<span id="cb164-7"><a href="#cb164-7" aria-hidden="true" tabindex="-1"></a>L <span class="op">=</span> m <span class="op">+</span> np.log(l)                                   <span class="co"># what the forward pass stores: one scalar per row</span></span>
-<span id="cb164-8"><a href="#cb164-8" aria-hidden="true" tabindex="-1"></a>P_naive <span class="op">=</span> np.exp(S <span class="op">-</span> m) <span class="op">/</span> l</span>
-<span id="cb164-9"><a href="#cb164-9" aria-hidden="true" tabindex="-1"></a>P_re <span class="op">=</span> np.exp(S <span class="op">-</span> L)                                <span class="co"># probabilities recomputed in backward</span></span>
-<span id="cb164-10"><a href="#cb164-10" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(np.<span class="bu">abs</span>(P_re <span class="op">-</span> P_naive).<span class="bu">max</span>())                 <span class="co"># ~1e-16</span></span>
-<span id="cb164-11"><a href="#cb164-11" aria-hidden="true" tabindex="-1"></a>O <span class="op">=</span> P_naive <span class="op">@</span> V</span>
-<span id="cb164-12"><a href="#cb164-12" aria-hidden="true" tabindex="-1"></a>delta <span class="op">=</span> (O <span class="op">*</span> dO).<span class="bu">sum</span>(<span class="dv">1</span>, keepdims<span class="op">=</span><span class="va">True</span>)              <span class="co"># δ = Σ_d O·dO  (one scalar per row)</span></span>
-<span id="cb164-13"><a href="#cb164-13" aria-hidden="true" tabindex="-1"></a>dP <span class="op">=</span> dO <span class="op">@</span> V.T</span>
-<span id="cb164-14"><a href="#cb164-14" aria-hidden="true" tabindex="-1"></a>dS <span class="op">=</span> P_re <span class="op">*</span> (dP <span class="op">-</span> delta)                            <span class="co"># without the softmax Jacobian</span></span>
-<span id="cb164-15"><a href="#cb164-15" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(np.<span class="bu">abs</span>(delta <span class="op">-</span> (P_naive <span class="op">*</span> dP).<span class="bu">sum</span>(<span class="dv">1</span>, keepdims<span class="op">=</span><span class="va">True</span>)).<span class="bu">max</span>())   <span class="co"># check the identity Σ P·dP = Σ O·dO, ~1e-16</span></span></code></pre></div>
+<div class="sourceCode" id="cb169"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb169-1"><a href="#cb169-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> numpy <span class="im">as</span> np</span>
+<span id="cb169-2"><a href="#cb169-2" aria-hidden="true" tabindex="-1"></a>rng <span class="op">=</span> np.random.default_rng(<span class="dv">0</span>)</span>
+<span id="cb169-3"><a href="#cb169-3" aria-hidden="true" tabindex="-1"></a>N, d <span class="op">=</span> <span class="dv">6</span>, <span class="dv">4</span></span>
+<span id="cb169-4"><a href="#cb169-4" aria-hidden="true" tabindex="-1"></a>Q, K, V, dO <span class="op">=</span> (rng.standard_normal((N, d)) <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">4</span>))</span>
+<span id="cb169-5"><a href="#cb169-5" aria-hidden="true" tabindex="-1"></a>S <span class="op">=</span> Q <span class="op">@</span> K.T <span class="op">/</span> np.sqrt(d)</span>
+<span id="cb169-6"><a href="#cb169-6" aria-hidden="true" tabindex="-1"></a>m <span class="op">=</span> S.<span class="bu">max</span>(<span class="dv">1</span>, keepdims<span class="op">=</span><span class="va">True</span>)<span class="op">;</span> l <span class="op">=</span> np.exp(S <span class="op">-</span> m).<span class="bu">sum</span>(<span class="dv">1</span>, keepdims<span class="op">=</span><span class="va">True</span>)</span>
+<span id="cb169-7"><a href="#cb169-7" aria-hidden="true" tabindex="-1"></a>L <span class="op">=</span> m <span class="op">+</span> np.log(l)                                   <span class="co"># what the forward pass stores: one scalar per row</span></span>
+<span id="cb169-8"><a href="#cb169-8" aria-hidden="true" tabindex="-1"></a>P_naive <span class="op">=</span> np.exp(S <span class="op">-</span> m) <span class="op">/</span> l</span>
+<span id="cb169-9"><a href="#cb169-9" aria-hidden="true" tabindex="-1"></a>P_re <span class="op">=</span> np.exp(S <span class="op">-</span> L)                                <span class="co"># probabilities recomputed in backward</span></span>
+<span id="cb169-10"><a href="#cb169-10" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(np.<span class="bu">abs</span>(P_re <span class="op">-</span> P_naive).<span class="bu">max</span>())                 <span class="co"># ~1e-16</span></span>
+<span id="cb169-11"><a href="#cb169-11" aria-hidden="true" tabindex="-1"></a>O <span class="op">=</span> P_naive <span class="op">@</span> V</span>
+<span id="cb169-12"><a href="#cb169-12" aria-hidden="true" tabindex="-1"></a>delta <span class="op">=</span> (O <span class="op">*</span> dO).<span class="bu">sum</span>(<span class="dv">1</span>, keepdims<span class="op">=</span><span class="va">True</span>)              <span class="co"># δ = Σ_d O·dO  (one scalar per row)</span></span>
+<span id="cb169-13"><a href="#cb169-13" aria-hidden="true" tabindex="-1"></a>dP <span class="op">=</span> dO <span class="op">@</span> V.T</span>
+<span id="cb169-14"><a href="#cb169-14" aria-hidden="true" tabindex="-1"></a>dS <span class="op">=</span> P_re <span class="op">*</span> (dP <span class="op">-</span> delta)                            <span class="co"># without the softmax Jacobian</span></span>
+<span id="cb169-15"><a href="#cb169-15" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(np.<span class="bu">abs</span>(delta <span class="op">-</span> (P_naive <span class="op">*</span> dP).<span class="bu">sum</span>(<span class="dv">1</span>, keepdims<span class="op">=</span><span class="va">True</span>)).<span class="bu">max</span>())   <span class="co"># check the identity Σ P·dP = Σ O·dO, ~1e-16</span></span></code></pre></div>
 </div>
 <p>Both checks match to float64 machine precision (1e-16).
 FlashAttention-2 collapses
@@ -1567,17 +1679,17 @@ C++ templates; <code>flash_attn/cute/flash_fwd_sm100.py</code> (commit
 <p>flash_fwd_sm100.py · lines 672 and 681–689 (CuTe DSL, indentation
 reduced)</p>
 </div>
-<div class="sourceCode" id="cb165"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb165-1"><a href="#cb165-1" aria-hidden="true" tabindex="-1"></a>cta_group <span class="op">=</span> tcgen05.CtaGroup.TWO <span class="cf">if</span> <span class="va">self</span>.use_2cta_instrs <span class="cf">else</span> tcgen05.CtaGroup.ONE</span>
-<span id="cb165-2"><a href="#cb165-2" aria-hidden="true" tabindex="-1"></a>tiled_mma_qk <span class="op">=</span> sm100_utils_basic.make_trivial_tiled_mma(</span>
-<span id="cb165-3"><a href="#cb165-3" aria-hidden="true" tabindex="-1"></a>    <span class="va">self</span>.q_dtype,</span>
-<span id="cb165-4"><a href="#cb165-4" aria-hidden="true" tabindex="-1"></a>    <span class="va">self</span>.q_dtype,</span>
-<span id="cb165-5"><a href="#cb165-5" aria-hidden="true" tabindex="-1"></a>    q_major_mode,</span>
-<span id="cb165-6"><a href="#cb165-6" aria-hidden="true" tabindex="-1"></a>    k_major_mode,</span>
-<span id="cb165-7"><a href="#cb165-7" aria-hidden="true" tabindex="-1"></a>    <span class="va">self</span>.qk_acc_dtype,</span>
-<span id="cb165-8"><a href="#cb165-8" aria-hidden="true" tabindex="-1"></a>    cta_group,</span>
-<span id="cb165-9"><a href="#cb165-9" aria-hidden="true" tabindex="-1"></a>    <span class="va">self</span>.mma_tiler_qk[:<span class="dv">2</span>],</span>
-<span id="cb165-10"><a href="#cb165-10" aria-hidden="true" tabindex="-1"></a>)</span></code></pre></div>
+<div class="sourceCode" id="cb170"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb170-1"><a href="#cb170-1" aria-hidden="true" tabindex="-1"></a>cta_group <span class="op">=</span> tcgen05.CtaGroup.TWO <span class="cf">if</span> <span class="va">self</span>.use_2cta_instrs <span class="cf">else</span> tcgen05.CtaGroup.ONE</span>
+<span id="cb170-2"><a href="#cb170-2" aria-hidden="true" tabindex="-1"></a>tiled_mma_qk <span class="op">=</span> sm100_utils_basic.make_trivial_tiled_mma(</span>
+<span id="cb170-3"><a href="#cb170-3" aria-hidden="true" tabindex="-1"></a>    <span class="va">self</span>.q_dtype,</span>
+<span id="cb170-4"><a href="#cb170-4" aria-hidden="true" tabindex="-1"></a>    <span class="va">self</span>.q_dtype,</span>
+<span id="cb170-5"><a href="#cb170-5" aria-hidden="true" tabindex="-1"></a>    q_major_mode,</span>
+<span id="cb170-6"><a href="#cb170-6" aria-hidden="true" tabindex="-1"></a>    k_major_mode,</span>
+<span id="cb170-7"><a href="#cb170-7" aria-hidden="true" tabindex="-1"></a>    <span class="va">self</span>.qk_acc_dtype,</span>
+<span id="cb170-8"><a href="#cb170-8" aria-hidden="true" tabindex="-1"></a>    cta_group,</span>
+<span id="cb170-9"><a href="#cb170-9" aria-hidden="true" tabindex="-1"></a>    <span class="va">self</span>.mma_tiler_qk[:<span class="dv">2</span>],</span>
+<span id="cb170-10"><a href="#cb170-10" aria-hidden="true" tabindex="-1"></a>)</span></code></pre></div>
 </div>
 <p>Here <code>make_trivial_tiled_mma</code> binds element dtypes, tile
 major modes, the FP32 accumulator,
@@ -2089,29 +2201,29 @@ keep real speedups below the ideal tile ratio.</p>
 <p>block_sparse_loop.py · skip tiles (NumPy, same loop structure as
 FA)</p>
 </div>
-<div class="sourceCode" id="cb166"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb166-1"><a href="#cb166-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> numpy <span class="im">as</span> np</span>
-<span id="cb166-2"><a href="#cb166-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb166-3"><a href="#cb166-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> block_sparse_attention(Q, K, V, block_mask, Br, Bc):</span>
-<span id="cb166-4"><a href="#cb166-4" aria-hidden="true" tabindex="-1"></a>    <span class="co">&quot;&quot;&quot;block_mask[i][j] = 1 computes the (Q block i, K block j) tile. 0 skips both the load and the compute.&quot;&quot;&quot;</span></span>
-<span id="cb166-5"><a href="#cb166-5" aria-hidden="true" tabindex="-1"></a>    N, d <span class="op">=</span> Q.shape</span>
-<span id="cb166-6"><a href="#cb166-6" aria-hidden="true" tabindex="-1"></a>    O <span class="op">=</span> np.zeros_like(Q)</span>
-<span id="cb166-7"><a href="#cb166-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> i <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">0</span>, N, Br):</span>
-<span id="cb166-8"><a href="#cb166-8" aria-hidden="true" tabindex="-1"></a>        q <span class="op">=</span> Q[i:i <span class="op">+</span> Br]</span>
-<span id="cb166-9"><a href="#cb166-9" aria-hidden="true" tabindex="-1"></a>        m <span class="op">=</span> np.full(<span class="bu">len</span>(q), <span class="op">-</span>np.inf)<span class="op">;</span> l <span class="op">=</span> np.zeros(<span class="bu">len</span>(q))<span class="op">;</span> acc <span class="op">=</span> np.zeros_like(q)</span>
-<span id="cb166-10"><a href="#cb166-10" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> j <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">0</span>, N, Bc):</span>
-<span id="cb166-11"><a href="#cb166-11" aria-hidden="true" tabindex="-1"></a>            <span class="cf">if</span> <span class="kw">not</span> block_mask[i <span class="op">//</span> Br][j <span class="op">//</span> Bc]:</span>
-<span id="cb166-12"><a href="#cb166-12" aria-hidden="true" tabindex="-1"></a>                <span class="cf">continue</span>                                  <span class="co"># do not even read this tile from HBM</span></span>
-<span id="cb166-13"><a href="#cb166-13" aria-hidden="true" tabindex="-1"></a>            s <span class="op">=</span> q <span class="op">@</span> K[j:j <span class="op">+</span> Bc].T <span class="op">/</span> np.sqrt(d)</span>
-<span id="cb166-14"><a href="#cb166-14" aria-hidden="true" tabindex="-1"></a>            m_new <span class="op">=</span> np.maximum(m, s.<span class="bu">max</span>(<span class="dv">1</span>))</span>
-<span id="cb166-15"><a href="#cb166-15" aria-hidden="true" tabindex="-1"></a>            m_safe <span class="op">=</span> np.where(np.isinf(m_new), <span class="fl">0.0</span>, m_new)    <span class="co"># protect fully masked rows</span></span>
-<span id="cb166-16"><a href="#cb166-16" aria-hidden="true" tabindex="-1"></a>            alpha <span class="op">=</span> np.exp(m <span class="op">-</span> m_safe)                        <span class="co"># 0 when m = -inf</span></span>
-<span id="cb166-17"><a href="#cb166-17" aria-hidden="true" tabindex="-1"></a>            p <span class="op">=</span> np.exp(s <span class="op">-</span> m_safe[:, <span class="va">None</span>])</span>
-<span id="cb166-18"><a href="#cb166-18" aria-hidden="true" tabindex="-1"></a>            l <span class="op">=</span> alpha <span class="op">*</span> l <span class="op">+</span> p.<span class="bu">sum</span>(<span class="dv">1</span>)</span>
-<span id="cb166-19"><a href="#cb166-19" aria-hidden="true" tabindex="-1"></a>            acc <span class="op">=</span> alpha[:, <span class="va">None</span>] <span class="op">*</span> acc <span class="op">+</span> p <span class="op">@</span> V[j:j <span class="op">+</span> Bc]</span>
-<span id="cb166-20"><a href="#cb166-20" aria-hidden="true" tabindex="-1"></a>            m <span class="op">=</span> m_new</span>
-<span id="cb166-21"><a href="#cb166-21" aria-hidden="true" tabindex="-1"></a>        O[i:i <span class="op">+</span> Br] <span class="op">=</span> acc <span class="op">/</span> np.where(l <span class="op">==</span> <span class="dv">0</span>, <span class="fl">1.0</span>, l)[:, <span class="va">None</span>]  <span class="co"># a row that saw nothing = output 0</span></span>
-<span id="cb166-22"><a href="#cb166-22" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> O</span></code></pre></div>
+<div class="sourceCode" id="cb171"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb171-1"><a href="#cb171-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> numpy <span class="im">as</span> np</span>
+<span id="cb171-2"><a href="#cb171-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb171-3"><a href="#cb171-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> block_sparse_attention(Q, K, V, block_mask, Br, Bc):</span>
+<span id="cb171-4"><a href="#cb171-4" aria-hidden="true" tabindex="-1"></a>    <span class="co">&quot;&quot;&quot;block_mask[i][j] = 1 computes the (Q block i, K block j) tile. 0 skips both the load and the compute.&quot;&quot;&quot;</span></span>
+<span id="cb171-5"><a href="#cb171-5" aria-hidden="true" tabindex="-1"></a>    N, d <span class="op">=</span> Q.shape</span>
+<span id="cb171-6"><a href="#cb171-6" aria-hidden="true" tabindex="-1"></a>    O <span class="op">=</span> np.zeros_like(Q)</span>
+<span id="cb171-7"><a href="#cb171-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> i <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">0</span>, N, Br):</span>
+<span id="cb171-8"><a href="#cb171-8" aria-hidden="true" tabindex="-1"></a>        q <span class="op">=</span> Q[i:i <span class="op">+</span> Br]</span>
+<span id="cb171-9"><a href="#cb171-9" aria-hidden="true" tabindex="-1"></a>        m <span class="op">=</span> np.full(<span class="bu">len</span>(q), <span class="op">-</span>np.inf)<span class="op">;</span> l <span class="op">=</span> np.zeros(<span class="bu">len</span>(q))<span class="op">;</span> acc <span class="op">=</span> np.zeros_like(q)</span>
+<span id="cb171-10"><a href="#cb171-10" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> j <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">0</span>, N, Bc):</span>
+<span id="cb171-11"><a href="#cb171-11" aria-hidden="true" tabindex="-1"></a>            <span class="cf">if</span> <span class="kw">not</span> block_mask[i <span class="op">//</span> Br][j <span class="op">//</span> Bc]:</span>
+<span id="cb171-12"><a href="#cb171-12" aria-hidden="true" tabindex="-1"></a>                <span class="cf">continue</span>                                  <span class="co"># do not even read this tile from HBM</span></span>
+<span id="cb171-13"><a href="#cb171-13" aria-hidden="true" tabindex="-1"></a>            s <span class="op">=</span> q <span class="op">@</span> K[j:j <span class="op">+</span> Bc].T <span class="op">/</span> np.sqrt(d)</span>
+<span id="cb171-14"><a href="#cb171-14" aria-hidden="true" tabindex="-1"></a>            m_new <span class="op">=</span> np.maximum(m, s.<span class="bu">max</span>(<span class="dv">1</span>))</span>
+<span id="cb171-15"><a href="#cb171-15" aria-hidden="true" tabindex="-1"></a>            m_safe <span class="op">=</span> np.where(np.isinf(m_new), <span class="fl">0.0</span>, m_new)    <span class="co"># protect fully masked rows</span></span>
+<span id="cb171-16"><a href="#cb171-16" aria-hidden="true" tabindex="-1"></a>            alpha <span class="op">=</span> np.exp(m <span class="op">-</span> m_safe)                        <span class="co"># 0 when m = -inf</span></span>
+<span id="cb171-17"><a href="#cb171-17" aria-hidden="true" tabindex="-1"></a>            p <span class="op">=</span> np.exp(s <span class="op">-</span> m_safe[:, <span class="va">None</span>])</span>
+<span id="cb171-18"><a href="#cb171-18" aria-hidden="true" tabindex="-1"></a>            l <span class="op">=</span> alpha <span class="op">*</span> l <span class="op">+</span> p.<span class="bu">sum</span>(<span class="dv">1</span>)</span>
+<span id="cb171-19"><a href="#cb171-19" aria-hidden="true" tabindex="-1"></a>            acc <span class="op">=</span> alpha[:, <span class="va">None</span>] <span class="op">*</span> acc <span class="op">+</span> p <span class="op">@</span> V[j:j <span class="op">+</span> Bc]</span>
+<span id="cb171-20"><a href="#cb171-20" aria-hidden="true" tabindex="-1"></a>            m <span class="op">=</span> m_new</span>
+<span id="cb171-21"><a href="#cb171-21" aria-hidden="true" tabindex="-1"></a>        O[i:i <span class="op">+</span> Br] <span class="op">=</span> acc <span class="op">/</span> np.where(l <span class="op">==</span> <span class="dv">0</span>, <span class="fl">1.0</span>, l)[:, <span class="va">None</span>]  <span class="co"># a row that saw nothing = output 0</span></span>
+<span id="cb171-22"><a href="#cb171-22" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> O</span></code></pre></div>
 </div>
 </section>
 <section id="ch09:nsa-learn-which-blocks-to-pick" class="level3">
@@ -2193,6 +2305,48 @@ per-query-block
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mi>Q</mi></mrow><annotation encoding="application/x-tex">dQ</annotation></semantics></math>,
 and per-KV-block
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mi>K</mi><mi>/</mi><mi>d</mi><mi>V</mi></mrow><annotation encoding="application/x-tex">dK/dV</annotation></semantics></math>.</p>
+<p><strong>Measured B300 block-sparse crossover vs. dense SDPA
+(<code>labs/ch09_block_sparse_b300.py</code>, log
+<code>labs/pass_c1_evidence/ch09_block_sparse_b300.log</code>):</strong>
+On B300
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>B</mi><mo>=</mo><mn>2</mn><mo>,</mo><mi>H</mi><mo>=</mo><mn>16</mn><mo>,</mo><mi>d</mi><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">B=2, H=16, d=128</annotation></semantics></math>,
+BF16), dense <code>scaled_dot_product_attention</code> runs in
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.614</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">0.614\text{ ms}</annotation></semantics></math>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>,</mo><mn>791.6</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> TFLOP/s</mtext></mrow></mrow><annotation encoding="application/x-tex">1{,}791.6\text{ TFLOP/s}</annotation></semantics></math>)
+at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>8</mn><mo>,</mo><mn>192</mn></mrow><annotation encoding="application/x-tex">N=8{,}192</annotation></semantics></math>
+and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2.392</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">2.392\text{ ms}</annotation></semantics></math>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>,</mo><mn>838.5</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> TFLOP/s</mtext></mrow></mrow><annotation encoding="application/x-tex">1{,}838.5\text{ TFLOP/s}</annotation></semantics></math>)
+at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>16</mn><mo>,</mo><mn>384</mn></mrow><annotation encoding="application/x-tex">N=16{,}384</annotation></semantics></math>.
+Block-sparse FlexAttention incurs lower per-tile Tensor Core efficiency
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>305</mn><annotation encoding="application/x-tex">305</annotation></semantics></math>–<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>517</mn><annotation encoding="application/x-tex">517</annotation></semantics></math>
+real TFLOP/s), so sparse masking only beats dense once kept-block
+density drops below
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>∼</mo><mn>25</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">\sim 25\%</annotation></semantics></math>:
+at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>8</mn><mo>,</mo><mn>192</mn></mrow><annotation encoding="application/x-tex">N=8{,}192</annotation></semantics></math>,
+sliding window
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">win</mtext><mo>=</mo><mn>2</mn><mo>,</mo><mn>048</mn></mrow><annotation encoding="application/x-tex">\text{win} = 2{,}048</annotation></semantics></math>
+(24.4% kept) crosses over at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.571</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">0.571\text{ ms}</annotation></semantics></math>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.07</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">1.07\times</annotation></semantics></math>)
+and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">win</mtext><mo>=</mo><mn>512</mn></mrow><annotation encoding="application/x-tex">\text{win} = 512</annotation></semantics></math>
+(9.0% kept) reaches <strong>0.300 ms
+(2.04<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>×</mi><annotation encoding="application/x-tex">\times</annotation></semantics></math>,
+3,659.6 effective TFLOP/s)</strong>; at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>16</mn><mo>,</mo><mn>384</mn></mrow><annotation encoding="application/x-tex">N=16{,}384</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">win</mtext><mo>=</mo><mn>2</mn><mo>,</mo><mn>048</mn></mrow><annotation encoding="application/x-tex">\text{win} = 2{,}048</annotation></semantics></math>
+(13.1% kept) reaches
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.617</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">1.617\text{ ms}</annotation></semantics></math>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.48</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">1.48\times</annotation></semantics></math>)
+and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">win</mtext><mo>=</mo><mn>1</mn><mo>,</mo><mn>024</mn></mrow><annotation encoding="application/x-tex">\text{win} = 1{,}024</annotation></semantics></math>
+(7.5% kept) reaches <strong>1.086 ms
+(2.20<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>×</mi><annotation encoding="application/x-tex">\times</annotation></semantics></math>,
+4,050.9 effective TFLOP/s)</strong>.</p>
 </section>
 </section>
 <section id="ch09:pitfalls" class="level2">
@@ -2557,6 +2711,9 @@ available:</p>
 <pre><code># Lab (needs only NumPy, a few seconds on a CPU)
 python labs/ch09_flash_attention_triton.py
 
+# CuTe Python primary teaching kernel on B300 (nvidia-cutlass-dsl 4.9.0)
+python labs/ch09_flash_fwd_cute_b300.py
+
 # Exercise tests (check the hand-calculated answers)
 python -m pytest -q exercises/test_part2.py -k ex09</code></pre>
 </div>
@@ -2602,8 +2759,20 @@ checks pass within
 and the FP16 Triton path passes (<code>ALL CHECKS PASSED</code>) against
 float64 with max abs error 1.01e-04 (<code>causal=False</code>) and
 6.86e-04 (<code>causal=True</code>; 1.47e-04 and 5.07e-04 on a second
-run). <code>labs/ch09_flash_fwd_chapter_b300.py</code> benchmarks the
-chapter sketch at
+run). <code>labs/ch09_flash_fwd_cute_b300.py</code>
+(<code>nvidia-cutlass-dsl 4.9.0</code>,
+<code>labs/ch09_evidence/raw/ch09_flash_fwd_cute_b300.log</code>) passes
+all three shapes against float64 and <code>torch</code> SDPA
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">|</mo><mi>O</mi><mo>−</mo><msub><mi>O</mi><mtext mathvariant="normal">fp64</mtext></msub><mo stretchy="false" form="prefix">|</mo><mo>=</mo><mn>1.05</mn><mtext mathvariant="normal">e-</mtext><mn>04</mn><mo>,</mo><mn>1.03</mn><mtext mathvariant="normal">e-</mtext><mn>04</mn><mo>,</mo><mn>4.98</mn><mtext mathvariant="normal">e-</mtext><mn>05</mn></mrow><annotation encoding="application/x-tex">\max|O - O_{\text{fp64}}| = 1.05\text{e-}04, 1.03\text{e-}04, 4.98\text{e-}05</annotation></semantics></math>;
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">|</mo><mi>L</mi><mo>−</mo><msub><mi>L</mi><mtext mathvariant="normal">fp64</mtext></msub><mo stretchy="false" form="prefix">|</mo><mo>≤</mo><mn>3.51</mn><mtext mathvariant="normal">e-</mtext><mn>06</mn></mrow><annotation encoding="application/x-tex">\max|L - L_{\text{fp64}}| \le 3.51\text{e-}06</annotation></semantics></math>)
+with scalar SIMT medians 428.72 µs
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>1</mn><mo>,</mo><mn>000</mn></mrow><annotation encoding="application/x-tex">N = 1{,}000</annotation></semantics></math>),
+430.65 µs
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>1</mn><mo>,</mo><mn>024</mn></mrow><annotation encoding="application/x-tex">N = 1{,}024</annotation></semantics></math>),
+and 1,692.08 µs
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>4</mn><mo>,</mo><mn>096</mn></mrow><annotation encoding="application/x-tex">N = 4{,}096</annotation></semantics></math>,
+2.54 TFLOP/s). <code>labs/ch09_flash_fwd_chapter_b300.py</code>
+benchmarks the chapter sketch at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>1000</mn><mo>,</mo><mn>1024</mn><mo>,</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">N = 1000, 1024, 4096</annotation></semantics></math>
 (FP16,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">d = 64</annotation></semantics></math>)
@@ -2613,15 +2782,15 @@ against float64 and <code>torch</code> SDPA:</p>
 <p>python labs/ch09_flash_fwd_chapter_b300.py · output on B300
 (measured)</p>
 </div>
-<div class="sourceCode" id="cb168"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb168-1"><a href="#cb168-1" aria-hidden="true" tabindex="-1"></a>device: NVIDIA B300 SXM6 PC (<span class="dv">10</span>, <span class="dv">3</span>) torch <span class="fl">2.13.0</span><span class="op">+</span>cu130 triton <span class="fl">3.7.1</span></span>
-<span id="cb168-2"><a href="#cb168-2" aria-hidden="true" tabindex="-1"></a>N<span class="op">=</span><span class="dv">1000</span> d<span class="op">=</span><span class="dv">64</span> FP16 non<span class="op">-</span>causal: <span class="bu">max</span><span class="op">|</span>O<span class="op">-</span>ref64<span class="op">|=</span><span class="fl">1.05e-04</span> <span class="bu">max</span><span class="op">|</span>O<span class="op">-</span>sdpa<span class="op">|=</span><span class="fl">1.22e-04</span> <span class="bu">max</span><span class="op">|</span>L<span class="op">-</span>lse<span class="op">|=</span><span class="fl">6.86e-07</span> PASS</span>
-<span id="cb168-3"><a href="#cb168-3" aria-hidden="true" tabindex="-1"></a>   time us median[<span class="bu">min</span>,<span class="bu">max</span>]: chapter kernel <span class="fl">17.66</span> [<span class="fl">17.45</span>,<span class="fl">19.12</span>] (<span class="fl">14.5</span> TFLOP<span class="op">/</span>s, FLOP<span class="op">=</span><span class="fl">2.560e+08</span>)   torch SDPA <span class="fl">16.28</span> [<span class="fl">16.16</span>,<span class="fl">17.06</span>]</span>
-<span id="cb168-4"><a href="#cb168-4" aria-hidden="true" tabindex="-1"></a>N<span class="op">=</span><span class="dv">1024</span> d<span class="op">=</span><span class="dv">64</span> FP16 non<span class="op">-</span>causal: <span class="bu">max</span><span class="op">|</span>O<span class="op">-</span>ref64<span class="op">|=</span><span class="fl">1.41e-04</span> <span class="bu">max</span><span class="op">|</span>O<span class="op">-</span>sdpa<span class="op">|=</span><span class="fl">1.22e-04</span> <span class="bu">max</span><span class="op">|</span>L<span class="op">-</span>lse<span class="op">|=</span><span class="fl">6.61e-07</span> PASS</span>
-<span id="cb168-5"><a href="#cb168-5" aria-hidden="true" tabindex="-1"></a>   time us median[<span class="bu">min</span>,<span class="bu">max</span>]: chapter kernel <span class="fl">16.73</span> [<span class="fl">16.37</span>,<span class="fl">18.08</span>] (<span class="fl">16.0</span> TFLOP<span class="op">/</span>s, FLOP<span class="op">=</span><span class="fl">2.684e+08</span>)   torch SDPA <span class="fl">16.35</span> [<span class="fl">16.18</span>,<span class="fl">16.68</span>]</span>
-<span id="cb168-6"><a href="#cb168-6" aria-hidden="true" tabindex="-1"></a>N<span class="op">=</span><span class="dv">4096</span> d<span class="op">=</span><span class="dv">64</span> FP16 non<span class="op">-</span>causal: <span class="bu">max</span><span class="op">|</span>O<span class="op">-</span>ref64<span class="op">|=</span><span class="fl">4.98e-05</span> <span class="bu">max</span><span class="op">|</span>O<span class="op">-</span>sdpa<span class="op">|=</span><span class="fl">6.10e-05</span> <span class="bu">max</span><span class="op">|</span>L<span class="op">-</span>lse<span class="op">|=</span><span class="fl">1.12e-06</span> PASS</span>
-<span id="cb168-7"><a href="#cb168-7" aria-hidden="true" tabindex="-1"></a>   time us median[<span class="bu">min</span>,<span class="bu">max</span>]: chapter kernel <span class="fl">50.08</span> [<span class="fl">49.99</span>,<span class="fl">50.42</span>] (<span class="fl">85.8</span> TFLOP<span class="op">/</span>s, FLOP<span class="op">=</span><span class="fl">4.295e+09</span>)   torch SDPA <span class="fl">40.31</span> [<span class="fl">40.24</span>,<span class="fl">40.58</span>]</span>
-<span id="cb168-8"><a href="#cb168-8" aria-hidden="true" tabindex="-1"></a>ALL CHECKS PASSED</span></code></pre></div>
+<div class="sourceCode" id="cb173"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb173-1"><a href="#cb173-1" aria-hidden="true" tabindex="-1"></a>device: NVIDIA B300 SXM6 PC (<span class="dv">10</span>, <span class="dv">3</span>) torch <span class="fl">2.13.0</span><span class="op">+</span>cu130 triton <span class="fl">3.7.1</span></span>
+<span id="cb173-2"><a href="#cb173-2" aria-hidden="true" tabindex="-1"></a>N<span class="op">=</span><span class="dv">1000</span> d<span class="op">=</span><span class="dv">64</span> FP16 non<span class="op">-</span>causal: <span class="bu">max</span><span class="op">|</span>O<span class="op">-</span>ref64<span class="op">|=</span><span class="fl">1.05e-04</span> <span class="bu">max</span><span class="op">|</span>O<span class="op">-</span>sdpa<span class="op">|=</span><span class="fl">1.22e-04</span> <span class="bu">max</span><span class="op">|</span>L<span class="op">-</span>lse<span class="op">|=</span><span class="fl">6.86e-07</span> PASS</span>
+<span id="cb173-3"><a href="#cb173-3" aria-hidden="true" tabindex="-1"></a>   time us median[<span class="bu">min</span>,<span class="bu">max</span>]: chapter kernel <span class="fl">17.66</span> [<span class="fl">17.45</span>,<span class="fl">19.12</span>] (<span class="fl">14.5</span> TFLOP<span class="op">/</span>s, FLOP<span class="op">=</span><span class="fl">2.560e+08</span>)   torch SDPA <span class="fl">16.28</span> [<span class="fl">16.16</span>,<span class="fl">17.06</span>]</span>
+<span id="cb173-4"><a href="#cb173-4" aria-hidden="true" tabindex="-1"></a>N<span class="op">=</span><span class="dv">1024</span> d<span class="op">=</span><span class="dv">64</span> FP16 non<span class="op">-</span>causal: <span class="bu">max</span><span class="op">|</span>O<span class="op">-</span>ref64<span class="op">|=</span><span class="fl">1.41e-04</span> <span class="bu">max</span><span class="op">|</span>O<span class="op">-</span>sdpa<span class="op">|=</span><span class="fl">1.22e-04</span> <span class="bu">max</span><span class="op">|</span>L<span class="op">-</span>lse<span class="op">|=</span><span class="fl">6.61e-07</span> PASS</span>
+<span id="cb173-5"><a href="#cb173-5" aria-hidden="true" tabindex="-1"></a>   time us median[<span class="bu">min</span>,<span class="bu">max</span>]: chapter kernel <span class="fl">16.73</span> [<span class="fl">16.37</span>,<span class="fl">18.08</span>] (<span class="fl">16.0</span> TFLOP<span class="op">/</span>s, FLOP<span class="op">=</span><span class="fl">2.684e+08</span>)   torch SDPA <span class="fl">16.35</span> [<span class="fl">16.18</span>,<span class="fl">16.68</span>]</span>
+<span id="cb173-6"><a href="#cb173-6" aria-hidden="true" tabindex="-1"></a>N<span class="op">=</span><span class="dv">4096</span> d<span class="op">=</span><span class="dv">64</span> FP16 non<span class="op">-</span>causal: <span class="bu">max</span><span class="op">|</span>O<span class="op">-</span>ref64<span class="op">|=</span><span class="fl">4.98e-05</span> <span class="bu">max</span><span class="op">|</span>O<span class="op">-</span>sdpa<span class="op">|=</span><span class="fl">6.10e-05</span> <span class="bu">max</span><span class="op">|</span>L<span class="op">-</span>lse<span class="op">|=</span><span class="fl">1.12e-06</span> PASS</span>
+<span id="cb173-7"><a href="#cb173-7" aria-hidden="true" tabindex="-1"></a>   time us median[<span class="bu">min</span>,<span class="bu">max</span>]: chapter kernel <span class="fl">50.08</span> [<span class="fl">49.99</span>,<span class="fl">50.42</span>] (<span class="fl">85.8</span> TFLOP<span class="op">/</span>s, FLOP<span class="op">=</span><span class="fl">4.295e+09</span>)   torch SDPA <span class="fl">40.31</span> [<span class="fl">40.24</span>,<span class="fl">40.58</span>]</span>
+<span id="cb173-8"><a href="#cb173-8" aria-hidden="true" tabindex="-1"></a>ALL CHECKS PASSED</span></code></pre></div>
 </div>
 <div class="code-block">
 <div class="code-title">
@@ -4297,7 +4466,7 @@ and the release notes, such as deterministic backward.</p>
 </div>
 </div>
 </section>
-</section><nav class="pager"><a rel="prev" href="ch08.html">&larr; Blackwell tcgen05, TMEM & CuTe DSL</a><a href="../index.html">Contents</a><a rel="next" href="ch10.html">Triton, Inductor & Fusion Design &rarr;</a></nav>
+</section><nav class="pager"><a rel="prev" href="ch08.html"><span class="dir">&larr; Previous</span><span class="t">Blackwell tcgen05, TMEM & CuTe DSL</span></a><a class="contents" href="../index.html">Contents</a><a rel="next" href="ch10.html"><span class="dir">Next &rarr;</span><span class="t">Triton, Inductor & Fusion Design</span></a></nav>
 </main>
 <script src="../nav.js"></script>
 </body>
