@@ -1,0 +1,425 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Swizzle&lt;B,M,S&gt; bank-conflict matrix and live XOR transform explorer</title>
+<link rel="stylesheet" href="book.css">
+<style>
+.latin td,.latin th { text-align: center; font-family: var(--font-mono, monospace); }
+ .latin td strong { color: var(--rose); }
+ .bits-table td:nth-child(2) { font-family: var(--font-mono, monospace); letter-spacing: 2px; white-space: nowrap; }
+ .mini-note { font-size: 13px; color: var(--muted); }
+ .sw-lab-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 10px; margin: 12px 0; }
+ .sw-lab-grid.control-group { min-width: 0; }
+ .sw-lab-grid input,.sw-lab-grid select { width: 100%; min-width: 0; box-sizing: border-box; }
+ .sw-sub { margin: 18px 0 6px; font-weight: 700; color: var(--text-strong); }
+ .sw-matrix { display: grid; gap: 1px; margin: 6px 0; overflow-x: auto; font-family: var(--font-mono, monospace); }
+ .sw-cell { min-width: 15px; height: 17px; font-size: 9px; line-height: 17px; text-align: center; border-radius: 2px; color: #111; cursor: default; }
+ .sw-cell.hit { outline: 2px solid var(--text-strong); outline-offset: -2px; font-weight: 700; }
+ .sw-cell.dim { opacity:.28; }
+ .sw-hist { display: grid; grid-template-columns: repeat(32, 1fr); gap: 2px; align-items: end; height: 90px; margin: 8px 0 2px; }
+ .sw-hist div { background: var(--blue); border-radius: 2px 2px 0 0; min-height: 1px; }
+ .sw-hist div.bad { background: var(--rose); }
+ .sw-hist-axis { display: grid; grid-template-columns: repeat(32, 1fr); gap: 2px; font-size: 9px; color: var(--muted); text-align: center; }
+ .sw-bits { display: flex; flex-wrap: wrap; gap: 3px; align-items: center; margin: 3px 0; font-family: var(--font-mono, monospace); }
+ .sw-bits.lbl { width: 190px; font-size: 12px; color: var(--muted); }
+ .sw-bits.b { width: 26px; height: 26px; line-height: 26px; text-align: center; border-radius: 4px; border: 1px solid var(--border-strong); font-weight: 700; }
+ .sw-bits.b.y { background: color-mix(in srgb, var(--amber) 35%, transparent); }
+ .sw-bits.b.z { background: color-mix(in srgb, var(--green) 35%, transparent); }
+ .sw-bits.b.m { background: color-mix(in srgb, var(--muted) 25%, transparent); }
+ .sw-bits.b.flip { outline: 2px solid var(--rose); }
+ .sw-bits.val { margin-left: 10px; font-size: 13px; }
+ .sw-err { color: var(--rose); font-weight: 700; }
+ .sw-ok { color: var(--green); font-weight: 700; }
+ .sw-legend { font-size: 12px; color: var(--muted); }
+</style>
+<style>/* added by build_all.py */
+body { overflow-x: hidden; }
+.lab-box { overflow-x: auto; }
+.lab-select, .lab-input, select, input { max-width: 100%; }
+.stat-value, .stat-label, .stat-sub { overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<div id="ch06-fig05"><div class="lab-box" id="ch06-lab">
+        <div class="lab-header"><span class="lab-title">Swizzle&lt;B,M,S&gt; bank-conflict matrix and live XOR transform explorer</span></div>
+        <div class="lab-controls">
+          <div class="control-group" style="min-width:280px;">
+            <label for="ch06-preset">Preset</label>
+            <select class="lab-select" id="ch06-preset"></select>
+          </div>
+          <div class="control-group">
+            <label>&nbsp;</label>
+            <button type="button" class="lab-btn lab-btn-primary" id="ch06-apply">Apply preset</button>
+          </div>
+        </div>
+        <p class="mini-note" id="ch06-note"></p>
+
+        <div class="sw-lab-grid">
+          <div class="control-group"><label for="ch06-E">Element size E (B/element)</label>
+            <select class="lab-select" id="ch06-E"><option value="1">1 (int8)</option><option value="2">2 (fp16/bf16)</option><option value="4">4 (fp32)</option></select></div>
+          <div class="control-group"><label for="ch06-W">Access size W (B/lane)</label>
+            <select class="lab-select" id="ch06-W"><option value="4">4</option><option value="8">8</option><option value="16">16</option></select></div>
+          <div class="control-group"><label for="ch06-R">Rows R</label><input class="lab-input" type="number" id="ch06-R" min="1" max="32"></div>
+          <div class="control-group"><label for="ch06-C">Columns C (elements/row)</label><input class="lab-input" type="number" id="ch06-C" min="1" max="128"></div>
+          <div class="control-group"><label for="ch06-P">Padding P (elements/row)</label><input class="lab-input" type="number" id="ch06-P" min="0" max="16"></div>
+          <div class="control-group"><label for="ch06-pat">Access pattern</label>
+            <select class="lab-select" id="ch06-pat"><option value="row">Row read (lane t → t-th vector)</option><option value="col">Column read (lane t → row t mod R)</option><option value="ldsm">ldmatrix.x4 (16×16 b16)</option></select></div>
+          <div class="control-group"><label for="ch06-r0">Start row r0</label><input class="lab-input" type="number" id="ch06-r0" min="0" max="31"></div>
+          <div class="control-group"><label for="ch06-c0">Start column c0</label><input class="lab-input" type="number" id="ch06-c0" min="0" max="127"></div>
+          <div class="control-group"><label for="ch06-dom">Swizzle unit</label>
+            <select class="lab-select" id="ch06-dom"><option value="elem">Element offset (composed with a Layout)</option><option value="byte">Byte address (smem_ptr / TMA)</option></select></div>
+          <div class="control-group"><label for="ch06-B">B = BBits</label><input class="lab-input" type="number" id="ch06-B" min="0" max="5"></div>
+          <div class="control-group"><label for="ch06-M">M = MBase</label><input class="lab-input" type="number" id="ch06-M" min="0" max="8"></div>
+          <div class="control-group"><label for="ch06-S">S = SShift</label><input class="lab-input" type="number" id="ch06-S" min="-10" max="10"></div>
+        </div>
+        <div id="ch06-err" class="sw-err"></div>
+
+        <div class="grid-3">
+          <div class="stat-card"><div class="stat-value" id="ch06-ways">–</div><div class="stat-label">Maximum conflict degree (N-way)</div></div>
+          <div class="stat-card"><div class="stat-value" id="ch06-wf">–</div><div class="stat-label">Wavefronts / ideal wavefronts (per warp request)</div></div>
+          <div class="stat-card"><div class="stat-value" id="ch06-eff">–</div><div class="stat-label">Wavefront efficiency (ideal ÷ actual, model of section 2)</div></div>
+          <div class="stat-card"><div class="stat-value" id="ch06-bytes">–</div><div class="stat-label">smem size (B/tile, padding waste %)</div></div>
+          <div class="stat-card"><div class="stat-value" id="ch06-vec">–</div><div class="stat-label">W-byte vectors stay contiguous and aligned</div></div>
+          <div class="stat-card"><div class="stat-value" id="ch06-perm">–</div><div class="stat-label">Physical addresses: permutation / in range</div></div>
+        </div>
+
+        <div class="sw-sub">yyy_msk / zzz_msk (exactly the swizzle.hpp formulas)</div>
+        <div id="ch06-masks" class="mini-note" style="font-family:var(--font-mono, monospace);"></div>
+
+        <div class="lab-controls">
+          <div class="control-group"><label for="ch06-phase">Phase to show</label><select class="lab-select" id="ch06-phase"></select></div>
+          <div class="control-group"><label for="ch06-focus"><input type="checkbox" id="ch06-focus" checked> Highlight only the selected phase</label></div>
+        </div>
+        <div class="mini-note" id="ch06-phases"></div>
+
+        <div class="sw-sub">① Logical matrix (R × C): the number in a cell is the physical bank of that element; the colour is the 16 B bank group (bank ÷ 4). A border marks the cells the selected phase reads. Click a cell to show it in ③.</div>
+        <div id="ch06-logical" class="sw-matrix"></div>
+
+        <div class="sw-sub">② Physical smem (128 B lines × 32 banks): the colour is the logical row that lives in that word (r mod 8); a border marks the words the selected phase touches; a red background marks a conflicting bank.</div>
+        <div id="ch06-physical" class="sw-matrix"></div>
+        <div class="sw-hist" id="ch06-hist"></div>
+        <div class="sw-hist-axis" id="ch06-hist-axis"></div>
+        <div class="sw-legend">Bar = number of distinct 4 B words per bank in the selected phase (red = 2 or more = conflict)</div>
+
+        <div class="sw-sub">③ Live XOR Transform Explorer: <code>apply(offset) = offset ^ shiftr(offset &amp; yyy_msk, S)</code></div>
+        <div class="lab-controls">
+          <div class="control-group"><label for="ch06-xo">offset (in the current swizzle unit)</label><input class="lab-input" type="number" id="ch06-xo" min="0" value="338"></div>
+          <div class="control-group" style="flex:1;min-width:220px;"><label for="ch06-xr">slider</label><input type="range" id="ch06-xr" min="0" max="511" value="338" style="width:100%;"></div>
+        </div>
+        <div id="ch06-bits"></div>
+        <div class="sw-legend"><span style="background:color-mix(in srgb, var(--amber) 35%, transparent);padding:0 6px;">Y</span> = YYY (read only) · <span style="background:color-mix(in srgb, var(--green) 35%, transparent);padding:0 6px;">Z</span> = ZZZ (gets XORed) · <span style="background:color-mix(in srgb, var(--muted) 25%, transparent);padding:0 6px;">M</span> = MBase bits (kept) · a red border marks a bit that really changed</div>
+        <div id="ch06-xinfo" class="mini-note" style="margin-top:8px;"></div>
+      </div></div>
+
+<script>
+
+(function () {
+  "use strict";
+
+  // ---------- pure core: identical to swizzle.hpp and to the formulas in the text ----------
+  function masks(B, M, S) {
+    var bit = (1 << B) - 1;
+    return { bit: bit, yyy: bit << (M + Math.max(0, S)), zzz: bit << (M - Math.min(0, S)) };
+  }
+  function shiftr(x, s) { return s >= 0 ? (x >> s) : (x << -s); }
+  function swizzle(o, B, M, S) {           // offset ^ shiftr(offset & yyy_msk, S)
+    return o ^ shiftr(o & masks(B, M, S).yyy, S);
+  }
+  function bankOf(a) { return (a >> 2) & 31; }   // (addr / 4) mod 32
+  function physByte(r, c, cfg) {
+    var o = r * (cfg.C + cfg.P) + c;
+    if (cfg.dom === "elem") return swizzle(o, cfg.B, cfg.M, cfg.S) * cfg.E;
+    return swizzle(o * cfg.E, cfg.B, cfg.M, cfg.S);
+  }
+  function vecLen(cfg) { return Math.max(1, Math.floor(cfg.W / cfg.E)); }
+  function threadCoords(t, cfg) {
+    var v = vecLen(cfg), R = cfg.R, C = cfg.C, r0 = cfg.r0 || 0, c0 = cfg.c0 || 0;
+    if (cfg.pat === "row") {
+      var lin = c0 + t * v;
+      return [(r0 + Math.floor(lin / C)) % R, lin % C];
+    }
+    if (cfg.pat === "col") {
+      return [(r0 + (t % R)) % R, (c0 + Math.floor(t / R) * v) % C];
+    }
+    var j = t >> 3, i = t & 7;           // ldmatrix .x4: lane t -> row i of matrix j
+    return [(r0 + (j & 1) * 8 + i) % R, (c0 + (j >> 1) * 8) % C];
+  }
+  function validate(cfg) {
+    var e = [];
+    function intIn(name, v, lo, hi) { if (!Number.isInteger(v) || v < lo || v > hi) e.push(name + " must be an integer in " + lo + "…" + hi + "."); }
+    intIn("R", cfg.R, 1, 32); intIn("C", cfg.C, 1, 128); intIn("P", cfg.P, 0, 16);
+    intIn("B", cfg.B, 0, 5); intIn("M", cfg.M, 0, 8); intIn("S", cfg.S, -10, 10);
+    intIn("r0", cfg.r0, 0, 31); intIn("c0", cfg.c0, 0, 127);
+    if ([1, 2, 4].indexOf(cfg.E) < 0) e.push("E must be 1, 2 or 4.");
+    if ([4, 8, 16].indexOf(cfg.W) < 0) e.push("W must be 4, 8 or 16.");
+    if (cfg.W < cfg.E) e.push("W must be at least E.");
+    if (Math.abs(cfg.S) < cfg.B) e.push("static_assert(abs(SShift) >= BBits) violated: |S| = " + Math.abs(cfg.S) + " < B = " + cfg.B + ". YYY and ZZZ overlap, so a permutation is not guaranteed.");
+    if (cfg.C % vecLen(cfg) !== 0) e.push("C must be a multiple of the number of vector elements per lane (" + vecLen(cfg) + ").");
+    if (cfg.pat === "ldsm" && (cfg.R < 16 || cfg.C < 16)) e.push("ldmatrix.x4 (16×16) needs R, C >= 16.");
+    if (cfg.pat === "ldsm" && (cfg.r0 + 16 > cfg.R || cfg.c0 + 16 > cfg.C || cfg.c0 % 8 !== 0)) e.push("ldmatrix.x4: r0+16<=R, c0+16<=C, c0 must be a multiple of 8");
+    if (cfg.M + Math.abs(cfg.S) + cfg.B > 16) e.push("The bit picture shows up to 16 bits: M+|S|+B ≤ 16");
+    return e;
+  }
+  function analyze(cfg) {
+    var v = vecLen(cfg), W = cfg.W, E = cfg.E, perPhase = 128 / W, nph = 32 / perPhase;
+    var phases = [], detail = [], vecOk = true;
+    for (var p = 0; p < nph; p++) {
+      var words = {}, cells = [];
+      for (var t = p * perPhase; t < (p + 1) * perPhase; t++) {
+        var rc = threadCoords(t, cfg), r = rc[0], c = rc[1];
+        var a0 = physByte(r, c, cfg);
+        if (a0 % W !== 0) vecOk = false;
+        for (var k = 0; k < v; k++) {
+          var a = physByte(r, c + k, cfg);
+          if (a !== a0 + k * E) vecOk = false;
+          cells.push([r, c + k, t]);
+          for (var b = a; b < a + E; b += 4) {
+            var bk = bankOf(b);
+            (words[bk] = words[bk] || {})[b >> 2] = true;
+          }
+        }
+      }
+      var counts = [];
+      for (var q = 0; q < 32; q++) counts.push(words[q] ? Object.keys(words[q]).length : 0);
+      phases.push(Math.max.apply(null, counts));
+      detail.push({ counts: counts, cells: cells, words: words });
+    }
+    var sum = phases.reduce(function (x, y) { return x + y; }, 0);
+    return { phases: phases, ways: Math.max.apply(null, phases), wavefronts: sum, ideal: nph, vecOk: vecOk, detail: detail };
+  }
+  function permCheck(cfg) {               // every logical element -> distinct word-aligned bytes inside the buffer?
+    var seen = {}, dup = 0, out = 0, size = cfg.R * (cfg.C + cfg.P) * cfg.E;
+    for (var r = 0; r < cfg.R; r++) for (var c = 0; c < cfg.C + cfg.P; c++) {
+      var a = physByte(r, c, cfg);
+      if (seen[a]) dup++; seen[a] = true;
+      if (a < 0 || a + cfg.E > size) out++;
+    }
+    return { dup: dup, out: out, size: size };
+  }
+
+  var PRESETS = [
+    { id: "t32", label: "① 32×32 fp32 column read (conflict)", E: 4, W: 4, R: 32, C: 32, P: 0, B: 0, M: 0, S: 0, dom: "elem", pat: "col", r0: 0, c0: 5,
+      note: "The smem column read of a transpose. All lanes pile onto bank 5: 32-way. Swizzle<0,0,0> is the identity function." },
+    { id: "t33", label: "② + padding 33 (P = 1)", E: 4, W: 4, R: 32, C: 32, P: 1, B: 0, M: 0, S: 0, dom: "elem", pat: "col", r0: 0, c0: 5,
+      note: "Pitch 33 words: bank = (r + c) mod 32. gcd(33, 32) = 1, so it is a permutation: 1-way. Cost: 128 B (3.125%)." },
+    { id: "t505", label: "③ + XOR Swizzle<5,0,5> (no padding)", E: 4, W: 4, R: 32, C: 32, P: 0, B: 5, M: 0, S: 5, dom: "elem", pat: "col", r0: 0, c0: 5,
+      note: "XOR bits 9–5 (row) into bits 4–0 (column): bank = c ⊕ r. 1-way with no wasted capacity (scalar word model)." },
+    { id: "t506", label: "④ 32×64 fp32: Swizzle<5,0,5> (2-way)", E: 4, W: 4, R: 32, C: 64, P: 0, B: 5, M: 0, S: 5, dom: "elem", pat: "col", r0: 0, c0: 0,
+      note: "The row is 64 wide, so the row number starts at bit 6. S = 5 mixes in column bit 5, which leaves 2-way. Change S to 6 to see Lei Mao's Swizzle<5,0,6> (1-way)." },
+    { id: "l0", label: "⑤ fp16 16×64 ldmatrix.x4, no swizzle", E: 2, W: 16, R: 16, C: 64, P: 0, B: 0, M: 0, S: 0, dom: "elem", pat: "ldsm", r0: 0, c0: 0,
+      note: "Row pitch 128 B: all 8 row addresses fall in banks 0–3, so each phase is 8-way: 32 wavefronts (ideal 4)." },
+    { id: "l8", label: "⑥ + padding of 8 elements (16 B)", E: 2, W: 16, R: 16, C: 64, P: 8, B: 0, M: 0, S: 0, dom: "elem", pat: "ldsm", r0: 0, c0: 0,
+      note: "Pitch 144 B: chunk = 9r mod 8 = r, so 1-way. 16 B alignment stays, but 12.5% of the capacity is wasted." },
+    { id: "l333", label: "⑦ + Swizzle<3,3,3> (element offset)", E: 2, W: 16, R: 16, C: 64, P: 0, B: 3, M: 3, S: 3, dom: "elem", pat: "ldsm", r0: 0, c0: 0,
+      note: "Sections 6–7 of the text. XOR bits 8–6 (row) into bits 5–3 (chunk). No waste, 16 B kept, 1-way." },
+    { id: "b128", label: "⑧ TMA 128B = Swizzle<3,4,3> (byte address)", E: 2, W: 16, R: 16, C: 64, P: 0, B: 3, M: 4, S: 3, dom: "byte", pat: "ldsm", r0: 0, c0: 0,
+      note: "Write the same layout as a byte address and M grows by 1. GMMA Layout_K_SW128_Atom, CU_TENSOR_MAP_SWIZZLE_128B." },
+    { id: "b64", label: "⑨ TMA 64B: fp16 16×32 + Swizzle<2,4,3>", E: 2, W: 16, R: 16, C: 32, P: 0, B: 2, M: 4, S: 3, dom: "byte", pat: "ldsm", r0: 0, c0: 0,
+      note: "Row of 64 B: 4-way without a swizzle. Set B to 0 to compare." },
+    { id: "b32", label: "⑩ TMA 32B: fp16 16×16 + Swizzle<1,4,3>", E: 2, W: 16, R: 16, C: 16, P: 0, B: 1, M: 4, S: 3, dom: "byte", pat: "ldsm", r0: 0, c0: 0,
+      note: "Row of 32 B: 4 rows per line, so 2-way without a swizzle. A 1-bit XOR is enough." },
+    { id: "w256", label: "⑪ Pitfall: Swizzle<3,3,3> on a 256 B row (16×128 fp16)", E: 2, W: 16, R: 16, C: 128, P: 0, B: 3, M: 3, S: 3, dom: "elem", pat: "ldsm", r0: 0, c0: 0,
+      note: "The row number starts at bit 7, so YYY (bits 8–6) sees only two row bits: 2-way. Raise S to 4." },
+    { id: "m0", label: "⑫ Pitfall: MBase = 0 (Swizzle<3,0,3>, fp16 16 B vector)", E: 2, W: 16, R: 16, C: 64, P: 0, B: 3, M: 0, S: 3, dom: "elem", pat: "ldsm", r0: 0, c0: 0,
+      note: "It mixes at element granularity and breaks the 16 B vector (not contiguous). This layout cannot serve as ldmatrix row addresses." },
+    { id: "row", label: "⑬ Row read on Swizzle<3,3,3> (float4)", E: 2, W: 16, R: 16, C: 64, P: 0, B: 3, M: 3, S: 3, dom: "elem", pat: "row", r0: 0, c0: 0,
+      note: "A swizzle permutes inside a row, so a row read is still 1-way (requirement 1)." }
+  ];
+  var Core = { masks: masks, shiftr: shiftr, swizzle: swizzle, bankOf: bankOf, physByte: physByte,
+               threadCoords: threadCoords, validate: validate, analyze: analyze, permCheck: permCheck, presets: PRESETS };
+  if (typeof module !== "undefined" && module.exports) module.exports = Core;   // node test harness
+  if (typeof document === "undefined") return;
+
+  // ---------- UI ----------
+  var $ = function (id) { return document.getElementById(id); };
+  var ids = ["E", "W", "R", "C", "P", "pat", "r0", "c0", "dom", "B", "M", "S"];
+  var lastPhaseCount = -1;
+
+  function setForm(p) {
+    ids.forEach(function (k) { $("ch06-" + k).value = String(p[k]); });
+    $("ch06-note").textContent = p.note || "";
+  }
+  function readCfg() {
+    var cfg = {};
+    ids.forEach(function (k) {
+      var v = $("ch06-" + k).value;
+      cfg[k] = (k === "pat" || k === "dom") ? v : Number(v);
+    });
+    var ld = cfg.pat === "ldsm";
+    if (ld) { cfg.E = 2; cfg.W = 16; $("ch06-E").value = "2"; $("ch06-W").value = "16"; }
+    $("ch06-E").disabled = ld; $("ch06-W").disabled = ld;
+    return cfg;
+  }
+  function hue(g, n) { return "hsl(" + Math.round(g * 360 / n) + ",70%,72%)"; }
+  function bin(x, n) { var s = (x >>> 0).toString(2); while (s.length < n) s = "0" + s; return s.slice(-n); }
+  function bitLen(x) { var n = 0; while (x > 0) { n++; x = Math.floor(x / 2); } return n; }
+
+  function renderMasks(cfg) {
+    var m = masks(cfg.B, cfg.M, cfg.S), n = Math.max(9, bitLen(m.yyy | m.zzz));
+    $("ch06-masks").innerHTML =
+      "bit_msk = (1&lt;&lt;" + cfg.B + ")-1 = 0b" + bin(m.bit, Math.max(1, cfg.B)) +
+      " &nbsp;|&nbsp; yyy_msk = bit_msk &lt;&lt; (M + max(0,S)) = 0b" + bin(m.yyy, n) + " (0x" + m.yyy.toString(16).toUpperCase() + ")" +
+      " &nbsp;|&nbsp; zzz_msk = bit_msk &lt;&lt; (M - min(0,S)) = 0b" + bin(m.zzz, n) + " (0x" + m.zzz.toString(16).toUpperCase() + ")" +
+      " &nbsp;|&nbsp; swizzle_code = 0x" + ((m.yyy | m.zzz) >>> 0).toString(16).toUpperCase();
+  }
+
+  function render() {
+    var cfg = readCfg(), errs = validate(cfg);
+    $("ch06-err").textContent = errs.join(" ");
+    if (errs.length) {
+      ["ways", "wf", "eff", "bytes", "vec", "perm"].forEach(function (k) { $("ch06-" + k).textContent = "–"; });
+      $("ch06-logical").innerHTML = ""; $("ch06-physical").innerHTML = ""; $("ch06-hist").innerHTML = "";
+      $("ch06-bits").innerHTML = ""; $("ch06-xinfo").textContent = "";
+      $("ch06-masks").textContent = ""; $("ch06-phases").textContent = "";
+      return;
+    }
+    renderMasks(cfg);
+    var res = analyze(cfg), pc = permCheck(cfg);
+    var sel = $("ch06-phase");
+    if (res.phases.length !== lastPhaseCount || sel.dataset.auto === "1") {
+      var worst = res.phases.indexOf(res.ways);
+      sel.innerHTML = res.phases.map(function (w, i) { return "<option value=\"" + i + "\">phase " + i + " (" + w + "-way)</option>"; }).join("");
+      sel.value = String(worst); sel.dataset.auto = "1"; lastPhaseCount = res.phases.length;
+    } else {
+      Array.prototype.forEach.call(sel.options, function (o, i) { o.textContent = "phase " + i + " (" + res.phases[i] + "-way)"; });
+    }
+    var ph = Number(sel.value) || 0, det = res.detail[ph];
+
+    $("ch06-ways").textContent = res.ways + "-way";
+    $("ch06-wf").textContent = res.wavefronts + " / " + res.ideal + " wavefront";
+    $("ch06-eff").textContent = (100 * res.ideal / res.wavefronts).toFixed(1) + "%";
+    if (!res.vecOk) {                       // illegal vector: the hardware wavefront count is not defined
+      ["ways", "wf", "eff"].forEach(function (k) { $("ch06-" + k).textContent = "N/A (vector contiguity/alignment violated)"; });
+    }
+    var dense = cfg.R * cfg.C * cfg.E;
+    $("ch06-bytes").textContent = pc.size + " B (" + (100 * (pc.size - dense) / dense).toFixed(2) + "%)";
+    $("ch06-vec").innerHTML = res.vecOk ? "<span class=\"sw-ok\">yes</span>" : "<span class=\"sw-err\">no</span>";
+    $("ch06-perm").innerHTML = (pc.dup === 0 ? "<span class=\"sw-ok\">permutation</span>" : "<span class=\"sw-err\">duplicates " + pc.dup + "</span>") +
+      " / " + (pc.out === 0 ? "<span class=\"sw-ok\">in range</span>" : "<span class=\"sw-err\">outside " + pc.out + "</span>");
+    $("ch06-phases").textContent = "Conflict degree per phase: [" + res.phases.join(", ") + "] · " + (128 / cfg.W) + " lanes/phase · " + cfg.W + " B/lane";
+
+    // ① logical matrix
+    var focus = $("ch06-focus").checked, hit = {}, any = {};
+    det.cells.forEach(function (x) { hit[x[0] + "," + x[1]] = x[2]; });
+    res.detail.forEach(function (d) { d.cells.forEach(function (x) { any[x[0] + "," + x[1]] = true; }); });
+    var html = [], L = $("ch06-logical");
+    L.style.gridTemplateColumns = "repeat(" + cfg.C + ", minmax(15px, 1fr))";
+    for (var r = 0; r < cfg.R; r++) for (var c = 0; c < cfg.C; c++) {
+      var a = physByte(r, c, cfg), bk = bankOf(a), key = r + "," + c;
+      var cls = "sw-cell" + (key in hit ? " hit" : "") + (focus && !(key in hit) ? " dim" : (!focus && !any[key] ? " dim" : ""));
+      html.push("<div class=\"" + cls + "\" data-r=\"" + r + "\" data-c=\"" + c + "\" style=\"background:" + hue(bk >> 2, 8) + "\" title=\"logical (" + r + "," + c + ") → byte " + a + ", bank " + bk + (key in hit ? ", lane " + hit[key] : "") + "\">" + bk + "</div>");
+    }
+    L.innerHTML = html.join("");
+
+    // ② physical smem lines x 32 banks
+    var owner = {};
+    for (var r2 = 0; r2 < cfg.R; r2++) for (var c2 = 0; c2 < cfg.C; c2++) {
+      var w = physByte(r2, c2, cfg) >> 2;
+      if (!(w in owner)) owner[w] = [r2, c2];
+    }
+    var lines = Math.min(64, Math.ceil(pc.size / 128)), ph2 = [], P = $("ch06-physical");
+    P.style.gridTemplateColumns = "repeat(32, minmax(12px, 1fr))";
+    for (var ln = 0; ln < lines; ln++) for (var b2 = 0; b2 < 32; b2++) {
+      var wd = ln * 32 + b2, o = owner[wd], touched = det.words[b2] && det.words[b2][wd];
+      var bad = touched && det.counts[b2] > 1;
+      var bg = bad ? "var(--rose)" : (o ? hue(o[0] % 8, 8) : "transparent");
+      ph2.push("<div class=\"sw-cell" + (touched ? " hit" : (focus ? " dim" : "")) + "\" style=\"background:" + bg + "\" title=\"word " + wd + " (byte " + (wd * 4) + "), bank " + b2 + (o ? ", logical (" + o[0] + "," + o[1] + ")" : ", padding/empty cell") + "\">" + (o ? o[0] % 100 : "") + "</div>");
+    }
+    P.innerHTML = ph2.join("");
+    if (Math.ceil(pc.size / 128) > lines) P.innerHTML += "<div class=\"mini-note\" style=\"grid-column:1 / -1;\">(only the first 64 lines = 8192 B are shown, total " + pc.size + " B)</div>";
+
+    // histogram
+    var mx = Math.max(1, Math.max.apply(null, det.counts));
+    $("ch06-hist").innerHTML = det.counts.map(function (n) { return "<div class=\"" + (n > 1 ? "bad" : "") + "\" style=\"height:" + (100 * n / mx) + "%\" title=\"" + n + " word/bank\"></div>"; }).join("");
+    $("ch06-hist-axis").innerHTML = det.counts.map(function (n, i) { return "<span>" + (i % 4 === 0 ? i : "") + "</span>"; }).join("");
+
+    renderBits(cfg);
+  }
+
+  function renderBits(cfg) {
+    var m = masks(cfg.B, cfg.M, cfg.S), pitch = cfg.C + cfg.P;
+    var maxOff = cfg.R * pitch * (cfg.dom === "byte" ? cfg.E : 1) - 1;
+    var n = Math.min(16, Math.max(9, bitLen(m.yyy | m.zzz), bitLen(maxOff)));
+    var xr = $("ch06-xr"), xo = $("ch06-xo");
+    xr.max = String((1 << n) - 1);
+    var o = Math.max(0, Math.min((1 << n) - 1, Math.floor(Number(xo.value) || 0)));
+    xo.value = String(o); xr.value = String(o);
+    var and = o & m.yyy, sh = shiftr(and, cfg.S), res = o ^ sh;
+    function row(label, val, cmp) {
+      var cells = [];
+      for (var i = n - 1; i >= 0; i--) {
+        var bitv = (val >> i) & 1, cls = "b";
+        if ((m.yyy >> i) & 1) cls += " y"; else if ((m.zzz >> i) & 1) cls += " z"; else if (i < cfg.M) cls += " m";
+        if (cmp !== undefined && (((cmp >> i) & 1) !== bitv)) cls += " flip";
+        cells.push("<span class=\"" + cls + "\" title=\"bit " + i + "\">" + bitv + "</span>");
+      }
+      return "<div class=\"sw-bits\"><span class=\"lbl\">" + label + "</span>" + cells.join("") + "<span class=\"val\">= " + val + " (0x" + (val >>> 0).toString(16).toUpperCase() + ")</span></div>";
+    }
+    var idx = [];
+    for (var i = n - 1; i >= 0; i--) idx.push("<span class=\"b\" style=\"border:none;font-weight:400;font-size:10px;\">" + i + "</span>");
+    $("ch06-bits").innerHTML =
+      "<div class=\"sw-bits\"><span class=\"lbl\">bit</span>" + idx.join("") + "</div>" +
+      row("offset", o) + row("yyy_msk", m.yyy) + row("offset &amp; yyy_msk", and) +
+      row("shiftr(…, S=" + cfg.S + ")", sh) + row("apply = offset ^ the line above", res, o);
+    var info;
+    if (cfg.dom === "elem") {
+      info = "element offset " + o + " = logical (r " + Math.floor(o / pitch) + ", c " + (o % pitch) + ") → physical element offset " + res +
+        " = cell (r " + Math.floor(res / pitch) + ", c " + (res % pitch) + "), byte " + (res * cfg.E) + ", bank " + bankOf(res * cfg.E) +
+        " (bank before the swizzle " + bankOf(o * cfg.E) + ")";
+    } else {
+      info = "byte address " + o + " (element " + Math.floor(o / cfg.E) + ") → physical byte " + res + ", bank " + bankOf(o) + " → " + bankOf(res) +
+        ", 16 B slot " + ((o >> 4) & 7) + " → " + ((res >> 4) & 7) + " inside 128 B line " + (o >> 7);
+    }
+    info += " · involution check: apply(apply(x)) = " + swizzle(res, cfg.B, cfg.M, cfg.S) + (swizzle(res, cfg.B, cfg.M, cfg.S) === o ? " ✓" : " ✗");
+    $("ch06-xinfo").textContent = info;
+  }
+
+  var presetSel = $("ch06-preset");
+  presetSel.innerHTML = PRESETS.map(function (p, i) { return "<option value=\"" + i + "\">" + p.label + "</option>"; }).join("");
+  function applyPreset() {
+    setForm(PRESETS[Number(presetSel.value)]);
+    $("ch06-phase").dataset.auto = "1";
+    var p = PRESETS[Number(presetSel.value)];
+    if (p.pat === "ldsm" || p.id === "row") $("ch06-xo").value = String(p.dom === "byte" ? 676 : 338);
+    else $("ch06-xo").value = String(p.c0 + 3 * (p.C + p.P));
+    render();
+  }
+  $("ch06-apply").addEventListener("click", applyPreset);
+  presetSel.addEventListener("change", applyPreset);
+  ids.forEach(function (k) {
+    $("ch06-" + k).addEventListener("input", function () { $("ch06-phase").dataset.auto = "1"; render(); });
+    $("ch06-" + k).addEventListener("change", function () { $("ch06-phase").dataset.auto = "1"; render(); });
+  });
+  $("ch06-phase").addEventListener("change", function () { $("ch06-phase").dataset.auto = "0"; render(); });
+  $("ch06-focus").addEventListener("change", render);
+  $("ch06-xo").addEventListener("input", function () { renderBits(readCfg()); });
+  $("ch06-xr").addEventListener("input", function () { $("ch06-xo").value = $("ch06-xr").value; renderBits(readCfg()); });
+  $("ch06-logical").addEventListener("click", function (ev) {
+    var t = ev.target;
+    if (!t || !t.dataset || t.dataset.r === undefined) return;
+    var cfg = readCfg(), off = Number(t.dataset.r) * (cfg.C + cfg.P) + Number(t.dataset.c);
+    $("ch06-xo").value = String(cfg.dom === "byte" ? off * cfg.E : off);
+    renderBits(cfg);
+  });
+  presetSel.value = "6";    // default: Swizzle<3,3,3> ldmatrix
+  applyPreset();
+})();
+
+</script>
+<script>/* added by build_all.py: report the content height to the chapter page (html/nav.js) */
+(function () {
+  if (window.parent === window) return;
+  var last = -1;
+  function post() {
+    var h = Math.ceil(document.documentElement.getBoundingClientRect().height);
+    if (h !== last) { last = h; window.parent.postMessage({ gpuLabHeight: h }, '*'); }
+  }
+  if (window.ResizeObserver) new ResizeObserver(post).observe(document.documentElement);
+  window.addEventListener('load', post); window.addEventListener('resize', post);
+  document.addEventListener('DOMContentLoaded', post); post();
+})();
+</script>
+</body>
+</html>
