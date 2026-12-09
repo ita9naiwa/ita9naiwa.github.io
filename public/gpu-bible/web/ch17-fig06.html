@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Chapter 17 Interactive Lab: Python -> MLIR -> LLVM -> PTX -> SM103 SASS & Scoreboard Decoder</title>
+<style>
+  :root { --ink:#111; --muted:#555; --line:#ccc; --bg:#fff; --hi:#ececec; --sel:#111; }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:16px; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--bg); line-height:1.45; }
+  h1 { font-size:18px; margin:0 0 6px; }
+  p.sub { margin:0 0 14px; font-size:13px; color:var(--muted); }
+  .grid { display:grid; grid-template-columns:repeat(3, 1fr); gap:10px; margin-bottom:16px; }
+  @media (max-width:900px){ .grid { grid-template-columns:1fr; } }
+  .pane { border:1px solid var(--ink); border-radius:4px; overflow:hidden; background:#fff; }
+  .pane-hd { background:#f2f2f2; border-bottom:1px solid var(--ink); padding:6px 10px; font-weight:600; font-size:12.5px; }
+  .code-line { display:block; padding:5px 8px; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:11.5px; cursor:pointer; border-bottom:1px solid #f0f0f0; white-space:pre-wrap; }
+  .code-line:hover { background:#f7f7f7; }
+  .code-line.active { background:var(--sel); color:#fff; }
+  .tools { display:grid; grid-template-columns:1.2fr 1fr; gap:12px; }
+  @media (max-width:900px){ .tools { grid-template-columns:1fr; } }
+  .box { border:1px solid var(--ink); border-radius:4px; padding:12px; }
+  .box h2 { font-size:14px; margin:0 0 8px; }
+  label { font-size:12px; font-weight:600; display:block; margin-bottom:4px; }
+  input[type=text], input[type=number], select { width:100%; padding:6px 8px; font-family:ui-monospace,monospace; font-size:12.5px; border:1px solid var(--ink); border-radius:3px; margin-bottom:8px; }
+  .preset-row { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px; }
+  button.preset { font-size:11.5px; padding:4px 8px; border:1px solid var(--ink); background:#fff; cursor:pointer; border-radius:3px; }
+  button.preset:hover { background:#111; color:#fff; }
+  table { width:100%; border-collapse:collapse; font-size:12px; margin-top:6px; }
+  th, td { border:1px solid var(--line); padding:4px 6px; text-align:left; font-family:ui-monospace,monospace; }
+  th { background:#f5f5f5; font-family:inherit; }
+</style>
+<style>/* added by build_all.py */
+body { overflow-x: hidden; }
+.lab-box { overflow-x: auto; }
+.lab-select, .lab-input, select, input { max-width: 100%; }
+.stat-value, .stat-label, .stat-sub { overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<h1>Python -> TTIR -> TTGIR -> LLVM -> PTX -> SM103 SASS &amp; Scoreboard Explorer</h1>
+<p class="sub">Click any line in the pipeline to trace how one Triton Fused Add + RMSNorm operation lowers across IR stages on NVIDIA B300 (sm_103a). Below, decode any 64-bit SM103 SASS control word (<code>word1</code>) or compute B300 occupancy.</p>
+
+<div class="grid">
+  <div class="pane">
+    <div class="pane-hd">1. Python / Triton (@triton.jit)</div>
+    <div id="col-py"></div>
+  </div>
+  <div class="pane">
+    <div class="pane-hd">2. TTIR / TTGIR / LLVM IR</div>
+    <div id="col-ir"></div>
+  </div>
+  <div class="pane">
+    <div class="pane-hd">3. PTX 9.5 &amp; SM103 SASS</div>
+    <div id="col-sass"></div>
+  </div>
+</div>
+
+<div class="tools">
+  <div class="box">
+    <h2>128-Bit SM103 SASS Control Word Decoder (<code>word1[63:41]</code>)</h2>
+    <div class="preset-row">
+      <button class="preset" onclick="setW1('0x000e6e0000002100')">S2R (wrt=SB1)</button>
+      <button class="preset" onclick="setW1('0x002fda0003f26070')">ISETP (wait=SB1, YIELD)</button>
+      <button class="preset" onclick="setW1('0x040fe400078efcff')">LOP3 (reuse=src0)</button>
+      <button class="preset" onclick="setW1('0x0203e2000f800009')">UTCHMMA (rd=SB1, wait=SB5)</button>
+    </div>
+    <label for="w1in">64-bit word1 hex:</label>
+    <input id="w1in" type="text" value="0x002fda0003f26070" oninput="decodeW1()" />
+    <table id="w1tbl"></table>
+  </div>
+
+  <div class="box">
+    <h2>B300 (SM103) Occupancy &amp; Register-Allocation Calculator</h2>
+    <label for="regs">Registers / thread (<code>ptxas -v</code>):</label>
+    <input id="regs" type="number" min="1" max="255" value="77" oninput="calcOcc()" />
+    <label for="thrs">Threads / CTA (<code>.reqntid</code>):</label>
+    <input id="thrs" type="number" min="32" max="1024" step="32" value="128" oninput="calcOcc()" />
+    <label for="smem">Dynamic SMEM / CTA (bytes, max 232,448):</label>
+    <input id="smem" type="number" min="0" max="232448" step="1024" value="16384" oninput="calcOcc()" />
+    <table id="occtbl"></table>
+  </div>
+</div>
+
+<script>
+const STAGES = [
+  {
+    py: "offs = tl.arange(0, 4096) # tt.divisibility=16",
+    ir: "#blocked = #ttg.blocked<{sizePerThread=[8], threadsPerWarp=[32], warpsPerCTA=[4], order=[0]}>",
+    sass: "0x0010 S2R R0, SR_TID.X  [stall=7 wrt=SB1]"
+  },
+  {
+    py: "x = tl.load(x_ptr + row*D + offs)",
+    ir: "%x = tt.load %px : tensor<4096x!tt.ptr<bf16>, #blocked> -> load <4 x i32>, ptr addrspace(1), align 16",
+    sass: "ld.global.v4.b32 {r0..r3}, [rd1]  ->  LDG.E.128 R4, desc[UR4][R2.64]"
+  },
+  {
+    py: "h = (x.to(tl.float32) + r.to(tl.float32)).to(tl.bfloat16)",
+    ir: "arith.addf %xf, %rf : tensor<4096xf32, #blocked> -> fadd <8 x float>",
+    sass: "add.f32 -> FADD / HADD2.BF16_V2 (zero convert_layout, Tier 0)"
+  },
+  {
+    py: "s = tl.sum(h_f32 * h_f32, axis=0) / D",
+    ir: "tt.reduce<add> -> nvvm.shfl.sync.bfly + 16 B SMEM warp-reduce + bar.sync",
+    sass: "SHFL.BFLY PT, R12, R12, 0x10, 0x1f  ->  STS / BAR.SYNC / LDS"
+  },
+  {
+    py: "rstd = tl.rsqrt(s + eps)",
+    ir: "math.rsqrt %var -> call float @llvm.nvvm.rsqrt.approx.f(float)",
+    sass: "MUFU.RSQ R18, R17  [wrt=SB2 -> wait=SB2 at FMUL]"
+  },
+  {
+    py: "tl.store(y_ptr + row*D + offs, y)",
+    ir: "tt.store %py, %y -> store <4 x i32>, ptr addrspace(1), align 16",
+    sass: "st.global.v4.b32 [rd2], {r20..r23}  ->  STG.E.128 desc[UR4][R6.64], R20"
+  }
+];
+
+let activeIdx = 1;
+function renderStages() {
+  const cPy = document.getElementById("col-py");
+  const cIr = document.getElementById("col-ir");
+  const cSa = document.getElementById("col-sass");
+  cPy.innerHTML = cIr.innerHTML = cSa.innerHTML = "";
+  STAGES.forEach((s, i) => {
+    [["py", cPy], ["ir", cIr], ["sass", cSa]].forEach(([k, el]) => {
+      const div = document.createElement("div");
+      div.className = "code-line" + (i === activeIdx ? " active" : "");
+      div.textContent = s[k];
+      div.onclick = () => { activeIdx = i; renderStages(); };
+      el.appendChild(div);
+    });
+  });
+}
+
+function setW1(hex) {
+  document.getElementById("w1in").value = hex;
+  decodeW1();
+}
+
+function decodeW1() {
+  const raw = document.getElementById("w1in").value.trim();
+  const tbl = document.getElementById("w1tbl");
+  try {
+    const v = BigInt(raw);
+    const stall = Number((v >> 41n) & 0xfn);
+    const notYield = Number((v >> 45n) & 0x1n);
+    const wrtdb = Number((v >> 46n) & 0x7n);
+    const readb = Number((v >> 49n) & 0x7n);
+    const watdb = Number((v >> 52n) & 0x3fn);
+    const reuse = Number((v >> 58n) & 0xfn);
+    const waits = [];
+    for (let i = 0; i < 6; i++) if ((watdb >> i) & 1) waits.push("SB" + i);
+    const reuses = [];
+    for (let i = 0; i < 4; i++) if ((reuse >> i) & 1) reuses.push("src" + i);
+    tbl.innerHTML = `
+      <tr><th>Field</th><th>Bits</th><th>Value</th></tr>
+      <tr><td>stall</td><td>[44:41]</td><td>${stall} cycles</td></tr>
+      <tr><td>!yield</td><td>[45]</td><td>${notYield} (${notYield === 0 ? "YIELD" : "no-yield"})</td></tr>
+      <tr><td>wrtdb</td><td>[48:46]</td><td>${wrtdb < 6 ? "SB" + wrtdb : "none (" + wrtdb + ")"}</td></tr>
+      <tr><td>readb</td><td>[51:49]</td><td>${readb < 6 ? "SB" + readb : "none (" + readb + ")"}</td></tr>
+      <tr><td>watdb</td><td>[57:52]</td><td>0x${watdb.toString(16).padStart(2,"0")} (${waits.length ? waits.join(", ") : "none"})</td></tr>
+      <tr><td>reuse</td><td>[61:58]</td><td>0x${reuse.toString(16)} (${reuses.length ? reuses.join(", ") : "none"})</td></tr>`;
+  } catch (e) {
+    tbl.innerHTML = `<tr><td colspan="3">Invalid 64-bit hex input</td></tr>`;
+  }
+}
+
+function calcOcc() {
+  const regs = Math.max(1, Math.min(255, parseInt(document.getElementById("regs").value || "1", 10)));
+  const thrs = Math.max(32, Math.min(1024, parseInt(document.getElementById("thrs").value || "128", 10)));
+  const smem = Math.max(0, parseInt(document.getElementById("smem").value || "0", 10));
+  const warps = Math.ceil(thrs / 32);
+  const regsPerWarp = Math.ceil((regs * 32) / 256) * 256;
+  const allocRegs = regsPerWarp / 32;
+  const regsPerCta = regsPerWarp * warps;
+  const byReg = Math.floor(65536 / regsPerCta);
+  const byWarp = Math.floor(64 / warps);
+  const bySmem = smem > 0 ? Math.floor(232448 / smem) : 32;
+  const ctas = Math.min(byReg, byWarp, bySmem, 32);
+  const activeWarps = ctas * warps;
+  const occ = (100 * activeWarps / 64).toFixed(1);
+  document.getElementById("occtbl").innerHTML = `
+    <tr><th>Metric</th><th>Value</th></tr>
+    <tr><td>Allocated regs/thread (256-reg warp gran.)</td><td>${allocRegs} (${regsPerCta.toLocaleString()} regs/CTA)</td></tr>
+    <tr><td>CTA limits (reg / warp / smem)</td><td>${byReg} / ${byWarp} / ${bySmem}</td></tr>
+    <tr><td>Active CTAs/SM &amp; Warps/SM</td><td>${ctas} CTAs/SM (${activeWarps}/64 warps)</td></tr>
+    <tr><td>Theoretical B300 Occupancy</td><td><strong>${occ}%</strong></td></tr>`;
+}
+
+renderStages();
+decodeW1();
+calcOcc();
+</script>
+<script>/* added by build_all.py: report the content height to the chapter page (html/nav.js) */
+(function () {
+  if (window.parent === window) return;
+  var last = -1;
+  function post() {
+    var h = Math.ceil(document.documentElement.getBoundingClientRect().height);
+    if (h !== last) { last = h; window.parent.postMessage({ gpuLabHeight: h }, '*'); }
+  }
+  if (window.ResizeObserver) new ResizeObserver(post).observe(document.documentElement);
+  window.addEventListener('load', post); window.addEventListener('resize', post);
+  document.addEventListener('DOMContentLoaded', post); post();
+})();
+</script>
+</body>
+</html>

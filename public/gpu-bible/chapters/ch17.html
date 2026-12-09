@@ -1,0 +1,2188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 17 GPU Compiler Internals: MLIR, Triton, CuTe DSL, cuTile &amp; NVPTX | GPU Engineering Bible</title>
+<link rel="stylesheet" href="../book.css">
+</head>
+<body>
+<button id="sidebar-toggle" type="button" aria-label="Toggle chapter list">&#9776;</button><aside class="sidebar" id="sidebar"><a class="home" href="../index.html">GPU Engineering Bible</a><ul><li class="part">Part I · Foundations</li><li><a href="ch01.html"><span class="num">01</span><span class="t">GPU Hardware, SIMT & Roofline</span></a></li><li><a href="ch02.html"><span class="num">02</span><span class="t">CUDA Core Patterns: Coalescing, Shuffle, Reduce</span></a></li><li><a href="ch03.html"><span class="num">03</span><span class="t">PTX, SASS & the Memory Model</span></a></li><li class="part">Part II · GEMM, CuTe & SMEM</li><li><a href="ch04.html"><span class="num">04</span><span class="t">The GEMM Optimization Ladder</span></a></li><li><a href="ch05.html"><span class="num">05</span><span class="t">CuTe Layout Algebra</span></a></li><li><a href="ch06.html"><span class="num">06</span><span class="t">Shared Memory Banks & Swizzling</span></a></li><li class="part">Part III · Hopper & Blackwell</li><li><a href="ch07.html"><span class="num">07</span><span class="t">Hopper TMA, mbarrier & Pipelines</span></a></li><li><a href="ch08.html"><span class="num">08</span><span class="t">Blackwell tcgen05, TMEM & CuTe DSL</span></a></li><li class="part">Part IV · Modern AI Kernels</li><li><a href="ch09.html"><span class="num">09</span><span class="t">FlashAttention (FA1 to FA4) & Block-Sparse Attention</span></a></li><li><a href="ch10.html"><span class="num">10</span><span class="t">Triton, Inductor & Fusion Design</span></a></li><li class="part">Part V · Production Systems</li><li><a href="ch11.html"><span class="num">11</span><span class="t">Profiling, Debugging & Determinism</span></a></li><li><a href="ch12.html"><span class="num">12</span><span class="t">Distributed Systems & Capstone</span></a></li><li class="part">Part VI · Python-Native GPU Programming</li><li><a href="ch13.html"><span class="num">13</span><span class="t">CuTe DSL in Python</span></a></li><li><a href="ch14.html"><span class="num">14</span><span class="t">Python-Native CUDA: cuTile, cuda.core, Helion & TileLang</span></a></li><li class="part">Part VII · Frontier Kernels & Compilers</li><li><a href="ch15.html"><span class="num">15</span><span class="t">MoE, NVFP4 & Grouped GEMM</span></a></li><li><a href="ch16.html"><span class="num">16</span><span class="t">Megakernels & Persistent Scheduling</span></a></li><li class="current"><details open><summary><a href="ch17.html"><span class="num">17</span><span class="t">GPU Compiler Internals</span></a></summary><ul><li><a href="#ch17:three-stacks">1. Three Compiler Philosophies on One Hardware Target</a></li><li><a href="#ch17:mlir-ttir">2. MLIR Fundamentals and Triton’s Target-Independent Front End (TTIR)</a></li><li><a href="#ch17:linear-layouts">3. Layout Encodings over GF(2) and the Four Cost Tiers of convert_layout</a></li><li><a href="#ch17:blackwell-mlir">4. Blackwell Lowering in TTGIR, CuTe MLIR, and cuTile IR</a></li><li><a href="#ch17:llvm-nvptx">5. The LLVM NVPTX Backend: Address Spaces, Aliasing, and Vectorization</a></li><li><a href="#ch17:ptxas-sass">6. ptxas, Register Allocation, Spills, and 128-Bit SM103 SASS Scoreboards</a></li><li><a href="#ch17:playbook">7. Compiler Debugging Playbook and Surgical IR Override Cases</a></li><li><a href="#ch17:lab">8. Interactive Lab: Python-to-IR-to-SASS Pipeline &amp; Scoreboard Explorer</a></li><li><a href="#ch17:quiz">9. Self-Check</a></li><li><a href="#ch17:labs-drills">10. Labs &amp; B300 Measurements</a></li><li><a href="#ch17:practice">11. Practice Problems</a></li><li><a href="#ch17:summary">12. Summary and Synthesis of the 17-Chapter Arc</a></li><li><a href="#ch17:further">13. Further Reading</a></li></ul></details></li><li class="part">Library</li><li><a href="../cheatsheet.html"><span class="t">Must-Remember Cheat Sheet</span></a></li><li><a href="../references.html"><span class="t">References (Verified Library)</span></a></li><li><a href="../exercises.html"><span class="t">Exercises & Capstone Projects</span></a></li></ul></aside><main class="book">
+<nav class="pager"><a rel="prev" href="ch16.html">&larr; Megakernels & Persistent Scheduling</a><a href="../index.html">Contents</a><a rel="next" href="../cheatsheet.html">Must-Remember Cheat Sheet &rarr;</a></nav><section id="ch17" class="level1">
+<h1><span class="chapter-number">Chapter 17</span> <span
+class="chapter-title">GPU Compiler Internals: MLIR, Triton, CuTe DSL,
+cuTile &amp; NVPTX</span></h1>
+<div class="chapterlead">
+<p>Every high-level Python or CUDA kernel ultimately executes on NVIDIA
+B300 (<code>sm_103a</code>) as 128-bit SASS instructions with physical
+register IDs, explicit shared-memory and Tensor Memory offsets, proxy
+fences, and 6-bit hardware wait scoreboards. This chapter opens the
+compiler black box across Triton, CuTe DSL, cuTile, MLIR, LLVM NVPTX,
+and <code>ptxas</code>, showing how each stack infers or preserves
+layouts, pipelines asynchronous operations, allocates registers, and
+emits SM103 machine code—and how to intervene surgically when a pass
+makes the wrong choice.</p>
+</div>
+<div class="objectives">
+<p><strong>After this chapter you can</strong></p>
+<ul>
+<li><p>Contrast the three B300 compiler philosophies—layout inference
+(Triton), layout preservation (CuTe DSL), and closed tile assembly
+(cuTile)—and dump or override every IR stage.</p></li>
+<li><p>Compute the
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi mathvariant="double-struck">𝔽</mi><mn>2</mn></msub><annotation encoding="application/x-tex">\mathbb{F}_{2}</annotation></semantics></math>
+change-of-basis matrix
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><msubsup><mi>L</mi><mtext mathvariant="normal">dst</mtext><mrow><mi>−</mi><mn>1</mn></mrow></msubsup><msub><mi>L</mi><mtext mathvariant="normal">src</mtext></msub><mrow><mspace width="0.222em"></mspace><mo stretchy="false" form="prefix">(</mo><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">C = L_{\text{dst}}^{-1} L_{\text{src}} \pmod{2}</annotation></semantics></math>
+for <code>ttg.convert_layout</code> and predict whether lowering costs 0
+instructions (Tiers 0–1), warp shuffles (Tier 2), or swizzled shared
+memory plus <code>BAR.SYNC</code> (Tier 3).</p></li>
+<li><p>Trace Triton’s SM103 TTGIR pipeline
+(<code>AccelerateMatmul</code>, <code>PromoteLHSToTMem</code>,
+<code>FuseTMEMLoadReduce</code>, 2D TMEM allocation), CuTe’s
+<code>cute-fold-static</code> TMEM algebra, and cuTile’s token-ordered
+<code>tileiras</code> lowering.</p></li>
+<li><p>Diagnose LLVM NVPTX <code>addrspace(0..7)</code> pointer widths,
+<code>addrspacecast</code> optimization damage, and
+alignment/divisibility vectorization across standalone
+<code>mlir-opt</code>, <code>opt</code>, and <code>llc</code>.</p></li>
+<li><p>Control <code>ptxas</code> register coloring with
+<code>.maxnreg</code>, quantify <code>.local</code> spill cliffs, and
+decode 128-bit SM103 SASS control words (<code>word1[63:41]</code>) to
+map <code>SB0..SB5</code> scoreboards directly to Nsight Compute warp
+stalls.</p></li>
+</ul>
+</div>
+<section id="ch17:three-stacks" class="level2">
+<h2>1. Three Compiler Philosophies on One Hardware Target</h2>
+<p>Chapters 13 and 14 compared Triton, CuTe DSL, and cuTile from the
+outside by timing their kernels and inspecting final resource counts (<a
+href="ch13.html#ch13:compile">chapter 13, section 3</a>; <a
+href="ch14.html#ch14:cutile">chapter 14, section 3</a>). Underneath the Python
+decorators, all three frameworks target the same SM103 execution
+units—<code>UTCHMMA</code>, <code>UTMALDG</code>/<code>UTMASTG</code>,
+<code>LDTM</code>, 65,536 32-bit general-purpose registers (GPRs) per
+SM, and 256 KiB of unified L1/SMEM—yet they draw the boundary between
+programmer control and compiler synthesis in three fundamentally
+different places.</p>
+<section id="ch17:who-decides" class="level3">
+<h3>1.1 What the programmer writes vs what the compiler decides</h3>
+<p><strong>Triton (layout inference).</strong> The programmer writes
+block-level tile math in Python (<code>@triton.jit</code>) without
+naming thread IDs, shared-memory bank swizzles, or Tensor Memory (TMEM)
+column offsets. Triton lowers Python AST to layout-free Triton IR
+(TTIR), then infers distributed register, SMEM, and TMEM layouts in
+TritonGPU IR (TTGIR), synthesizes software pipelines and proxy fences,
+lowers to LLVM IR (LLIR) with inline PTX, and hands PTX 9.5 to
+<code>ptxas</code>.</p>
+<p><strong>CuTe DSL (layout preservation).</strong> The programmer
+writes explicit <code>Shape:Stride</code> layouts,
+<code>Swizzle&lt;B,M,S&gt;</code> functors, and
+<code>CopyAtom</code>/<code>MmaAtom</code> instructions (<a
+href="ch05.html#ch05:function">chapter 5, section 4</a>; <a
+href="ch06.html#ch06:cute-swizzle">chapter 6, section 7</a>). CuTe’s MLIR
+pipeline (<code>lir-to-cute-dsl</code> followed by
+<code>cute-to-nvvm</code>) encodes those layouts verbatim inside MLIR
+types such as <code>!cute.memref</code>, folds static coordinate
+arithmetic at compile time, and emits LLVM IR and PTX without
+substituting the user’s copy or MMA atoms.</p>
+<p><strong>cuTile (closed tile assembly).</strong> The programmer writes
+tile loads, stores, and matrix multiplies (<code>@ct.kernel</code>) with
+optional hints such as <code>occupancy=4</code>. cuTile lowers Python
+AST through HIR and token-ordered CuTile IR into <code>.tileirbc</code>
+bytecode and compiles directly to SM103 SASS via <code>tileiras</code>,
+bypassing PTX and <code>ptxas</code> completely.</p>
+<figure>
+<img src="../web/ch17-triton-stages.gif"
+alt="The Triton lowering chain Python AST, TTIR, TTGIR, LLIR, PTX, SASS and the cc.asm key that dumps each stage. The HTML edition animates the steps." />
+<figcaption aria-hidden="true">The Triton lowering chain Python AST,
+TTIR, TTGIR, LLIR, PTX, SASS and the <code>cc.asm</code> key that dumps
+each stage. The HTML edition animates the steps.</figcaption>
+</figure>
+<figure id="ch17-fig01">
+<img src="../figures/ch17-fig01.png"
+alt="Figure 1. Architecture of the three B300 (SM103) GPU compiler stacks—Triton 3.7.1, CuTe DSL 4.9.0, and cuTile 1.7.0—from Python AST through intermediate representations to 128-bit SM103 SASS CUBIN." />
+<figcaption aria-hidden="true"><strong>Figure 1.</strong> Architecture
+of the three B300 (SM103) GPU compiler stacks—Triton 3.7.1, CuTe DSL
+4.9.0, and cuTile 1.7.0—from Python AST through intermediate
+representations to 128-bit SM103 SASS CUBIN.</figcaption>
+</figure>
+<div class="tablewrap">
+<table style="width:69%;">
+<colgroup>
+<col />
+<col style="width: 23%" />
+<col style="width: 23%" />
+<col style="width: 23%" />
+</colgroup>
+<thead>
+<tr>
+<th style="text-align: left;"><strong>Compiler stage</strong></th>
+<th style="text-align: left;"><strong>Triton 3.7.1</strong></th>
+<th style="text-align: left;"><strong>CuTe DSL 4.9.0</strong></th>
+<th style="text-align: left;"><strong>cuTile 1.7.0</strong></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">Front-end IR</td>
+<td style="text-align: left;">TTIR (layout-free SSA)</td>
+<td style="text-align: left;"><code>lir</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<code>cute</code> MLIR</td>
+<td style="text-align: left;">HIR
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+CuTile IR (<code>tko</code>)</td>
+</tr>
+<tr>
+<td style="text-align: left;">Layout source</td>
+<td style="text-align: left;">Inferred
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi mathvariant="double-struck">𝔽</mi><mn>2</mn></msub><annotation encoding="application/x-tex">\mathbb{F}_{2}</annotation></semantics></math>
+linear)</td>
+<td style="text-align: left;">User <code>Shape:Stride</code> kept</td>
+<td style="text-align: left;">Opaque inside <code>tileiras</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">Sync &amp; TMA</td>
+<td style="text-align: left;">Synthesized in TTGIR</td>
+<td style="text-align: left;">Explicit <code>mbarrier</code>/TMA</td>
+<td style="text-align: left;">Token-ordered
+<code>load_view_tko</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">LLVM / PTX</td>
+<td style="text-align: left;">LLVM IR
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+PTX 9.5</td>
+<td style="text-align: left;">NVVM
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+LLVM
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+PTX 9.5</td>
+<td style="text-align: left;">None (<code>.tileirbc</code>
+directly)</td>
+</tr>
+<tr>
+<td style="text-align: left;">SASS emitter</td>
+<td style="text-align: left;"><code>ptxas 13.4.92</code></td>
+<td style="text-align: left;"><code>ptxas 13.4.92</code></td>
+<td style="text-align: left;"><code>tileiras 13.4.92</code></td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+<section id="ch17:dump-hooks" class="level3">
+<h3>1.2 Dumping, overriding, and re-injecting every IR stage</h3>
+<p>Compiler debugging starts by capturing the exact IR before and after
+the offending pass. On B300, every stage across all three stacks plus
+upstream LLVM/MLIR is directly inspectable from the shell or Python:</p>
+<div class="code-block">
+<div class="code-title">
+<p>ch17_dump_hooks.py · Inspecting and overriding Triton, CuTe DSL, and
+cuTile IR</p>
+</div>
+<div class="sourceCode" id="cb400"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb400-1"><a href="#cb400-1" aria-hidden="true" tabindex="-1"></a><span class="co"># 1. Triton: inspect every compiled stage &amp; inject an edited TTGIR file</span></span>
+<span id="cb400-2"><a href="#cb400-2" aria-hidden="true" tabindex="-1"></a>cc <span class="op">=</span> kernel[(grid,)](<span class="op">*</span>args, BLOCK<span class="op">=</span><span class="dv">4096</span>, num_warps<span class="op">=</span><span class="dv">4</span>)</span>
+<span id="cb400-3"><a href="#cb400-3" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> stage <span class="kw">in</span> (<span class="st">&quot;ttir&quot;</span>, <span class="st">&quot;ttgir&quot;</span>, <span class="st">&quot;llir&quot;</span>, <span class="st">&quot;ptx&quot;</span>):</span>
+<span id="cb400-4"><a href="#cb400-4" aria-hidden="true" tabindex="-1"></a>    <span class="bu">open</span>(<span class="ss">f&quot;dump.</span><span class="sc">{</span>stage<span class="sc">}</span><span class="ss">&quot;</span>, <span class="st">&quot;w&quot;</span>).write(cc.asm[stage])</span>
+<span id="cb400-5"><a href="#cb400-5" aria-hidden="true" tabindex="-1"></a><span class="bu">open</span>(<span class="st">&quot;dump.cubin&quot;</span>, <span class="st">&quot;wb&quot;</span>).write(cc.asm[<span class="st">&quot;cubin&quot;</span>])</span>
+<span id="cb400-6"><a href="#cb400-6" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb400-7"><a href="#cb400-7" aria-hidden="true" tabindex="-1"></a><span class="co"># Surgical override: recompile ASTSource from an edited .ttgir file</span></span>
+<span id="cb400-8"><a href="#cb400-8" aria-hidden="true" tabindex="-1"></a>cc_patched <span class="op">=</span> triton.<span class="bu">compile</span>(</span>
+<span id="cb400-9"><a href="#cb400-9" aria-hidden="true" tabindex="-1"></a>    src_ast, target<span class="op">=</span>target,</span>
+<span id="cb400-10"><a href="#cb400-10" aria-hidden="true" tabindex="-1"></a>    options<span class="op">=</span>{<span class="st">&quot;num_warps&quot;</span>: <span class="dv">4</span>, <span class="st">&quot;num_stages&quot;</span>: <span class="dv">1</span>, <span class="st">&quot;ir_override&quot;</span>: <span class="st">&quot;edited.ttgir&quot;</span>},</span>
+<span id="cb400-11"><a href="#cb400-11" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb400-12"><a href="#cb400-12" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb400-13"><a href="#cb400-13" aria-hidden="true" tabindex="-1"></a><span class="co"># 2. CuTe DSL: keep MLIR, PTX, CUBIN, and SASS on disk via env vars</span></span>
+<span id="cb400-14"><a href="#cb400-14" aria-hidden="true" tabindex="-1"></a><span class="co">#    CUTE_DSL_KEEP=ir-debug,ir,ptx,cubin,sass CUTE_DSL_DUMP_DIR=./cute_dumps python3 run.py</span></span>
+<span id="cb400-15"><a href="#cb400-15" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb400-16"><a href="#cb400-16" aria-hidden="true" tabindex="-1"></a><span class="co"># 3. cuTile: dump CuTile MLIR text and .tileirbc bytecode, then inspect SASS</span></span>
+<span id="cb400-17"><a href="#cb400-17" aria-hidden="true" tabindex="-1"></a><span class="co">#    CUDA_TILE_DUMP_TILEIR=./cutile_dumps CUDA_TILE_DUMP_BYTECODE=./cutile_dumps python3 run.py</span></span>
+<span id="cb400-18"><a href="#cb400-18" aria-hidden="true" tabindex="-1"></a><span class="co">#    cuobjdump -res-usage -sass dump.cubin  &amp;&amp;  nvdisasm -plr -lrm count dump.cubin</span></span></code></pre></div>
+</div>
+<p>For upstream MLIR and LLVM NVPTX experiments, standalone
+<code>mlir-opt</code>, <code>mlir-translate</code>, <code>opt</code>,
+and <code>llc -march=nvptx64 -mcpu=sm_103a</code> (LLVM 23.1.7) let you
+isolate a single pass without Python runtime noise. In Experiment 3
+(<code>labs/ch17/logs/exp3_cli_pipeline.log</code>), lowering a 29-line
+upstream MLIR scale-bias kernel through <code>mlir-opt</code> (35 lines)
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<code>mlir-translate</code> (58 lines)
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<code>opt -O3</code> (57 lines)
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<code>llc</code> (56 lines)
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<code>ptxas</code> produces 40 SM103 SASS instructions using 18
+registers and reaches 5,895.2 GB/s on B300 (87.7% of measured STREAM
+triad), compared with 144 SASS instructions, 30 registers, and 4,689.0
+GB/s at <code>-O0</code>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.26</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">1.26\times</annotation></semantics></math>
+speedup).</p>
+<figure>
+<img src="../web/ch17-cli-lowering.gif"
+alt="Experiment 3: one 29-line scale-bias MLIR kernel lowered by hand through mlir-opt (35 lines), mlir-translate (58), opt -O3 (57), llc (56) and ptxas (40 SASS instructions, 18 registers), against 144 instructions and 30 registers at -O0. The HTML edition animates the steps." />
+<figcaption aria-hidden="true">Experiment 3: one 29-line scale-bias MLIR
+kernel lowered by hand through <code>mlir-opt</code> (35 lines),
+<code>mlir-translate</code> (58), <code>opt -O3</code> (57),
+<code>llc</code> (56) and <code>ptxas</code> (40 SASS instructions, 18
+registers), against 144 instructions and 30 registers at
+<code>-O0</code>. The HTML edition animates the steps.</figcaption>
+</figure>
+<div class="workedexample callout-tip">
+<div class="callout-title">
+<p><strong>Worked example: Choosing the right IR hook for three B300
+failure modes</strong></p>
+</div>
+<ul>
+<li><p><strong>Symptom: BF16 Triton load emits <code>LDG.E.U16</code>
+instead of <code>LDG.E.128</code>.</strong> Inspect
+<code>cc.asm["ttir"]</code> for <code>tt.divisibility = 16</code> on the
+pointer argument and <code>cc.asm["ttgir"]</code> for
+<code>sizePerThread = [8]</code>.</p></li>
+<li><p><strong>Symptom: CuTe DSL kernel uses
+2<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>×</mi><annotation encoding="application/x-tex">\times</annotation></semantics></math>
+expected registers.</strong> Export
+<code>CUTE_DSL_KEEP=ir,ptx,cubin</code> and run
+<code>nvdisasm -plr</code> on the dumped <code>.cubin</code> to locate
+the exact PC where live registers spike.</p></li>
+<li><p><strong>Symptom: cuTile RMSNorm runs at 12.5% occupancy (71.86
+µs).</strong> Dump <code>CUDA_TILE_DUMP_TILEIR</code> and run
+<code>cuobjdump -res-usage</code> on the cached <code>.cubin</code>;
+confirm <code>REG:255</code> and recompile with
+<code>@ct.kernel(occupancy=4)</code>.</p></li>
+</ul>
+</div>
+</section>
+</section>
+<section id="ch17:mlir-ttir" class="level2">
+<h2>2. MLIR Fundamentals and Triton’s Target-Independent Front End
+(TTIR)</h2>
+<p>Multi-Level Intermediate Representation (MLIR) avoids the classic
+compiler trap of dropping high-level tensor structure too early into
+scalar LLVM IR. Instead, MLIR hosts multiple <em>dialects</em> inside
+one <code>builtin.module</code> and lowers them progressively, keeping
+2D tile shapes, alignment proofs, and hardware layout encodings attached
+to typed Static Single Assignment (SSA) values until the exact pass that
+needs them.</p>
+<section id="ch17:mlir-anatomy" class="level3">
+<h3>2.1 SSA regions, dialects, attributes, and pass managers</h3>
+<p>An MLIR operation has four parts: SSA results (<code>%0</code>), a
+dialect-qualified opcode (<code>tt.load</code>,
+<code>ttng.tc_gen5_mma</code>, <code>nvvm.shfl.sync</code>), operands
+and compile-time attributes (<code>{tt.divisibility = 16 : i32}</code>),
+and a type signature that may carry an encoding attribute (such as
+<code>#blocked</code>). Every operation also carries a source location
+tag (<code>#loc</code>) that survives lowering into PTX
+<code>.loc</code> directives and SASS <code>//## File</code> annotations
+when line info is enabled.</p>
+<p>When you run <code>mlir-opt</code>, a <code>PassManager</code>
+executes an ordered pipeline of passes over each
+<code>builtin.module</code> or <code>func.func</code>. In our Experiment
+3 CLI pipeline (<code>labs/ch17/logs/exp3_cli_pipeline.log</code>),
+<code>mlir-opt 23.1.7</code> lowers
+<code>gpu</code>/<code>memref</code>/<code>arith</code> ops into the
+<code>llvm</code> dialect in a single invocation, after which
+<code>mlir-translate --mlir-to-llvmir</code> emits standard LLVM IR
+ready for <code>opt</code> and <code>llc</code>.</p>
+</section>
+<section id="ch17:ast-to-ttir" class="level3">
+<h3>2.2 From Python AST to layout-free TTIR</h3>
+<p>Triton’s <code>CodeGenerator</code> walks the Python AST of a
+<code>@triton.jit</code> function and emits layout-free TTIR.
+Compile-time <code>tl.constexpr</code> arguments are constant-folded
+immediately, while runtime kernel arguments receive alignment metadata
+inferred by the Python launcher: if a base pointer and stride are
+multiples of 16 elements, Triton attaches
+<code>tt.divisibility = 16 : i32</code> to the argument. On SM90 and
+SM103, TMA tensor descriptors (<code>TensorDescriptor</code>) remain
+first-class <code>!tt.tensordesc</code> values so later passes can emit
+<code>UTMALDG</code> and <code>UTMASTG</code> without address-arithmetic
+lowering.</p>
+<p>Before layout inference begins, Triton runs a target-independent
+cleanup pipeline: <code>Inliner</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<code>Canonicalizer</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<code>TritonCombine</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<code>ReorderBroadcast</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<code>CSE</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<code>LoopUnroll</code>. The single most performance-critical attribute
+preserved across this stage is <code>tt.divisibility</code>, which
+bounds the maximum contiguous vector load width
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>W</mi><mtext mathvariant="normal">bytes</mtext></msub><annotation encoding="application/x-tex">W_{\text{bytes}}</annotation></semantics></math>
+in bytes that <code>Coalesce</code> can legally issue for element width
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>b</mi><annotation encoding="application/x-tex">b</annotation></semantics></math>
+bytes:</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>W</mi><mtext mathvariant="normal">bytes</mtext></msub><mo>=</mo><mrow><mi mathvariant="normal">min</mi><mo>&#8289;</mo></mrow><mo minsize="120%" maxsize="120%" stretchy="true" form="prefix">(</mo><mn>16</mn><mo>,</mo><mspace width="0.278em"></mspace><msub><mi>d</mi><mtext mathvariant="normal">div</mtext></msub><mo>⋅</mo><mi>b</mi><mo minsize="120%" maxsize="120%" stretchy="true" form="postfix">)</mo><mo>,</mo><mspace width="2.0em"></mspace><mtext mathvariant="normal">sizePerThread</mtext><mo>=</mo><mfrac><msub><mi>W</mi><mtext mathvariant="normal">bytes</mtext></msub><mi>b</mi></mfrac><mi>.</mi></mrow><annotation encoding="application/x-tex">\begin{equation}
+W_{\text{bytes}} = \min\bigl(16,\; d_{\text{div}} \cdot b\bigr), \qquad \text{sizePerThread} = \frac{W_{\text{bytes}}}{b}.
+\end{equation}</annotation></semantics></math></p>
+<ul>
+<li><p><strong>BF16
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>b</mi><mo>=</mo><mn>2</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">b = 2\text{ B}</annotation></semantics></math>),
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>d</mi><mtext mathvariant="normal">div</mtext></msub><mo>=</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">d_{\text{div}} = 16</annotation></semantics></math></strong>:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>W</mi><mtext mathvariant="normal">bytes</mtext></msub><mo>=</mo><mrow><mi mathvariant="normal">min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>16</mn><mo>,</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>16</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">W_{\text{bytes}} = \min(16, 32) = 16\text{ B}</annotation></semantics></math>,
+<code>sizePerThread = [8]</code>, emits <code>LDG.E.128</code> (6,544.3
+GB/s in Experiment 4).</p></li>
+<li><p><strong>BF16
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>b</mi><mo>=</mo><mn>2</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">b = 2\text{ B}</annotation></semantics></math>),
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>d</mi><mtext mathvariant="normal">div</mtext></msub><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">d_{\text{div}} = 1</annotation></semantics></math></strong>:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>W</mi><mtext mathvariant="normal">bytes</mtext></msub><mo>=</mo><mrow><mi mathvariant="normal">min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>16</mn><mo>,</mo><mn>2</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>2</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">W_{\text{bytes}} = \min(16, 2) = 2\text{ B}</annotation></semantics></math>,
+<code>sizePerThread = [1]</code>, scalarizes into eight
+<code>LDG.E.U16</code> instructions (5,806.2 GB/s in Experiment
+4).</p></li>
+<li><p><strong>FP32
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>b</mi><mo>=</mo><mn>4</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">b = 4\text{ B}</annotation></semantics></math>),
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>d</mi><mtext mathvariant="normal">div</mtext></msub><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">d_{\text{div}} = 2</annotation></semantics></math></strong>:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>W</mi><mtext mathvariant="normal">bytes</mtext></msub><mo>=</mo><mrow><mi mathvariant="normal">min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>16</mn><mo>,</mo><mn>8</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>8</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">W_{\text{bytes}} = \min(16, 8) = 8\text{ B}</annotation></semantics></math>,
+<code>sizePerThread = [2]</code>, emits <code>LDG.E.64</code> instead of
+<code>LDG.E.128</code>.</p></li>
+</ul>
+<div class="practice quickdrill">
+<div class="practice-title">
+<p><strong>Quick Drill 1 · ★★</strong> Missing divisibility attribute
+and scalarized loads</p>
+</div>
+<p><span id="ch17:prac6" data-label="ch17:prac6"></span> A B300 BF16
+Triton streaming kernel drops from 6,544.3 GB/s (<code>82.04 µs</code>)
+to 5,806.2 GB/s (<code>92.46 µs</code>) after a refactor changes the row
+stride from a multiple of 16 to an odd integer (dropping
+<code>tt.divisibility</code> from 16 to 1). Using
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>W</mi><mtext mathvariant="normal">bytes</mtext></msub><mo>=</mo><mrow><mi mathvariant="normal">min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>16</mn><mo>,</mo><msub><mi>d</mi><mtext mathvariant="normal">div</mtext></msub><mo>⋅</mo><mi>b</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">W_{\text{bytes}} = \min(16, d_{\text{div}} \cdot b)</annotation></semantics></math>,
+compute the new <code>sizePerThread</code> inferred by
+<code>Coalesce</code> and identify the exact SASS load instruction
+replacing <code>LDG.E.128</code>.</p>
+<details class="solution"><summary>Solution</summary>
+<p>For BF16,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>b</mi><mo>=</mo><mn>2</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">b = 2\text{ B}</annotation></semantics></math>.
+With
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>d</mi><mtext mathvariant="normal">div</mtext></msub><mo>=</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">d_{\text{div}} = 16</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>W</mi><mtext mathvariant="normal">bytes</mtext></msub><mo>=</mo><mrow><mi mathvariant="normal">min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>16</mn><mo>,</mo><mn>16</mn><mo>×</mo><mn>2</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>16</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">W_{\text{bytes}} = \min(16, 16 \times 2) = 16\text{ B}</annotation></semantics></math>
+so <code>Coalesce</code> selects <code>sizePerThread = [8]</code> and
+lowers to one 128-bit <code>LDG.E.128</code> per 8 elements. When
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>d</mi><mtext mathvariant="normal">div</mtext></msub><annotation encoding="application/x-tex">d_{\text{div}}</annotation></semantics></math>
+drops to 1,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>W</mi><mtext mathvariant="normal">bytes</mtext></msub><mo>=</mo><mrow><mi mathvariant="normal">min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>16</mn><mo>,</mo><mn>1</mn><mo>×</mo><mn>2</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>2</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">W_{\text{bytes}} = \min(16, 1 \times 2) = 2\text{ B}</annotation></semantics></math>,
+forcing <code>sizePerThread = [1]</code> and scalarizing each 128-bit
+load into eight 16-bit <code>LDG.E.U16</code> loads (matching
+<code>labs/ch17/logs/exp4_llvm_nvptx.log</code>:
+<code>LDG.E.128=0, LDG.E.U16=8</code>). Restoring 16-element alignment
+via padding or <code>tl.multiple_of(offs, 8)</code> recovers
+<code>LDG.E.128</code>.</p>
+</details>
+</div>
+</section>
+</section>
+<section id="ch17:linear-layouts" class="level2">
+<h2>3. Layout Encodings over GF(2) and the Four Cost Tiers of
+<code>convert_layout</code></h2>
+<p>In TTGIR, every tensor type carries an encoding attribute—such as
+<code>#ttg.blocked</code>, <code>#ttg.linear</code>,
+<code>#ttg.nvmma_shared</code>, or
+<code>#ttng.tensor_memory_encoding</code>—that specifies which physical
+register, lane, warp, and CTA holds each logical element. Triton 3.x
+unifies all of these encodings into a single algebraic object: a linear
+map over the binary finite field
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi mathvariant="double-struck">𝔽</mi><mn>2</mn></msub><mo>=</mo><mo stretchy="false" form="prefix">{</mo><mn>0</mn><mo>,</mo><mn>1</mn><mo stretchy="false" form="postfix">}</mo></mrow><annotation encoding="application/x-tex">\mathbb{F}_{2} = \{0, 1\}</annotation></semantics></math>
+with XOR as addition and AND as multiplication.</p>
+<section id="ch17:gf2-layouts" class="level3">
+<h3>3.1 Representing distributed register, SMEM, and TMEM layouts as
+GF(2) matrices</h3>
+<p>Let a CTA tile have
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mi>n</mi></msup><annotation encoding="application/x-tex">2^{n}</annotation></semantics></math>
+elements, indexed by an
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>n</mi><annotation encoding="application/x-tex">n</annotation></semantics></math>-bit
+logical coordinate vector
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>x</mi><mo>∈</mo><msubsup><mi mathvariant="double-struck">𝔽</mi><mn>2</mn><mi>n</mi></msubsup></mrow><annotation encoding="application/x-tex">x \in \mathbb{F}_{2}^{n}</annotation></semantics></math>
+(concatenating the binary bits of row and column indices). Similarly,
+concatenate the hardware coordinate bits—register index
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>r</mi><mo>∈</mo><msubsup><mi mathvariant="double-struck">𝔽</mi><mn>2</mn><msub><mi>n</mi><mi>r</mi></msub></msubsup></mrow><annotation encoding="application/x-tex">r \in \mathbb{F}_{2}^{n_{r}}</annotation></semantics></math>,
+lane ID
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>ℓ</mi><mo>∈</mo><msubsup><mi mathvariant="double-struck">𝔽</mi><mn>2</mn><msub><mi>n</mi><mi>ℓ</mi></msub></msubsup></mrow><annotation encoding="application/x-tex">\ell \in \mathbb{F}_{2}^{n_{\ell}}</annotation></semantics></math>,
+and warp ID
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>w</mi><mo>∈</mo><msubsup><mi mathvariant="double-struck">𝔽</mi><mn>2</mn><msub><mi>n</mi><mi>w</mi></msub></msubsup></mrow><annotation encoding="application/x-tex">w \in \mathbb{F}_{2}^{n_{w}}</annotation></semantics></math>
+(with
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>n</mi><mi>r</mi></msub><mo>+</mo><msub><mi>n</mi><mi>ℓ</mi></msub><mo>+</mo><msub><mi>n</mi><mi>w</mi></msub><mo>=</mo><mi>n</mi></mrow><annotation encoding="application/x-tex">n_{r} + n_{\ell} + n_{w} = n</annotation></semantics></math>)—into
+a hardware vector
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>h</mi><mo>=</mo><mo stretchy="false" form="prefix">[</mo><mi>r</mi><mo>;</mo><mspace width="0.167em"></mspace><mi>ℓ</mi><mo>;</mo><mspace width="0.167em"></mspace><mi>w</mi><mo stretchy="false" form="postfix">]</mo><mo>∈</mo><msubsup><mi mathvariant="double-struck">𝔽</mi><mn>2</mn><mi>n</mi></msubsup></mrow><annotation encoding="application/x-tex">h = [r;\, \ell;\, w] \in \mathbb{F}_{2}^{n}</annotation></semantics></math>.
+A <strong>Triton linear layout</strong> is an invertible
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>n</mi><mo>×</mo><mi>n</mi></mrow><annotation encoding="application/x-tex">n \times n</annotation></semantics></math>
+binary matrix
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>L</mi><mo>∈</mo><msubsup><mi mathvariant="double-struck">𝔽</mi><mn>2</mn><mrow><mi>n</mi><mo>×</mo><mi>n</mi></mrow></msubsup></mrow><annotation encoding="application/x-tex">L \in \mathbb{F}_{2}^{n \times n}</annotation></semantics></math>
+mapping hardware bits to logical tensor bits:</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>x</mi><mo>=</mo><mi>L</mi><mspace width="0.167em"></mspace><mi>h</mi><mrow><mspace width="0.222em"></mspace><mo stretchy="false" form="prefix">(</mo><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow><mi>.</mi></mrow><annotation encoding="application/x-tex">\begin{equation}
+x = L\,h \pmod{2}.
+\end{equation}</annotation></semantics></math></p>
+<p>Shared-memory swizzling (<a href="ch06.html#ch06:cute-swizzle">chapter 6,
+section 7</a>) is simply an off-diagonal 1 in
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>L</mi><annotation encoding="application/x-tex">L</annotation></semantics></math>
+that XORs a row bit into a column bit, because XOR is addition in
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi mathvariant="double-struck">𝔽</mi><mn>2</mn></msub><annotation encoding="application/x-tex">\mathbb{F}_{2}</annotation></semantics></math>.
+Because
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>L</mi><annotation encoding="application/x-tex">L</annotation></semantics></math>
+is invertible, any two layouts
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>L</mi><mtext mathvariant="normal">src</mtext></msub><annotation encoding="application/x-tex">L_{\text{src}}</annotation></semantics></math>
+and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>L</mi><mtext mathvariant="normal">dst</mtext></msub><annotation encoding="application/x-tex">L_{\text{dst}}</annotation></semantics></math>
+on the same tile are related by a unique change-of-basis matrix:</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>h</mi><mtext mathvariant="normal">dst</mtext></msub><mo>=</mo><mi>C</mi><mspace width="0.167em"></mspace><msub><mi>h</mi><mtext mathvariant="normal">src</mtext></msub><mrow><mspace width="0.222em"></mspace><mo stretchy="false" form="prefix">(</mo><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow><mo>,</mo><mspace width="2.0em"></mspace><mi>C</mi><mo>=</mo><msubsup><mi>L</mi><mtext mathvariant="normal">dst</mtext><mrow><mi>−</mi><mn>1</mn></mrow></msubsup><msub><mi>L</mi><mtext mathvariant="normal">src</mtext></msub><mrow><mspace width="0.222em"></mspace><mo stretchy="false" form="prefix">(</mo><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow><mi>.</mi></mrow><annotation encoding="application/x-tex">\begin{equation}
+h_{\text{dst}} = C\,h_{\text{src}} \pmod{2}, \qquad C = L_{\text{dst}}^{-1} L_{\text{src}} \pmod{2}.
+\end{equation}</annotation></semantics></math></p>
+<ul>
+<li><p><strong>Identity
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>L</mi><mtext mathvariant="normal">dst</mtext></msub><mo>=</mo><msub><mi>L</mi><mtext mathvariant="normal">src</mtext></msub></mrow><annotation encoding="application/x-tex">L_{\text{dst}} = L_{\text{src}}</annotation></semantics></math>)</strong>:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><msub><mi>I</mi><mi>n</mi></msub></mrow><annotation encoding="application/x-tex">C = I_{n}</annotation></semantics></math>;
+every element stays in the exact same <code>(reg, lane, warp)</code>
+slot.</p></li>
+<li><p><strong>Register bit swap
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>L</mi><mtext mathvariant="normal">dst</mtext></msub><annotation encoding="application/x-tex">L_{\text{dst}}</annotation></semantics></math>
+swaps
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>r</mi><mn>0</mn></msub><mo>↔</mo><msub><mi>r</mi><mn>1</mn></msub></mrow><annotation encoding="application/x-tex">r_{0} \leftrightarrow r_{1}</annotation></semantics></math>)</strong>:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>C</mi><annotation encoding="application/x-tex">C</annotation></semantics></math>
+differs from
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>I</mi><mi>n</mi></msub><annotation encoding="application/x-tex">I_{n}</annotation></semantics></math>
+only inside the top-left
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>n</mi><mi>r</mi></msub><mo>×</mo><msub><mi>n</mi><mi>r</mi></msub></mrow><annotation encoding="application/x-tex">n_{r} \times n_{r}</annotation></semantics></math>
+block; lane and warp coordinates never move.</p></li>
+<li><p><strong>Lane-warp bit swap
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>L</mi><mtext mathvariant="normal">dst</mtext></msub><annotation encoding="application/x-tex">L_{\text{dst}}</annotation></semantics></math>
+swaps
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>ℓ</mi><mn>0</mn></msub><mo>↔</mo><msub><mi>w</mi><mn>0</mn></msub></mrow><annotation encoding="application/x-tex">\ell_{0} \leftrightarrow w_{0}</annotation></semantics></math>)</strong>:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>C</mi><annotation encoding="application/x-tex">C</annotation></semantics></math>
+has nonzero entries crossing the warp block boundary; data must leave
+the warp through shared memory.</p></li>
+</ul>
+</section>
+<section id="ch17:convert-layout-tiers" class="level3">
+<h3>3.2 The four lowering tiers of <code>ttg.convert_layout</code></h3>
+<p>When an operation’s producer layout
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>L</mi><mtext mathvariant="normal">src</mtext></msub><annotation encoding="application/x-tex">L_{\text{src}}</annotation></semantics></math>
+differs from its consumer layout
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>L</mi><mtext mathvariant="normal">dst</mtext></msub><annotation encoding="application/x-tex">L_{\text{dst}}</annotation></semantics></math>,
+Triton inserts a <code>ttg.convert_layout</code> op. During
+<code>ConvertLayoutOpToLLVM</code>, Triton inspects the block structure
+of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><msubsup><mi>L</mi><mtext mathvariant="normal">dst</mtext><mrow><mi>−</mi><mn>1</mn></mrow></msubsup><msub><mi>L</mi><mtext mathvariant="normal">src</mtext></msub><mrow><mspace width="0.222em"></mspace><mo stretchy="false" form="prefix">(</mo><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">C = L_{\text{dst}}^{-1} L_{\text{src}} \pmod{2}</annotation></semantics></math>
+and lowers it into one of four cost tiers:</p>
+<ol>
+<li><p><strong>Tier 0 (identity, 0 instructions):</strong>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><msub><mi>I</mi><mi>n</mi></msub></mrow><annotation encoding="application/x-tex">C = I_{n}</annotation></semantics></math>.
+Eliminated completely by <code>RemoveLayoutConversions</code> (for
+example, elementwise <code>exp2</code> between <code>tmem_load</code>
+and <code>tmem_store</code>).</p></li>
+<li><p><strong>Tier 1 (intra-thread SSA rename, 0
+instructions):</strong> Only the
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>n</mi><mi>r</mi></msub><mo>×</mo><msub><mi>n</mi><mi>r</mi></msub></mrow><annotation encoding="application/x-tex">n_{r} \times n_{r}</annotation></semantics></math>
+register block of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>C</mi><annotation encoding="application/x-tex">C</annotation></semantics></math>
+is non-identity. The compiler simply rewires SSA register values inside
+the same thread at zero runtime cost.</p></li>
+<li><p><strong>Tier 2 (intra-warp shuffle, 0 B SMEM, 0
+barriers):</strong> The warp block is identity and has zero off-diagonal
+coupling, while register and lane bits mix. Lowers to
+<code>SHFL.BFLY</code> plus <code>PRMT</code> (<a
+href="ch02.html#ch02:shuffle">chapter 2, section 4</a>).</p></li>
+<li><p><strong>Tier 3 (cross-warp swizzled SMEM exchange):</strong> Any
+nonzero entry mixes warp bits with register/lane bits or permutes warps.
+Lowers to <code>STS.128</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<code>BAR.SYNC</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<code>LDSM</code> (or <code>LDS.128</code>) through a bank-conflict-free
+swizzled shared-memory scratchpad computed by
+<code>optimalSwizzling</code>.</p></li>
+</ol>
+<figure id="ch17-fig02">
+<img src="../web/ch17-fig02.gif"
+alt="Figure 2. GF(2) linear layout change-of-basis matrix C = L_{\text{dst}}^{-1} L_{\text{src}} \pmod{2} and measured B300 latency of the four ttg.convert_layout cost tiers on a 128 \times 256 BF16 tile (64 iterations, Experiment 2): Tiers 0–1 tie at 234.2–234.3 µs, Tier 2 rises to 423.7 µs (1.81\times), and Tier 3 jumps to 1,021.1 µs (4.36\times)." />
+<figcaption aria-hidden="true"><strong>Figure 2.</strong> GF(2) linear
+layout change-of-basis matrix
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><msubsup><mi>L</mi><mtext mathvariant="normal">dst</mtext><mrow><mi>−</mi><mn>1</mn></mrow></msubsup><msub><mi>L</mi><mtext mathvariant="normal">src</mtext></msub><mrow><mspace width="0.222em"></mspace><mo stretchy="false" form="prefix">(</mo><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">C = L_{\text{dst}}^{-1} L_{\text{src}} \pmod{2}</annotation></semantics></math>
+and measured B300 latency of the four <code>ttg.convert_layout</code>
+cost tiers on a
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">128 \times 256</annotation></semantics></math>
+BF16 tile (64 iterations, Experiment 2): Tiers 0–1 tie at 234.2–234.3
+µs, Tier 2 rises to 423.7 µs
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.81</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">1.81\times</annotation></semantics></math>),
+and Tier 3 jumps to 1,021.1 µs
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4.36</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">4.36\times</annotation></semantics></math>).</figcaption>
+</figure>
+<div class="workedexample callout-tip">
+<div class="callout-title">
+<p><strong>Worked example: GF(2) conversion matrix and B300 64 KiB GEMM
+epilogue cost</strong></p>
+</div>
+<p><strong>Part A (6-bit paper drill).</strong> Consider an
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mo>×</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">8 \times 8</annotation></semantics></math>
+tile
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>64</mn><annotation encoding="application/x-tex">64</annotation></semantics></math>
+elements,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>n</mi><mo>=</mo><mn>6</mn></mrow><annotation encoding="application/x-tex">n = 6</annotation></semantics></math>
+bits) distributed across 2 warps
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>n</mi><mi>w</mi></msub><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">n_{w}=1</annotation></semantics></math>),
+4 lanes
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>n</mi><mi>ℓ</mi></msub><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">n_{\ell}=2</annotation></semantics></math>),
+and 8 registers/thread
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>n</mi><mi>r</mi></msub><mo>=</mo><mn>3</mn></mrow><annotation encoding="application/x-tex">n_{r}=3</annotation></semantics></math>),
+ordered as
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><msub><mi>r</mi><mn>0</mn></msub><mo>,</mo><msub><mi>r</mi><mn>1</mn></msub><mo>,</mo><msub><mi>r</mi><mn>2</mn></msub><mo>,</mo><msub><mi>ℓ</mi><mn>0</mn></msub><mo>,</mo><msub><mi>ℓ</mi><mn>1</mn></msub><mo>,</mo><msub><mi>w</mi><mn>0</mn></msub><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[r_{0}, r_{1}, r_{2}, \ell_{0}, \ell_{1}, w_{0}]</annotation></semantics></math>.
+If
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>L</mi><mtext mathvariant="normal">src</mtext></msub><mo>=</mo><msub><mi>I</mi><mn>6</mn></msub></mrow><annotation encoding="application/x-tex">L_{\text{src}} = I_{6}</annotation></semantics></math>
+and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>L</mi><mtext mathvariant="normal">dst</mtext></msub><annotation encoding="application/x-tex">L_{\text{dst}}</annotation></semantics></math>
+swaps
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>r</mi><mn>0</mn></msub><annotation encoding="application/x-tex">r_{0}</annotation></semantics></math>
+with
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>ℓ</mi><mn>0</mn></msub><annotation encoding="application/x-tex">\ell_{0}</annotation></semantics></math>,
+then
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><msubsup><mi>L</mi><mtext mathvariant="normal">dst</mtext><mrow><mi>−</mi><mn>1</mn></mrow></msubsup><msub><mi>L</mi><mtext mathvariant="normal">src</mtext></msub></mrow><annotation encoding="application/x-tex">C = L_{\text{dst}}^{-1} L_{\text{src}}</annotation></semantics></math>
+has
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mrow><mn>0</mn><mo>,</mo><mn>3</mn></mrow></msub><mo>=</mo><msub><mi>C</mi><mrow><mn>3</mn><mo>,</mo><mn>0</mn></mrow></msub><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">C_{0,3} = C_{3,0} = 1</annotation></semantics></math>
+and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mrow><mn>5</mn><mo>,</mo><mn>5</mn></mrow></msub><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">C_{5,5} = 1</annotation></semantics></math>
+with all other entries in row/col 5 equal to 0. Because the warp bit
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>w</mi><mn>0</mn></msub><annotation encoding="application/x-tex">w_{0}</annotation></semantics></math>
+is untouched, Triton selects <strong>Tier 2</strong>
+(<code>SHFL.BFLY</code>, 0 B SMEM). If instead
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>L</mi><mtext mathvariant="normal">dst</mtext></msub><annotation encoding="application/x-tex">L_{\text{dst}}</annotation></semantics></math>
+swaps
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>ℓ</mi><mn>0</mn></msub><annotation encoding="application/x-tex">\ell_{0}</annotation></semantics></math>
+with
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>w</mi><mn>0</mn></msub><annotation encoding="application/x-tex">w_{0}</annotation></semantics></math>,
+then
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mrow><mn>3</mn><mo>,</mo><mn>5</mn></mrow></msub><mo>=</mo><msub><mi>C</mi><mrow><mn>5</mn><mo>,</mo><mn>3</mn></mrow></msub><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">C_{3,5} = C_{5,3} = 1</annotation></semantics></math>,
+forcing <strong>Tier 3</strong> (SMEM + <code>BAR.SYNC</code>).</p>
+<p><strong>Part B (Real B300
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">128 \times 256</annotation></semantics></math>
+BF16 GEMM epilogue, Experiment 1).</strong> In Triton’s pointer-epilogue
+GEMM, <code>LDTM.x128</code> delivers a
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">128 \times 256</annotation></semantics></math>
+tile in <code>#linear</code> (128
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>N</mi><annotation encoding="application/x-tex">N</annotation></semantics></math>-columns/thread,
+1 row/lane), whereas coalesced <code>tl.store</code> expects
+<code>#blocked1</code> (8
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>N</mi><annotation encoding="application/x-tex">N</annotation></semantics></math>-columns/thread
+across 32 lanes). The full BF16 tile is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>256</mn><mo>×</mo><mn>2</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>=</mo><mn>65</mn><mo>,</mo><mn>536</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">128 \times 256 \times 2\text{ B} = 65{,}536\text{ B}</annotation></semantics></math>
+(64.0 KiB). To cap scratchpad SMEM, <code>optimalSwizzling</code> splits
+the Tier-3 conversion into
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>n</mi><mtext mathvariant="normal">reps</mtext></msub><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">n_{\text{reps}} = 4</annotation></semantics></math>
+passes of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><mo>,</mo><mn>384</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">16{,}384\text{ B}</annotation></semantics></math>
+(16.0 KiB), executing
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><mtext mathvariant="monospace">𝚂𝚃𝚂.𝟷𝟸𝟾</mtext><mo>+</mo><mtext mathvariant="monospace">𝙱𝙰𝚁.𝚂𝚈𝙽𝙲</mtext><mo>+</mo><mn>4</mn><mo>×</mo><mtext mathvariant="monospace">𝙻𝙳𝚂𝙼</mtext></mrow><annotation encoding="application/x-tex">4 \times \texttt{STS.128} + \texttt{BAR.SYNC} + 4 \times \texttt{LDSM}</annotation></semantics></math>
+per pass (16 <code>STS.128</code> and 16 <code>LDSM</code> total, 170
+GPRs/thread, 1,133.8 TFLOP/s). Switching to a TMA
+<code>descriptor.store</code> epilogue eliminates
+<code>ttg.convert_layout</code> entirely
+(<code>convert_layout=0, LDSM=0, UTMASTG=1</code>), drops registers to
+137, and raises B300 throughput to 1,389.4 TFLOP/s (+22.5%,
+<code>labs/ch17/logs/exp1_three_stacks.log</code>).</p>
+</div>
+<div class="practice quickdrill">
+<div class="practice-title">
+<p><strong>Quick Drill 2 · ★★</strong> GF(2) linear layout tier
+classification</p>
+</div>
+<p><span id="ch17:prac3" data-label="ch17:prac3"></span> On a
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><mo>×</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">16 \times 16</annotation></semantics></math>
+tile
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>n</mi><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">n = 8</annotation></semantics></math>
+bits:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><msub><mi>r</mi><mn>0</mn></msub><mo>,</mo><msub><mi>r</mi><mn>1</mn></msub><mo>,</mo><msub><mi>ℓ</mi><mn>0</mn></msub><mo>,</mo><msub><mi>ℓ</mi><mn>1</mn></msub><mo>,</mo><msub><mi>ℓ</mi><mn>2</mn></msub><mo>,</mo><msub><mi>ℓ</mi><mn>3</mn></msub><mo>,</mo><msub><mi>w</mi><mn>0</mn></msub><mo>,</mo><msub><mi>w</mi><mn>1</mn></msub><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[r_{0}, r_{1}, \ell_{0}, \ell_{1}, \ell_{2}, \ell_{3}, w_{0}, w_{1}]</annotation></semantics></math>
+with 4 warps, 16 lanes, 4 regs/thread), start from
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>L</mi><mtext mathvariant="normal">src</mtext></msub><mo>=</mo><msub><mi>I</mi><mn>8</mn></msub></mrow><annotation encoding="application/x-tex">L_{\text{src}} = I_{8}</annotation></semantics></math>.
+Classify
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><msubsup><mi>L</mi><mtext mathvariant="normal">dst</mtext><mrow><mi>−</mi><mn>1</mn></mrow></msubsup><msub><mi>L</mi><mtext mathvariant="normal">src</mtext></msub><mrow><mspace width="0.222em"></mspace><mo stretchy="false" form="prefix">(</mo><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">C = L_{\text{dst}}^{-1} L_{\text{src}} \pmod{2}</annotation></semantics></math>
+into Tier 0, 1, 2, or 3 when
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>L</mi><mtext mathvariant="normal">dst</mtext></msub><annotation encoding="application/x-tex">L_{\text{dst}}</annotation></semantics></math>
+performs: (A) swap
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>r</mi><mn>0</mn></msub><mo>↔</mo><msub><mi>r</mi><mn>1</mn></msub></mrow><annotation encoding="application/x-tex">r_{0} \leftrightarrow r_{1}</annotation></semantics></math>;
+(B) swap
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>r</mi><mn>0</mn></msub><mo>↔</mo><msub><mi>ℓ</mi><mn>0</mn></msub></mrow><annotation encoding="application/x-tex">r_{0} \leftrightarrow \ell_{0}</annotation></semantics></math>;
+(C) swap
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>ℓ</mi><mn>0</mn></msub><mo>↔</mo><msub><mi>w</mi><mn>0</mn></msub></mrow><annotation encoding="application/x-tex">\ell_{0} \leftrightarrow w_{0}</annotation></semantics></math>.</p>
+<details class="solution"><summary>Solution</summary>
+<p>Since
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>L</mi><mtext mathvariant="normal">src</mtext></msub><mo>=</mo><msub><mi>I</mi><mn>8</mn></msub></mrow><annotation encoding="application/x-tex">L_{\text{src}} = I_{8}</annotation></semantics></math>
+and each permutation matrix is its own inverse over
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi mathvariant="double-struck">𝔽</mi><mn>2</mn></msub><annotation encoding="application/x-tex">\mathbb{F}_{2}</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><msub><mi>L</mi><mtext mathvariant="normal">dst</mtext></msub></mrow><annotation encoding="application/x-tex">C = L_{\text{dst}}</annotation></semantics></math>:</p>
+<ul>
+<li><p><strong>(A) Swap
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>r</mi><mn>0</mn></msub><mo>↔</mo><msub><mi>r</mi><mn>1</mn></msub></mrow><annotation encoding="application/x-tex">r_{0} \leftrightarrow r_{1}</annotation></semantics></math>:</strong>
+Only the
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>×</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">2 \times 2</annotation></semantics></math>
+register block changes; lane and warp blocks remain
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>I</mi><mn>6</mn></msub><annotation encoding="application/x-tex">I_{6}</annotation></semantics></math>.
+<strong>Tier 1</strong> (0 instructions, intra-thread SSA
+rename).</p></li>
+<li><p><strong>(B) Swap
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>r</mi><mn>0</mn></msub><mo>↔</mo><msub><mi>ℓ</mi><mn>0</mn></msub></mrow><annotation encoding="application/x-tex">r_{0} \leftrightarrow \ell_{0}</annotation></semantics></math>:</strong>
+Register and lane bits mix, while the
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>×</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">2 \times 2</annotation></semantics></math>
+warp block stays
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>I</mi><mn>2</mn></msub><annotation encoding="application/x-tex">I_{2}</annotation></semantics></math>
+with zero cross-warp entries. <strong>Tier 2</strong>
+(<code>SHFL.BFLY</code> + <code>PRMT</code>, 0 B SMEM, 0
+barriers).</p></li>
+<li><p><strong>(C) Swap
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>ℓ</mi><mn>0</mn></msub><mo>↔</mo><msub><mi>w</mi><mn>0</mn></msub></mrow><annotation encoding="application/x-tex">\ell_{0} \leftrightarrow w_{0}</annotation></semantics></math>:</strong>
+Nonzero entries at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>2</mn><mo>,</mo><mn>6</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(2,6)</annotation></semantics></math>
+and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>6</mn><mo>,</mo><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(6,2)</annotation></semantics></math>
+couple lane and warp coordinates. <strong>Tier 3</strong> (swizzled SMEM
+<code>STS.128</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<code>BAR.SYNC</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<code>LDSM</code>).</p></li>
+</ul>
+</details>
+</div>
+</section>
+</section>
+<section id="ch17:blackwell-mlir" class="level2">
+<h2>4. Blackwell Lowering in TTGIR, CuTe MLIR, and cuTile IR</h2>
+<p>Once layouts are attached, each compiler stack lowers matrix
+multiplication, shared-memory staging, and Blackwell Tensor Memory (<a
+href="ch08.html#ch08:tcgen05">chapter 8, section 2</a>; <a
+href="ch08.html#ch08:tmem">section 3</a>) through its own domain-specific
+passes.</p>
+<section id="ch17:triton-sm103-passes" class="level3">
+<h3>4.1 Triton’s SM103 pass pipeline: AccelerateMatmul, TMEM promotion,
+and warp specialization</h3>
+<p>On <code>sm_103a</code>, Triton’s TTGIR pipeline executes eight key
+transformations in order:</p>
+<ol>
+<li><p><strong><code>Coalesce</code>:</strong> Attaches
+<code>#ttg.blocked</code> with <code>sizePerThread</code> derived from
+<code>tt.divisibility</code> for 128-bit coalesced global
+loads.</p></li>
+<li><p><strong><code>AccelerateMatmul</code>
+(<code>BlockedToMMAv5</code>):</strong> Rewrites <code>tt.dot</code>
+into Blackwell <code>ttng.tmem_alloc</code> +
+<code>ttng.tc_gen5_mma</code> (or <code>tc_gen5_mma_scaled</code> for
+NVFP4, <a href="ch15.html#ch15:sm103-ultra">chapter 15, section 5</a>) backed by
+swizzled <code>#ttg.nvmma_shared</code> operands.</p></li>
+<li><p><strong><code>OptimizeDotOperands</code>
+(<code>FuseTransMMAV3Plus</code>):</strong> Absorbs matrix transposes
+directly into the SMEM descriptor flag (<code>transposed = true</code>)
+at zero instruction cost.</p></li>
+<li><p><strong><code>HoistTMEMAlloc</code> &amp;
+<code>PromoteLHSToTMem</code>:</strong> Hoists accumulator allocations
+out of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>-loops
+and, in FlashAttention (<a href="ch09.html#ch09:fa4">chapter 9, section 6</a>),
+keeps
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mo>=</mo><msub><mrow><mi mathvariant="normal">exp</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mo stretchy="false" form="prefix">(</mo><mi>Q</mi><msup><mi>K</mi><mi mathvariant="sans-serif">𝖳</mi></msup><mo>−</mo><mi>m</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">P = \exp_{2}(QK^{\mathsf{T}} - m)</annotation></semantics></math>
+in TMEM rather than round-tripping through SMEM.</p></li>
+<li><p><strong><code>AutomaticWarpSpecialization</code> &amp;
+<code>Pipeline(num_stages)</code>:</strong> Splits producer TMA warps
+from consumer MMA/epilogue warps and inserts circular
+<code>mbarrier</code> stages (<a href="ch07.html#ch07:ring">chapter 7, section
+5</a>; <a href="ch07.html#ch07:warp-spec">section 7</a>).</p></li>
+<li><p><strong><code>FuseTMEMLoadReduce</code>:</strong> On SM103 (<a
+href="ch08.html#ch08:sm103">chapter 8, section 6</a>), fuses
+<code>ttng.tmem_load</code> followed by a row
+<code>max</code>/<code>min</code> reduction into a single hardware
+<code>tcgen05.ld.red</code>
+(<code>LDTM.STAT.x32.MAX.F32</code>).</p></li>
+<li><p><strong><code>AllocateSharedMemoryNv</code> &amp;
+<code>TritonTensorMemoryAllocation</code>:</strong> Runs 2D
+liveness-interval packing over SMEM bytes
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>≤</mo><mn>232</mn><mo>,</mo><mn>448</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">\le 232{,}448\text{ B}</annotation></semantics></math>)
+and TMEM columns
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>≤</mo><mn>512</mn></mrow><annotation encoding="application/x-tex">\le 512</annotation></semantics></math>
+columns per SM).</p></li>
+<li><p><strong><code>ProxyFenceInsertion(103)</code>:</strong> Inserts
+<code>fence.proxy.async.shared::cta</code> (<a
+href="ch03.html#ch03:proxy">chapter 3, section 7</a>) wherever generic SMEM
+writes feed async TMA or <code>tcgen05</code> descriptors.</p></li>
+</ol>
+<div class="practice quickdrill">
+<div class="practice-title">
+<p><strong>Quick Drill 3 · ★★★</strong> Accounting for 2D shared and
+Tensor Memory allocation</p>
+</div>
+<p><span id="ch17:prac8" data-label="ch17:prac8"></span> A TTGIR
+attention kernel has four SMEM buffers with inclusive liveness intervals
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mtext mathvariant="normal">start</mtext><mo>,</mo><mtext mathvariant="normal">end</mtext><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[\text{start}, \text{end}]</annotation></semantics></math>
+and sizes: <code>Q_smem</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>0</mn><mo>,</mo><mn>10</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[0,10]</annotation></semantics></math>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> KiB</mtext></mrow></mrow><annotation encoding="application/x-tex">32\text{ KiB}</annotation></semantics></math>),
+<code>K_stage0</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>1</mn><mo>,</mo><mn>5</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[1,5]</annotation></semantics></math>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> KiB</mtext></mrow></mrow><annotation encoding="application/x-tex">32\text{ KiB}</annotation></semantics></math>),
+<code>V_stage0</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>3</mn><mo>,</mo><mn>8</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[3,8]</annotation></semantics></math>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> KiB</mtext></mrow></mrow><annotation encoding="application/x-tex">32\text{ KiB}</annotation></semantics></math>),
+and <code>K_stage1</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>6</mn><mo>,</mo><mn>10</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[6,10]</annotation></semantics></math>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> KiB</mtext></mrow></mrow><annotation encoding="application/x-tex">32\text{ KiB}</annotation></semantics></math>).
+It also has three TMEM tiles: <code>O_acc</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>0</mn><mo>,</mo><mn>10</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[0,10]</annotation></semantics></math>
+(256 cols), <code>S_acc</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>1</mn><mo>,</mo><mn>4</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[1,4]</annotation></semantics></math>
+(128 cols), and <code>P_tmem</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>4</mn><mo>,</mo><mn>7</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[4,7]</annotation></semantics></math>
+(128 cols). Run greedy first-fit 2D liveness packing to find the peak
+SMEM bytes and peak TMEM columns, and check both against B300 limits
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>232</mn><mo>,</mo><mn>448</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">232{,}448\text{ B}</annotation></semantics></math>
+SMEM, 512 TMEM columns).</p>
+<details class="solution"><summary>Solution</summary>
+<p><strong>SMEM packing:</strong> <code>Q_smem</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>0</mn><mo>,</mo><mn>10</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[0,10]</annotation></semantics></math>
+takes offset
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> KiB</mtext></mrow></mrow><annotation encoding="application/x-tex">0\text{ KiB}</annotation></semantics></math>.
+<code>K_stage0</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>1</mn><mo>,</mo><mn>5</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[1,5]</annotation></semantics></math>
+overlaps <code>Q_smem</code> and takes
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> KiB</mtext></mrow></mrow><annotation encoding="application/x-tex">32\text{ KiB}</annotation></semantics></math>.
+<code>V_stage0</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>3</mn><mo>,</mo><mn>8</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[3,8]</annotation></semantics></math>
+overlaps both and takes
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>64</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> KiB</mtext></mrow></mrow><annotation encoding="application/x-tex">64\text{ KiB}</annotation></semantics></math>.
+<code>K_stage1</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>6</mn><mo>,</mo><mn>10</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[6,10]</annotation></semantics></math>
+does <em>not</em> overlap <code>K_stage0</code>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mo>&lt;</mo><mn>6</mn></mrow><annotation encoding="application/x-tex">5 &lt; 6</annotation></semantics></math>),
+so it reuses offset
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> KiB</mtext></mrow></mrow><annotation encoding="application/x-tex">32\text{ KiB}</annotation></semantics></math>.
+Peak SMEM is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>96</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> KiB</mtext></mrow><mo>=</mo><mn>98</mn><mo>,</mo><mn>304</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>≤</mo><mn>232</mn><mo>,</mo><mn>448</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">96\text{ KiB} = 98{,}304\text{ B} \le 232{,}448\text{ B}</annotation></semantics></math>
+(fits B300).</p>
+<p><strong>TMEM packing:</strong> <code>O_acc</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>0</mn><mo>,</mo><mn>10</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[0,10]</annotation></semantics></math>
+takes columns
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>0</mn><mo>,</mo><mn>256</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">[0, 256)</annotation></semantics></math>.
+<code>S_acc</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>1</mn><mo>,</mo><mn>4</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[1,4]</annotation></semantics></math>
+takes
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>256</mn><mo>,</mo><mn>384</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">[256, 384)</annotation></semantics></math>.
+Because <code>P_tmem</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>4</mn><mo>,</mo><mn>7</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[4,7]</annotation></semantics></math>
+overlaps <code>S_acc</code> at op 4
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>≤</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">4 \le 4</annotation></semantics></math>),
+it cannot reuse
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>256</mn><mo>,</mo><mn>384</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">[256, 384)</annotation></semantics></math>
+and takes
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>384</mn><mo>,</mo><mn>512</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">[384, 512)</annotation></semantics></math>.
+Peak TMEM is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>512</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> cols</mtext></mrow><mo>≤</mo><mn>512</mn></mrow><annotation encoding="application/x-tex">512\text{ cols} \le 512</annotation></semantics></math>
+(fits B300 exactly).</p>
+</details>
+</div>
+</section>
+<section id="ch17:cute-mlir" class="level3">
+<h3>4.2 CuTe DSL’s two-stage MLIR pipeline: <code>lir-to-cute-dsl</code>
+and <code>cute-to-nvvm</code></h3>
+<p>Unlike Triton, CuTe DSL never guesses a layout. Its Python front end
+traces <code>@cute.jit</code> and <code>@cute.kernel</code> into
+<code>lir</code>, then runs <code>lir-to-cute-dsl</code> to attach exact
+algebraic <code>Shape:Stride</code> and
+<code>Swizzle&lt;B,M,S&gt;</code> attributes onto
+<code>!cute.memref</code> and <code>!cute.layout</code> MLIR types.
+Next, <code>cute-fold-static</code> evaluates static layout compositions
+and coalescing (<a href="ch05.html#ch05:coalesce">chapter 5, section 6</a>; <a
+href="ch05.html#ch05:composition">section 7</a>) at compile time, and
+<code>convert-cute-to-core</code> lowers remaining dynamic coordinates
+to integer shifts and XORs before <code>cute-to-nvvm</code> emits LLVM
+IR.</p>
+<p>This design gives CuTe DSL deterministic control over hardware
+instructions. In Experiment 1
+(<code>labs/ch17/logs/exp1_three_stacks.log</code>), changing only
+<code>num_bits_per_copy</code> on <code>CopyUniversalOp</code> from 128
+to 16 in the exact same B300 RMSNorm kernel switches SASS from 12
+<code>LDG.E.128</code> + 8 <code>STG.E.128</code> (64 GPRs, 50.0%
+occupancy, 22.86 µs, 5,871.5 GB/s) to 96 <code>LDG.E.U16</code> + 64
+<code>STG.E.U16</code> (79 GPRs, 37.5% occupancy, 29.00 µs, 4,629.6
+GB/s)—the compiler obeys the programmer’s <code>CopyAtom</code>
+verbatim.</p>
+<div class="workedexample callout-tip">
+<div class="callout-title">
+<p><strong>Worked example: CuTe TMEM <code>(128,128):(65536,1)</code>
+offset algebra and <code>cute-fold-static</code></strong></p>
+</div>
+<p>Blackwell Tensor Memory addresses are packed 32-bit integers placing
+the 7-bit lane coordinate in bits
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>22</mn><mo>:</mo><mn>16</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[22:16]</annotation></semantics></math>
+and the 9-bit column coordinate in bits
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>8</mn><mo>:</mo><mn>0</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[8:0]</annotation></semantics></math>:
+<math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">tmem_addr</mtext><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">lane</mtext><mo>,</mo><mtext mathvariant="normal">col</mtext><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">lane</mtext><mo>≪</mo><mn>16</mn><mo stretchy="false" form="postfix">)</mo><mo>∣</mo><mtext mathvariant="normal">col</mtext><mo>=</mo><mn>65</mn><mo>,</mo><mn>536</mn><mo>⋅</mo><mtext mathvariant="normal">lane</mtext><mo>+</mo><mn>1</mn><mo>⋅</mo><mtext mathvariant="normal">col</mtext><mi>.</mi></mrow><annotation encoding="application/x-tex">\begin{equation}
+\text{tmem\_addr}(\text{lane}, \text{col}) = (\text{lane} \ll 16) \mid \text{col} = 65{,}536 \cdot \text{lane} + 1 \cdot \text{col}.
+\end{equation}</annotation></semantics></math> CuTe DSL therefore
+declares a
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">128 \times 128</annotation></semantics></math>
+FP32 TMEM tile as
+<code>!cute.memref&lt;f32, tmem, align&lt;16&gt;, "(128,128):(65536,1)"&gt;</code>.
+Evaluating at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">lane</mtext><mo>=</mo><mn>37</mn><mo>,</mo><mtext mathvariant="normal">col</mtext><mo>=</mo><mn>96</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(\text{lane} = 37, \text{col} = 96)</annotation></semantics></math>
+gives:
+<math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>37</mn><mo>×</mo><mn>65</mn><mo>,</mo><mn>536</mn><mo>+</mo><mn>96</mn><mo>=</mo><mn>2</mn><mo>,</mo><mn>424</mn><mo>,</mo><mn>928</mn><mo>=</mo><mtext mathvariant="monospace">𝟶𝚡𝟶𝟶𝟸𝟻𝟶𝟶𝟼𝟶</mtext><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="monospace">𝟶𝚡𝟸𝟻</mtext><mo>≪</mo><mn>16</mn><mo stretchy="false" form="postfix">)</mo><mo>∣</mo><mtext mathvariant="monospace">𝟶𝚡𝟼𝟶</mtext><mi>.</mi></mrow><annotation encoding="application/x-tex">37 \times 65{,}536 + 96 = 2{,}424{,}928 = \texttt{0x00250060} = (\texttt{0x25} \ll 16) \mid \texttt{0x60}.</annotation></semantics></math>
+When <code>col</code> is a compile-time constant (such as the base
+column of subtile 3), <code>cute-fold-static</code> folds the offset
+into a single uniform-register constant (<code>tmem[UR]</code>),
+emitting zero runtime address arithmetic.</p>
+</div>
+<div class="practice quickdrill">
+<div class="practice-title">
+<p><strong>Quick Drill 4 · ★★</strong> CuTe TMEM layout stride
+derivation</p>
+</div>
+<p><span id="ch17:prac5" data-label="ch17:prac5"></span> Evaluate the
+CuTe TMEM layout
+<code>!cute.memref&lt;f32, tmem, "(128,256):(65536,1)"&gt;</code> at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">lane</mtext><mo>=</mo><mn>95</mn><mo>,</mo><mtext mathvariant="normal">col</mtext><mo>=</mo><mn>192</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(\text{lane} = 95, \text{col} = 192)</annotation></semantics></math>
+in both decimal and 32-bit hexadecimal, and explain what
+<code>cute-fold-static</code> eliminates when <code>col</code> is a
+compile-time constant.</p>
+<details class="solution"><summary>Solution</summary>
+<p>Compute
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">offset</mtext><mo>=</mo><mn>95</mn><mo>×</mo><mn>65</mn><mo>,</mo><mn>536</mn><mo>+</mo><mn>192</mn><mo>=</mo><mn>6</mn><mo>,</mo><mn>225</mn><mo>,</mo><mn>920</mn><mo>+</mo><mn>192</mn><mo>=</mo><mn>6</mn><mo>,</mo><mn>226</mn><mo>,</mo><mn>112</mn></mrow><annotation encoding="application/x-tex">\text{offset} = 95 \times 65{,}536 + 192 = 6{,}225{,}920 + 192 = 6{,}226{,}112</annotation></semantics></math>.
+In hexadecimal,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>95</mn><mo>=</mo><mtext mathvariant="monospace">𝟶𝚡𝟻𝚏</mtext></mrow><annotation encoding="application/x-tex">95 = \texttt{0x5f}</annotation></semantics></math>
+and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>192</mn><mo>=</mo><mtext mathvariant="monospace">𝟶𝚡𝚌𝟶</mtext></mrow><annotation encoding="application/x-tex">192 = \texttt{0xc0}</annotation></semantics></math>,
+so
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>95</mn><mo>≪</mo><mn>16</mn><mo stretchy="false" form="postfix">)</mo><mo>∣</mo><mn>192</mn><mo>=</mo><mtext mathvariant="monospace">𝟶𝚡𝟶𝟶𝟻𝚏𝟶𝟶𝚌𝟶</mtext></mrow><annotation encoding="application/x-tex">(95 \ll 16) \mid 192 = \texttt{0x005f00c0}</annotation></semantics></math>.
+Because <code>col</code> is static, <code>cute-fold-static</code> folds
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>192</mn><annotation encoding="application/x-tex">192</annotation></semantics></math>
+directly into the uniform base descriptor <code>tmem[UR]</code> at
+compile time, removing runtime <code>IADD3</code>/<code>SHL</code>
+instructions from the inner loop.</p>
+</details>
+</div>
+</section>
+<section id="ch17:cutile-ir" class="level3">
+<h3>4.3 cuTile’s token-ordered Tile IR and why default RMSNorm ran
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">3\times</annotation></semantics></math>
+slower</h3>
+<p>cuTile lowers Python tile operations through
+<code>add_divby_pass</code> and <code>token_order_pass</code>, which
+threads explicit memory-ordering tokens through
+<code>load_view_tko</code> and <code>store_view_tko</code> ops before
+serializing <code>.tileirbc</code> bytecode for
+<code>tileiras --gpu-name sm_103 -O3</code>. Because
+<code>tileiras</code> is a closed native assembler with no PTX stage,
+its default heuristics favor large TMA-staged compute tiles: on
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>4096</mn><mn>3</mn></msup><annotation encoding="application/x-tex">4096^{3}</annotation></semantics></math>
+BF16 GEMM (Experiment 1,
+<code>labs/ch17/logs/exp1_three_stacks.log</code>), cuTile’s
+<code>128x256x64</code> kernel emits <code>UTMALDG</code> +
+<code>UTCHMMA</code> + <code>UTMASTG</code> and achieves 1,226.0 TFLOP/s
+(112.10 µs), beating Triton’s pointer-epilogue GEMM (1,133.8
+TFLOP/s).</p>
+<p>On bandwidth-bound
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4096</mn><mo>×</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">4096 \times 4096</annotation></semantics></math>
+BF16 Fused Add + RMSNorm
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128.02</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> MiB</mtext></mrow></mrow><annotation encoding="application/x-tex">128.02\text{ MiB}</annotation></semantics></math>
+HBM traffic), however, that same TMA-first heuristic backfires unless
+constrained by an occupancy hint.</p>
+<div class="workedexample callout-tip">
+<div class="callout-title">
+<p><strong>Worked example: Compiler resource forensics on
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4096</mn><mo>×</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">4096 \times 4096</annotation></semantics></math>
+BF16 Fused Add + RMSNorm (Experiment 1)</strong></p>
+</div>
+<p>On B300, each SM has
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>65</mn><mo>,</mo><mn>536</mn></mrow><annotation encoding="application/x-tex">65{,}536</annotation></semantics></math>
+32-bit registers allocated in 256-register warp units
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> regs/thread</mtext></mrow></mrow><annotation encoding="application/x-tex">8\text{ regs/thread}</annotation></semantics></math>
+per warp step) and 64 max warps/SM (<a href="ch01.html#ch01:occupancy">chapter 1,
+section 5</a>):
+<math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>R</mi><mtext mathvariant="normal">alloc</mtext></msub><mo>=</mo><mn>8</mn><mspace width="0.167em"></mspace><mrow><mo stretchy="true" form="prefix">⌈</mo><mfrac><msub><mi>R</mi><mtext mathvariant="normal">used</mtext></msub><mn>8</mn></mfrac><mo stretchy="true" form="postfix">⌉</mo></mrow><mo>,</mo><mspace width="2.0em"></mspace><msub><mtext mathvariant="normal">CTAs</mtext><mtext mathvariant="normal">reg</mtext></msub><mo>=</mo><mrow><mo stretchy="true" form="prefix">⌊</mo><mfrac><mrow><mn>65</mn><mo>,</mo><mn>536</mn></mrow><mrow><msub><mi>R</mi><mtext mathvariant="normal">alloc</mtext></msub><mo>⋅</mo><msub><mi>T</mi><mtext mathvariant="normal">CTA</mtext></msub></mrow></mfrac><mo stretchy="true" form="postfix">⌋</mo></mrow><mo>,</mo><mspace width="2.0em"></mspace><mtext mathvariant="normal">Occ</mtext><mo>=</mo><mfrac><mrow><mtext mathvariant="normal">CTAs/SM</mtext><mo>⋅</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>T</mi><mtext mathvariant="normal">CTA</mtext></msub><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">)</mo></mrow><mn>64</mn></mfrac><mi>.</mi></mrow><annotation encoding="application/x-tex">\begin{equation}
+R_{\text{alloc}} = 8\,\left\lceil \frac{R_{\text{used}}}{8} \right\rceil, \qquad \text{CTAs}_{\text{reg}} = \left\lfloor \frac{65{,}536}{R_{\text{alloc}} \cdot T_{\text{CTA}}} \right\rfloor, \qquad \text{Occ} = \frac{\text{CTAs/SM} \cdot (T_{\text{CTA}} / 32)}{64}.
+\end{equation}</annotation></semantics></math> From
+<code>labs/ch17/logs/exp1_three_stacks.log</code>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>134</mn><mo>,</mo><mn>242</mn><mo>,</mo><mn>304</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>=</mo><mn>128.02</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> MiB</mtext></mrow></mrow><annotation encoding="application/x-tex">134{,}242{,}304\text{ B} = 128.02\text{ MiB}</annotation></semantics></math>
+traffic):</p>
+<ul>
+<li><p><strong>CuTe DSL (<code>CopyAtom=128b</code>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>T</mi><mtext mathvariant="normal">CTA</mtext></msub><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">T_{\text{CTA}} = 128</annotation></semantics></math>):</strong>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>R</mi><mtext mathvariant="normal">used</mtext></msub><mo>=</mo><mn>64</mn><mo>⇒</mo><msub><mi>R</mi><mtext mathvariant="normal">alloc</mtext></msub><mo>=</mo><mn>64</mn><mo>⇒</mo><mn>8</mn><mo>,</mo><mn>192</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> regs/CTA</mtext></mrow><mo>⇒</mo><mn>8</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> CTAs/SM</mtext></mrow></mrow><annotation encoding="application/x-tex">R_{\text{used}} = 64 \Rightarrow R_{\text{alloc}} = 64 \Rightarrow 8{,}192\text{ regs/CTA} \Rightarrow 8\text{ CTAs/SM}</annotation></semantics></math>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mi>/</mi><mn>64</mn><mo>=</mo><mrow><mn mathvariant="bold">𝟓𝟎.𝟎</mn><mi mathvariant="bold-italic">%</mi></mrow></mrow><annotation encoding="application/x-tex">32/64 = \mathbf{50.0\%}</annotation></semantics></math>
+occ), direct <code>LDG.E.128</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<strong>22.86 µs</strong> (5,871.5 GB/s).</p></li>
+<li><p><strong>Triton (<code>BLOCK=4096, nw=4</code>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>T</mi><mtext mathvariant="normal">CTA</mtext></msub><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">T_{\text{CTA}} = 128</annotation></semantics></math>):</strong>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>R</mi><mtext mathvariant="normal">used</mtext></msub><mo>=</mo><mn>77</mn><mo>⇒</mo><msub><mi>R</mi><mtext mathvariant="normal">alloc</mtext></msub><mo>=</mo><mn>80</mn><mo>⇒</mo><mn>10</mn><mo>,</mo><mn>240</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> regs/CTA</mtext></mrow><mo>⇒</mo><mn>6</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> CTAs/SM</mtext></mrow></mrow><annotation encoding="application/x-tex">R_{\text{used}} = 77 \Rightarrow R_{\text{alloc}} = 80 \Rightarrow 10{,}240\text{ regs/CTA} \Rightarrow 6\text{ CTAs/SM}</annotation></semantics></math>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>24</mn><mi>/</mi><mn>64</mn><mo>=</mo><mrow><mn mathvariant="bold">𝟑𝟕.𝟓</mn><mi mathvariant="bold-italic">%</mi></mrow></mrow><annotation encoding="application/x-tex">24/64 = \mathbf{37.5\%}</annotation></semantics></math>
+occ), direct <code>LDG.E.128</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<strong>23.52 µs</strong> (5,706.5 GB/s).</p></li>
+<li><p><strong>cuTile default (<code>occupancy=None</code>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>T</mi><mtext mathvariant="normal">CTA</mtext></msub><mo>=</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">T_{\text{CTA}} = 256</annotation></semantics></math>):</strong>
+<code>tileiras</code> uses
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>R</mi><mtext mathvariant="normal">used</mtext></msub><mo>=</mo><mn>255</mn><mo>⇒</mo><msub><mi>R</mi><mtext mathvariant="normal">alloc</mtext></msub><mo>=</mo><mn>256</mn><mo>⇒</mo><mn>65</mn><mo>,</mo><mn>536</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> regs/CTA</mtext></mrow><mo>⇒</mo><mrow><mn mathvariant="bold">𝟏</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐂𝐓𝐀/𝐒𝐌</mtext></mrow></mrow></mrow><annotation encoding="application/x-tex">R_{\text{used}} = 255 \Rightarrow R_{\text{alloc}} = 256 \Rightarrow 65{,}536\text{ regs/CTA} \Rightarrow \mathbf{1\text{ CTA/SM}}</annotation></semantics></math>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mi>/</mi><mn>64</mn><mo>=</mo><mrow><mn mathvariant="bold">𝟏𝟐.𝟓</mn><mi mathvariant="bold-italic">%</mi></mrow></mrow><annotation encoding="application/x-tex">8/64 = \mathbf{12.5\%}</annotation></semantics></math>
+occ) plus 48 <code>UTMALDG</code> instructions
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<strong>71.86 µs</strong> (1,868.0 GB/s,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3.06</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">3.06\times</annotation></semantics></math>
+slower than Triton).</p></li>
+<li><p><strong>cuTile with <code>occupancy=2</code> and
+<code>occupancy=4</code>:</strong> Setting <code>occupancy=2</code> caps
+registers at 128
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>25.0</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">25.0\%</annotation></semantics></math>
+occ)
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<strong>43.27 µs</strong> (3,102.1 GB/s). Setting
+<code>occupancy=4</code> caps registers at 64
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> CTAs/SM</mtext></mrow><mo>=</mo><mrow><mn mathvariant="bold">𝟓𝟎.𝟎</mn><mi mathvariant="bold-italic">%</mi></mrow></mrow><annotation encoding="application/x-tex">4\text{ CTAs/SM} = \mathbf{50.0\%}</annotation></semantics></math>
+occ)
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<strong>28.84 µs</strong> (4,654.7 GB/s, a
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn mathvariant="bold">𝟐.𝟒𝟗</mn><mo mathvariant="bold">×</mo></mrow><annotation encoding="application/x-tex">\mathbf{2.49\times}</annotation></semantics></math>
+speedup from one decorator argument).</p></li>
+</ul>
+</div>
+</section>
+</section>
+<section id="ch17:llvm-nvptx" class="level2">
+<h2>5. The LLVM NVPTX Backend: Address Spaces, Aliasing, and
+Vectorization</h2>
+<p>Both Triton and CuTe DSL lower their MLIR dialects into LLVM IR
+targeting <code>nvptx64-nvidia-cuda</code>, then run LLVM’s middle-end
+(<code>opt -O3</code>) and back-end
+(<code>llc -march=nvptx64 -mcpu=sm_103a</code>) to generate PTX.
+Understanding how LLVM represents GPU memory spaces explains why
+seemingly innocent pointer casts or missing alignment annotations can
+cost an order of magnitude in bandwidth.</p>
+<section id="ch17:addrspaces" class="level3">
+<h3>5.1 The complete SM103 NVPTX address-space ABI
+(<code>addrspace</code> 0 through 7)</h3>
+<p>Under SM103’s <code>shortptr</code> ABI, LLVM distinguishes eight
+address spaces (space 2 is unused on NVPTX). Keeping pointers in their
+specific numbered address space gives LLVM two guarantees: 32-bit
+pointer arithmetic for on-chip spaces (halving register usage for
+address calculations) and strict non-aliasing between disjoint hardware
+memories (for example, a store to <code>addrspace(1)</code> cannot alias
+a load from <code>addrspace(3)</code>).</p>
+<div class="tablewrap">
+<table style="width:34%;">
+<colgroup>
+<col />
+<col />
+<col />
+<col />
+<col style="width: 34%" />
+</colgroup>
+<thead>
+<tr>
+<th style="text-align: right;"><strong>Space</strong></th>
+<th style="text-align: left;"><strong>PTX State Space</strong></th>
+<th style="text-align: right;"><strong>Width</strong></th>
+<th style="text-align: left;"><strong>SASS Load</strong></th>
+<th style="text-align: left;"><strong>Hardware Memory</strong></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">0</td>
+<td style="text-align: left;">generic</td>
+<td style="text-align: right;">64-bit</td>
+<td style="text-align: left;"><code>LD.E</code></td>
+<td style="text-align: left;">Runtime-tagged generic pointer</td>
+</tr>
+<tr>
+<td style="text-align: right;">1</td>
+<td style="text-align: left;"><code>.global</code></td>
+<td style="text-align: right;">64-bit</td>
+<td style="text-align: left;"><code>LDG.E</code></td>
+<td style="text-align: left;">HBM3e / L2 / L1 global memory</td>
+</tr>
+<tr>
+<td style="text-align: right;">3</td>
+<td style="text-align: left;"><code>.shared::cta</code></td>
+<td style="text-align: right;">32-bit</td>
+<td style="text-align: left;"><code>LDS</code></td>
+<td style="text-align: left;">CTA-local shared memory</td>
+</tr>
+<tr>
+<td style="text-align: right;">4</td>
+<td style="text-align: left;"><code>.const</code></td>
+<td style="text-align: right;">32-bit</td>
+<td style="text-align: left;"><code>LDCU</code></td>
+<td style="text-align: left;">Constant bank <code>c[0x0]</code></td>
+</tr>
+<tr>
+<td style="text-align: right;">5</td>
+<td style="text-align: left;"><code>.local</code></td>
+<td style="text-align: right;">32-bit</td>
+<td style="text-align: left;"><code>LDL</code></td>
+<td style="text-align: left;">Thread-private local stack / spills</td>
+</tr>
+<tr>
+<td style="text-align: right;">6</td>
+<td style="text-align: left;"><code>tmem</code></td>
+<td style="text-align: right;">32-bit</td>
+<td style="text-align: left;"><code>LDTM</code></td>
+<td style="text-align: left;">Blackwell Tensor Memory</td>
+</tr>
+<tr>
+<td style="text-align: right;">7</td>
+<td style="text-align: left;"><code>.shared::cluster</code></td>
+<td style="text-align: right;">32-bit</td>
+<td style="text-align: left;"><code>LDS</code></td>
+<td style="text-align: left;">Distributed cluster shared memory</td>
+</tr>
+</tbody>
+</table>
+</div>
+<div class="practice quickdrill">
+<div class="practice-title">
+<p><strong>Quick Drill 5 · ★</strong> NVPTX address spaces and pointer
+widths</p>
+</div>
+<p><span id="ch17:prac1" data-label="ch17:prac1"></span> Classify LLVM
+IR pointers in <code>addrspace(0)</code>, <code>addrspace(1)</code>,
+<code>addrspace(3)</code>, <code>addrspace(4)</code>,
+<code>addrspace(5)</code>, <code>addrspace(6)</code>, and
+<code>addrspace(7)</code> by their PTX state space, pointer width under
+SM103 <code>shortptr</code>, and primary SASS load instruction.</p>
+<details class="solution"><summary>Solution</summary>
+<p><code>addrspace(0)</code>: generic, 64-bit, <code>LD.E</code>;
+<code>addrspace(1)</code>: <code>.global</code>, 64-bit,
+<code>LDG.E</code>; <code>addrspace(3)</code>:
+<code>.shared::cta</code>, 32-bit, <code>LDS</code>;
+<code>addrspace(4)</code>: <code>.const</code>, 32-bit,
+<code>LDCU</code>; <code>addrspace(5)</code>: <code>.local</code>,
+32-bit, <code>LDL</code>; <code>addrspace(6)</code>: <code>tmem</code>,
+32-bit, <code>LDTM</code>; <code>addrspace(7)</code>:
+<code>.shared::cluster</code>, 32-bit, <code>LDS</code>. Only generic
+(0) and global (1) require 64-bit pointers; all on-chip spaces (3–7) use
+32-bit pointers under <code>shortptr</code>.</p>
+</details>
+</div>
+</section>
+<section id="ch17:addrspacecast-hazard" class="level3">
+<h3>5.2 Why generic pointers (<code>addrspacecast</code>) cripple
+<code>opt -O3</code> and SelectionDAG</h3>
+<p>Whenever a loop or helper function merges a <code>.global</code>
+pointer (<code>addrspace(1)</code>) and a <code>.shared</code> pointer
+(<code>addrspace(3)</code>) across a <code>phi</code> or
+<code>select</code>, LLVM inserts <code>addrspacecast</code>
+instructions to <code>addrspace(0)</code> (lowering to PTX
+<code>cvta.global.u64</code> and <code>cvta.shared.u64</code>). That
+single cast destroys alias disjointness: LLVM’s alias analysis must now
+assume a store through the generic pointer could overwrite <em>any</em>
+shared-memory address, preventing Loop-Invariant Code Motion (LICM) and
+Global Value Numbering (GVN) from hoisting loop-invariant
+<code>addrspace(3)</code> loads out of the loop.</p>
+<p>Experiment 4 (<code>labs/ch17/logs/exp4_llvm_nvptx.log</code>)
+measures this exact hazard on a 256.0 MiB B300 buffer with a
+32-iteration inner loop reading a shared-memory scale factor while
+writing an output pointer:</p>
+<ul>
+<li><p><strong><code>kern_disjoint</code> (static
+<code>addrspace(1)</code> + <code>addrspace(3)</code>):</strong> LICM
+hoists the shared load out of the 32-iteration loop
+(<code>LDS=1, STG.E=1, ST.E=0</code>)
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<strong>92.80 µs</strong> (5,785.1 GB/s).</p></li>
+<li><p><strong><code>kern_generic</code> (<code>addrspacecast</code> to
+<code>addrspace(0)</code>):</strong> Emits <code>cvta.shared.u64</code>
++ <code>cvta.global.u64</code>, blocks LICM so every iteration reloads
+SMEM and issues generic stores (<code>LDS=32, ST.E=32, STG.E=0</code>)
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<strong>1,204.27 µs</strong> (445.8 GB/s)—a
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn mathvariant="bold">𝟏𝟐.𝟗𝟖</mn><mo mathvariant="bold">×</mo></mrow><annotation encoding="application/x-tex">\mathbf{12.98\times}</annotation></semantics></math>
+slowdown from one generic pointer cast.</p></li>
+</ul>
+<div class="practice quickdrill">
+<div class="practice-title">
+<p><strong>Quick Drill 6 · ★★★</strong> Tracing
+<code>addrspacecast</code> optimization damage in
+<code>opt -O3</code></p>
+</div>
+<p><span id="ch17:prac7" data-label="ch17:prac7"></span> An LLVM IR loop
+selects between a <code>ptr addrspace(1)</code> global output and a
+<code>ptr addrspace(3)</code> fallback buffer via
+<code>addrspacecast ... to ptr</code>, then stores through the generic
+pointer while reading a loop-invariant <code>ptr addrspace(3)</code>
+scale in each of 32 iterations. Explain why <code>opt -O3</code> LICM
+refuses to hoist the shared-memory load, and state the exact IR refactor
+that recovers the
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>12.98</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">12.98\times</annotation></semantics></math>
+B300 speedup.</p>
+<details class="solution"><summary>Solution</summary>
+<p>Because the store targets <code>ptr</code>
+(<code>addrspace(0)</code>), LLVM’s <code>BasicAA</code> cannot prove
+the generic store is disjoint from <code>addrspace(3)</code>. LICM
+therefore treats the shared-memory load as potentially clobbered on
+every iteration, emitting 32 <code>LDS</code> and 32 generic
+<code>ST.E</code> instructions (1,204.27 µs in Experiment 4).
+Refactoring the code to branch on the condition outside the loop—keeping
+the <code>addrspace(1)</code> store and <code>addrspace(3)</code> load
+in separate typed spaces with zero <code>addrspacecast</code>—restores
+alias disjointness, lets LICM hoist the single <code>LDS</code>, emits
+<code>STG.E</code>, and drops latency to 92.80 µs
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>12.98</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">12.98\times</annotation></semantics></math>
+faster).</p>
+</details>
+</div>
+</section>
+<section id="ch17:vectorization-lsr" class="level3">
+<h3>5.3 Vectorization mechanics and the Loop Strength Reduction (LSR)
+register trap</h3>
+<p>LLVM’s <code>LoadStoreVectorizer</code> widens four adjacent 32-bit
+loads into one 128-bit <code>ld.global.v4.f32</code>
+(<code>LDG.E.128</code>) only when the base pointer carries
+<code>align 16</code> and the index arithmetic proves no signed/unsigned
+wrap (<code>nsw</code>/<code>nuw</code>). In Experiment 4 Part B
+(<code>labs/ch17/logs/exp4_llvm_nvptx.log</code>), compiling the exact
+same <code>&lt;4 x float&gt;</code> LLVM IR with <code>align 16</code>
+emits 1 <code>LDG.E.128</code> + 1 <code>STG.E.128</code> (14 GPRs),
+whereas lowering the annotation to <code>align 4</code> scalarizes into
+4 <code>LDG.E</code> + 4 <code>STG.E</code> (16 GPRs). On pure
+sequential streaming with low register pressure, B300’s L1 coalescer
+hides the 4-way scalarization (87.27 µs vs 92.08 µs), whereas in
+Triton’s BF16 kernel where <code>tt.divisibility = 1</code> collapses
+8-way vectorization to 16-bit <code>LDG.E.U16</code>, bandwidth drops
+from 6,544.3 GB/s to 5,806.2 GB/s.</p>
+<p>A second LLVM back-end pitfall is <strong>Loop Strength Reduction
+(LSR)</strong>. Inside unrolled inner loops, LSR often converts a single
+64-bit base pointer plus small 32-bit constant offsets into multiple
+64-bit live induction pointer pairs—consuming two 32-bit GPRs per
+pointer and pushing <code>ptxas</code> over an occupancy cliff. When
+<code>nvdisasm -plr</code> shows pairs of 64-bit address registers
+staying live across a loop body, disabling LSR or computing offsets in
+32-bit <code>IMAD.WIDE</code> recovers those GPRs.</p>
+</section>
+</section>
+<section id="ch17:ptxas-sass" class="level2">
+<h2>6. <code>ptxas</code>, Register Allocation, Spills, and 128-Bit
+SM103 SASS Scoreboards</h2>
+<p>PTX is an infinite-register virtual ISA (<a
+href="ch03.html#ch03:ptx-anatomy">chapter 3, section 2</a>): a single GEMM or
+attention kernel routinely declares 600+ virtual <code>%r</code> and
+<code>%f</code> registers. NVIDIA’s <code>ptxas</code> compiles that
+virtual register file onto SM103’s physical 255-GPR
+(<code>R0..R254</code>) and 63-uniform-register (<code>UR0..UR62</code>)
+datapath, schedules instructions, and encodes hardware wait scoreboards
+into every 128-bit SASS word.</p>
+<section id="ch17:reg-coloring" class="level3">
+<h3>6.1 From 600 virtual PTX registers to physical <code>R0..R254</code>
+and uniform <code>UR0..UR62</code></h3>
+<p><code>ptxas</code> first promotes warp-uniform values (kernel
+parameters from constant bank <code>c[0x0][0x380+]</code>, TMA
+descriptors <code>gdesc[UR]</code>, and TMEM base pointers
+<code>tmem[UR]</code>) into uniform registers via <code>LDCU</code> and
+<code>ULEA</code>, saving 32 lanes of vector GPRs per value. It then
+colors the remaining live-range interference graph onto
+<code>R0..R254</code> (with a 24-register SM103 hardware floor).</p>
+<p>Three <code>ptxas</code> rules frequently surprise kernel engineers
+on B300 (all verified directly in Experiment 5,
+<code>labs/ch17/logs/exp5_spills_scoreboards.log</code>):</p>
+<ol>
+<li><p><strong><code>-maxrregcount</code> is silently ignored when
+<code>.reqntid</code> is present:</strong> Passing
+<code>ptxas -maxrregcount=32</code> on Triton’s
+<code>.reqntid 128</code> RMSNorm PTX still compiles to
+<code>Used 77 registers</code>. To enforce a cap, emit
+<code>.maxnreg N</code> in the PTX entry directive (or pass
+<code>maxnreg=N</code> in Triton options).</p></li>
+<li><p><strong><code>LDTM.x128</code> enforces an unsplittable 128-GPR
+contiguous floor:</strong> Patching <code>.maxnreg 64</code> onto PTX
+containing a monolithic <code>tcgen05.ld...x128</code> instruction
+clamps at <code>Used 170 registers</code>, because 128 contiguous GPRs
+must be simultaneously live for the destination tuple.</p></li>
+<li><p><strong>Chasing higher occupancy past the register working set
+triggers a <code>.local</code> spill cliff:</strong> Spilled registers
+move to thread-private <code>.local</code> memory
+(<code>STL</code>/<code>LDL</code> instructions), whose per-CTA stack
+footprint is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mtext mathvariant="normal">CTA</mtext></msub><mo>=</mo><msub><mi>S</mi><mtext mathvariant="normal">thread</mtext></msub><mo>⋅</mo><msub><mi>T</mi><mtext mathvariant="normal">CTA</mtext></msub></mrow><annotation encoding="application/x-tex">S_{\text{CTA}} = S_{\text{thread}} \cdot T_{\text{CTA}}</annotation></semantics></math>.</p></li>
+</ol>
+<figure id="ch17-fig03">
+<img src="../figures/ch17-fig03.png"
+alt="Figure 3. Live-register profiles (nvdisasm -plr, Experiment 1): CuTe DSL’s 1-CTA GEMM holds a flat 39-GPR cap (peak live 37) via four chunked LDTM.x32 + UTMASTG passes (1,190.5 TFLOP/s), whereas Triton’s pointer-epilogue GEMM spikes to 141 live GPRs (REG=170) at monolithic LDTM.x128 + Tier-3 convert_layout (1,133.8 TFLOP/s)." />
+<figcaption aria-hidden="true"><strong>Figure 3.</strong> Live-register
+profiles (<code>nvdisasm -plr</code>, Experiment 1): CuTe DSL’s 1-CTA
+GEMM holds a flat 39-GPR cap (peak live 37) via four chunked
+<code>LDTM.x32</code> + <code>UTMASTG</code> passes (1,190.5 TFLOP/s),
+whereas Triton’s pointer-epilogue GEMM spikes to 141 live GPRs
+(<code>REG=170</code>) at monolithic <code>LDTM.x128</code> + Tier-3
+<code>convert_layout</code> (1,133.8 TFLOP/s).</figcaption>
+</figure>
+<div class="workedexample callout-tip">
+<div class="callout-title">
+<p><strong>Worked example: Virtual-to-physical register coloring and
+<code>.local</code> spill math on B300 (Experiment 5)</strong></p>
+</div>
+<p><strong>Part A (RMSNorm <code>.maxnreg</code> cliff,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4096</mn><mo>×</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">4096 \times 4096</annotation></semantics></math>
+BF16, <code>.reqntid 128</code>).</strong> From
+<code>labs/ch17/logs/exp5_spills_scoreboards.log</code>:</p>
+<ul>
+<li><p>At <code>.maxnreg 80</code>: <code>REG=77</code> (alloc 80, 6
+CTAs/SM = 37.5% occ), <code>STACK=0 B</code>, <code>STL=0, LDL=0</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<strong>22.84 µs</strong> (5,877.2 GB/s).</p></li>
+<li><p>At <code>.maxnreg 64</code>: Occupancy rises to 50.0% (8
+CTAs/SM), yet spilling 24 B/thread (<code>STL=5, LDL=5</code>)
+<em>degrades</em> latency by 17.6% to <strong>26.86 µs</strong> (4,997.8
+GB/s).</p></li>
+<li><p>At <code>.maxnreg 24</code>: Occupancy hits 100.0% (16 CTAs/SM),
+but 416 B/thread of stack (<code>STL=93, LDL=113</code>) collapses
+bandwidth
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3.22</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">3.22\times</annotation></semantics></math>
+to <strong>73.63 µs</strong> (1,823.2 GB/s).</p></li>
+</ul>
+<p><strong>Part B (When <code>.local</code> stack overflows L1 into
+L2/HBM).</strong> For a 256-thread CTA spilling
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>,</mo><mn>120</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B/thread</mtext></mrow></mrow><annotation encoding="application/x-tex">1{,}120\text{ B/thread}</annotation></semantics></math>
+(as seen in non-TMEM <code>HMMA</code> register-spilling kernels), the
+per-CTA stack is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mo>×</mo><mn>1</mn><mo>,</mo><mn>120</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>=</mo><mn>286</mn><mo>,</mo><mn>720</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>=</mo><mrow><mn mathvariant="bold">𝟐𝟖𝟎.𝟎</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐊𝐢𝐁/𝐂𝐓𝐀</mtext></mrow></mrow></mrow><annotation encoding="application/x-tex">256 \times 1{,}120\text{ B} = 286{,}720\text{ B} = \mathbf{280.0\text{ KiB/CTA}}</annotation></semantics></math>,
+which exceeds B300’s entire
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256.0</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> KiB/SM</mtext></mrow></mrow><annotation encoding="application/x-tex">256.0\text{ KiB/SM}</annotation></semantics></math>
+unified L1/SMEM cache and spills directly into L2 and HBM.</p>
+</div>
+<figure id="ch17-fig05">
+<img src="../figures/ch17-fig05.png"
+alt="Figure 4. Measured B300 latency, theoretical occupancy, and .local spill cliff across .maxnreg \in \{255, 128, 80, 64, 48, 32, 24\} on 4096 \times 4096 BF16 Fused Add + RMSNorm (Experiment 5): forcing occupancy from 37.5% to 100% introduces 416 B/thread of stack and 206 STL/LDL instructions, slowing the kernel 3.23\times." />
+<figcaption aria-hidden="true"><strong>Figure 4.</strong> Measured B300
+latency, theoretical occupancy, and <code>.local</code> spill cliff
+across <code>.maxnreg</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>∈</mo><mo stretchy="false" form="prefix">{</mo><mn>255</mn><mo>,</mo><mn>128</mn><mo>,</mo><mn>80</mn><mo>,</mo><mn>64</mn><mo>,</mo><mn>48</mn><mo>,</mo><mn>32</mn><mo>,</mo><mn>24</mn><mo stretchy="false" form="postfix">}</mo></mrow><annotation encoding="application/x-tex">\in \{255, 128, 80, 64, 48, 32, 24\}</annotation></semantics></math>
+on
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4096</mn><mo>×</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">4096 \times 4096</annotation></semantics></math>
+BF16 Fused Add + RMSNorm (Experiment 5): forcing occupancy from 37.5% to
+100% introduces 416 B/thread of stack and 206
+<code>STL</code>/<code>LDL</code> instructions, slowing the kernel
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3.23</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">3.23\times</annotation></semantics></math>.</figcaption>
+</figure>
+<div class="practice quickdrill">
+<div class="practice-title">
+<p><strong>Quick Drill 7 · ★★</strong> Why <code>-maxrregcount</code>
+was ignored</p>
+</div>
+<p><span id="ch17:prac4" data-label="ch17:prac4"></span> Running
+<code>ptxas -v --gpu-name=sm_103a -maxrregcount=48</code> on a
+256-thread kernel still reports <code>Used 92 registers</code>. Identify
+the PTX entry directive overriding the CLI flag, and compute the exact
+<code>.maxnreg</code> value needed to fit 3 CTAs/SM on B300
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>65</mn><mo>,</mo><mn>536</mn></mrow><annotation encoding="application/x-tex">65{,}536</annotation></semantics></math>
+regs/SM, 256-reg warp granularity).</p>
+<details class="solution"><summary>Solution</summary>
+<p>The PTX entry directive <code>.reqntid 256</code> (or
+<code>.maxntid</code>) overrides the CLI <code>-maxrregcount</code>
+flag. For 3 CTAs/SM at 256 threads/CTA
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>768</mn><annotation encoding="application/x-tex">768</annotation></semantics></math>
+threads/SM), the register budget per thread is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>65</mn><mo>,</mo><mn>536</mn><mi>/</mi><mn>768</mn><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mn>85.33</mn></mrow><annotation encoding="application/x-tex">\lfloor 65{,}536 / 768 \rfloor = 85.33</annotation></semantics></math>.
+Rounding down to B300’s 8-register/thread warp allocation granularity
+gives <code>.maxnreg 80</code>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>80</mn><mo>×</mo><mn>256</mn><mo>=</mo><mn>20</mn><mo>,</mo><mn>480</mn></mrow><annotation encoding="application/x-tex">80 \times 256 = 20{,}480</annotation></semantics></math>
+regs/CTA
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>⇒</mo><mo stretchy="false" form="prefix">⌊</mo><mn>65</mn><mo>,</mo><mn>536</mn><mi>/</mi><mn>20</mn><mo>,</mo><mn>480</mn><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mn>3</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> CTAs/SM</mtext></mrow><mo>=</mo><mn>37.5</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">\Rightarrow \lfloor 65{,}536 / 20{,}480 \rfloor = 3\text{ CTAs/SM} = 37.5\%</annotation></semantics></math>
+occupancy; 88 regs/thread would drop to 2 CTAs/SM).</p>
+</details>
+</div>
+</section>
+<section id="ch17:sass-scoreboards" class="level3">
+<h3>6.2 Bit-level anatomy of a 128-bit SM103 SASS instruction and its 6
+scoreboards</h3>
+<p>Every SM103 instruction emitted by <code>cuobjdump -sass</code> is
+128 bits wide: a 64-bit lower word (<code>word0</code>) encoding opcode
+and operands, and a 64-bit upper word (<code>word1</code>) whose top 23
+bits (<code>word1[63:41]</code>) carry the static hardware scheduling
+control word:</p>
+<div class="formula">
+<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">stall</mtext><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="monospace">𝚠𝚘𝚛𝚍𝟷</mtext><mo>≫</mo><mn>41</mn><mo stretchy="false" form="postfix">)</mo><mo>&amp;</mo><mtext mathvariant="monospace">𝟶𝚡𝙵</mtext></mrow><annotation encoding="application/x-tex">\text{stall} = (\texttt{word1} \gg 41) \mathbin{\&amp;} \texttt{0xF}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">!yield</mtext><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="monospace">𝚠𝚘𝚛𝚍𝟷</mtext><mo>≫</mo><mn>45</mn><mo stretchy="false" form="postfix">)</mo><mo>&amp;</mo><mtext mathvariant="monospace">𝟶𝚡𝟷</mtext></mrow><annotation encoding="application/x-tex">\text{!yield} = (\texttt{word1} \gg 45) \mathbin{\&amp;} \texttt{0x1}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">wrtdb</mtext><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="monospace">𝚠𝚘𝚛𝚍𝟷</mtext><mo>≫</mo><mn>46</mn><mo stretchy="false" form="postfix">)</mo><mo>&amp;</mo><mtext mathvariant="monospace">𝟶𝚡𝟽</mtext></mrow><annotation encoding="application/x-tex">\text{wrtdb} = (\texttt{word1} \gg 46) \mathbin{\&amp;} \texttt{0x7}</annotation></semantics></math><br />
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">readb</mtext><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="monospace">𝚠𝚘𝚛𝚍𝟷</mtext><mo>≫</mo><mn>49</mn><mo stretchy="false" form="postfix">)</mo><mo>&amp;</mo><mtext mathvariant="monospace">𝟶𝚡𝟽</mtext></mrow><annotation encoding="application/x-tex">\text{readb} = (\texttt{word1} \gg 49) \mathbin{\&amp;} \texttt{0x7}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">watdb</mtext><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="monospace">𝚠𝚘𝚛𝚍𝟷</mtext><mo>≫</mo><mn>52</mn><mo stretchy="false" form="postfix">)</mo><mo>&amp;</mo><mtext mathvariant="monospace">𝟶𝚡𝟹𝙵</mtext></mrow><annotation encoding="application/x-tex">\text{watdb} = (\texttt{word1} \gg 52) \mathbin{\&amp;} \texttt{0x3F}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">reuse</mtext><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="monospace">𝚠𝚘𝚛𝚍𝟷</mtext><mo>≫</mo><mn>58</mn><mo stretchy="false" form="postfix">)</mo><mo>&amp;</mo><mtext mathvariant="monospace">𝟶𝚡𝙵</mtext></mrow><annotation encoding="application/x-tex">\text{reuse} = (\texttt{word1} \gg 58) \mathbin{\&amp;} \texttt{0xF}</annotation></semantics></math></p>
+</div>
+<p>Fixed-latency ALU instructions are scheduled using the 4-bit
+<code>stall</code> count
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>0</mn><annotation encoding="application/x-tex">0</annotation></semantics></math>–<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>15</mn><annotation encoding="application/x-tex">15</annotation></semantics></math>
+cycles) and <code>!yield</code> bit
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>0</mn><annotation encoding="application/x-tex">0</annotation></semantics></math>
+hints the warp scheduler to switch warps). Variable-latency instructions
+(<code>S2R</code>, <code>LDG</code>, <code>LDS</code>,
+<code>LDSM</code>, <code>LDTM</code>, <code>UTCHMMA</code>,
+<code>MUFU</code>) set one of six hardware dependency barriers
+(<code>SB0..SB5</code>) via <code>wrtdb</code> (write barrier) or
+<code>readb</code> (read barrier; value 7 means none). Any later
+consumer sets the corresponding bit in its 6-bit <code>watdb</code>
+mask, stalling the warp until the producer clears that scoreboard—which
+is the exact hardware event Nsight Compute reports as
+<code>long_scoreboard</code> (HBM/L2/TMA) or
+<code>short_scoreboard</code> (SMEM/MUFU/S2R) warp stalls (<a
+href="ch11.html#ch11:stalls">chapter 11, section 4</a>). Finally, the 4-bit
+<code>reuse</code> mask marks source operands (<code>src0..src3</code>)
+that read from the operand-collector latch instead of consuming a
+register-file bank port.</p>
+<figure id="ch17-fig04">
+<img src="../figures/ch17-fig04.png"
+alt="Figure 5. Bit-level map of the 23-bit SM103 SASS hardware control word in word1[63:41] paired with a real 5-instruction producer-consumer scoreboard trace decoded from Experiment 5’s gemm_mr255.cubin." />
+<figcaption aria-hidden="true"><strong>Figure 5.</strong> Bit-level map
+of the 23-bit SM103 SASS hardware control word in
+<code>word1[63:41]</code> paired with a real 5-instruction
+producer-consumer scoreboard trace decoded from Experiment 5’s
+<code>gemm_mr255.cubin</code>.</figcaption>
+</figure>
+<div class="workedexample callout-tip">
+<div class="callout-title">
+<p><strong>Worked example: Decoding real 128-bit SM103 SASS control
+words bit-by-bit (Experiment 5)</strong></p>
+</div>
+<p>From <code>labs/ch17/logs/exp5_spills_scoreboards.log</code>
+(<code>gemm_mr255.cubin</code>, 864 instructions, 87 resolved scoreboard
+waits):</p>
+<ul>
+<li><p><strong><code>0x0010 S2R R0, SR_TID.X</code>
+(<code>w1 = 0x000e6e0000002100</code>):</strong> <code>stall = 7</code>,
+<code>!yield = 1</code>, <code>wrtdb = 1</code> (<code>SB1</code>),
+<code>readb = 7</code> (none), <code>watdb = 0x00</code>. Sets
+<code>SB1</code> while reading the special thread-ID register.</p></li>
+<li><p><strong><code>0x0050 ISETP.GE.U32.AND P1, PT, R0, 0x20, PT</code>
+(<code>w1 = 0x002fda0003f26070</code>):</strong>
+<code>stall = 13</code>, <code>!yield = 0</code> (<code>YIELD</code>),
+<code>watdb = 0x02</code> (bit 1 set
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>⇒</mo><annotation encoding="application/x-tex">\Rightarrow</annotation></semantics></math>
+waits on <code>SB1</code> from <code>0x0010</code> before testing
+<code>R0</code>).</p></li>
+<li><p><strong><code>0x0660 LOP3.LUT R5, R134.reuse, R19, RZ, 0xfc, !PT</code>
+(<code>w1 = 0x040fe400078efcff</code>):</strong> <code>stall = 2</code>,
+<code>reuse = 0x1</code> (<code>src0 = R134</code> served from the
+operand-collector cache).</p></li>
+<li><p><strong><code>0x1150 UTCHMMA gdesc[UR6], gdesc[UR4], tmem[UR9], ...</code>
+(<code>w1 = 0x0203e2000f800009</code>):</strong> <code>stall = 1</code>,
+<code>readb = 1</code> (<code>SB1</code>), <code>watdb = 0x20</code>
+(bit 5 set
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>⇒</mo><annotation encoding="application/x-tex">\Rightarrow</annotation></semantics></math>
+waits on <code>SB5</code> before issuing the SM103 Tensor Core
+MMA).</p></li>
+</ul>
+</div>
+<div class="practice quickdrill">
+<div class="practice-title">
+<p><strong>Quick Drill 8 · ★</strong> Decoding SM103 SASS control words
+by hand</p>
+</div>
+<p><span id="ch17:prac2" data-label="ch17:prac2"></span> Decode
+<code>stall</code>, <code>!yield</code>, <code>wrtdb</code>,
+<code>readb</code>, <code>watdb</code>, and <code>reuse</code> from
+these two SM103 <code>word1</code> hex values from Experiment 5: (A)
+<code>0x000ea20000002500</code>
+(<code>0x0210 S2R R11, SR_CTAID.X</code>) and (B)
+<code>0x004fe20009981812</code>
+(<code>0x0bf0 LDGSTS.E.BYPASS.128 ...</code>). Which scoreboard links
+them?</p>
+<details class="solution"><summary>Solution</summary>
+<p><strong>(A) <code>0x000ea20000002500</code>:</strong> Shift right by
+41 bits gives <code>0x00751</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>=</mo><mtext mathvariant="monospace">𝟶𝚋𝟶_𝟶𝟶𝟶𝟶_𝟶𝟶𝟶𝟶𝟶𝟶_𝟷𝟷𝟷_𝟶𝟷𝟶_𝟷_𝟶𝟶𝟶𝟷</mtext></mrow><annotation encoding="application/x-tex">= \texttt{0b0\_0000\_000000\_111\_010\_1\_0001}</annotation></semantics></math>:
+<code>stall = 1</code>, <code>!yield = 1</code> (no yield),
+<code>wrtdb = 2</code> (<code>SB2</code>), <code>readb = 7</code>
+(none), <code>watdb = 0x00</code>, <code>reuse = 0x0</code>.</p>
+<p><strong>(B) <code>0x004fe20009981812</code>:</strong> Shift right by
+41 bits gives <code>0x027f1</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>=</mo><mtext mathvariant="monospace">𝟶𝚋𝟶_𝟶𝟶𝟶𝟶_𝟶𝟶𝟶𝟷𝟶𝟶_𝟷𝟷𝟷_𝟷𝟷𝟷_𝟷_𝟶𝟶𝟶𝟷</mtext></mrow><annotation encoding="application/x-tex">= \texttt{0b0\_0000\_000100\_111\_111\_1\_0001}</annotation></semantics></math>:
+<code>stall = 1</code>, <code>!yield = 1</code>, <code>wrtdb = 7</code>
+(none), <code>readb = 7</code> (none), <code>watdb = 0x04</code> (bit 2
+set
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>⇒</mo><annotation encoding="application/x-tex">\Rightarrow</annotation></semantics></math>
+<code>SB2</code>), <code>reuse = 0x0</code>. Scoreboard <code>SB2</code>
+links the <code>S2R</code> producer at <code>0x0210</code> to the
+<code>LDGSTS</code> consumer at <code>0x0bf0</code>.</p>
+</details>
+</div>
+</section>
+</section>
+<section id="ch17:playbook" class="level2">
+<h2>7. Compiler Debugging Playbook and Surgical IR Override Cases</h2>
+<p>When a B300 kernel misses its roofline ceiling by more than 15%,
+follow this four-step compiler triage before rewriting your
+algorithm:</p>
+<ol>
+<li><p><strong>Check resource usage first
+(<code>cuobjdump -res-usage</code>):</strong> Verify <code>REG</code>,
+<code>STACK</code>, <code>SHARED</code>, and theoretical occupancy. Any
+nonzero <code>STACK</code> means <code>.local</code> spilling;
+<code>REG:255</code> on a memory-bound cuTile kernel points immediately
+to <code>occupancy=4</code>.</p></li>
+<li><p><strong>Audit memory instructions in SASS
+(<code>cuobjdump -sass</code>):</strong> Count <code>LDG.E.128</code> vs
+<code>LDG.E.U16</code> (missing <code>tt.divisibility</code>), generic
+<code>LD.E</code>/<code>ST.E</code> (accidental
+<code>addrspacecast</code>), and
+<code>STS.128</code>+<code>BAR.SYNC</code>+<code>LDSM</code> (unexpected
+Tier-3 <code>ttg.convert_layout</code>).</p></li>
+<li><p><strong>Inspect live-register spikes
+(<code>nvdisasm -plr</code>):</strong> If a kernel uses 40 GPRs in the
+mainloop but 170 GPRs overall, locate the epilogue PC (typically
+monolithic <code>LDTM.x128</code>) and chunk the store or switch to TMA
+<code>descriptor.store</code>.</p></li>
+<li><p><strong>Intervene surgically via <code>ir_override</code> when a
+pass misses an SM103 idiom:</strong> Dump <code>.ttgir</code>, patch the
+single op, and recompile with
+<code>CUDAOptions(ir_override=...)</code>.</p></li>
+</ol>
+<p>In Experiment 2 Part B
+(<code>labs/ch17/logs/exp2_convert_layout_tiers.log</code>), we applied
+step 4 to a
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>B</mi><mo>,</mo><mi>H</mi><mo>,</mo><mi>S</mi><mo>,</mo><mi>d</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mn>4</mn><mo>,</mo><mn>32</mn><mo>,</mo><mn>4096</mn><mo>,</mo><mn>128</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(B,H,S,d) = (4,32,4096,128)</annotation></semantics></math>
+BF16 online-softmax attention score kernel on B300. Replacing unfused
+<code>ttng.tmem_load</code> + <code>tt.reduce(max)</code> in the dumped
+<code>.ttgir</code> with SM103’s fused
+<code>ttng.tmem_load {redOp = #ttng.redOp&lt;max&gt;}</code> via
+<code>ir_override</code> emitted hardware <code>LDTM.STAT</code>,
+eliminated 63 of 64 <code>FMNMX</code> instructions, preserved bit-exact
+numerical parity (<code>max_diff = 0.000e+00</code>), and cut B300
+kernel latency from 577.37 µs (952.2 TFLOP/s) to 537.83 µs (1,022.2
+TFLOP/s,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>+</mi><mn>7.4</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">+7.4\%</annotation></semantics></math>).</p>
+</section>
+<section id="ch17:lab" class="level2">
+<h2>8. Interactive Lab: Python-to-IR-to-SASS Pipeline &amp; Scoreboard
+Explorer</h2>
+<p>Use the interactive lab below to click any Triton Python statement
+and trace its lowering across TTIR, TTGIR, LLVM IR, PTX 9.5, and SM103
+SASS, decode arbitrary 64-bit <code>word1</code> scoreboard hex values,
+and compute exact B300 register occupancy.</p>
+<figure id="ch17-fig06" class="lab">
+<iframe class="lab-frame" data-lab="ch17-fig06" src="../web/ch17-fig06.html" title="Figure 6. Interactive Python to TTIR, TTGIR, LLVM, PTX, and SM103 SASS Inspector &amp; Scoreboard Decoder" scrolling="no"></iframe>
+<figcaption><strong>Figure 6.</strong> Interactive Python to TTIR,
+TTGIR, LLVM, PTX, and SM103 SASS Inspector &amp; Scoreboard
+Decoder</figcaption>
+</figure>
+</section>
+<section id="ch17:quiz" class="level2">
+<h2>9. Self-Check</h2>
+<div class="quiz">
+<div class="quiz-q">
+<p><strong>Q1. In Triton’s
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi mathvariant="double-struck">𝔽</mi><mn>2</mn></msub><annotation encoding="application/x-tex">\mathbb{F}_{2}</annotation></semantics></math>
+linear layout model,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><msubsup><mi>L</mi><mtext mathvariant="normal">dst</mtext><mrow><mi>−</mi><mn>1</mn></mrow></msubsup><msub><mi>L</mi><mtext mathvariant="normal">src</mtext></msub><mrow><mspace width="0.222em"></mspace><mo stretchy="false" form="prefix">(</mo><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">C = L_{\text{dst}}^{-1} L_{\text{src}} \pmod{2}</annotation></semantics></math>
+has a nonzero entry mixing a lane bit with a warp bit. Which lowering
+tier does <code>ConvertLayoutOpToLLVM</code> select?</strong></p>
+</div>
+<div class="quiz-option wrong">
+<p>(a) Tier 1 (intra-thread SSA rename, 0 instructions)</p>
+<p><em>Not correct.</em> Tier 1 only applies when both lane and warp
+blocks are identity with no off-diagonal coupling.</p>
+</div>
+<div class="quiz-option wrong">
+<p>(b) Tier 2 (<code>SHFL.BFLY</code> + <code>PRMT</code>, 0 B SMEM)</p>
+<p><em>Not correct.</em> Warp shuffles only exchange registers within a
+single 32-thread warp and cannot cross warp boundaries.</p>
+</div>
+<div class="quiz-option correct">
+<p>(c) Tier 3 (swizzled SMEM <code>STS.128</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<code>BAR.SYNC</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<code>LDSM</code>)</p>
+<p><em>Correct.</em> Any coupling involving warp coordinates requires
+cross-warp communication through shared memory plus a CTA barrier.</p>
+</div>
+<div class="quiz-option wrong">
+<p>(d) Tier 0 (identity elimination)</p>
+<p><em>Not correct.</em> Tier 0 requires
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><msub><mi>I</mi><mi>n</mi></msub></mrow><annotation encoding="application/x-tex">C = I_{n}</annotation></semantics></math>.</p>
+</div>
+</div>
+<div class="quiz">
+<div class="quiz-q">
+<p><strong>Q2. Why did <code>ptxas -maxrregcount=32</code> still
+allocate 77 physical registers on Triton’s <code>.reqntid 128</code>
+RMSNorm kernel in Experiment 5?</strong></p>
+</div>
+<div class="quiz-option wrong">
+<p>(a) B300 hardware enforces a 64-register minimum per thread.</p>
+<p><em>Not correct.</em> The SM103 hardware floor is 24
+registers/thread, not 64.</p>
+</div>
+<div class="quiz-option correct">
+<p>(b) The PTX entry directive <code>.reqntid</code> overrides the CLI
+<code>-maxrregcount</code> flag; capping requires
+<code>.maxnreg</code>.</p>
+<p><em>Correct.</em> When <code>.reqntid</code> or <code>.maxntid</code>
+is present in PTX, <code>ptxas</code> ignores <code>-maxrregcount</code>
+and obeys <code>.maxnreg</code> instead.</p>
+</div>
+<div class="quiz-option wrong">
+<p>(c) Triton strips all CLI flags before invoking
+<code>ptxas</code>.</p>
+<p><em>Not correct.</em> Experiment 5 invoked standalone
+<code>ptxas</code> directly from the shell on the dumped PTX file.</p>
+</div>
+<div class="quiz-option wrong">
+<p>(d) Uniform registers <code>UR0..UR62</code> count toward
+<code>-maxrregcount</code>.</p>
+<p><em>Not correct.</em> Uniform registers reside in a separate
+63-register file and are not counted in <code>REG</code>.</p>
+</div>
+</div>
+<div class="quiz">
+<div class="quiz-q">
+<p><strong>Q3. In Experiment 4, why did merging a
+<code>ptr addrspace(1)</code> and a <code>ptr addrspace(3)</code> via
+<code>addrspacecast</code> slow the B300 kernel by
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>12.98</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">12.98\times</annotation></semantics></math>?</strong></p>
+</div>
+<div class="quiz-option wrong">
+<p>(a) 64-bit generic loads execute at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mi>/</mi><mn>13</mn></mrow><annotation encoding="application/x-tex">1/13</annotation></semantics></math>th
+the clock rate of <code>LDG.E</code>.</p>
+<p><em>Not correct.</em> Generic loads add modest tag-decode overhead;
+the
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>12.98</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">12.98\times</annotation></semantics></math>
+slowdown came from blocked loop hoisting.</p>
+</div>
+<div class="quiz-option correct">
+<p>(b) Generic <code>addrspace(0)</code> stores break cross-space alias
+disjointness, preventing LICM from hoisting the loop-invariant
+<code>addrspace(3)</code> load out of the 32-iteration loop.</p>
+<p><em>Correct.</em> With <code>addrspacecast</code>, <code>LDS</code>
+rose from 1 to 32 and <code>ST.E</code> rose from 0 to 32.</p>
+</div>
+<div class="quiz-option wrong">
+<p>(c) SM103 does not support <code>cvta.shared.u64</code>.</p>
+<p><em>Not correct.</em> Experiment 4’s PTX contained both
+<code>cvta.shared.u64</code> and <code>cvta.global.u64</code>, which
+executed correctly at 445.8 GB/s.</p>
+</div>
+<div class="quiz-option wrong">
+<p>(d) <code>addrspacecast</code> forces all registers to spill to
+<code>.local</code> memory.</p>
+<p><em>Not correct.</em> Neither kernel spilled any registers to
+<code>.local</code> memory.</p>
+</div>
+</div>
+<div class="quiz">
+<div class="quiz-q">
+<p><strong>Q4. A 128-bit SM103 SASS instruction has
+<code>word1 = 0x002fda0003f26070</code>. What does
+<code>watdb = 0x02</code> mean?</strong></p>
+</div>
+<div class="quiz-option wrong">
+<p>(a) It sets scoreboard <code>SB2</code> when the instruction
+completes.</p>
+<p><em>Not correct.</em> Write scoreboards are encoded in
+<code>wrtdb</code> (bits <code>[48:46]</code>), not
+<code>watdb</code>.</p>
+</div>
+<div class="quiz-option correct">
+<p>(b) The warp stalls at issue until producer scoreboard
+<code>SB1</code> (bit 1 of the 6-bit mask) clears.</p>
+<p><em>Correct.</em> <code>watdb</code> is a 6-bit bitmask over
+<code>SB0..SB5</code>; <code>0x02 = 0b000010</code> waits on
+<code>SB1</code>.</p>
+</div>
+<div class="quiz-option wrong">
+<p>(c) The instruction stalls for exactly 2 fixed cycles.</p>
+<p><em>Not correct.</em> Fixed stall cycles are encoded in
+<code>stall</code> (bits <code>[44:41]</code>), which is 13 here.</p>
+</div>
+<div class="quiz-option wrong">
+<p>(d) It reuses operand <code>src1</code> from the operand-collector
+latch.</p>
+<p><em>Not correct.</em> Operand reuse is encoded in <code>reuse</code>
+(bits <code>[61:58]</code>).</p>
+</div>
+</div>
+</section>
+<section id="ch17:labs-drills" class="level2">
+<h2>10. Labs &amp; B300 Measurements</h2>
+<p>All scripts, CPU verification oracles, and kept B300 logs live under
+<code>labs/ch17/</code>:</p>
+<ul>
+<li><p><code>labs/ch17/ch17_inspect_all.py</code>: CPU
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi mathvariant="double-struck">𝔽</mi><mn>2</mn></msub><annotation encoding="application/x-tex">\mathbb{F}_{2}</annotation></semantics></math>
+layout classifier, B300 occupancy model, and 128-bit SM103 SASS
+control-word decoder (<code>--self-test</code> verifies Worked Examples
+1–5).</p></li>
+<li><p><code>labs/ch17/exp1_three_stacks_ir_census_b300.py</code>
+through <code>exp5_ptxas_maxnreg_spills_scoreboards_b300.py</code>: all
+five B300 experiments, driven by
+<code>labs/ch17/run_ch17_exp.sh</code>.</p></li>
+<li><p><code>exercises/test_practice_ch17.py</code>: 12 CPU unit tests
+verifying every formula and practice problem
+(<code>python3 -m pytest -q exercises/test_practice_ch17.py</code>).</p></li>
+</ul>
+<section id="ch17:b300-measured" class="level3">
+<h3>10.1 Measured on NVIDIA B300</h3>
+<p>All measurements below were recorded on a single <strong>NVIDIA B300
+SXM6 PC</strong> (CC 10.3 / <code>sm_103a</code>, 275,040 MiB HBM3e,
+2,032 MHz max SM clock, 1,100 W TDP, driver <code>580.178.04</code>)
+using CUDA <code>13.4.92</code>, <code>ptxas 13.4.92</code>,
+<code>nvdisasm</code>/<code>cuobjdump 13.5</code>, LLVM/MLIR
+<code>23.1.7</code>, Python <code>3.13.5</code>, PyTorch
+<code>2.13.0+cu130</code>, Triton <code>3.7.1</code>,
+<code>nvidia-cutlass-dsl 4.9.0</code>, and <code>cuda-tile 1.7.0</code>
+(<code>tileiras 13.4.92</code>), logged in
+<code>labs/ch17/logs/env_ch17.log</code>.</p>
+<div class="tablewrap">
+<table>
+<thead>
+<tr>
+<th style="text-align: left;"><strong>Exp / Workload</strong></th>
+<th style="text-align: left;"><strong>Variant</strong></th>
+<th style="text-align: right;"><strong>Med (µs)</strong></th>
+<th style="text-align: right;"><strong>Rate</strong></th>
+<th style="text-align: right;"><strong>REG</strong></th>
+<th style="text-align: right;"><strong>Occ</strong></th>
+<th style="text-align: left;"><strong>Key IR / SASS Signal</strong></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">Exp 1A:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>4096</mn><mn>2</mn></msup><annotation encoding="application/x-tex">4096^{2}</annotation></semantics></math>
+RMSNorm</td>
+<td style="text-align: left;">CuTe DSL <code>128b</code></td>
+<td style="text-align: right;">22.86</td>
+<td style="text-align: right;">5,871.5 GB/s</td>
+<td style="text-align: right;">64</td>
+<td style="text-align: right;">50.0%</td>
+<td
+style="text-align: left;"><code>LDG.E.128=12, STG.E.128=8</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">Exp 1A:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>4096</mn><mn>2</mn></msup><annotation encoding="application/x-tex">4096^{2}</annotation></semantics></math>
+RMSNorm</td>
+<td style="text-align: left;">Triton <code>nw=4</code></td>
+<td style="text-align: right;">23.52</td>
+<td style="text-align: right;">5,706.5 GB/s</td>
+<td style="text-align: right;">77</td>
+<td style="text-align: right;">37.5%</td>
+<td style="text-align: left;"><code>LDG.E.128=12, STACK=0</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">Exp 1A:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>4096</mn><mn>2</mn></msup><annotation encoding="application/x-tex">4096^{2}</annotation></semantics></math>
+RMSNorm</td>
+<td style="text-align: left;">CuTe DSL <code>16b</code></td>
+<td style="text-align: right;">29.00</td>
+<td style="text-align: right;">4,629.6 GB/s</td>
+<td style="text-align: right;">79</td>
+<td style="text-align: right;">37.5%</td>
+<td
+style="text-align: left;"><code>LDG.E.U16=96, STG.E.U16=64</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">Exp 1A:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>4096</mn><mn>2</mn></msup><annotation encoding="application/x-tex">4096^{2}</annotation></semantics></math>
+RMSNorm</td>
+<td style="text-align: left;">cuTile <code>occ=None</code></td>
+<td style="text-align: right;">71.86</td>
+<td style="text-align: right;">1,868.0 GB/s</td>
+<td style="text-align: right;">255</td>
+<td style="text-align: right;">12.5%</td>
+<td style="text-align: left;"><code>UTMALDG=48</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">Exp 1A:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>4096</mn><mn>2</mn></msup><annotation encoding="application/x-tex">4096^{2}</annotation></semantics></math>
+RMSNorm</td>
+<td style="text-align: left;">cuTile <code>occ=2</code></td>
+<td style="text-align: right;">43.27</td>
+<td style="text-align: right;">3,102.1 GB/s</td>
+<td style="text-align: right;">128</td>
+<td style="text-align: right;">25.0%</td>
+<td style="text-align: left;"><code>UTMALDG=48</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">Exp 1A:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>4096</mn><mn>2</mn></msup><annotation encoding="application/x-tex">4096^{2}</annotation></semantics></math>
+RMSNorm</td>
+<td style="text-align: left;">cuTile <code>occ=4</code></td>
+<td style="text-align: right;">28.84</td>
+<td style="text-align: right;">4,654.7 GB/s</td>
+<td style="text-align: right;">64</td>
+<td style="text-align: right;">50.0%</td>
+<td
+style="text-align: left;"><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2.49</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">2.49\times</annotation></semantics></math>
+vs default</td>
+</tr>
+<tr>
+<td style="text-align: left;">Exp 1B:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>4096</mn><mn>3</mn></msup><annotation encoding="application/x-tex">4096^{3}</annotation></semantics></math>
+GEMM</td>
+<td style="text-align: left;">cuBLAS <code>matmul</code></td>
+<td style="text-align: right;">80.70</td>
+<td style="text-align: right;">1,703.0 TFLOP/s</td>
+<td style="text-align: right;">—</td>
+<td style="text-align: right;">—</td>
+<td style="text-align: left;">Reference ceiling</td>
+</tr>
+<tr>
+<td style="text-align: left;">Exp 1B:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>4096</mn><mn>3</mn></msup><annotation encoding="application/x-tex">4096^{3}</annotation></semantics></math>
+GEMM</td>
+<td style="text-align: left;">CuTe DSL 2-CTA</td>
+<td style="text-align: right;">94.45</td>
+<td style="text-align: right;">1,455.1 TFLOP/s</td>
+<td style="text-align: right;">40</td>
+<td style="text-align: right;">—</td>
+<td style="text-align: left;"><code>LDTM=4, UTMASTG=4</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">Exp 1B:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>4096</mn><mn>3</mn></msup><annotation encoding="application/x-tex">4096^{3}</annotation></semantics></math>
+GEMM</td>
+<td style="text-align: left;">Triton TMA epil.</td>
+<td style="text-align: right;">98.92</td>
+<td style="text-align: right;">1,389.4 TFLOP/s</td>
+<td style="text-align: right;">137</td>
+<td style="text-align: right;">—</td>
+<td
+style="text-align: left;"><code>convert_layout=0, UTMASTG=1</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">Exp 1B:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>4096</mn><mn>3</mn></msup><annotation encoding="application/x-tex">4096^{3}</annotation></semantics></math>
+GEMM</td>
+<td style="text-align: left;">cuTile <code>128x256</code></td>
+<td style="text-align: right;">112.10</td>
+<td style="text-align: right;">1,226.0 TFLOP/s</td>
+<td style="text-align: right;">255</td>
+<td style="text-align: right;">—</td>
+<td style="text-align: left;"><code>UTMALDG=3, UTCHMMA=4</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">Exp 1B:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>4096</mn><mn>3</mn></msup><annotation encoding="application/x-tex">4096^{3}</annotation></semantics></math>
+GEMM</td>
+<td style="text-align: left;">CuTe DSL 1-CTA</td>
+<td style="text-align: right;">115.44</td>
+<td style="text-align: right;">1,190.5 TFLOP/s</td>
+<td style="text-align: right;">39</td>
+<td style="text-align: right;">—</td>
+<td style="text-align: left;"><code>peak_live_R=37</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">Exp 1B:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>4096</mn><mn>3</mn></msup><annotation encoding="application/x-tex">4096^{3}</annotation></semantics></math>
+GEMM</td>
+<td style="text-align: left;">Triton ptr epil.</td>
+<td style="text-align: right;">121.22</td>
+<td style="text-align: right;">1,133.8 TFLOP/s</td>
+<td style="text-align: right;">170</td>
+<td style="text-align: right;">—</td>
+<td
+style="text-align: left;"><code>convert_layout=1, LDSM=16</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">Exp 2A: <code>convert_layout</code></td>
+<td style="text-align: left;">Tier 0 / Tier 1</td>
+<td style="text-align: right;">234.22 / 234.33</td>
+<td style="text-align: right;">1,146 GB/s</td>
+<td style="text-align: right;">80</td>
+<td style="text-align: right;">—</td>
+<td style="text-align: left;"><code>0 SHFL, 0 STS, 0 BAR</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">Exp 2A: <code>convert_layout</code></td>
+<td style="text-align: left;">Tier 2 (<code>SHFL</code>)</td>
+<td style="text-align: right;">423.66</td>
+<td style="text-align: right;">633.6 GB/s</td>
+<td style="text-align: right;">80</td>
+<td style="text-align: right;">—</td>
+<td style="text-align: left;"><code>SHFL=64, PRMT=20</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">Exp 2A: <code>convert_layout</code></td>
+<td style="text-align: left;">Tier 3 (SMEM)</td>
+<td style="text-align: right;">1,021.07</td>
+<td style="text-align: right;">262.9 GB/s</td>
+<td style="text-align: right;">108</td>
+<td style="text-align: right;">—</td>
+<td style="text-align: left;"><code>16 KiB, STS/LDSM/BAR=16</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">Exp 2B: <code>ir_override</code></td>
+<td style="text-align: left;">Unfused
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+Fused</td>
+<td style="text-align: right;">577.37
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+537.83</td>
+<td style="text-align: right;">952.2
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+1,022.2 TFLOP/s</td>
+<td style="text-align: right;">136</td>
+<td style="text-align: right;">—</td>
+<td
+style="text-align: left;"><code>LDTM.STAT=1, FMNMX: 64</code><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math><code>1</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">Exp 3: CLI
+MLIR<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>CUBIN</td>
+<td style="text-align: left;"><code>opt -O0</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<code>-O3</code></td>
+<td style="text-align: right;">114.50
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+91.07</td>
+<td style="text-align: right;">4,689
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+5,895 GB/s</td>
+<td style="text-align: right;">30
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+18</td>
+<td style="text-align: right;">—</td>
+<td
+style="text-align: left;"><code>144 </code><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math><code> 40 SASS insts</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">Exp 4A: <code>addrspacecast</code></td>
+<td style="text-align: left;">Generic
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+Disjoint</td>
+<td style="text-align: right;">1,204.27
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+92.80</td>
+<td style="text-align: right;">445.8
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+5,785 GB/s</td>
+<td style="text-align: right;">—</td>
+<td style="text-align: right;">—</td>
+<td
+style="text-align: left;"><code>LDS: 32</code><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math><code>1</code>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>12.98</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">12.98\times</annotation></semantics></math>)</td>
+</tr>
+<tr>
+<td style="text-align: left;">Exp 4B: Triton BF16</td>
+<td style="text-align: left;"><code>div=1</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<code>div=16</code></td>
+<td style="text-align: right;">92.46
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+82.04</td>
+<td style="text-align: right;">5,806
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+6,544 GB/s</td>
+<td style="text-align: right;">—</td>
+<td style="text-align: right;">—</td>
+<td
+style="text-align: left;"><code>LDG.E.U16=8 </code><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math><code> LDG.E.128=1</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">Exp 5: <code>.maxnreg</code>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>4096</mn><mn>2</mn></msup><annotation encoding="application/x-tex">4096^{2}</annotation></semantics></math>)</td>
+<td style="text-align: left;"><code>80</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<code>24</code></td>
+<td style="text-align: right;">22.84
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+73.63</td>
+<td style="text-align: right;">5,877
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+1,823 GB/s</td>
+<td style="text-align: right;">77
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+24</td>
+<td style="text-align: right;">37.5
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+100%</td>
+<td
+style="text-align: left;"><code>STACK: 0 </code><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math><code> 416 B/thr</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">Exp 5: <code>.maxnreg</code>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>8192</mn><mn>2</mn></msup><annotation encoding="application/x-tex">8192^{2}</annotation></semantics></math>)</td>
+<td style="text-align: left;"><code>255</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+<code>24</code></td>
+<td style="text-align: right;">82.51
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+281.34</td>
+<td style="text-align: right;">6,507
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+1,908 GB/s</td>
+<td style="text-align: right;">80
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+24</td>
+<td style="text-align: right;">37.5
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+100%</td>
+<td
+style="text-align: left;"><code>STACK: 0 </code><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math><code> 432 B/thr</code></td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+</section>
+<section id="ch17:practice" class="level2">
+<h2>11. Practice Problems</h2>
+<p>Single-concept drills appear inline at the end of Sections <a
+href="#ch17:mlir-ttir" data-reference-type="ref"
+data-reference="ch17:mlir-ttir">2</a>–<a href="#ch17:ptxas-sass"
+data-reference-type="ref" data-reference="ch17:ptxas-sass">6</a>
+(Practices <a href="#ch17:prac6" data-reference-type="ref"
+data-reference="ch17:prac6">1</a>, <a href="#ch17:prac3"
+data-reference-type="ref" data-reference="ch17:prac3">2</a>, <a
+href="#ch17:prac8" data-reference-type="ref"
+data-reference="ch17:prac8">3</a>, <a href="#ch17:prac5"
+data-reference-type="ref" data-reference="ch17:prac5">4</a>, <a
+href="#ch17:prac1" data-reference-type="ref"
+data-reference="ch17:prac1">5</a>, <a href="#ch17:prac7"
+data-reference-type="ref" data-reference="ch17:prac7">6</a>, <a
+href="#ch17:prac4" data-reference-type="ref"
+data-reference="ch17:prac4">7</a>, and <a href="#ch17:prac2"
+data-reference-type="ref" data-reference="ch17:prac2">8</a>). The four
+integrative problems below combine multiple compiler layers—layout math,
+register pressure, SASS decoding, and surgical IR intervention.</p>
+<div class="practice">
+<div class="practice-title">
+<p><strong>Practice 9 · ★★★</strong> Epilogue register spike:
+<code>LDTM.x128</code> vs chunked TMA store</p>
+</div>
+<p><span id="ch17:prac9" data-label="ch17:prac9"></span> A
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">128 \times 256</annotation></semantics></math>
+FP32 TMEM accumulator is converted to BF16
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>65</mn><mo>,</mo><mn>536</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>=</mo><mn>64.0</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> KiB</mtext></mrow></mrow><annotation encoding="application/x-tex">65{,}536\text{ B} = 64.0\text{ KiB}</annotation></semantics></math>)
+for a 256-thread CTA on B300. Compare (A) monolithic
+<code>LDTM.x128</code> + Tier-3 <code>convert_layout</code> in 4 passes
+of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> KiB</mtext></mrow></mrow><annotation encoding="application/x-tex">16\text{ KiB}</annotation></semantics></math>
+(<code>REG=170</code>) against (B) four chunked <code>LDTM.x32</code>
+subtiles piped directly into <code>UTMASTG</code> (<code>REG=39</code>).
+Compute the theoretical B300 occupancy of each design and explain why
+chunked TMA store wins even when both GEMMs run 1 CTA/SM due to
+SMEM.</p>
+<details class="solution"><summary>Solution</summary>
+<p><strong>Tile &amp; scratchpad math:</strong> Total BF16 epilogue
+output is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>256</mn><mo>×</mo><mn>2</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>=</mo><mn>65</mn><mo>,</mo><mn>536</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">128 \times 256 \times 2\text{ B} = 65{,}536\text{ B}</annotation></semantics></math>;
+splitting into 4 passes uses
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><mo>,</mo><mn>384</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">16{,}384\text{ B}</annotation></semantics></math>
+(16.0 KiB) of swizzled SMEM per pass.</p>
+<p><strong>Register occupancy (256 threads = 8 warps/CTA):</strong> In
+(A),
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>R</mi><mtext mathvariant="normal">used</mtext></msub><mo>=</mo><mn>170</mn><mo>⇒</mo><msub><mi>R</mi><mtext mathvariant="normal">alloc</mtext></msub><mo>=</mo><mn>176</mn><mo>⇒</mo><mn>45</mn><mo>,</mo><mn>056</mn></mrow><annotation encoding="application/x-tex">R_{\text{used}} = 170 \Rightarrow R_{\text{alloc}} = 176 \Rightarrow 45{,}056</annotation></semantics></math>
+regs/CTA
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>⇒</mo><mn>1</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> CTA/SM</mtext></mrow></mrow><annotation encoding="application/x-tex">\Rightarrow 1\text{ CTA/SM}</annotation></semantics></math>
+(<strong>12.5%</strong> occupancy). In (B),
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>R</mi><mtext mathvariant="normal">used</mtext></msub><mo>=</mo><mn>39</mn><mo>⇒</mo><msub><mi>R</mi><mtext mathvariant="normal">alloc</mtext></msub><mo>=</mo><mn>40</mn><mo>⇒</mo><mn>10</mn><mo>,</mo><mn>240</mn></mrow><annotation encoding="application/x-tex">R_{\text{used}} = 39 \Rightarrow R_{\text{alloc}} = 40 \Rightarrow 10{,}240</annotation></semantics></math>
+regs/CTA
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>⇒</mo><mn>6</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> CTAs/SM</mtext></mrow></mrow><annotation encoding="application/x-tex">\Rightarrow 6\text{ CTAs/SM}</annotation></semantics></math>
+(<strong>75.0%</strong> register-limited occupancy). Even when SMEM caps
+a GEMM at 1 CTA/SM, chunked <code>LDTM.x32</code> + <code>UTMASTG</code>
+eliminates the 16 <code>LDSM</code> instructions and
+<code>BAR.SYNC</code> stalls of the Tier-3 conversion and frees register
+headroom for warp-specialized producer/consumer overlap (raising
+Experiment 1 Triton GEMM from 1,133.8 to 1,389.4 TFLOP/s).</p>
+</details>
+</div>
+<div class="practice">
+<div class="practice-title">
+<p><strong>Practice 10 · ★★★</strong> Comparing Triton, CuTe DSL, and
+cuTile from <code>cuobjdump -res-usage</code></p>
+</div>
+<p><span id="ch17:prac10" data-label="ch17:prac10"></span> Three
+anonymized B300 binaries run the exact same
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4096</mn><mo>×</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">4096 \times 4096</annotation></semantics></math>
+BF16 Fused Add + RMSNorm workload
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128.02</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> MiB</mtext></mrow></mrow><annotation encoding="application/x-tex">128.02\text{ MiB}</annotation></semantics></math>
+traffic):</p>
+<ul>
+<li><p><strong>Binary A:</strong>
+<code>REG=64, STACK=0, LDG.E.128=12, STG.E.128=8</code>, 22.86 µs
+(5,871.5 GB/s).</p></li>
+<li><p><strong>Binary B:</strong>
+<code>REG=77, STACK=0, LDG.E.128=12, SMEM_dyn=16 B</code>, 23.52 µs
+(5,706.5 GB/s).</p></li>
+<li><p><strong>Binary C:</strong>
+<code>REG=255, STACK=0, UTMALDG=48, LDG.E.128=0</code>, 71.86 µs
+(1,868.0 GB/s).</p></li>
+</ul>
+<p>Match each binary to Triton, CuTe DSL, or cuTile, and name the exact
+compiler pass or knob limiting Binary C.</p>
+<details class="solution"><summary>Solution</summary>
+<p><strong>Binary A = CuTe DSL (<code>CopyAtom=128b</code>):</strong>
+Preserves explicit 128-bit <code>CopyUniversalOp</code> with 64 GPRs
+(50.0% occupancy). <strong>Binary B = Triton
+(<code>BLOCK=4096, nw=4</code>):</strong> <code>Coalesce</code> infers
+<code>sizePerThread=[8]</code> (<code>LDG.E.128</code>) plus a 16 B
+dynamic SMEM warp-reduction scratchpad at 77 GPRs (37.5% occupancy).
+<strong>Binary C = cuTile default
+(<code>occupancy=None</code>):</strong> <code>tileiras</code> routes
+loads through TMA (<code>UTMALDG=48</code>) and allocates 255
+GPRs/thread, pinning occupancy to 12.5% (1 CTA/SM). Adding
+<code>@ct.kernel(occupancy=4)</code> caps registers at 64 (50.0%
+occupancy) and speeds up Binary C
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2.49</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">2.49\times</annotation></semantics></math>
+to 28.84 µs.</p>
+</details>
+</div>
+<div class="practice">
+<div class="practice-title">
+<p><strong>Practice 11 · ★★★★</strong> Coding: build an SM103 SASS
+scoreboard and hazard linter</p>
+</div>
+<p><span id="ch17:prac11" data-label="ch17:prac11"></span> Implement a
+Python parser over <code>cuobjdump -sass</code> output that decodes
+<code>word1[63:41]</code> for every 128-bit SM103 instruction, tracks
+the active producer PC for each hardware scoreboard
+<code>SB0..SB5</code> (<code>wrtdb</code>/<code>readb</code>), and emits
+every resolved producer
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+consumer wait event (<code>watdb</code>) alongside any unawaited
+scoreboards at kernel exit. Verify your linter on the 4-instruction
+snippet from Experiment 5 (<code>0x0010 S2R</code>,
+<code>0x0050 ISETP</code>, <code>0x0210 S2R</code>,
+<code>0x0bf0 LDGSTS</code>).</p>
+<details class="solution"><summary>Solution</summary>
+<p>Match each 2-line instruction block with regex
+<code>/([0-9a-fA-F]+)/\s+([^;]+?)\s*;\s*/\s*0x([0-9a-fA-F]+)\s*/\s*\n\s*/\s*0x([0-9a-fA-F]+)\s*/</code>.
+For each instruction, decode
+<code>wrtdb = (w1 &gt;&gt; 46) &amp; 7</code>,
+<code>readb = (w1 &gt;&gt; 49) &amp; 7</code>, and
+<code>watdb = (w1 &gt;&gt; 52) &amp; 0x3f</code>. First check every set
+bit
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>b</mi><mo>∈</mo><mo stretchy="false" form="prefix">[</mo><mn>0</mn><mi>.</mi><mn>.5</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">b \in [0..5]</annotation></semantics></math>
+in <code>watdb</code>: if <code>active[b]</code> exists, pop it and
+record <code>(SBb, producer_pc, consumer_pc)</code>. Then, if
+<code>wrtdb &lt; 6</code>, set <code>active[wrtdb] = ins</code> (and
+similarly for <code>readb &lt; 6</code>). On the Experiment 5 snippet,
+the reference implementation in
+<code>exercises/solutions/ex17_gpu_compiler_internals.py</code>
+(<code>parse_and_lint_sass_scoreboards</code>) resolves two events:
+<code>SB1: 0x0010 -&gt; 0x0050</code> and
+<code>SB2: 0x0210 -&gt; 0x0bf0</code>, with zero unawaited
+scoreboards.</p>
+</details>
+</div>
+<div class="practice">
+<div class="practice-title">
+<p><strong>Practice 12 · ★★★★</strong> Surgical TTGIR override lab:
+fusing SM103 <code>LDTM.STAT</code></p>
+</div>
+<p><span id="ch17:prac12" data-label="ch17:prac12"></span> Given a
+dumped <code>.ttgir</code> file for a B300 online-softmax score kernel
+containing a separate <code>ttng.tmem_load</code> followed by
+<code>tt.reduce</code> (<code>arith.maximumf</code>) along axis 1,
+describe the exact TTGIR rewrite and Triton recompilation call needed to
+fuse the reduction into SM103’s <code>LDTM.STAT</code> instruction, and
+verify the expected SASS and latency delta.</p>
+<details class="solution"><summary>Solution</summary>
+<p>In the dumped <code>.ttgir</code>, replace the pair
+<code>%s = ttng.tmem_load %tmem</code> +
+<code>%m = "tt.reduce"(%s) &lt;{axis = 1}&gt; ({arith.maximumf})</code>
+with the single SM103 op
+<code>%s, %m = ttng.tmem_load %tmem {redOp = #ttng.redOp&lt;max&gt;}</code>
+returning both the tile and the hardware-reduced row maximum. Recompile
+while preserving the original <code>ASTSource</code> Python launcher
+signature using:
+<code>triton.compile(src_ast, target=target, options={"num_warps": 4, "num_stages": 1, "ir_override": "fused.ttgir"})</code>.
+In Experiment 2 Part B
+(<code>labs/ch17/logs/exp2_convert_layout_tiers.log</code>), this
+override emits <code>LDTM.STAT=1</code>, cuts <code>FMNMX</code> from 64
+down to 1, preserves bit-exact parity
+(<code>max_diff = 0.000e+00</code>), and improves B300 throughput from
+952.2 to 1,022.2 TFLOP/s (577.37
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
+537.83 µs).</p>
+</details>
+</div>
+</section>
+<section id="ch17:summary" class="level2">
+<h2>12. Summary and Synthesis of the 17-Chapter Arc</h2>
+<p>This chapter completed the full vertical stack of GPU systems
+engineering on NVIDIA B300 (<code>sm_103a</code>):</p>
+<ul>
+<li><p><strong>Three compiler contracts:</strong> Triton infers
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi mathvariant="double-struck">𝔽</mi><mn>2</mn></msub><annotation encoding="application/x-tex">\mathbb{F}_{2}</annotation></semantics></math>
+layouts and pipelines; CuTe DSL preserves explicit
+<code>Shape:Stride</code> and <code>CopyAtom</code> choices; cuTile
+compiles token-ordered <code>.tileirbc</code> straight to SASS via
+<code>tileiras</code>.</p></li>
+<li><p><strong>Layout algebra governs data movement:</strong>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><msubsup><mi>L</mi><mtext mathvariant="normal">dst</mtext><mrow><mi>−</mi><mn>1</mn></mrow></msubsup><msub><mi>L</mi><mtext mathvariant="normal">src</mtext></msub><mrow><mspace width="0.222em"></mspace><mo stretchy="false" form="prefix">(</mo><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">C = L_{\text{dst}}^{-1} L_{\text{src}} \pmod{2}</annotation></semantics></math>
+separates free SSA renames (Tiers 0–1, 234 µs) from warp shuffles (Tier
+2, 424 µs) and cross-warp SMEM exchanges (Tier 3, 1,021 µs).</p></li>
+<li><p><strong>LLVM NVPTX rewards strict types:</strong> Static
+<code>addrspace(1)</code>/<code>(3)</code> disjointness delivered a
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>12.98</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">12.98\times</annotation></semantics></math>
+speedup over <code>addrspacecast</code> by unlocking LICM, while
+<code>tt.divisibility = 16</code> unlocked 128-bit
+<code>LDG.E.128</code> at 6,544.3 GB/s.</p></li>
+<li><p><strong><code>ptxas</code> and SASS scoreboards close the
+loop:</strong> Respect <code>.maxnreg</code> over
+<code>-maxrregcount</code>, watch for <code>LDTM.x128</code> register
+spikes and <code>.local</code> spill cliffs, and read
+<code>word1[63:41]</code> directly when diagnosing <code>ncu</code>
+scoreboard stalls.</p></li>
+</ul>
+<p>Across Chapters 1–17, every abstraction—from threads and warps
+(Chapter 1), memory coalescing (Chapter 2), PTX/SASS (Chapter 3), CuTe
+layout algebra (Chapter 5), swizzling (Chapter 6), warp specialization
+(Chapter 7), Blackwell <code>tcgen05</code>/TMEM (Chapter 8),
+FlashAttention (Chapter 9), MoE/NVFP4 (Chapter 15), and compiler
+internals (Chapter 17)—converges on the same hardware truth: performance
+is the exact alignment of algorithmic dataflow with physical register,
+cache, and Tensor Core pipelines.</p>
+</section>
+<section id="ch17:further" class="level2">
+<h2>13. Further Reading</h2>
+<div class="refcards">
+<div class="refentry">
+<p><a href="https://mlir.llvm.org/docs/LangRef/"><strong>MLIR Language
+Reference &amp; NVVM Dialect</strong></a> (LLVM Project)</p>
+<p>Canonical specification of MLIR SSA regions, attributes, pass
+managers, and the <code>gpu</code>/<code>nvgpu</code>/<code>nvvm</code>
+dialects.</p>
+</div>
+<div class="refentry">
+<p><a href="https://llvm.org/docs/NVPTXUsage.html"><strong>User Guide
+for NVPTX Back-End</strong></a> (LLVM Project)</p>
+<p>Authoritative reference for LLVM NVPTX address spaces
+(<code>addrspace(0..7)</code>), <code>shortptr</code>, and
+<code>llc -march=nvptx64</code>.</p>
+</div>
+<div class="refentry">
+<p><a
+href="https://docs.nvidia.com/cuda/cuda-binary-utilities/index.html"><strong>CUDA
+Binary Utilities (<code>ptxas</code>, <code>cuobjdump</code>,
+<code>nvdisasm</code>)</strong></a> (NVIDIA)</p>
+<p>Official documentation for register usage reports, live-register
+profiles (<code>-plr</code>), and SASS disassembly.</p>
+</div>
+<div class="refentry">
+<p><a
+href="https://docs.nvidia.com/cutlass/latest/media/docs/pythonDSL/cute_dsl_general/debugging.html"><strong>CuTe
+DSL Debugging &amp; IR Inspection</strong></a> (NVIDIA)</p>
+<p>Guide to <code>CUTE_DSL_KEEP</code>, MLIR pass dumps, and line-info
+inspection on Blackwell.</p>
+</div>
+<div class="refentry">
+<p><a href="https://arxiv.org/abs/2002.11054"><strong>MLIR: Scaling
+Compiler Infrastructure for Domain Specific Computation</strong></a>
+(Lattner et al. (CGO 2021))</p>
+<p>Foundational paper introducing multi-level dialect lowering and
+progressive IR compilation.</p>
+</div>
+<div class="refentry">
+<p><a
+href="https://www.eecs.harvard.edu/~htk/publication/2019-mapl-tillet-kung-cox.pdf"><strong>Triton:
+An Intermediate Language and Compiler for Tiled Neural Network
+Computations</strong></a> (Tillet, Kung &amp; Cox (MAPL 2019))</p>
+<p>Original paper defining Triton’s block-level programming model and
+compiler architecture.</p>
+</div>
+</div>
+</section>
+</section><nav class="pager"><a rel="prev" href="ch16.html">&larr; Megakernels & Persistent Scheduling</a><a href="../index.html">Contents</a><a rel="next" href="../cheatsheet.html">Must-Remember Cheat Sheet &rarr;</a></nav>
+</main>
+<script src="../nav.js"></script>
+</body>
+</html>
