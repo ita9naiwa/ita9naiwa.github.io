@@ -362,13 +362,13 @@ fusion gives 2×, so the fused version will take 65 µs.”</p>
 <div class="code-title">
 <p>add_norm_ref.py · reference implementation</p>
 </div>
-<div class="sourceCode" id="cb190"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb190-1"><a href="#cb190-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> add_norm_ref(x, r, w, eps<span class="op">=</span><span class="fl">1e-6</span>):                 <span class="co"># x, r, w : bf16</span></span>
-<span id="cb190-2"><a href="#cb190-2" aria-hidden="true" tabindex="-1"></a>    h <span class="op">=</span> x <span class="op">+</span> r                                          <span class="co"># bf16</span></span>
-<span id="cb190-3"><a href="#cb190-3" aria-hidden="true" tabindex="-1"></a>    hf <span class="op">=</span> h.<span class="bu">float</span>()                                     <span class="co"># fp32 copy</span></span>
-<span id="cb190-4"><a href="#cb190-4" aria-hidden="true" tabindex="-1"></a>    n <span class="op">=</span> hf <span class="op">*</span> torch.rsqrt(hf.<span class="bu">pow</span>(<span class="dv">2</span>).mean(<span class="op">-</span><span class="dv">1</span>, keepdim<span class="op">=</span><span class="va">True</span>) <span class="op">+</span> eps)</span>
-<span id="cb190-5"><a href="#cb190-5" aria-hidden="true" tabindex="-1"></a>    y <span class="op">=</span> (n <span class="op">*</span> w.<span class="bu">float</span>()).to(x.dtype)                    <span class="co"># back to bf16</span></span>
-<span id="cb190-6"><a href="#cb190-6" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> y, h</span></code></pre></div>
+<div class="sourceCode" id="cb186"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb186-1"><a href="#cb186-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> add_norm_ref(x, r, w, eps<span class="op">=</span><span class="fl">1e-6</span>):                 <span class="co"># x, r, w : bf16</span></span>
+<span id="cb186-2"><a href="#cb186-2" aria-hidden="true" tabindex="-1"></a>    h <span class="op">=</span> x <span class="op">+</span> r                                          <span class="co"># bf16</span></span>
+<span id="cb186-3"><a href="#cb186-3" aria-hidden="true" tabindex="-1"></a>    hf <span class="op">=</span> h.<span class="bu">float</span>()                                     <span class="co"># fp32 copy</span></span>
+<span id="cb186-4"><a href="#cb186-4" aria-hidden="true" tabindex="-1"></a>    n <span class="op">=</span> hf <span class="op">*</span> torch.rsqrt(hf.<span class="bu">pow</span>(<span class="dv">2</span>).mean(<span class="op">-</span><span class="dv">1</span>, keepdim<span class="op">=</span><span class="va">True</span>) <span class="op">+</span> eps)</span>
+<span id="cb186-5"><a href="#cb186-5" aria-hidden="true" tabindex="-1"></a>    y <span class="op">=</span> (n <span class="op">*</span> w.<span class="bu">float</span>()).to(x.dtype)                    <span class="co"># back to bf16</span></span>
+<span id="cb186-6"><a href="#cb186-6" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> y, h</span></code></pre></div>
 </div>
 <p>(a) Count the HBM bytes that each eager kernel reads and writes, with
 one kernel per operation. Skip the small vectors of M or D elements.</p>
@@ -579,87 +579,87 @@ from HBM, and reduces across warps through an 8-float SMEM buffer:</p>
 <p>fused_add_rmsnorm_cute.py · CuTe Python single-pass kernel
 (labs/ch10_cute_fusion_b300.py) · runs on B300</p>
 </div>
-<div class="sourceCode" id="cb191"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb191-1"><a href="#cb191-1" aria-hidden="true" tabindex="-1"></a>BLOCK_THREADS, NUM_WARPS, VEC <span class="op">=</span> <span class="dv">256</span>, <span class="dv">8</span>, <span class="dv">8</span></span>
-<span id="cb191-2"><a href="#cb191-2" aria-hidden="true" tabindex="-1"></a>TILE_COLS <span class="op">=</span> BLOCK_THREADS <span class="op">*</span> VEC  <span class="co"># 2048 BF16 elements per vectorized tile</span></span>
-<span id="cb191-3"><a href="#cb191-3" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb191-4"><a href="#cb191-4" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb191-5"><a href="#cb191-5" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> _fused_add_rmsnorm_1pass_kernel(</span>
-<span id="cb191-6"><a href="#cb191-6" aria-hidden="true" tabindex="-1"></a>    mX: cute.Tensor, mR: cute.Tensor, mW: cute.Tensor,</span>
-<span id="cb191-7"><a href="#cb191-7" aria-hidden="true" tabindex="-1"></a>    mY: cute.Tensor, mH: cute.Tensor, mRstd: cute.Tensor,</span>
-<span id="cb191-8"><a href="#cb191-8" aria-hidden="true" tabindex="-1"></a>    tiled_copy: cute.TiledCopy, D: cutlass.Int32, eps: cutlass.Float32,</span>
-<span id="cb191-9"><a href="#cb191-9" aria-hidden="true" tabindex="-1"></a>    NUM_TILES: cutlass.Constexpr[<span class="bu">int</span>],</span>
-<span id="cb191-10"><a href="#cb191-10" aria-hidden="true" tabindex="-1"></a>):</span>
-<span id="cb191-11"><a href="#cb191-11" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb191-12"><a href="#cb191-12" aria-hidden="true" tabindex="-1"></a>    row, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb191-13"><a href="#cb191-13" aria-hidden="true" tabindex="-1"></a>    lane, warp <span class="op">=</span> cute.arch.lane_idx(), cute.arch.warp_idx()</span>
-<span id="cb191-14"><a href="#cb191-14" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
-<span id="cb191-15"><a href="#cb191-15" aria-hidden="true" tabindex="-1"></a>    sWarp <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout((NUM_WARPS,)), byte_alignment<span class="op">=</span><span class="dv">16</span>)</span>
-<span id="cb191-16"><a href="#cb191-16" aria-hidden="true" tabindex="-1"></a>    thr_copy <span class="op">=</span> tiled_copy.get_slice(tid)</span>
-<span id="cb191-17"><a href="#cb191-17" aria-hidden="true" tabindex="-1"></a>    cId <span class="op">=</span> cute.make_identity_tensor(mX.shape)</span>
-<span id="cb191-18"><a href="#cb191-18" aria-hidden="true" tabindex="-1"></a>    rH_cache <span class="op">=</span> cute.make_rmem_tensor(cute.make_layout((NUM_TILES, VEC)), cutlass.BFloat16)</span>
-<span id="cb191-19"><a href="#cb191-19" aria-hidden="true" tabindex="-1"></a>    t0 <span class="op">=</span> thr_copy.partition_S(cute.local_tile(mX, (<span class="dv">1</span>, TILE_COLS), (row, <span class="dv">0</span>)))</span>
-<span id="cb191-20"><a href="#cb191-20" aria-hidden="true" tabindex="-1"></a>    rX, rR, rW, rY, rH_tmp <span class="op">=</span> (cute.make_fragment_like(t0) <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">5</span>))</span>
-<span id="cb191-21"><a href="#cb191-21" aria-hidden="true" tabindex="-1"></a>    pred <span class="op">=</span> cute.make_rmem_tensor(t0.shape, cutlass.Boolean)</span>
-<span id="cb191-22"><a href="#cb191-22" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb191-23"><a href="#cb191-23" aria-hidden="true" tabindex="-1"></a>    local_sq <span class="op">=</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
-<span id="cb191-24"><a href="#cb191-24" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> t <span class="kw">in</span> cutlass.range_constexpr(NUM_TILES):</span>
-<span id="cb191-25"><a href="#cb191-25" aria-hidden="true" tabindex="-1"></a>        tXgX <span class="op">=</span> thr_copy.partition_S(cute.local_tile(mX, (<span class="dv">1</span>, TILE_COLS), (row, t)))</span>
-<span id="cb191-26"><a href="#cb191-26" aria-hidden="true" tabindex="-1"></a>        tRgR <span class="op">=</span> thr_copy.partition_S(cute.local_tile(mR, (<span class="dv">1</span>, TILE_COLS), (row, t)))</span>
-<span id="cb191-27"><a href="#cb191-27" aria-hidden="true" tabindex="-1"></a>        tHgH <span class="op">=</span> thr_copy.partition_D(cute.local_tile(mH, (<span class="dv">1</span>, TILE_COLS), (row, t)))</span>
-<span id="cb191-28"><a href="#cb191-28" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> (t <span class="op">+</span> <span class="dv">1</span>) <span class="op">*</span> TILE_COLS <span class="op">&lt;=</span> D:                 <span class="co"># full tile: unpredicated 128-bit LDG/STG</span></span>
-<span id="cb191-29"><a href="#cb191-29" aria-hidden="true" tabindex="-1"></a>            cute.copy(tiled_copy, tXgX, rX)</span>
-<span id="cb191-30"><a href="#cb191-30" aria-hidden="true" tabindex="-1"></a>            cute.copy(tiled_copy, tRgR, rR)</span>
-<span id="cb191-31"><a href="#cb191-31" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(VEC):</span>
-<span id="cb191-32"><a href="#cb191-32" aria-hidden="true" tabindex="-1"></a>                hq <span class="op">=</span> cutlass.BFloat16(cutlass.Float32(rX[j]) <span class="op">+</span> cutlass.Float32(rR[j]))</span>
-<span id="cb191-33"><a href="#cb191-33" aria-hidden="true" tabindex="-1"></a>                rH_tmp[j], rH_cache[t, j] <span class="op">=</span> hq, hq</span>
-<span id="cb191-34"><a href="#cb191-34" aria-hidden="true" tabindex="-1"></a>                hf <span class="op">=</span> cutlass.Float32(hq)</span>
-<span id="cb191-35"><a href="#cb191-35" aria-hidden="true" tabindex="-1"></a>                local_sq <span class="op">=</span> local_sq <span class="op">+</span> hf <span class="op">*</span> hf</span>
-<span id="cb191-36"><a href="#cb191-36" aria-hidden="true" tabindex="-1"></a>            cute.copy(tiled_copy, rH_tmp, tHgH)</span>
-<span id="cb191-37"><a href="#cb191-37" aria-hidden="true" tabindex="-1"></a>        <span class="cf">else</span>:                                        <span class="co"># partial tail tile: predicated copy</span></span>
-<span id="cb191-38"><a href="#cb191-38" aria-hidden="true" tabindex="-1"></a>            tCgC <span class="op">=</span> thr_copy.partition_S(cute.local_tile(cId, (<span class="dv">1</span>, TILE_COLS), (row, t)))</span>
-<span id="cb191-39"><a href="#cb191-39" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(VEC):</span>
-<span id="cb191-40"><a href="#cb191-40" aria-hidden="true" tabindex="-1"></a>                pred[j] <span class="op">=</span> cute.elem_less(tCgC[j], (row <span class="op">+</span> <span class="dv">1</span>, D))</span>
-<span id="cb191-41"><a href="#cb191-41" aria-hidden="true" tabindex="-1"></a>            cute.copy(tiled_copy, tXgX, rX, pred<span class="op">=</span>pred)</span>
-<span id="cb191-42"><a href="#cb191-42" aria-hidden="true" tabindex="-1"></a>            cute.copy(tiled_copy, tRgR, rR, pred<span class="op">=</span>pred)</span>
-<span id="cb191-43"><a href="#cb191-43" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(VEC):</span>
-<span id="cb191-44"><a href="#cb191-44" aria-hidden="true" tabindex="-1"></a>                <span class="cf">if</span> pred[j]:</span>
-<span id="cb191-45"><a href="#cb191-45" aria-hidden="true" tabindex="-1"></a>                    hq <span class="op">=</span> cutlass.BFloat16(cutlass.Float32(rX[j]) <span class="op">+</span> cutlass.Float32(rR[j]))</span>
-<span id="cb191-46"><a href="#cb191-46" aria-hidden="true" tabindex="-1"></a>                    rH_tmp[j], rH_cache[t, j] <span class="op">=</span> hq, hq</span>
-<span id="cb191-47"><a href="#cb191-47" aria-hidden="true" tabindex="-1"></a>                    hf <span class="op">=</span> cutlass.Float32(hq)</span>
-<span id="cb191-48"><a href="#cb191-48" aria-hidden="true" tabindex="-1"></a>                    local_sq <span class="op">=</span> local_sq <span class="op">+</span> hf <span class="op">*</span> hf</span>
-<span id="cb191-49"><a href="#cb191-49" aria-hidden="true" tabindex="-1"></a>            cute.copy(tiled_copy, rH_tmp, tHgH, pred<span class="op">=</span>pred)</span>
-<span id="cb191-50"><a href="#cb191-50" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb191-51"><a href="#cb191-51" aria-hidden="true" tabindex="-1"></a>    warp_sq <span class="op">=</span> cute.arch.warp_reduction_sum(local_sq)</span>
-<span id="cb191-52"><a href="#cb191-52" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> lane <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb191-53"><a href="#cb191-53" aria-hidden="true" tabindex="-1"></a>        sWarp[warp] <span class="op">=</span> warp_sq</span>
-<span id="cb191-54"><a href="#cb191-54" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
-<span id="cb191-55"><a href="#cb191-55" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> warp <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb191-56"><a href="#cb191-56" aria-hidden="true" tabindex="-1"></a>        v <span class="op">=</span> sWarp[lane] <span class="cf">if</span> lane <span class="op">&lt;</span> NUM_WARPS <span class="cf">else</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
-<span id="cb191-57"><a href="#cb191-57" aria-hidden="true" tabindex="-1"></a>        row_sq <span class="op">=</span> cute.arch.warp_reduction_sum(v)</span>
-<span id="cb191-58"><a href="#cb191-58" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> lane <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb191-59"><a href="#cb191-59" aria-hidden="true" tabindex="-1"></a>            rstd <span class="op">=</span> cute.math.rsqrt(row_sq <span class="op">/</span> cutlass.Float32(D) <span class="op">+</span> eps)</span>
-<span id="cb191-60"><a href="#cb191-60" aria-hidden="true" tabindex="-1"></a>            sWarp[<span class="dv">0</span>], mRstd[row] <span class="op">=</span> rstd, rstd</span>
-<span id="cb191-61"><a href="#cb191-61" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
-<span id="cb191-62"><a href="#cb191-62" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb191-63"><a href="#cb191-63" aria-hidden="true" tabindex="-1"></a>    rstd <span class="op">=</span> sWarp[<span class="dv">0</span>]</span>
-<span id="cb191-64"><a href="#cb191-64" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> t <span class="kw">in</span> cutlass.range_constexpr(NUM_TILES):</span>
-<span id="cb191-65"><a href="#cb191-65" aria-hidden="true" tabindex="-1"></a>        tWgW <span class="op">=</span> thr_copy.partition_S(cute.local_tile(mW, (<span class="dv">1</span>, TILE_COLS), (<span class="dv">0</span>, t)))</span>
-<span id="cb191-66"><a href="#cb191-66" aria-hidden="true" tabindex="-1"></a>        tYgY <span class="op">=</span> thr_copy.partition_D(cute.local_tile(mY, (<span class="dv">1</span>, TILE_COLS), (row, t)))</span>
-<span id="cb191-67"><a href="#cb191-67" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> (t <span class="op">+</span> <span class="dv">1</span>) <span class="op">*</span> TILE_COLS <span class="op">&lt;=</span> D:</span>
-<span id="cb191-68"><a href="#cb191-68" aria-hidden="true" tabindex="-1"></a>            cute.copy(tiled_copy, tWgW, rW)</span>
-<span id="cb191-69"><a href="#cb191-69" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(VEC):</span>
-<span id="cb191-70"><a href="#cb191-70" aria-hidden="true" tabindex="-1"></a>                rY[j] <span class="op">=</span> cutlass.BFloat16(cutlass.Float32(rH_cache[t, j]) <span class="op">*</span> rstd <span class="op">*</span> cutlass.Float32(rW[j]))</span>
-<span id="cb191-71"><a href="#cb191-71" aria-hidden="true" tabindex="-1"></a>            cute.copy(tiled_copy, rY, tYgY)</span>
-<span id="cb191-72"><a href="#cb191-72" aria-hidden="true" tabindex="-1"></a>        <span class="cf">else</span>:</span>
-<span id="cb191-73"><a href="#cb191-73" aria-hidden="true" tabindex="-1"></a>            tCgC <span class="op">=</span> thr_copy.partition_S(cute.local_tile(cId, (<span class="dv">1</span>, TILE_COLS), (row, t)))</span>
-<span id="cb191-74"><a href="#cb191-74" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(VEC):</span>
-<span id="cb191-75"><a href="#cb191-75" aria-hidden="true" tabindex="-1"></a>                pred[j] <span class="op">=</span> cute.elem_less(tCgC[j], (row <span class="op">+</span> <span class="dv">1</span>, D))</span>
-<span id="cb191-76"><a href="#cb191-76" aria-hidden="true" tabindex="-1"></a>            cute.copy(tiled_copy, tWgW, rW, pred<span class="op">=</span>pred)</span>
-<span id="cb191-77"><a href="#cb191-77" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(VEC):</span>
-<span id="cb191-78"><a href="#cb191-78" aria-hidden="true" tabindex="-1"></a>                <span class="cf">if</span> pred[j]:</span>
-<span id="cb191-79"><a href="#cb191-79" aria-hidden="true" tabindex="-1"></a>                    rY[j] <span class="op">=</span> cutlass.BFloat16(cutlass.Float32(rH_cache[t, j]) <span class="op">*</span> rstd <span class="op">*</span> cutlass.Float32(rW[j]))</span>
-<span id="cb191-80"><a href="#cb191-80" aria-hidden="true" tabindex="-1"></a>            cute.copy(tiled_copy, rY, tYgY, pred<span class="op">=</span>pred)</span></code></pre></div>
+<div class="sourceCode" id="cb187"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb187-1"><a href="#cb187-1" aria-hidden="true" tabindex="-1"></a>BLOCK_THREADS, NUM_WARPS, VEC <span class="op">=</span> <span class="dv">256</span>, <span class="dv">8</span>, <span class="dv">8</span></span>
+<span id="cb187-2"><a href="#cb187-2" aria-hidden="true" tabindex="-1"></a>TILE_COLS <span class="op">=</span> BLOCK_THREADS <span class="op">*</span> VEC  <span class="co"># 2048 BF16 elements per vectorized tile</span></span>
+<span id="cb187-3"><a href="#cb187-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb187-4"><a href="#cb187-4" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb187-5"><a href="#cb187-5" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> _fused_add_rmsnorm_1pass_kernel(</span>
+<span id="cb187-6"><a href="#cb187-6" aria-hidden="true" tabindex="-1"></a>    mX: cute.Tensor, mR: cute.Tensor, mW: cute.Tensor,</span>
+<span id="cb187-7"><a href="#cb187-7" aria-hidden="true" tabindex="-1"></a>    mY: cute.Tensor, mH: cute.Tensor, mRstd: cute.Tensor,</span>
+<span id="cb187-8"><a href="#cb187-8" aria-hidden="true" tabindex="-1"></a>    tiled_copy: cute.TiledCopy, D: cutlass.Int32, eps: cutlass.Float32,</span>
+<span id="cb187-9"><a href="#cb187-9" aria-hidden="true" tabindex="-1"></a>    NUM_TILES: cutlass.Constexpr[<span class="bu">int</span>],</span>
+<span id="cb187-10"><a href="#cb187-10" aria-hidden="true" tabindex="-1"></a>):</span>
+<span id="cb187-11"><a href="#cb187-11" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb187-12"><a href="#cb187-12" aria-hidden="true" tabindex="-1"></a>    row, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb187-13"><a href="#cb187-13" aria-hidden="true" tabindex="-1"></a>    lane, warp <span class="op">=</span> cute.arch.lane_idx(), cute.arch.warp_idx()</span>
+<span id="cb187-14"><a href="#cb187-14" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
+<span id="cb187-15"><a href="#cb187-15" aria-hidden="true" tabindex="-1"></a>    sWarp <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout((NUM_WARPS,)), byte_alignment<span class="op">=</span><span class="dv">16</span>)</span>
+<span id="cb187-16"><a href="#cb187-16" aria-hidden="true" tabindex="-1"></a>    thr_copy <span class="op">=</span> tiled_copy.get_slice(tid)</span>
+<span id="cb187-17"><a href="#cb187-17" aria-hidden="true" tabindex="-1"></a>    cId <span class="op">=</span> cute.make_identity_tensor(mX.shape)</span>
+<span id="cb187-18"><a href="#cb187-18" aria-hidden="true" tabindex="-1"></a>    rH_cache <span class="op">=</span> cute.make_rmem_tensor(cute.make_layout((NUM_TILES, VEC)), cutlass.BFloat16)</span>
+<span id="cb187-19"><a href="#cb187-19" aria-hidden="true" tabindex="-1"></a>    t0 <span class="op">=</span> thr_copy.partition_S(cute.local_tile(mX, (<span class="dv">1</span>, TILE_COLS), (row, <span class="dv">0</span>)))</span>
+<span id="cb187-20"><a href="#cb187-20" aria-hidden="true" tabindex="-1"></a>    rX, rR, rW, rY, rH_tmp <span class="op">=</span> (cute.make_fragment_like(t0) <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">5</span>))</span>
+<span id="cb187-21"><a href="#cb187-21" aria-hidden="true" tabindex="-1"></a>    pred <span class="op">=</span> cute.make_rmem_tensor(t0.shape, cutlass.Boolean)</span>
+<span id="cb187-22"><a href="#cb187-22" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb187-23"><a href="#cb187-23" aria-hidden="true" tabindex="-1"></a>    local_sq <span class="op">=</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
+<span id="cb187-24"><a href="#cb187-24" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> t <span class="kw">in</span> cutlass.range_constexpr(NUM_TILES):</span>
+<span id="cb187-25"><a href="#cb187-25" aria-hidden="true" tabindex="-1"></a>        tXgX <span class="op">=</span> thr_copy.partition_S(cute.local_tile(mX, (<span class="dv">1</span>, TILE_COLS), (row, t)))</span>
+<span id="cb187-26"><a href="#cb187-26" aria-hidden="true" tabindex="-1"></a>        tRgR <span class="op">=</span> thr_copy.partition_S(cute.local_tile(mR, (<span class="dv">1</span>, TILE_COLS), (row, t)))</span>
+<span id="cb187-27"><a href="#cb187-27" aria-hidden="true" tabindex="-1"></a>        tHgH <span class="op">=</span> thr_copy.partition_D(cute.local_tile(mH, (<span class="dv">1</span>, TILE_COLS), (row, t)))</span>
+<span id="cb187-28"><a href="#cb187-28" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> (t <span class="op">+</span> <span class="dv">1</span>) <span class="op">*</span> TILE_COLS <span class="op">&lt;=</span> D:                 <span class="co"># full tile: unpredicated 128-bit LDG/STG</span></span>
+<span id="cb187-29"><a href="#cb187-29" aria-hidden="true" tabindex="-1"></a>            cute.copy(tiled_copy, tXgX, rX)</span>
+<span id="cb187-30"><a href="#cb187-30" aria-hidden="true" tabindex="-1"></a>            cute.copy(tiled_copy, tRgR, rR)</span>
+<span id="cb187-31"><a href="#cb187-31" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(VEC):</span>
+<span id="cb187-32"><a href="#cb187-32" aria-hidden="true" tabindex="-1"></a>                hq <span class="op">=</span> cutlass.BFloat16(cutlass.Float32(rX[j]) <span class="op">+</span> cutlass.Float32(rR[j]))</span>
+<span id="cb187-33"><a href="#cb187-33" aria-hidden="true" tabindex="-1"></a>                rH_tmp[j], rH_cache[t, j] <span class="op">=</span> hq, hq</span>
+<span id="cb187-34"><a href="#cb187-34" aria-hidden="true" tabindex="-1"></a>                hf <span class="op">=</span> cutlass.Float32(hq)</span>
+<span id="cb187-35"><a href="#cb187-35" aria-hidden="true" tabindex="-1"></a>                local_sq <span class="op">=</span> local_sq <span class="op">+</span> hf <span class="op">*</span> hf</span>
+<span id="cb187-36"><a href="#cb187-36" aria-hidden="true" tabindex="-1"></a>            cute.copy(tiled_copy, rH_tmp, tHgH)</span>
+<span id="cb187-37"><a href="#cb187-37" aria-hidden="true" tabindex="-1"></a>        <span class="cf">else</span>:                                        <span class="co"># partial tail tile: predicated copy</span></span>
+<span id="cb187-38"><a href="#cb187-38" aria-hidden="true" tabindex="-1"></a>            tCgC <span class="op">=</span> thr_copy.partition_S(cute.local_tile(cId, (<span class="dv">1</span>, TILE_COLS), (row, t)))</span>
+<span id="cb187-39"><a href="#cb187-39" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(VEC):</span>
+<span id="cb187-40"><a href="#cb187-40" aria-hidden="true" tabindex="-1"></a>                pred[j] <span class="op">=</span> cute.elem_less(tCgC[j], (row <span class="op">+</span> <span class="dv">1</span>, D))</span>
+<span id="cb187-41"><a href="#cb187-41" aria-hidden="true" tabindex="-1"></a>            cute.copy(tiled_copy, tXgX, rX, pred<span class="op">=</span>pred)</span>
+<span id="cb187-42"><a href="#cb187-42" aria-hidden="true" tabindex="-1"></a>            cute.copy(tiled_copy, tRgR, rR, pred<span class="op">=</span>pred)</span>
+<span id="cb187-43"><a href="#cb187-43" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(VEC):</span>
+<span id="cb187-44"><a href="#cb187-44" aria-hidden="true" tabindex="-1"></a>                <span class="cf">if</span> pred[j]:</span>
+<span id="cb187-45"><a href="#cb187-45" aria-hidden="true" tabindex="-1"></a>                    hq <span class="op">=</span> cutlass.BFloat16(cutlass.Float32(rX[j]) <span class="op">+</span> cutlass.Float32(rR[j]))</span>
+<span id="cb187-46"><a href="#cb187-46" aria-hidden="true" tabindex="-1"></a>                    rH_tmp[j], rH_cache[t, j] <span class="op">=</span> hq, hq</span>
+<span id="cb187-47"><a href="#cb187-47" aria-hidden="true" tabindex="-1"></a>                    hf <span class="op">=</span> cutlass.Float32(hq)</span>
+<span id="cb187-48"><a href="#cb187-48" aria-hidden="true" tabindex="-1"></a>                    local_sq <span class="op">=</span> local_sq <span class="op">+</span> hf <span class="op">*</span> hf</span>
+<span id="cb187-49"><a href="#cb187-49" aria-hidden="true" tabindex="-1"></a>            cute.copy(tiled_copy, rH_tmp, tHgH, pred<span class="op">=</span>pred)</span>
+<span id="cb187-50"><a href="#cb187-50" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb187-51"><a href="#cb187-51" aria-hidden="true" tabindex="-1"></a>    warp_sq <span class="op">=</span> cute.arch.warp_reduction_sum(local_sq)</span>
+<span id="cb187-52"><a href="#cb187-52" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> lane <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb187-53"><a href="#cb187-53" aria-hidden="true" tabindex="-1"></a>        sWarp[warp] <span class="op">=</span> warp_sq</span>
+<span id="cb187-54"><a href="#cb187-54" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
+<span id="cb187-55"><a href="#cb187-55" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> warp <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb187-56"><a href="#cb187-56" aria-hidden="true" tabindex="-1"></a>        v <span class="op">=</span> sWarp[lane] <span class="cf">if</span> lane <span class="op">&lt;</span> NUM_WARPS <span class="cf">else</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
+<span id="cb187-57"><a href="#cb187-57" aria-hidden="true" tabindex="-1"></a>        row_sq <span class="op">=</span> cute.arch.warp_reduction_sum(v)</span>
+<span id="cb187-58"><a href="#cb187-58" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> lane <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb187-59"><a href="#cb187-59" aria-hidden="true" tabindex="-1"></a>            rstd <span class="op">=</span> cute.math.rsqrt(row_sq <span class="op">/</span> cutlass.Float32(D) <span class="op">+</span> eps)</span>
+<span id="cb187-60"><a href="#cb187-60" aria-hidden="true" tabindex="-1"></a>            sWarp[<span class="dv">0</span>], mRstd[row] <span class="op">=</span> rstd, rstd</span>
+<span id="cb187-61"><a href="#cb187-61" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
+<span id="cb187-62"><a href="#cb187-62" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb187-63"><a href="#cb187-63" aria-hidden="true" tabindex="-1"></a>    rstd <span class="op">=</span> sWarp[<span class="dv">0</span>]</span>
+<span id="cb187-64"><a href="#cb187-64" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> t <span class="kw">in</span> cutlass.range_constexpr(NUM_TILES):</span>
+<span id="cb187-65"><a href="#cb187-65" aria-hidden="true" tabindex="-1"></a>        tWgW <span class="op">=</span> thr_copy.partition_S(cute.local_tile(mW, (<span class="dv">1</span>, TILE_COLS), (<span class="dv">0</span>, t)))</span>
+<span id="cb187-66"><a href="#cb187-66" aria-hidden="true" tabindex="-1"></a>        tYgY <span class="op">=</span> thr_copy.partition_D(cute.local_tile(mY, (<span class="dv">1</span>, TILE_COLS), (row, t)))</span>
+<span id="cb187-67"><a href="#cb187-67" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> (t <span class="op">+</span> <span class="dv">1</span>) <span class="op">*</span> TILE_COLS <span class="op">&lt;=</span> D:</span>
+<span id="cb187-68"><a href="#cb187-68" aria-hidden="true" tabindex="-1"></a>            cute.copy(tiled_copy, tWgW, rW)</span>
+<span id="cb187-69"><a href="#cb187-69" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(VEC):</span>
+<span id="cb187-70"><a href="#cb187-70" aria-hidden="true" tabindex="-1"></a>                rY[j] <span class="op">=</span> cutlass.BFloat16(cutlass.Float32(rH_cache[t, j]) <span class="op">*</span> rstd <span class="op">*</span> cutlass.Float32(rW[j]))</span>
+<span id="cb187-71"><a href="#cb187-71" aria-hidden="true" tabindex="-1"></a>            cute.copy(tiled_copy, rY, tYgY)</span>
+<span id="cb187-72"><a href="#cb187-72" aria-hidden="true" tabindex="-1"></a>        <span class="cf">else</span>:</span>
+<span id="cb187-73"><a href="#cb187-73" aria-hidden="true" tabindex="-1"></a>            tCgC <span class="op">=</span> thr_copy.partition_S(cute.local_tile(cId, (<span class="dv">1</span>, TILE_COLS), (row, t)))</span>
+<span id="cb187-74"><a href="#cb187-74" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(VEC):</span>
+<span id="cb187-75"><a href="#cb187-75" aria-hidden="true" tabindex="-1"></a>                pred[j] <span class="op">=</span> cute.elem_less(tCgC[j], (row <span class="op">+</span> <span class="dv">1</span>, D))</span>
+<span id="cb187-76"><a href="#cb187-76" aria-hidden="true" tabindex="-1"></a>            cute.copy(tiled_copy, tWgW, rW, pred<span class="op">=</span>pred)</span>
+<span id="cb187-77"><a href="#cb187-77" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(VEC):</span>
+<span id="cb187-78"><a href="#cb187-78" aria-hidden="true" tabindex="-1"></a>                <span class="cf">if</span> pred[j]:</span>
+<span id="cb187-79"><a href="#cb187-79" aria-hidden="true" tabindex="-1"></a>                    rY[j] <span class="op">=</span> cutlass.BFloat16(cutlass.Float32(rH_cache[t, j]) <span class="op">*</span> rstd <span class="op">*</span> cutlass.Float32(rW[j]))</span>
+<span id="cb187-80"><a href="#cb187-80" aria-hidden="true" tabindex="-1"></a>            cute.copy(tiled_copy, rY, tYgY, pred<span class="op">=</span>pred)</span></code></pre></div>
 </div>
 <p>On NVIDIA B300 (<code>labs/ch10_cute_fusion_b300.log</code>, same
 10-warmup /
@@ -1037,35 +1037,35 @@ otherwise.</p>
 <p>rope_fused_cute.py · design B in CuTe Python
 (labs/ch10_cute_fusion_b300.py)</p>
 </div>
-<div class="sourceCode" id="cb192"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb192-1"><a href="#cb192-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb192-2"><a href="#cb192-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> _rope_fused_kernel(</span>
-<span id="cb192-3"><a href="#cb192-3" aria-hidden="true" tabindex="-1"></a>    mX: cute.Tensor, mCos: cute.Tensor, mSin: cute.Tensor, mOut: cute.Tensor,</span>
-<span id="cb192-4"><a href="#cb192-4" aria-hidden="true" tabindex="-1"></a>    SEQ: cutlass.Int32, D: cutlass.Int32, HEAD_DIM: cutlass.Constexpr[<span class="bu">int</span>],</span>
-<span id="cb192-5"><a href="#cb192-5" aria-hidden="true" tabindex="-1"></a>):</span>
-<span id="cb192-6"><a href="#cb192-6" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb192-7"><a href="#cb192-7" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
-<span id="cb192-8"><a href="#cb192-8" aria-hidden="true" tabindex="-1"></a>    row, _, _ <span class="op">=</span> cute.arch.block_idx()               <span class="co"># one token = b*SEQ + s</span></span>
-<span id="cb192-9"><a href="#cb192-9" aria-hidden="true" tabindex="-1"></a>    pos <span class="op">=</span> row <span class="op">%</span> SEQ                                 <span class="co"># position s of this token</span></span>
-<span id="cb192-10"><a href="#cb192-10" aria-hidden="true" tabindex="-1"></a>    half <span class="op">=</span> HEAD_DIM <span class="op">//</span> <span class="dv">2</span></span>
-<span id="cb192-11"><a href="#cb192-11" aria-hidden="true" tabindex="-1"></a>    col <span class="op">=</span> tid</span>
-<span id="cb192-12"><a href="#cb192-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> col <span class="op">&lt;</span> D:</span>
-<span id="cb192-13"><a href="#cb192-13" aria-hidden="true" tabindex="-1"></a>        d_in <span class="op">=</span> col <span class="op">%</span> HEAD_DIM                       <span class="co"># column inside the head</span></span>
-<span id="cb192-14"><a href="#cb192-14" aria-hidden="true" tabindex="-1"></a>        partner <span class="op">=</span> col <span class="op">-</span> d_in <span class="op">+</span> (d_in <span class="op">+</span> half) <span class="op">%</span> HEAD_DIM   <span class="co"># partner column in the same head</span></span>
-<span id="cb192-15"><a href="#cb192-15" aria-hidden="true" tabindex="-1"></a>        sign <span class="op">=</span> cutlass.Float32(<span class="op">-</span><span class="fl">1.0</span>) <span class="cf">if</span> d_in <span class="op">&lt;</span> half <span class="cf">else</span> cutlass.Float32(<span class="fl">1.0</span>)</span>
-<span id="cb192-16"><a href="#cb192-16" aria-hidden="true" tabindex="-1"></a>        x_val  <span class="op">=</span> cutlass.Float32(mX[row, col])</span>
-<span id="cb192-17"><a href="#cb192-17" aria-hidden="true" tabindex="-1"></a>        xp_val <span class="op">=</span> cutlass.Float32(mX[row, partner])  <span class="co"># same row: hits L1/L2 cache</span></span>
-<span id="cb192-18"><a href="#cb192-18" aria-hidden="true" tabindex="-1"></a>        c_val  <span class="op">=</span> cutlass.Float32(mCos[pos, d_in])</span>
-<span id="cb192-19"><a href="#cb192-19" aria-hidden="true" tabindex="-1"></a>        s_val  <span class="op">=</span> cutlass.Float32(mSin[pos, d_in])</span>
-<span id="cb192-20"><a href="#cb192-20" aria-hidden="true" tabindex="-1"></a>        mOut[row, col] <span class="op">=</span> cutlass.BFloat16(x_val <span class="op">*</span> c_val <span class="op">+</span> sign <span class="op">*</span> xp_val <span class="op">*</span> s_val)</span>
-<span id="cb192-21"><a href="#cb192-21" aria-hidden="true" tabindex="-1"></a>        col <span class="op">=</span> col <span class="op">+</span> bdim</span>
-<span id="cb192-22"><a href="#cb192-22" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb192-23"><a href="#cb192-23" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
-<span id="cb192-24"><a href="#cb192-24" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> _rope_fused_jit(mX, mCos, mSin, mOut, M: cutlass.Int32, SEQ: cutlass.Int32,</span>
-<span id="cb192-25"><a href="#cb192-25" aria-hidden="true" tabindex="-1"></a>                    D: cutlass.Int32, HEAD_DIM: cutlass.Constexpr[<span class="bu">int</span>]):</span>
-<span id="cb192-26"><a href="#cb192-26" aria-hidden="true" tabindex="-1"></a>    _rope_fused_kernel(mX, mCos, mSin, mOut, SEQ, D, HEAD_DIM).launch(</span>
-<span id="cb192-27"><a href="#cb192-27" aria-hidden="true" tabindex="-1"></a>        grid<span class="op">=</span>(M, <span class="dv">1</span>, <span class="dv">1</span>), block<span class="op">=</span>(<span class="dv">256</span>, <span class="dv">1</span>, <span class="dv">1</span>)</span>
-<span id="cb192-28"><a href="#cb192-28" aria-hidden="true" tabindex="-1"></a>    )</span></code></pre></div>
+<div class="sourceCode" id="cb188"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb188-1"><a href="#cb188-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb188-2"><a href="#cb188-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> _rope_fused_kernel(</span>
+<span id="cb188-3"><a href="#cb188-3" aria-hidden="true" tabindex="-1"></a>    mX: cute.Tensor, mCos: cute.Tensor, mSin: cute.Tensor, mOut: cute.Tensor,</span>
+<span id="cb188-4"><a href="#cb188-4" aria-hidden="true" tabindex="-1"></a>    SEQ: cutlass.Int32, D: cutlass.Int32, HEAD_DIM: cutlass.Constexpr[<span class="bu">int</span>],</span>
+<span id="cb188-5"><a href="#cb188-5" aria-hidden="true" tabindex="-1"></a>):</span>
+<span id="cb188-6"><a href="#cb188-6" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb188-7"><a href="#cb188-7" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
+<span id="cb188-8"><a href="#cb188-8" aria-hidden="true" tabindex="-1"></a>    row, _, _ <span class="op">=</span> cute.arch.block_idx()               <span class="co"># one token = b*SEQ + s</span></span>
+<span id="cb188-9"><a href="#cb188-9" aria-hidden="true" tabindex="-1"></a>    pos <span class="op">=</span> row <span class="op">%</span> SEQ                                 <span class="co"># position s of this token</span></span>
+<span id="cb188-10"><a href="#cb188-10" aria-hidden="true" tabindex="-1"></a>    half <span class="op">=</span> HEAD_DIM <span class="op">//</span> <span class="dv">2</span></span>
+<span id="cb188-11"><a href="#cb188-11" aria-hidden="true" tabindex="-1"></a>    col <span class="op">=</span> tid</span>
+<span id="cb188-12"><a href="#cb188-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> col <span class="op">&lt;</span> D:</span>
+<span id="cb188-13"><a href="#cb188-13" aria-hidden="true" tabindex="-1"></a>        d_in <span class="op">=</span> col <span class="op">%</span> HEAD_DIM                       <span class="co"># column inside the head</span></span>
+<span id="cb188-14"><a href="#cb188-14" aria-hidden="true" tabindex="-1"></a>        partner <span class="op">=</span> col <span class="op">-</span> d_in <span class="op">+</span> (d_in <span class="op">+</span> half) <span class="op">%</span> HEAD_DIM   <span class="co"># partner column in the same head</span></span>
+<span id="cb188-15"><a href="#cb188-15" aria-hidden="true" tabindex="-1"></a>        sign <span class="op">=</span> cutlass.Float32(<span class="op">-</span><span class="fl">1.0</span>) <span class="cf">if</span> d_in <span class="op">&lt;</span> half <span class="cf">else</span> cutlass.Float32(<span class="fl">1.0</span>)</span>
+<span id="cb188-16"><a href="#cb188-16" aria-hidden="true" tabindex="-1"></a>        x_val  <span class="op">=</span> cutlass.Float32(mX[row, col])</span>
+<span id="cb188-17"><a href="#cb188-17" aria-hidden="true" tabindex="-1"></a>        xp_val <span class="op">=</span> cutlass.Float32(mX[row, partner])  <span class="co"># same row: hits L1/L2 cache</span></span>
+<span id="cb188-18"><a href="#cb188-18" aria-hidden="true" tabindex="-1"></a>        c_val  <span class="op">=</span> cutlass.Float32(mCos[pos, d_in])</span>
+<span id="cb188-19"><a href="#cb188-19" aria-hidden="true" tabindex="-1"></a>        s_val  <span class="op">=</span> cutlass.Float32(mSin[pos, d_in])</span>
+<span id="cb188-20"><a href="#cb188-20" aria-hidden="true" tabindex="-1"></a>        mOut[row, col] <span class="op">=</span> cutlass.BFloat16(x_val <span class="op">*</span> c_val <span class="op">+</span> sign <span class="op">*</span> xp_val <span class="op">*</span> s_val)</span>
+<span id="cb188-21"><a href="#cb188-21" aria-hidden="true" tabindex="-1"></a>        col <span class="op">=</span> col <span class="op">+</span> bdim</span>
+<span id="cb188-22"><a href="#cb188-22" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb188-23"><a href="#cb188-23" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
+<span id="cb188-24"><a href="#cb188-24" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> _rope_fused_jit(mX, mCos, mSin, mOut, M: cutlass.Int32, SEQ: cutlass.Int32,</span>
+<span id="cb188-25"><a href="#cb188-25" aria-hidden="true" tabindex="-1"></a>                    D: cutlass.Int32, HEAD_DIM: cutlass.Constexpr[<span class="bu">int</span>]):</span>
+<span id="cb188-26"><a href="#cb188-26" aria-hidden="true" tabindex="-1"></a>    _rope_fused_kernel(mX, mCos, mSin, mOut, SEQ, D, HEAD_DIM).launch(</span>
+<span id="cb188-27"><a href="#cb188-27" aria-hidden="true" tabindex="-1"></a>        grid<span class="op">=</span>(M, <span class="dv">1</span>, <span class="dv">1</span>), block<span class="op">=</span>(<span class="dv">256</span>, <span class="dv">1</span>, <span class="dv">1</span>)</span>
+<span id="cb188-28"><a href="#cb188-28" aria-hidden="true" tabindex="-1"></a>    )</span></code></pre></div>
 </div>
 <p>On B300 (<code>B=16, SEQ=512, D=4096, HEAD_DIM=128</code>, BF16,
 <code>labs/ch10_cute_fusion_b300.log</code>), this CuTe Python kernel
@@ -1148,24 +1148,24 @@ stream 0 (<code>labs/ch10_cute_fusion_b300.py</code>):</p>
 <p>cudagraph_decode_cute.py · single-GPU CUDAGraph capture of CuTe
 Python decode (labs/ch10_cute_fusion_b300.py)</p>
 </div>
-<div class="sourceCode" id="cb193"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb193-1"><a href="#cb193-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cuda.bindings.driver <span class="im">as</span> cuda</span>
-<span id="cb193-2"><a href="#cb193-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb193-3"><a href="#cb193-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> run_cute_decode():</span>
-<span id="cb193-4"><a href="#cb193-4" aria-hidden="true" tabindex="-1"></a>    st <span class="op">=</span> cuda.CUstream(torch.cuda.current_stream().cuda_stream)  <span class="co"># bind to PyTorch&#39;s active capture stream</span></span>
-<span id="cb193-5"><a href="#cb193-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> mx, mr, mw, my, mh, mrstd <span class="kw">in</span> dl_args:                    <span class="co"># 8 pre-wrapped M=1, D=4096 decode chains</span></span>
-<span id="cb193-6"><a href="#cb193-6" aria-hidden="true" tabindex="-1"></a>        fn_dec(mx, mr, mw, my, mh, mrstd, <span class="dv">1</span>, <span class="dv">4096</span>, eps, st)</span>
-<span id="cb193-7"><a href="#cb193-7" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb193-8"><a href="#cb193-8" aria-hidden="true" tabindex="-1"></a>s_cap <span class="op">=</span> torch.cuda.Stream()                                      <span class="co"># warm up on a non-default stream before capture</span></span>
-<span id="cb193-9"><a href="#cb193-9" aria-hidden="true" tabindex="-1"></a>s_cap.wait_stream(torch.cuda.current_stream())</span>
-<span id="cb193-10"><a href="#cb193-10" aria-hidden="true" tabindex="-1"></a><span class="cf">with</span> torch.cuda.stream(s_cap):</span>
-<span id="cb193-11"><a href="#cb193-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">5</span>): run_cute_decode()</span>
-<span id="cb193-12"><a href="#cb193-12" aria-hidden="true" tabindex="-1"></a>torch.cuda.current_stream().wait_stream(s_cap)</span>
-<span id="cb193-13"><a href="#cb193-13" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb193-14"><a href="#cb193-14" aria-hidden="true" tabindex="-1"></a>g_dec <span class="op">=</span> torch.cuda.CUDAGraph()</span>
-<span id="cb193-15"><a href="#cb193-15" aria-hidden="true" tabindex="-1"></a><span class="cf">with</span> torch.cuda.graph(g_dec):                                    <span class="co"># capture all 8 launches into one graph node list</span></span>
-<span id="cb193-16"><a href="#cb193-16" aria-hidden="true" tabindex="-1"></a>    run_cute_decode()</span>
-<span id="cb193-17"><a href="#cb193-17" aria-hidden="true" tabindex="-1"></a>g_dec.replay()                                                   <span class="co"># single host submission replays all 8 kernels</span></span></code></pre></div>
+<div class="sourceCode" id="cb189"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb189-1"><a href="#cb189-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cuda.bindings.driver <span class="im">as</span> cuda</span>
+<span id="cb189-2"><a href="#cb189-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb189-3"><a href="#cb189-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> run_cute_decode():</span>
+<span id="cb189-4"><a href="#cb189-4" aria-hidden="true" tabindex="-1"></a>    st <span class="op">=</span> cuda.CUstream(torch.cuda.current_stream().cuda_stream)  <span class="co"># bind to PyTorch&#39;s active capture stream</span></span>
+<span id="cb189-5"><a href="#cb189-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> mx, mr, mw, my, mh, mrstd <span class="kw">in</span> dl_args:                    <span class="co"># 8 pre-wrapped M=1, D=4096 decode chains</span></span>
+<span id="cb189-6"><a href="#cb189-6" aria-hidden="true" tabindex="-1"></a>        fn_dec(mx, mr, mw, my, mh, mrstd, <span class="dv">1</span>, <span class="dv">4096</span>, eps, st)</span>
+<span id="cb189-7"><a href="#cb189-7" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb189-8"><a href="#cb189-8" aria-hidden="true" tabindex="-1"></a>s_cap <span class="op">=</span> torch.cuda.Stream()                                      <span class="co"># warm up on a non-default stream before capture</span></span>
+<span id="cb189-9"><a href="#cb189-9" aria-hidden="true" tabindex="-1"></a>s_cap.wait_stream(torch.cuda.current_stream())</span>
+<span id="cb189-10"><a href="#cb189-10" aria-hidden="true" tabindex="-1"></a><span class="cf">with</span> torch.cuda.stream(s_cap):</span>
+<span id="cb189-11"><a href="#cb189-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">5</span>): run_cute_decode()</span>
+<span id="cb189-12"><a href="#cb189-12" aria-hidden="true" tabindex="-1"></a>torch.cuda.current_stream().wait_stream(s_cap)</span>
+<span id="cb189-13"><a href="#cb189-13" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb189-14"><a href="#cb189-14" aria-hidden="true" tabindex="-1"></a>g_dec <span class="op">=</span> torch.cuda.CUDAGraph()</span>
+<span id="cb189-15"><a href="#cb189-15" aria-hidden="true" tabindex="-1"></a><span class="cf">with</span> torch.cuda.graph(g_dec):                                    <span class="co"># capture all 8 launches into one graph node list</span></span>
+<span id="cb189-16"><a href="#cb189-16" aria-hidden="true" tabindex="-1"></a>    run_cute_decode()</span>
+<span id="cb189-17"><a href="#cb189-17" aria-hidden="true" tabindex="-1"></a>g_dec.replay()                                                   <span class="co"># single host submission replays all 8 kernels</span></span></code></pre></div>
 </div>
 <p>On NVIDIA B300 across 8 consecutive
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>M</mi><mo>=</mo><mn>1</mn><mo>,</mo><mi>D</mi><mo>=</mo><mn>4096</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(M = 1, D = 4096)</annotation></semantics></math>
@@ -1536,60 +1536,60 @@ data-reference="ch10-fig01">1</a>, and <code>torch.compile</code>:</p>
 <p>fused_add_rmsnorm.py · the kernel of
 labs/ch10_fused_rmsnorm_triton.py · runs on B300</p>
 </div>
-<div class="sourceCode" id="cb194"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb194-1"><a href="#cb194-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> triton</span>
-<span id="cb194-2"><a href="#cb194-2" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> triton.language <span class="im">as</span> tl</span>
-<span id="cb194-3"><a href="#cb194-3" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb194-4"><a href="#cb194-4" aria-hidden="true" tabindex="-1"></a><span class="at">@triton.jit</span></span>
-<span id="cb194-5"><a href="#cb194-5" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> _fused_add_rmsnorm_kernel(X, R, W, Y, H, RSTD, D, eps, BLOCK: tl.constexpr):</span>
-<span id="cb194-6"><a href="#cb194-6" aria-hidden="true" tabindex="-1"></a>    row <span class="op">=</span> tl.program_id(<span class="dv">0</span>)                       <span class="co"># one program = one row</span></span>
-<span id="cb194-7"><a href="#cb194-7" aria-hidden="true" tabindex="-1"></a>    cols <span class="op">=</span> tl.arange(<span class="dv">0</span>, BLOCK)                   <span class="co"># BLOCK = next_power_of_2(D)</span></span>
-<span id="cb194-8"><a href="#cb194-8" aria-hidden="true" tabindex="-1"></a>    m <span class="op">=</span> cols <span class="op">&lt;</span> D                                 <span class="co"># mask for the tail when D is not a power of two</span></span>
-<span id="cb194-9"><a href="#cb194-9" aria-hidden="true" tabindex="-1"></a>    x <span class="op">=</span> tl.load(X <span class="op">+</span> row <span class="op">*</span> D <span class="op">+</span> cols, mask<span class="op">=</span>m, other<span class="op">=</span><span class="fl">0.0</span>).to(tl.float32)   <span class="co"># read the input once</span></span>
-<span id="cb194-10"><a href="#cb194-10" aria-hidden="true" tabindex="-1"></a>    r <span class="op">=</span> tl.load(R <span class="op">+</span> row <span class="op">*</span> D <span class="op">+</span> cols, mask<span class="op">=</span>m, other<span class="op">=</span><span class="fl">0.0</span>).to(tl.float32)</span>
-<span id="cb194-11"><a href="#cb194-11" aria-hidden="true" tabindex="-1"></a>    w <span class="op">=</span> tl.load(W <span class="op">+</span> cols, mask<span class="op">=</span>m, other<span class="op">=</span><span class="fl">0.0</span>).to(tl.float32)</span>
-<span id="cb194-12"><a href="#cb194-12" aria-hidden="true" tabindex="-1"></a>    h <span class="op">=</span> (x <span class="op">+</span> r).to(H.dtype.element_ty).to(tl.float32)   <span class="co"># round the residual sum to the storage dtype first</span></span>
-<span id="cb194-13"><a href="#cb194-13" aria-hidden="true" tabindex="-1"></a>                                                 <span class="co"># → the stored H is exactly the h that rstd and y are built from</span></span>
-<span id="cb194-14"><a href="#cb194-14" aria-hidden="true" tabindex="-1"></a>    rstd <span class="op">=</span> <span class="fl">1.0</span> <span class="op">/</span> tl.sqrt(tl.<span class="bu">sum</span>(h <span class="op">*</span> h, axis<span class="op">=</span><span class="dv">0</span>) <span class="op">/</span> D <span class="op">+</span> eps)   <span class="co"># row reduction: inside registers</span></span>
-<span id="cb194-15"><a href="#cb194-15" aria-hidden="true" tabindex="-1"></a>    y <span class="op">=</span> h <span class="op">*</span> rstd <span class="op">*</span> w                             <span class="co"># reuse h: the 2 re-reads of h in the unfused chain are gone</span></span>
-<span id="cb194-16"><a href="#cb194-16" aria-hidden="true" tabindex="-1"></a>    tl.store(H <span class="op">+</span> row <span class="op">*</span> D <span class="op">+</span> cols, h.to(H.dtype.element_ty), mask<span class="op">=</span>m)  <span class="co"># output for the next residual (already rounded)</span></span>
-<span id="cb194-17"><a href="#cb194-17" aria-hidden="true" tabindex="-1"></a>    tl.store(Y <span class="op">+</span> row <span class="op">*</span> D <span class="op">+</span> cols, y.to(Y.dtype.element_ty), mask<span class="op">=</span>m)</span>
-<span id="cb194-18"><a href="#cb194-18" aria-hidden="true" tabindex="-1"></a>    tl.store(RSTD <span class="op">+</span> row, rstd)                   <span class="co"># save M floats so backward needs no recompute</span></span></code></pre></div>
+<div class="sourceCode" id="cb190"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb190-1"><a href="#cb190-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> triton</span>
+<span id="cb190-2"><a href="#cb190-2" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> triton.language <span class="im">as</span> tl</span>
+<span id="cb190-3"><a href="#cb190-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb190-4"><a href="#cb190-4" aria-hidden="true" tabindex="-1"></a><span class="at">@triton.jit</span></span>
+<span id="cb190-5"><a href="#cb190-5" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> _fused_add_rmsnorm_kernel(X, R, W, Y, H, RSTD, D, eps, BLOCK: tl.constexpr):</span>
+<span id="cb190-6"><a href="#cb190-6" aria-hidden="true" tabindex="-1"></a>    row <span class="op">=</span> tl.program_id(<span class="dv">0</span>)                       <span class="co"># one program = one row</span></span>
+<span id="cb190-7"><a href="#cb190-7" aria-hidden="true" tabindex="-1"></a>    cols <span class="op">=</span> tl.arange(<span class="dv">0</span>, BLOCK)                   <span class="co"># BLOCK = next_power_of_2(D)</span></span>
+<span id="cb190-8"><a href="#cb190-8" aria-hidden="true" tabindex="-1"></a>    m <span class="op">=</span> cols <span class="op">&lt;</span> D                                 <span class="co"># mask for the tail when D is not a power of two</span></span>
+<span id="cb190-9"><a href="#cb190-9" aria-hidden="true" tabindex="-1"></a>    x <span class="op">=</span> tl.load(X <span class="op">+</span> row <span class="op">*</span> D <span class="op">+</span> cols, mask<span class="op">=</span>m, other<span class="op">=</span><span class="fl">0.0</span>).to(tl.float32)   <span class="co"># read the input once</span></span>
+<span id="cb190-10"><a href="#cb190-10" aria-hidden="true" tabindex="-1"></a>    r <span class="op">=</span> tl.load(R <span class="op">+</span> row <span class="op">*</span> D <span class="op">+</span> cols, mask<span class="op">=</span>m, other<span class="op">=</span><span class="fl">0.0</span>).to(tl.float32)</span>
+<span id="cb190-11"><a href="#cb190-11" aria-hidden="true" tabindex="-1"></a>    w <span class="op">=</span> tl.load(W <span class="op">+</span> cols, mask<span class="op">=</span>m, other<span class="op">=</span><span class="fl">0.0</span>).to(tl.float32)</span>
+<span id="cb190-12"><a href="#cb190-12" aria-hidden="true" tabindex="-1"></a>    h <span class="op">=</span> (x <span class="op">+</span> r).to(H.dtype.element_ty).to(tl.float32)   <span class="co"># round the residual sum to the storage dtype first</span></span>
+<span id="cb190-13"><a href="#cb190-13" aria-hidden="true" tabindex="-1"></a>                                                 <span class="co"># → the stored H is exactly the h that rstd and y are built from</span></span>
+<span id="cb190-14"><a href="#cb190-14" aria-hidden="true" tabindex="-1"></a>    rstd <span class="op">=</span> <span class="fl">1.0</span> <span class="op">/</span> tl.sqrt(tl.<span class="bu">sum</span>(h <span class="op">*</span> h, axis<span class="op">=</span><span class="dv">0</span>) <span class="op">/</span> D <span class="op">+</span> eps)   <span class="co"># row reduction: inside registers</span></span>
+<span id="cb190-15"><a href="#cb190-15" aria-hidden="true" tabindex="-1"></a>    y <span class="op">=</span> h <span class="op">*</span> rstd <span class="op">*</span> w                             <span class="co"># reuse h: the 2 re-reads of h in the unfused chain are gone</span></span>
+<span id="cb190-16"><a href="#cb190-16" aria-hidden="true" tabindex="-1"></a>    tl.store(H <span class="op">+</span> row <span class="op">*</span> D <span class="op">+</span> cols, h.to(H.dtype.element_ty), mask<span class="op">=</span>m)  <span class="co"># output for the next residual (already rounded)</span></span>
+<span id="cb190-17"><a href="#cb190-17" aria-hidden="true" tabindex="-1"></a>    tl.store(Y <span class="op">+</span> row <span class="op">*</span> D <span class="op">+</span> cols, y.to(Y.dtype.element_ty), mask<span class="op">=</span>m)</span>
+<span id="cb190-18"><a href="#cb190-18" aria-hidden="true" tabindex="-1"></a>    tl.store(RSTD <span class="op">+</span> row, rstd)                   <span class="co"># save M floats so backward needs no recompute</span></span></code></pre></div>
 </div>
 <div class="code-block">
 <div class="code-title">
 <p>eager · one kernel per operator (rows ② and ③ of the table group
 operators) · the byte model of this chapter = 8MD+2M+D</p>
 </div>
-<div class="sourceCode" id="cb195"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb195-1"><a href="#cb195-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> torch</span>
-<span id="cb195-2"><a href="#cb195-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb195-3"><a href="#cb195-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> add_rmsnorm_eager(x, r, w, eps<span class="op">=</span><span class="fl">1e-6</span>):         <span class="co"># x, r, w are all bf16 (the byte model of this chapter)</span></span>
-<span id="cb195-4"><a href="#cb195-4" aria-hidden="true" tabindex="-1"></a>    h <span class="op">=</span> x <span class="op">+</span> r                                        <span class="co"># kernel ①: read x,r / write h</span></span>
-<span id="cb195-5"><a href="#cb195-5" aria-hidden="true" tabindex="-1"></a>    ms <span class="op">=</span> h.<span class="bu">pow</span>(<span class="dv">2</span>).mean(dim<span class="op">=-</span><span class="dv">1</span>, keepdim<span class="op">=</span><span class="va">True</span>)         <span class="co"># kernel ② (pow and mean can be separate kernels)</span></span>
-<span id="cb195-6"><a href="#cb195-6" aria-hidden="true" tabindex="-1"></a>    n <span class="op">=</span> h <span class="op">*</span> torch.rsqrt(ms <span class="op">+</span> eps)                    <span class="co"># kernel ③</span></span>
-<span id="cb195-7"><a href="#cb195-7" aria-hidden="true" tabindex="-1"></a>    y <span class="op">=</span> n <span class="op">*</span> w                                        <span class="co"># kernel ④</span></span>
-<span id="cb195-8"><a href="#cb195-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> y, h</span>
-<span id="cb195-9"><a href="#cb195-9" aria-hidden="true" tabindex="-1"></a><span class="co"># Note 1) If you upcast with h.float() for accuracy, the temporaries n and y become fp32 (4 B) and the bytes grow.</span></span>
-<span id="cb195-10"><a href="#cb195-10" aria-hidden="true" tabindex="-1"></a><span class="co">#         That is a different chain from the byte model of this chapter (bf16 everywhere, 2 B per element), so match the dtype when you compare.</span></span>
-<span id="cb195-11"><a href="#cb195-11" aria-hidden="true" tabindex="-1"></a><span class="co"># Note 2) Real eager has 7 operators (add, pow, mean, add, rsqrt, mul, mul), so it has more kernels than the 4 above. Also, the built-in rms_norm</span></span>
-<span id="cb195-12"><a href="#cb195-12" aria-hidden="true" tabindex="-1"></a><span class="co">#         of recent PyTorch can already be fused inside, so check that first (the F.rms_norm column of section 9 shows its time).</span></span></code></pre></div>
+<div class="sourceCode" id="cb191"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb191-1"><a href="#cb191-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> torch</span>
+<span id="cb191-2"><a href="#cb191-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb191-3"><a href="#cb191-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> add_rmsnorm_eager(x, r, w, eps<span class="op">=</span><span class="fl">1e-6</span>):         <span class="co"># x, r, w are all bf16 (the byte model of this chapter)</span></span>
+<span id="cb191-4"><a href="#cb191-4" aria-hidden="true" tabindex="-1"></a>    h <span class="op">=</span> x <span class="op">+</span> r                                        <span class="co"># kernel ①: read x,r / write h</span></span>
+<span id="cb191-5"><a href="#cb191-5" aria-hidden="true" tabindex="-1"></a>    ms <span class="op">=</span> h.<span class="bu">pow</span>(<span class="dv">2</span>).mean(dim<span class="op">=-</span><span class="dv">1</span>, keepdim<span class="op">=</span><span class="va">True</span>)         <span class="co"># kernel ② (pow and mean can be separate kernels)</span></span>
+<span id="cb191-6"><a href="#cb191-6" aria-hidden="true" tabindex="-1"></a>    n <span class="op">=</span> h <span class="op">*</span> torch.rsqrt(ms <span class="op">+</span> eps)                    <span class="co"># kernel ③</span></span>
+<span id="cb191-7"><a href="#cb191-7" aria-hidden="true" tabindex="-1"></a>    y <span class="op">=</span> n <span class="op">*</span> w                                        <span class="co"># kernel ④</span></span>
+<span id="cb191-8"><a href="#cb191-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> y, h</span>
+<span id="cb191-9"><a href="#cb191-9" aria-hidden="true" tabindex="-1"></a><span class="co"># Note 1) If you upcast with h.float() for accuracy, the temporaries n and y become fp32 (4 B) and the bytes grow.</span></span>
+<span id="cb191-10"><a href="#cb191-10" aria-hidden="true" tabindex="-1"></a><span class="co">#         That is a different chain from the byte model of this chapter (bf16 everywhere, 2 B per element), so match the dtype when you compare.</span></span>
+<span id="cb191-11"><a href="#cb191-11" aria-hidden="true" tabindex="-1"></a><span class="co"># Note 2) Real eager has 7 operators (add, pow, mean, add, rsqrt, mul, mul), so it has more kernels than the 4 above. Also, the built-in rms_norm</span></span>
+<span id="cb191-12"><a href="#cb191-12" aria-hidden="true" tabindex="-1"></a><span class="co">#         of recent PyTorch can already be fused inside, so check that first (the F.rms_norm column of section 9 shows its time).</span></span></code></pre></div>
 </div>
 <div class="code-block">
 <div class="code-title">
 <p>torch.compile · Inductor tries the fusion · runs on B300</p>
 </div>
-<div class="sourceCode" id="cb196"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb196-1"><a href="#cb196-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> torch</span>
-<span id="cb196-2"><a href="#cb196-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb196-3"><a href="#cb196-3" aria-hidden="true" tabindex="-1"></a>compiled <span class="op">=</span> torch.<span class="bu">compile</span>(add_rmsnorm_eager)         <span class="co"># decorate the same function, nothing else</span></span>
-<span id="cb196-4"><a href="#cb196-4" aria-hidden="true" tabindex="-1"></a>y, h <span class="op">=</span> compiled(x, r, w)                            <span class="co"># first call: graph capture + compile (seconds to tens of seconds)</span></span>
-<span id="cb196-5"><a href="#cb196-5" aria-hidden="true" tabindex="-1"></a>y, h <span class="op">=</span> compiled(x, r, w)                            <span class="co"># later calls: run the cached kernel (if the guards pass)</span></span>
-<span id="cb196-6"><a href="#cb196-6" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb196-7"><a href="#cb196-7" aria-hidden="true" tabindex="-1"></a><span class="co"># To see what was fused (check the docs for options in your version):</span></span>
-<span id="cb196-8"><a href="#cb196-8" aria-hidden="true" tabindex="-1"></a><span class="co">#   TORCH_LOGS=output_code python run.py            # print the generated Triton code</span></span>
-<span id="cb196-9"><a href="#cb196-9" aria-hidden="true" tabindex="-1"></a><span class="co">#   TORCH_LOGS=graph_breaks,recompiles python run.py</span></span>
-<span id="cb196-10"><a href="#cb196-10" aria-hidden="true" tabindex="-1"></a><span class="co"># The usual goal: merge the reduction (mean) and the pointwise operators before and after it into one kernel. Section 12 lists the reference pages.</span></span></code></pre></div>
+<div class="sourceCode" id="cb192"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb192-1"><a href="#cb192-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> torch</span>
+<span id="cb192-2"><a href="#cb192-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb192-3"><a href="#cb192-3" aria-hidden="true" tabindex="-1"></a>compiled <span class="op">=</span> torch.<span class="bu">compile</span>(add_rmsnorm_eager)         <span class="co"># decorate the same function, nothing else</span></span>
+<span id="cb192-4"><a href="#cb192-4" aria-hidden="true" tabindex="-1"></a>y, h <span class="op">=</span> compiled(x, r, w)                            <span class="co"># first call: graph capture + compile (seconds to tens of seconds)</span></span>
+<span id="cb192-5"><a href="#cb192-5" aria-hidden="true" tabindex="-1"></a>y, h <span class="op">=</span> compiled(x, r, w)                            <span class="co"># later calls: run the cached kernel (if the guards pass)</span></span>
+<span id="cb192-6"><a href="#cb192-6" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb192-7"><a href="#cb192-7" aria-hidden="true" tabindex="-1"></a><span class="co"># To see what was fused (check the docs for options in your version):</span></span>
+<span id="cb192-8"><a href="#cb192-8" aria-hidden="true" tabindex="-1"></a><span class="co">#   TORCH_LOGS=output_code python run.py            # print the generated Triton code</span></span>
+<span id="cb192-9"><a href="#cb192-9" aria-hidden="true" tabindex="-1"></a><span class="co">#   TORCH_LOGS=graph_breaks,recompiles python run.py</span></span>
+<span id="cb192-10"><a href="#cb192-10" aria-hidden="true" tabindex="-1"></a><span class="co"># The usual goal: merge the reduction (mean) and the pointwise operators before and after it into one kernel. Section 12 lists the reference pages.</span></span></code></pre></div>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
@@ -1710,29 +1710,29 @@ data-reference-type="ref" data-reference="ch10:p04">4</a>).</p>
 <div class="code-title">
 <p>autotune_sketch.py · a sketch, the kernel body is left out</p>
 </div>
-<div class="sourceCode" id="cb197"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb197-1"><a href="#cb197-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> triton</span>
-<span id="cb197-2"><a href="#cb197-2" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> triton.language <span class="im">as</span> tl</span>
-<span id="cb197-3"><a href="#cb197-3" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb197-4"><a href="#cb197-4" aria-hidden="true" tabindex="-1"></a><span class="co"># A single-pass kernel (the RMSNorm of section 2) needs BLOCK &gt;= D so that one program handles one row.</span></span>
-<span id="cb197-5"><a href="#cb197-5" aria-hidden="true" tabindex="-1"></a><span class="co"># So BLOCK is not an autotune target. The launcher sets it from D: BLOCK = triton.next_power_of_2(D).</span></span>
-<span id="cb197-6"><a href="#cb197-6" aria-hidden="true" tabindex="-1"></a><span class="co"># Autotune picks num_warps / num_stages, which do not depend on BLOCK.</span></span>
-<span id="cb197-7"><a href="#cb197-7" aria-hidden="true" tabindex="-1"></a><span class="at">@triton.autotune</span>(</span>
-<span id="cb197-8"><a href="#cb197-8" aria-hidden="true" tabindex="-1"></a>    configs<span class="op">=</span>[</span>
-<span id="cb197-9"><a href="#cb197-9" aria-hidden="true" tabindex="-1"></a>        triton.Config({}, num_warps<span class="op">=</span><span class="dv">4</span>),</span>
-<span id="cb197-10"><a href="#cb197-10" aria-hidden="true" tabindex="-1"></a>        triton.Config({}, num_warps<span class="op">=</span><span class="dv">8</span>),</span>
-<span id="cb197-11"><a href="#cb197-11" aria-hidden="true" tabindex="-1"></a>        triton.Config({}, num_warps<span class="op">=</span><span class="dv">16</span>),</span>
-<span id="cb197-12"><a href="#cb197-12" aria-hidden="true" tabindex="-1"></a>    ],</span>
-<span id="cb197-13"><a href="#cb197-13" aria-hidden="true" tabindex="-1"></a>    key<span class="op">=</span>[<span class="st">&quot;D&quot;</span>],            <span class="co"># benchmark again only when D changes: a key that is too fine pays the tuning cost every time</span></span>
-<span id="cb197-14"><a href="#cb197-14" aria-hidden="true" tabindex="-1"></a>)</span>
-<span id="cb197-15"><a href="#cb197-15" aria-hidden="true" tabindex="-1"></a><span class="at">@triton.jit</span></span>
-<span id="cb197-16"><a href="#cb197-16" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> kernel(X, Y, D, BLOCK: tl.constexpr):      <span class="co"># BLOCK is passed at the call as BLOCK=triton.next_power_of_2(D)</span></span>
-<span id="cb197-17"><a href="#cb197-17" aria-hidden="true" tabindex="-1"></a>    ...</span>
-<span id="cb197-18"><a href="#cb197-18" aria-hidden="true" tabindex="-1"></a><span class="co"># Note 1) If you set the BLOCK candidates smaller than D (8192), for example 1024/2048/4096, this kernel computes only some</span></span>
-<span id="cb197-19"><a href="#cb197-19" aria-hidden="true" tabindex="-1"></a><span class="co">#        columns of a row and returns &#39;a wrong result with no error&#39;. If D is larger than BLOCK, you must change to a design</span></span>
-<span id="cb197-20"><a href="#cb197-20" aria-hidden="true" tabindex="-1"></a><span class="co">#        that loops over several reads, and that design is the second pass of section 1.4(b).</span></span>
-<span id="cb197-21"><a href="#cb197-21" aria-hidden="true" tabindex="-1"></a><span class="co"># Note 2) Autotune runs the kernel repeatedly on the same input, so a kernel that changes values in place must use the</span></span>
-<span id="cb197-22"><a href="#cb197-22" aria-hidden="true" tabindex="-1"></a><span class="co">#        reset_to_zero / restore_value arguments (the Triton docs in section 12 describe them). The default of cache_results is False.</span></span></code></pre></div>
+<div class="sourceCode" id="cb193"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb193-1"><a href="#cb193-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> triton</span>
+<span id="cb193-2"><a href="#cb193-2" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> triton.language <span class="im">as</span> tl</span>
+<span id="cb193-3"><a href="#cb193-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb193-4"><a href="#cb193-4" aria-hidden="true" tabindex="-1"></a><span class="co"># A single-pass kernel (the RMSNorm of section 2) needs BLOCK &gt;= D so that one program handles one row.</span></span>
+<span id="cb193-5"><a href="#cb193-5" aria-hidden="true" tabindex="-1"></a><span class="co"># So BLOCK is not an autotune target. The launcher sets it from D: BLOCK = triton.next_power_of_2(D).</span></span>
+<span id="cb193-6"><a href="#cb193-6" aria-hidden="true" tabindex="-1"></a><span class="co"># Autotune picks num_warps / num_stages, which do not depend on BLOCK.</span></span>
+<span id="cb193-7"><a href="#cb193-7" aria-hidden="true" tabindex="-1"></a><span class="at">@triton.autotune</span>(</span>
+<span id="cb193-8"><a href="#cb193-8" aria-hidden="true" tabindex="-1"></a>    configs<span class="op">=</span>[</span>
+<span id="cb193-9"><a href="#cb193-9" aria-hidden="true" tabindex="-1"></a>        triton.Config({}, num_warps<span class="op">=</span><span class="dv">4</span>),</span>
+<span id="cb193-10"><a href="#cb193-10" aria-hidden="true" tabindex="-1"></a>        triton.Config({}, num_warps<span class="op">=</span><span class="dv">8</span>),</span>
+<span id="cb193-11"><a href="#cb193-11" aria-hidden="true" tabindex="-1"></a>        triton.Config({}, num_warps<span class="op">=</span><span class="dv">16</span>),</span>
+<span id="cb193-12"><a href="#cb193-12" aria-hidden="true" tabindex="-1"></a>    ],</span>
+<span id="cb193-13"><a href="#cb193-13" aria-hidden="true" tabindex="-1"></a>    key<span class="op">=</span>[<span class="st">&quot;D&quot;</span>],            <span class="co"># benchmark again only when D changes: a key that is too fine pays the tuning cost every time</span></span>
+<span id="cb193-14"><a href="#cb193-14" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb193-15"><a href="#cb193-15" aria-hidden="true" tabindex="-1"></a><span class="at">@triton.jit</span></span>
+<span id="cb193-16"><a href="#cb193-16" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> kernel(X, Y, D, BLOCK: tl.constexpr):      <span class="co"># BLOCK is passed at the call as BLOCK=triton.next_power_of_2(D)</span></span>
+<span id="cb193-17"><a href="#cb193-17" aria-hidden="true" tabindex="-1"></a>    ...</span>
+<span id="cb193-18"><a href="#cb193-18" aria-hidden="true" tabindex="-1"></a><span class="co"># Note 1) If you set the BLOCK candidates smaller than D (8192), for example 1024/2048/4096, this kernel computes only some</span></span>
+<span id="cb193-19"><a href="#cb193-19" aria-hidden="true" tabindex="-1"></a><span class="co">#        columns of a row and returns &#39;a wrong result with no error&#39;. If D is larger than BLOCK, you must change to a design</span></span>
+<span id="cb193-20"><a href="#cb193-20" aria-hidden="true" tabindex="-1"></a><span class="co">#        that loops over several reads, and that design is the second pass of section 1.4(b).</span></span>
+<span id="cb193-21"><a href="#cb193-21" aria-hidden="true" tabindex="-1"></a><span class="co"># Note 2) Autotune runs the kernel repeatedly on the same input, so a kernel that changes values in place must use the</span></span>
+<span id="cb193-22"><a href="#cb193-22" aria-hidden="true" tabindex="-1"></a><span class="co">#        reset_to_zero / restore_value arguments (the Triton docs in section 12 describe them). The default of cache_results is False.</span></span></code></pre></div>
 </div>
 </section>
 <section id="ch10:triton-matmul" class="level3">
@@ -1751,27 +1751,27 @@ loop (<code>zipped_divide</code> + <code>cute.copy</code> +
 <p>Python (Triton) · blocked Tensor Core matmul kernel (tl.load +
 tl.dot)</p>
 </div>
-<div class="sourceCode" id="cb198"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb198-1"><a href="#cb198-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Same &quot;CTA tile x K loop&quot; as Chapter 7&#39;s cute.gemm kernel; Triton selects SMEM staging and Tensor Core MMA atoms.</span></span>
-<span id="cb198-2"><a href="#cb198-2" aria-hidden="true" tabindex="-1"></a><span class="at">@triton.jit</span></span>
-<span id="cb198-3"><a href="#cb198-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,</span>
-<span id="cb198-4"><a href="#cb198-4" aria-hidden="true" tabindex="-1"></a>                  stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn,</span>
-<span id="cb198-5"><a href="#cb198-5" aria-hidden="true" tabindex="-1"></a>                  BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):</span>
-<span id="cb198-6"><a href="#cb198-6" aria-hidden="true" tabindex="-1"></a>    pid_m, pid_n <span class="op">=</span> tl.program_id(<span class="dv">0</span>), tl.program_id(<span class="dv">1</span>)</span>
-<span id="cb198-7"><a href="#cb198-7" aria-hidden="true" tabindex="-1"></a>    offs_m <span class="op">=</span> pid_m <span class="op">*</span> BLOCK_M <span class="op">+</span> tl.arange(<span class="dv">0</span>, BLOCK_M)</span>
-<span id="cb198-8"><a href="#cb198-8" aria-hidden="true" tabindex="-1"></a>    offs_n <span class="op">=</span> pid_n <span class="op">*</span> BLOCK_N <span class="op">+</span> tl.arange(<span class="dv">0</span>, BLOCK_N)</span>
-<span id="cb198-9"><a href="#cb198-9" aria-hidden="true" tabindex="-1"></a>    offs_k <span class="op">=</span> tl.arange(<span class="dv">0</span>, BLOCK_K)</span>
-<span id="cb198-10"><a href="#cb198-10" aria-hidden="true" tabindex="-1"></a>    a_ptrs <span class="op">=</span> a_ptr <span class="op">+</span> offs_m[:, <span class="va">None</span>] <span class="op">*</span> stride_am <span class="op">+</span> offs_k[<span class="va">None</span>, :] <span class="op">*</span> stride_ak</span>
-<span id="cb198-11"><a href="#cb198-11" aria-hidden="true" tabindex="-1"></a>    b_ptrs <span class="op">=</span> b_ptr <span class="op">+</span> offs_k[:, <span class="va">None</span>] <span class="op">*</span> stride_bk <span class="op">+</span> offs_n[<span class="va">None</span>, :] <span class="op">*</span> stride_bn</span>
-<span id="cb198-12"><a href="#cb198-12" aria-hidden="true" tabindex="-1"></a>    acc <span class="op">=</span> tl.zeros((BLOCK_M, BLOCK_N), dtype<span class="op">=</span>tl.float32)       <span class="co"># FP32 accumulator spread across thread registers</span></span>
-<span id="cb198-13"><a href="#cb198-13" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> k <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">0</span>, tl.cdiv(K, BLOCK_K)):</span>
-<span id="cb198-14"><a href="#cb198-14" aria-hidden="true" tabindex="-1"></a>        a <span class="op">=</span> tl.load(a_ptrs, mask<span class="op">=</span>(offs_m[:, <span class="va">None</span>] <span class="op">&lt;</span> M) <span class="op">&amp;</span> (offs_k[<span class="va">None</span>, :] <span class="op">&lt;</span> K <span class="op">-</span> k <span class="op">*</span> BLOCK_K), other<span class="op">=</span><span class="fl">0.0</span>)</span>
-<span id="cb198-15"><a href="#cb198-15" aria-hidden="true" tabindex="-1"></a>        b <span class="op">=</span> tl.load(b_ptrs, mask<span class="op">=</span>(offs_k[:, <span class="va">None</span>] <span class="op">&lt;</span> K <span class="op">-</span> k <span class="op">*</span> BLOCK_K) <span class="op">&amp;</span> (offs_n[<span class="va">None</span>, :] <span class="op">&lt;</span> N), other<span class="op">=</span><span class="fl">0.0</span>)</span>
-<span id="cb198-16"><a href="#cb198-16" aria-hidden="true" tabindex="-1"></a>        acc <span class="op">=</span> tl.dot(a, b, acc)                                 <span class="co"># Tensor Core MMA when inputs are BF16/FP16</span></span>
-<span id="cb198-17"><a href="#cb198-17" aria-hidden="true" tabindex="-1"></a>        a_ptrs <span class="op">+=</span> BLOCK_K <span class="op">*</span> stride_ak</span>
-<span id="cb198-18"><a href="#cb198-18" aria-hidden="true" tabindex="-1"></a>        b_ptrs <span class="op">+=</span> BLOCK_K <span class="op">*</span> stride_bk</span>
-<span id="cb198-19"><a href="#cb198-19" aria-hidden="true" tabindex="-1"></a>    c_ptrs <span class="op">=</span> c_ptr <span class="op">+</span> offs_m[:, <span class="va">None</span>] <span class="op">*</span> stride_cm <span class="op">+</span> offs_n[<span class="va">None</span>, :] <span class="op">*</span> stride_cn</span>
-<span id="cb198-20"><a href="#cb198-20" aria-hidden="true" tabindex="-1"></a>    tl.store(c_ptrs, acc.to(tl.bfloat16), mask<span class="op">=</span>(offs_m[:, <span class="va">None</span>] <span class="op">&lt;</span> M) <span class="op">&amp;</span> (offs_n[<span class="va">None</span>, :] <span class="op">&lt;</span> N))</span></code></pre></div>
+<div class="sourceCode" id="cb194"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb194-1"><a href="#cb194-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Same &quot;CTA tile x K loop&quot; as Chapter 7&#39;s cute.gemm kernel; Triton selects SMEM staging and Tensor Core MMA atoms.</span></span>
+<span id="cb194-2"><a href="#cb194-2" aria-hidden="true" tabindex="-1"></a><span class="at">@triton.jit</span></span>
+<span id="cb194-3"><a href="#cb194-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,</span>
+<span id="cb194-4"><a href="#cb194-4" aria-hidden="true" tabindex="-1"></a>                  stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn,</span>
+<span id="cb194-5"><a href="#cb194-5" aria-hidden="true" tabindex="-1"></a>                  BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):</span>
+<span id="cb194-6"><a href="#cb194-6" aria-hidden="true" tabindex="-1"></a>    pid_m, pid_n <span class="op">=</span> tl.program_id(<span class="dv">0</span>), tl.program_id(<span class="dv">1</span>)</span>
+<span id="cb194-7"><a href="#cb194-7" aria-hidden="true" tabindex="-1"></a>    offs_m <span class="op">=</span> pid_m <span class="op">*</span> BLOCK_M <span class="op">+</span> tl.arange(<span class="dv">0</span>, BLOCK_M)</span>
+<span id="cb194-8"><a href="#cb194-8" aria-hidden="true" tabindex="-1"></a>    offs_n <span class="op">=</span> pid_n <span class="op">*</span> BLOCK_N <span class="op">+</span> tl.arange(<span class="dv">0</span>, BLOCK_N)</span>
+<span id="cb194-9"><a href="#cb194-9" aria-hidden="true" tabindex="-1"></a>    offs_k <span class="op">=</span> tl.arange(<span class="dv">0</span>, BLOCK_K)</span>
+<span id="cb194-10"><a href="#cb194-10" aria-hidden="true" tabindex="-1"></a>    a_ptrs <span class="op">=</span> a_ptr <span class="op">+</span> offs_m[:, <span class="va">None</span>] <span class="op">*</span> stride_am <span class="op">+</span> offs_k[<span class="va">None</span>, :] <span class="op">*</span> stride_ak</span>
+<span id="cb194-11"><a href="#cb194-11" aria-hidden="true" tabindex="-1"></a>    b_ptrs <span class="op">=</span> b_ptr <span class="op">+</span> offs_k[:, <span class="va">None</span>] <span class="op">*</span> stride_bk <span class="op">+</span> offs_n[<span class="va">None</span>, :] <span class="op">*</span> stride_bn</span>
+<span id="cb194-12"><a href="#cb194-12" aria-hidden="true" tabindex="-1"></a>    acc <span class="op">=</span> tl.zeros((BLOCK_M, BLOCK_N), dtype<span class="op">=</span>tl.float32)       <span class="co"># FP32 accumulator spread across thread registers</span></span>
+<span id="cb194-13"><a href="#cb194-13" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> k <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">0</span>, tl.cdiv(K, BLOCK_K)):</span>
+<span id="cb194-14"><a href="#cb194-14" aria-hidden="true" tabindex="-1"></a>        a <span class="op">=</span> tl.load(a_ptrs, mask<span class="op">=</span>(offs_m[:, <span class="va">None</span>] <span class="op">&lt;</span> M) <span class="op">&amp;</span> (offs_k[<span class="va">None</span>, :] <span class="op">&lt;</span> K <span class="op">-</span> k <span class="op">*</span> BLOCK_K), other<span class="op">=</span><span class="fl">0.0</span>)</span>
+<span id="cb194-15"><a href="#cb194-15" aria-hidden="true" tabindex="-1"></a>        b <span class="op">=</span> tl.load(b_ptrs, mask<span class="op">=</span>(offs_k[:, <span class="va">None</span>] <span class="op">&lt;</span> K <span class="op">-</span> k <span class="op">*</span> BLOCK_K) <span class="op">&amp;</span> (offs_n[<span class="va">None</span>, :] <span class="op">&lt;</span> N), other<span class="op">=</span><span class="fl">0.0</span>)</span>
+<span id="cb194-16"><a href="#cb194-16" aria-hidden="true" tabindex="-1"></a>        acc <span class="op">=</span> tl.dot(a, b, acc)                                 <span class="co"># Tensor Core MMA when inputs are BF16/FP16</span></span>
+<span id="cb194-17"><a href="#cb194-17" aria-hidden="true" tabindex="-1"></a>        a_ptrs <span class="op">+=</span> BLOCK_K <span class="op">*</span> stride_ak</span>
+<span id="cb194-18"><a href="#cb194-18" aria-hidden="true" tabindex="-1"></a>        b_ptrs <span class="op">+=</span> BLOCK_K <span class="op">*</span> stride_bk</span>
+<span id="cb194-19"><a href="#cb194-19" aria-hidden="true" tabindex="-1"></a>    c_ptrs <span class="op">=</span> c_ptr <span class="op">+</span> offs_m[:, <span class="va">None</span>] <span class="op">*</span> stride_cm <span class="op">+</span> offs_n[<span class="va">None</span>, :] <span class="op">*</span> stride_cn</span>
+<span id="cb194-20"><a href="#cb194-20" aria-hidden="true" tabindex="-1"></a>    tl.store(c_ptrs, acc.to(tl.bfloat16), mask<span class="op">=</span>(offs_m[:, <span class="va">None</span>] <span class="op">&lt;</span> M) <span class="op">&amp;</span> (offs_n[<span class="va">None</span>, :] <span class="op">&lt;</span> N))</span></code></pre></div>
 </div>
 <div class="tablewrap">
 <table style="width:74%;">
@@ -1945,15 +1945,15 @@ fusion across the break:</p>
 <div class="code-title">
 <p>graph_break_demo.py · how a break appears · GPU-runnable</p>
 </div>
-<div class="sourceCode" id="cb199"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb199-1"><a href="#cb199-1" aria-hidden="true" tabindex="-1"></a><span class="at">@torch.compile</span></span>
-<span id="cb199-2"><a href="#cb199-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> f(x):</span>
-<span id="cb199-3"><a href="#cb199-3" aria-hidden="true" tabindex="-1"></a>    s <span class="op">=</span> x.<span class="bu">sum</span>().item()        <span class="co"># pulls a GPU value into a Python number (host sync): Dynamo cannot know the value</span></span>
-<span id="cb199-4"><a href="#cb199-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> s <span class="op">&gt;</span> <span class="dv">0</span>:                 <span class="co"># a Python branch that depends on the value: one graph cannot hold it</span></span>
-<span id="cb199-5"><a href="#cb199-5" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> x <span class="op">*</span> <span class="dv">2</span></span>
-<span id="cb199-6"><a href="#cb199-6" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> x <span class="op">-</span> <span class="dv">1</span></span>
-<span id="cb199-7"><a href="#cb199-7" aria-hidden="true" tabindex="-1"></a><span class="co"># This function compiles as two pieces: the part up to x.sum(), and the branch after .item().</span></span>
-<span id="cb199-8"><a href="#cb199-8" aria-hidden="true" tabindex="-1"></a><span class="co"># Check:  TORCH_LOGS=graph_breaks python demo.py   /   To forbid breaks:  torch.compile(fullgraph=True)</span></span></code></pre></div>
+<div class="sourceCode" id="cb195"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb195-1"><a href="#cb195-1" aria-hidden="true" tabindex="-1"></a><span class="at">@torch.compile</span></span>
+<span id="cb195-2"><a href="#cb195-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> f(x):</span>
+<span id="cb195-3"><a href="#cb195-3" aria-hidden="true" tabindex="-1"></a>    s <span class="op">=</span> x.<span class="bu">sum</span>().item()        <span class="co"># pulls a GPU value into a Python number (host sync): Dynamo cannot know the value</span></span>
+<span id="cb195-4"><a href="#cb195-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> s <span class="op">&gt;</span> <span class="dv">0</span>:                 <span class="co"># a Python branch that depends on the value: one graph cannot hold it</span></span>
+<span id="cb195-5"><a href="#cb195-5" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> x <span class="op">*</span> <span class="dv">2</span></span>
+<span id="cb195-6"><a href="#cb195-6" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> x <span class="op">-</span> <span class="dv">1</span></span>
+<span id="cb195-7"><a href="#cb195-7" aria-hidden="true" tabindex="-1"></a><span class="co"># This function compiles as two pieces: the part up to x.sum(), and the branch after .item().</span></span>
+<span id="cb195-8"><a href="#cb195-8" aria-hidden="true" tabindex="-1"></a><span class="co"># Check:  TORCH_LOGS=graph_breaks python demo.py   /   To forbid breaks:  torch.compile(fullgraph=True)</span></span></code></pre></div>
 </div>
 <p>Diagnose breaks early with
 <code>TORCH_LOGS=graph_breaks,recompiles</code> or enforce single-graph
@@ -2021,50 +2021,50 @@ releases):</p>
 <p>TORCH_LOGS=output_code · B300 · add_rmsnorm_eager, BF16 8192 × 8192 ·
 trimmed</p>
 </div>
-<div class="sourceCode" id="cb200"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb200-1"><a href="#cb200-1" aria-hidden="true" tabindex="-1"></a><span class="at">@triton.jit</span></span>
-<span id="cb200-2"><a href="#cb200-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> triton_red_fused_add_mean_mul_pow_rsqrt_0(in_ptr0, in_ptr1, in_ptr2, out_ptr0, out_ptr2, xnumel, r0_numel, XBLOCK : tl.constexpr, R0_BLOCK : tl.constexpr):</span>
-<span id="cb200-3"><a href="#cb200-3" aria-hidden="true" tabindex="-1"></a>    xnumel <span class="op">=</span> <span class="dv">8192</span></span>
-<span id="cb200-4"><a href="#cb200-4" aria-hidden="true" tabindex="-1"></a>    r0_numel <span class="op">=</span> <span class="dv">8192</span></span>
-<span id="cb200-5"><a href="#cb200-5" aria-hidden="true" tabindex="-1"></a>    rnumel <span class="op">=</span> r0_numel</span>
-<span id="cb200-6"><a href="#cb200-6" aria-hidden="true" tabindex="-1"></a>    RBLOCK: tl.constexpr <span class="op">=</span> R0_BLOCK</span>
-<span id="cb200-7"><a href="#cb200-7" aria-hidden="true" tabindex="-1"></a>    xoffset <span class="op">=</span> tl.program_id(<span class="dv">0</span>) <span class="op">*</span> XBLOCK</span>
-<span id="cb200-8"><a href="#cb200-8" aria-hidden="true" tabindex="-1"></a>    xindex <span class="op">=</span> xoffset <span class="op">+</span> tl.arange(<span class="dv">0</span>, XBLOCK)[:, <span class="va">None</span>]</span>
-<span id="cb200-9"><a href="#cb200-9" aria-hidden="true" tabindex="-1"></a>    xmask <span class="op">=</span> tl.full([XBLOCK], <span class="va">True</span>, tl.int1)[:, <span class="va">None</span>]</span>
-<span id="cb200-10"><a href="#cb200-10" aria-hidden="true" tabindex="-1"></a>    r0_base <span class="op">=</span> tl.arange(<span class="dv">0</span>, R0_BLOCK)[<span class="va">None</span>, :]</span>
-<span id="cb200-11"><a href="#cb200-11" aria-hidden="true" tabindex="-1"></a>    rbase <span class="op">=</span> r0_base</span>
-<span id="cb200-12"><a href="#cb200-12" aria-hidden="true" tabindex="-1"></a>    x0 <span class="op">=</span> xindex</span>
-<span id="cb200-13"><a href="#cb200-13" aria-hidden="true" tabindex="-1"></a>    _tmp6 <span class="op">=</span> tl.full([XBLOCK, R0_BLOCK], <span class="dv">0</span>, tl.float32)</span>
-<span id="cb200-14"><a href="#cb200-14" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> r0_offset <span class="kw">in</span> tl.<span class="bu">range</span>(<span class="dv">0</span>, r0_numel, R0_BLOCK):</span>
-<span id="cb200-15"><a href="#cb200-15" aria-hidden="true" tabindex="-1"></a>        r0_index <span class="op">=</span> r0_offset <span class="op">+</span> r0_base</span>
-<span id="cb200-16"><a href="#cb200-16" aria-hidden="true" tabindex="-1"></a>        r0_mask <span class="op">=</span> r0_index <span class="op">&lt;</span> r0_numel</span>
-<span id="cb200-17"><a href="#cb200-17" aria-hidden="true" tabindex="-1"></a>        roffset <span class="op">=</span> r0_offset</span>
-<span id="cb200-18"><a href="#cb200-18" aria-hidden="true" tabindex="-1"></a>        rindex <span class="op">=</span> r0_index</span>
-<span id="cb200-19"><a href="#cb200-19" aria-hidden="true" tabindex="-1"></a>        r0_1 <span class="op">=</span> r0_index</span>
-<span id="cb200-20"><a href="#cb200-20" aria-hidden="true" tabindex="-1"></a>        tmp0 <span class="op">=</span> tl.load(in_ptr0 <span class="op">+</span> (r0_1 <span class="op">+</span> <span class="dv">8192</span><span class="op">*</span>x0), r0_mask, eviction_policy<span class="op">=</span><span class="st">&#39;evict_first&#39;</span>, other<span class="op">=</span><span class="fl">0.0</span>).to(tl.float32)</span>
-<span id="cb200-21"><a href="#cb200-21" aria-hidden="true" tabindex="-1"></a>        tmp1 <span class="op">=</span> tl.load(in_ptr1 <span class="op">+</span> (r0_1 <span class="op">+</span> <span class="dv">8192</span><span class="op">*</span>x0), r0_mask, eviction_policy<span class="op">=</span><span class="st">&#39;evict_first&#39;</span>, other<span class="op">=</span><span class="fl">0.0</span>).to(tl.float32)</span>
-<span id="cb200-22"><a href="#cb200-22" aria-hidden="true" tabindex="-1"></a>        tmp2 <span class="op">=</span> tmp0 <span class="op">+</span> tmp1</span>
-<span id="cb200-23"><a href="#cb200-23" aria-hidden="true" tabindex="-1"></a>        tmp3 <span class="op">=</span> tmp2 <span class="op">*</span> tmp2</span>
-<span id="cb200-24"><a href="#cb200-24" aria-hidden="true" tabindex="-1"></a>        tmp4 <span class="op">=</span> tmp3.to(tl.float32)</span>
-<span id="cb200-25"><a href="#cb200-25" aria-hidden="true" tabindex="-1"></a>        tmp5 <span class="op">=</span> tl.broadcast_to(tmp4, [XBLOCK, R0_BLOCK])</span>
-<span id="cb200-26"><a href="#cb200-26" aria-hidden="true" tabindex="-1"></a>        tmp7 <span class="op">=</span> _tmp6 <span class="op">+</span> tmp5</span>
-<span id="cb200-27"><a href="#cb200-27" aria-hidden="true" tabindex="-1"></a>        _tmp6 <span class="op">=</span> tl.where(r0_mask, tmp7, _tmp6)</span>
-<span id="cb200-28"><a href="#cb200-28" aria-hidden="true" tabindex="-1"></a>        tl.store(out_ptr0 <span class="op">+</span> (r0_1 <span class="op">+</span> <span class="dv">8192</span><span class="op">*</span>x0), tmp2, r0_mask)</span>
-<span id="cb200-29"><a href="#cb200-29" aria-hidden="true" tabindex="-1"></a>    tmp6 <span class="op">=</span> tl.<span class="bu">sum</span>(_tmp6, <span class="dv">1</span>)[:, <span class="va">None</span>]</span>
-<span id="cb200-30"><a href="#cb200-30" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> r0_offset <span class="kw">in</span> tl.<span class="bu">range</span>(<span class="dv">0</span>, r0_numel, R0_BLOCK):</span>
-<span id="cb200-31"><a href="#cb200-31" aria-hidden="true" tabindex="-1"></a>        r0_index <span class="op">=</span> r0_offset <span class="op">+</span> r0_base</span>
-<span id="cb200-32"><a href="#cb200-32" aria-hidden="true" tabindex="-1"></a>        r0_mask <span class="op">=</span> r0_index <span class="op">&lt;</span> r0_numel</span>
-<span id="cb200-33"><a href="#cb200-33" aria-hidden="true" tabindex="-1"></a>        roffset <span class="op">=</span> r0_offset</span>
-<span id="cb200-34"><a href="#cb200-34" aria-hidden="true" tabindex="-1"></a>        rindex <span class="op">=</span> r0_index</span>
-<span id="cb200-35"><a href="#cb200-35" aria-hidden="true" tabindex="-1"></a>        r0_1 <span class="op">=</span> r0_index</span>
-<span id="cb200-36"><a href="#cb200-36" aria-hidden="true" tabindex="-1"></a>        tmp8 <span class="op">=</span> tl.load(out_ptr0 <span class="op">+</span> (r0_1 <span class="op">+</span> <span class="dv">8192</span><span class="op">*</span>x0), r0_mask, eviction_policy<span class="op">=</span><span class="st">&#39;evict_first&#39;</span>, other<span class="op">=</span><span class="fl">0.0</span>).to(tl.float32)</span>
-<span id="cb200-37"><a href="#cb200-37" aria-hidden="true" tabindex="-1"></a>        tmp16 <span class="op">=</span> tl.load(in_ptr2 <span class="op">+</span> (r0_1), r0_mask, eviction_policy<span class="op">=</span><span class="st">&#39;evict_last&#39;</span>, other<span class="op">=</span><span class="fl">0.0</span>).to(tl.float32)</span>
-<span id="cb200-38"><a href="#cb200-38" aria-hidden="true" tabindex="-1"></a>        tmp9 <span class="op">=</span> tl.full([<span class="dv">1</span>, <span class="dv">1</span>], <span class="fl">8192.0</span>, tl.float32)</span>
-<span id="cb200-39"><a href="#cb200-39" aria-hidden="true" tabindex="-1"></a>        tmp10 <span class="op">=</span> (tmp6 <span class="op">/</span> tmp9)</span>
-<span id="cb200-40"><a href="#cb200-40" aria-hidden="true" tabindex="-1"></a>        tmp11 <span class="op">=</span> tmp10.to(tl.float32)</span>
-<span id="cb200-41"><a href="#cb200-41" aria-hidden="true" tabindex="-1"></a>        tmp12 <span class="op">=</span> tl.full([<span class="dv">1</span>, <span class="dv">1</span>], <span class="fl">1e-06</span>, tl.float32)</span>
-<span id="cb200-42"><a href="#cb200-42" aria-hidden="true" tabindex="-1"></a>        tmp13 <span class="op">=</span> tmp11 <span class="op">+</span> tmp12</span>
-<span id="cb200-43"><a href="#cb200-43" aria-hidden="true" tabindex="-1"></a><span class="co"># ... the rest of the kernel and the call() wrapper are cut from this log excerpt</span></span></code></pre></div>
+<div class="sourceCode" id="cb196"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb196-1"><a href="#cb196-1" aria-hidden="true" tabindex="-1"></a><span class="at">@triton.jit</span></span>
+<span id="cb196-2"><a href="#cb196-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> triton_red_fused_add_mean_mul_pow_rsqrt_0(in_ptr0, in_ptr1, in_ptr2, out_ptr0, out_ptr2, xnumel, r0_numel, XBLOCK : tl.constexpr, R0_BLOCK : tl.constexpr):</span>
+<span id="cb196-3"><a href="#cb196-3" aria-hidden="true" tabindex="-1"></a>    xnumel <span class="op">=</span> <span class="dv">8192</span></span>
+<span id="cb196-4"><a href="#cb196-4" aria-hidden="true" tabindex="-1"></a>    r0_numel <span class="op">=</span> <span class="dv">8192</span></span>
+<span id="cb196-5"><a href="#cb196-5" aria-hidden="true" tabindex="-1"></a>    rnumel <span class="op">=</span> r0_numel</span>
+<span id="cb196-6"><a href="#cb196-6" aria-hidden="true" tabindex="-1"></a>    RBLOCK: tl.constexpr <span class="op">=</span> R0_BLOCK</span>
+<span id="cb196-7"><a href="#cb196-7" aria-hidden="true" tabindex="-1"></a>    xoffset <span class="op">=</span> tl.program_id(<span class="dv">0</span>) <span class="op">*</span> XBLOCK</span>
+<span id="cb196-8"><a href="#cb196-8" aria-hidden="true" tabindex="-1"></a>    xindex <span class="op">=</span> xoffset <span class="op">+</span> tl.arange(<span class="dv">0</span>, XBLOCK)[:, <span class="va">None</span>]</span>
+<span id="cb196-9"><a href="#cb196-9" aria-hidden="true" tabindex="-1"></a>    xmask <span class="op">=</span> tl.full([XBLOCK], <span class="va">True</span>, tl.int1)[:, <span class="va">None</span>]</span>
+<span id="cb196-10"><a href="#cb196-10" aria-hidden="true" tabindex="-1"></a>    r0_base <span class="op">=</span> tl.arange(<span class="dv">0</span>, R0_BLOCK)[<span class="va">None</span>, :]</span>
+<span id="cb196-11"><a href="#cb196-11" aria-hidden="true" tabindex="-1"></a>    rbase <span class="op">=</span> r0_base</span>
+<span id="cb196-12"><a href="#cb196-12" aria-hidden="true" tabindex="-1"></a>    x0 <span class="op">=</span> xindex</span>
+<span id="cb196-13"><a href="#cb196-13" aria-hidden="true" tabindex="-1"></a>    _tmp6 <span class="op">=</span> tl.full([XBLOCK, R0_BLOCK], <span class="dv">0</span>, tl.float32)</span>
+<span id="cb196-14"><a href="#cb196-14" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> r0_offset <span class="kw">in</span> tl.<span class="bu">range</span>(<span class="dv">0</span>, r0_numel, R0_BLOCK):</span>
+<span id="cb196-15"><a href="#cb196-15" aria-hidden="true" tabindex="-1"></a>        r0_index <span class="op">=</span> r0_offset <span class="op">+</span> r0_base</span>
+<span id="cb196-16"><a href="#cb196-16" aria-hidden="true" tabindex="-1"></a>        r0_mask <span class="op">=</span> r0_index <span class="op">&lt;</span> r0_numel</span>
+<span id="cb196-17"><a href="#cb196-17" aria-hidden="true" tabindex="-1"></a>        roffset <span class="op">=</span> r0_offset</span>
+<span id="cb196-18"><a href="#cb196-18" aria-hidden="true" tabindex="-1"></a>        rindex <span class="op">=</span> r0_index</span>
+<span id="cb196-19"><a href="#cb196-19" aria-hidden="true" tabindex="-1"></a>        r0_1 <span class="op">=</span> r0_index</span>
+<span id="cb196-20"><a href="#cb196-20" aria-hidden="true" tabindex="-1"></a>        tmp0 <span class="op">=</span> tl.load(in_ptr0 <span class="op">+</span> (r0_1 <span class="op">+</span> <span class="dv">8192</span><span class="op">*</span>x0), r0_mask, eviction_policy<span class="op">=</span><span class="st">&#39;evict_first&#39;</span>, other<span class="op">=</span><span class="fl">0.0</span>).to(tl.float32)</span>
+<span id="cb196-21"><a href="#cb196-21" aria-hidden="true" tabindex="-1"></a>        tmp1 <span class="op">=</span> tl.load(in_ptr1 <span class="op">+</span> (r0_1 <span class="op">+</span> <span class="dv">8192</span><span class="op">*</span>x0), r0_mask, eviction_policy<span class="op">=</span><span class="st">&#39;evict_first&#39;</span>, other<span class="op">=</span><span class="fl">0.0</span>).to(tl.float32)</span>
+<span id="cb196-22"><a href="#cb196-22" aria-hidden="true" tabindex="-1"></a>        tmp2 <span class="op">=</span> tmp0 <span class="op">+</span> tmp1</span>
+<span id="cb196-23"><a href="#cb196-23" aria-hidden="true" tabindex="-1"></a>        tmp3 <span class="op">=</span> tmp2 <span class="op">*</span> tmp2</span>
+<span id="cb196-24"><a href="#cb196-24" aria-hidden="true" tabindex="-1"></a>        tmp4 <span class="op">=</span> tmp3.to(tl.float32)</span>
+<span id="cb196-25"><a href="#cb196-25" aria-hidden="true" tabindex="-1"></a>        tmp5 <span class="op">=</span> tl.broadcast_to(tmp4, [XBLOCK, R0_BLOCK])</span>
+<span id="cb196-26"><a href="#cb196-26" aria-hidden="true" tabindex="-1"></a>        tmp7 <span class="op">=</span> _tmp6 <span class="op">+</span> tmp5</span>
+<span id="cb196-27"><a href="#cb196-27" aria-hidden="true" tabindex="-1"></a>        _tmp6 <span class="op">=</span> tl.where(r0_mask, tmp7, _tmp6)</span>
+<span id="cb196-28"><a href="#cb196-28" aria-hidden="true" tabindex="-1"></a>        tl.store(out_ptr0 <span class="op">+</span> (r0_1 <span class="op">+</span> <span class="dv">8192</span><span class="op">*</span>x0), tmp2, r0_mask)</span>
+<span id="cb196-29"><a href="#cb196-29" aria-hidden="true" tabindex="-1"></a>    tmp6 <span class="op">=</span> tl.<span class="bu">sum</span>(_tmp6, <span class="dv">1</span>)[:, <span class="va">None</span>]</span>
+<span id="cb196-30"><a href="#cb196-30" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> r0_offset <span class="kw">in</span> tl.<span class="bu">range</span>(<span class="dv">0</span>, r0_numel, R0_BLOCK):</span>
+<span id="cb196-31"><a href="#cb196-31" aria-hidden="true" tabindex="-1"></a>        r0_index <span class="op">=</span> r0_offset <span class="op">+</span> r0_base</span>
+<span id="cb196-32"><a href="#cb196-32" aria-hidden="true" tabindex="-1"></a>        r0_mask <span class="op">=</span> r0_index <span class="op">&lt;</span> r0_numel</span>
+<span id="cb196-33"><a href="#cb196-33" aria-hidden="true" tabindex="-1"></a>        roffset <span class="op">=</span> r0_offset</span>
+<span id="cb196-34"><a href="#cb196-34" aria-hidden="true" tabindex="-1"></a>        rindex <span class="op">=</span> r0_index</span>
+<span id="cb196-35"><a href="#cb196-35" aria-hidden="true" tabindex="-1"></a>        r0_1 <span class="op">=</span> r0_index</span>
+<span id="cb196-36"><a href="#cb196-36" aria-hidden="true" tabindex="-1"></a>        tmp8 <span class="op">=</span> tl.load(out_ptr0 <span class="op">+</span> (r0_1 <span class="op">+</span> <span class="dv">8192</span><span class="op">*</span>x0), r0_mask, eviction_policy<span class="op">=</span><span class="st">&#39;evict_first&#39;</span>, other<span class="op">=</span><span class="fl">0.0</span>).to(tl.float32)</span>
+<span id="cb196-37"><a href="#cb196-37" aria-hidden="true" tabindex="-1"></a>        tmp16 <span class="op">=</span> tl.load(in_ptr2 <span class="op">+</span> (r0_1), r0_mask, eviction_policy<span class="op">=</span><span class="st">&#39;evict_last&#39;</span>, other<span class="op">=</span><span class="fl">0.0</span>).to(tl.float32)</span>
+<span id="cb196-38"><a href="#cb196-38" aria-hidden="true" tabindex="-1"></a>        tmp9 <span class="op">=</span> tl.full([<span class="dv">1</span>, <span class="dv">1</span>], <span class="fl">8192.0</span>, tl.float32)</span>
+<span id="cb196-39"><a href="#cb196-39" aria-hidden="true" tabindex="-1"></a>        tmp10 <span class="op">=</span> (tmp6 <span class="op">/</span> tmp9)</span>
+<span id="cb196-40"><a href="#cb196-40" aria-hidden="true" tabindex="-1"></a>        tmp11 <span class="op">=</span> tmp10.to(tl.float32)</span>
+<span id="cb196-41"><a href="#cb196-41" aria-hidden="true" tabindex="-1"></a>        tmp12 <span class="op">=</span> tl.full([<span class="dv">1</span>, <span class="dv">1</span>], <span class="fl">1e-06</span>, tl.float32)</span>
+<span id="cb196-42"><a href="#cb196-42" aria-hidden="true" tabindex="-1"></a>        tmp13 <span class="op">=</span> tmp11 <span class="op">+</span> tmp12</span>
+<span id="cb196-43"><a href="#cb196-43" aria-hidden="true" tabindex="-1"></a><span class="co"># ... the rest of the kernel and the call() wrapper are cut from this log excerpt</span></span></code></pre></div>
 </div>
 <ol>
 <li><p><strong>Kernel count:</strong> A single <code>def triton_</code>
@@ -2140,63 +2140,63 @@ call <code>_fused_add_rmsnorm_kernel[(M,)](...)</code> yields
 <p>autograd_bridge_cute.py · CuTe Python custom_op + autograd bridge
 (labs/ch10_cute_fusion_b300.py) · GPU-runnable</p>
 </div>
-<div class="sourceCode" id="cb201"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb201-1"><a href="#cb201-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> torch</span>
-<span id="cb201-2"><a href="#cb201-2" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cuda.bindings.driver <span class="im">as</span> cuda</span>
-<span id="cb201-3"><a href="#cb201-3" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> cutlass.cute.runtime <span class="im">import</span> from_dlpack</span>
-<span id="cb201-4"><a href="#cb201-4" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> torch.autograd.function <span class="im">import</span> once_differentiable</span>
-<span id="cb201-5"><a href="#cb201-5" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb201-6"><a href="#cb201-6" aria-hidden="true" tabindex="-1"></a><span class="at">@torch.library.custom_op</span>(<span class="st">&quot;bible::fused_add_rmsnorm_cute&quot;</span>, mutates_args<span class="op">=</span>())</span>
-<span id="cb201-7"><a href="#cb201-7" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> fused_add_rmsnorm_cute(x: torch.Tensor, r: torch.Tensor, w: torch.Tensor, eps: <span class="bu">float</span></span>
-<span id="cb201-8"><a href="#cb201-8" aria-hidden="true" tabindex="-1"></a>                           ) <span class="op">-&gt;</span> <span class="bu">tuple</span>[torch.Tensor, torch.Tensor, torch.Tensor]:  <span class="co"># return annotation required</span></span>
-<span id="cb201-9"><a href="#cb201-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">assert</span> x.dim() <span class="op">==</span> <span class="dv">2</span> <span class="kw">and</span> x.shape <span class="op">==</span> r.shape <span class="kw">and</span> w.shape <span class="op">==</span> (x.shape[<span class="dv">1</span>],)</span>
-<span id="cb201-10"><a href="#cb201-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">assert</span> x.is_contiguous() <span class="kw">and</span> r.is_contiguous() <span class="kw">and</span> w.is_contiguous()</span>
-<span id="cb201-11"><a href="#cb201-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">assert</span> x.device <span class="op">==</span> r.device <span class="op">==</span> w.device <span class="kw">and</span> x.dtype <span class="op">==</span> r.dtype <span class="op">==</span> w.dtype</span>
-<span id="cb201-12"><a href="#cb201-12" aria-hidden="true" tabindex="-1"></a>    M, D <span class="op">=</span> x.shape</span>
-<span id="cb201-13"><a href="#cb201-13" aria-hidden="true" tabindex="-1"></a>    y, h <span class="op">=</span> torch.empty_like(x), torch.empty_like(x)</span>
-<span id="cb201-14"><a href="#cb201-14" aria-hidden="true" tabindex="-1"></a>    rstd <span class="op">=</span> torch.empty(M, device<span class="op">=</span>x.device, dtype<span class="op">=</span>torch.float32)</span>
-<span id="cb201-15"><a href="#cb201-15" aria-hidden="true" tabindex="-1"></a>    fn <span class="op">=</span> _get_1pass_compiled(x, r, w, y, h, rstd, eps)          <span class="co"># cached cute.compile launcher from section 1.2</span></span>
-<span id="cb201-16"><a href="#cb201-16" aria-hidden="true" tabindex="-1"></a>    cur_stream <span class="op">=</span> cuda.CUstream(torch.cuda.current_stream().cuda_stream)</span>
-<span id="cb201-17"><a href="#cb201-17" aria-hidden="true" tabindex="-1"></a>    fn(from_dlpack(x.detach(), assumed_align<span class="op">=</span><span class="dv">16</span>), from_dlpack(r.detach(), assumed_align<span class="op">=</span><span class="dv">16</span>),</span>
-<span id="cb201-18"><a href="#cb201-18" aria-hidden="true" tabindex="-1"></a>       from_dlpack(w.detach().view(<span class="dv">1</span>, D), assumed_align<span class="op">=</span><span class="dv">16</span>),</span>
-<span id="cb201-19"><a href="#cb201-19" aria-hidden="true" tabindex="-1"></a>       from_dlpack(y, assumed_align<span class="op">=</span><span class="dv">16</span>), from_dlpack(h, assumed_align<span class="op">=</span><span class="dv">16</span>),</span>
-<span id="cb201-20"><a href="#cb201-20" aria-hidden="true" tabindex="-1"></a>       from_dlpack(rstd), M, D, eps, cur_stream)</span>
-<span id="cb201-21"><a href="#cb201-21" aria-hidden="true" tabindex="-1"></a>    <span class="co"># Triton equivalent: _fused_add_rmsnorm_kernel[(M,)](x, r, w, y, h, rstd, D, eps, BLOCK=triton.next_power_of_2(D))</span></span>
-<span id="cb201-22"><a href="#cb201-22" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> y, h, rstd</span>
-<span id="cb201-23"><a href="#cb201-23" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb201-24"><a href="#cb201-24" aria-hidden="true" tabindex="-1"></a><span class="at">@fused_add_rmsnorm_cute.register_fake</span></span>
-<span id="cb201-25"><a href="#cb201-25" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> _(x, r, w, eps):</span>
-<span id="cb201-26"><a href="#cb201-26" aria-hidden="true" tabindex="-1"></a>    <span class="co"># FakeTensor path: return only the right shape and dtype. No real computation (this is for torch.compile tracing).</span></span>
-<span id="cb201-27"><a href="#cb201-27" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> torch.empty_like(x), torch.empty_like(x), x.new_empty(x.shape[<span class="dv">0</span>], dtype<span class="op">=</span>torch.float32)</span>
-<span id="cb201-28"><a href="#cb201-28" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb201-29"><a href="#cb201-29" aria-hidden="true" tabindex="-1"></a><span class="kw">class</span> FusedAddRMSNorm(torch.autograd.Function):</span>
-<span id="cb201-30"><a href="#cb201-30" aria-hidden="true" tabindex="-1"></a>    <span class="at">@staticmethod</span></span>
-<span id="cb201-31"><a href="#cb201-31" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> forward(ctx, x, r, w, eps<span class="op">=</span><span class="fl">1e-6</span>):</span>
-<span id="cb201-32"><a href="#cb201-32" aria-hidden="true" tabindex="-1"></a>        y, h, rstd <span class="op">=</span> fused_add_rmsnorm_cute(x, r, w, eps)</span>
-<span id="cb201-33"><a href="#cb201-33" aria-hidden="true" tabindex="-1"></a>        ctx.save_for_backward(h, rstd, w)          <span class="co"># always save tensors with save_for_backward (never as plain attributes)</span></span>
-<span id="cb201-34"><a href="#cb201-34" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> y, h                                <span class="co"># two outputs (y: next op, h: residual stream)</span></span>
-<span id="cb201-35"><a href="#cb201-35" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb201-36"><a href="#cb201-36" aria-hidden="true" tabindex="-1"></a>    <span class="at">@staticmethod</span></span>
-<span id="cb201-37"><a href="#cb201-37" aria-hidden="true" tabindex="-1"></a>    <span class="at">@once_differentiable</span>                           <span class="co"># a double backward raises an error instead of silently going wrong</span></span>
-<span id="cb201-38"><a href="#cb201-38" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> backward(ctx, gy, gh):                     <span class="co"># one gradient arrives for each of the two outputs</span></span>
-<span id="cb201-39"><a href="#cb201-39" aria-hidden="true" tabindex="-1"></a>        h, rstd, w <span class="op">=</span> ctx.saved_tensors</span>
-<span id="cb201-40"><a href="#cb201-40" aria-hidden="true" tabindex="-1"></a>        D <span class="op">=</span> h.shape[<span class="op">-</span><span class="dv">1</span>]</span>
-<span id="cb201-41"><a href="#cb201-41" aria-hidden="true" tabindex="-1"></a>        hf, gyf <span class="op">=</span> h.<span class="bu">float</span>(), gy.<span class="bu">float</span>()</span>
-<span id="cb201-42"><a href="#cb201-42" aria-hidden="true" tabindex="-1"></a>        gw_ <span class="op">=</span> gyf <span class="op">*</span> w.<span class="bu">float</span>()</span>
-<span id="cb201-43"><a href="#cb201-43" aria-hidden="true" tabindex="-1"></a>        dot <span class="op">=</span> (gw_ <span class="op">*</span> hf).<span class="bu">sum</span>(<span class="op">-</span><span class="dv">1</span>, keepdim<span class="op">=</span><span class="va">True</span>)</span>
-<span id="cb201-44"><a href="#cb201-44" aria-hidden="true" tabindex="-1"></a>        dh <span class="op">=</span> rstd[:, <span class="va">None</span>] <span class="op">*</span> gw_ <span class="op">-</span> rstd[:, <span class="va">None</span>] <span class="op">**</span> <span class="dv">3</span> <span class="op">*</span> hf <span class="op">*</span> dot <span class="op">/</span> D   <span class="co"># closed-form RMSNorm backward</span></span>
-<span id="cb201-45"><a href="#cb201-45" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> gh <span class="kw">is</span> <span class="kw">not</span> <span class="va">None</span>:</span>
-<span id="cb201-46"><a href="#cb201-46" aria-hidden="true" tabindex="-1"></a>            dh <span class="op">=</span> dh <span class="op">+</span> gh.<span class="bu">float</span>()                   <span class="co"># add the gradient that came through the residual stream</span></span>
-<span id="cb201-47"><a href="#cb201-47" aria-hidden="true" tabindex="-1"></a>        dw <span class="op">=</span> (gyf <span class="op">*</span> hf <span class="op">*</span> rstd[:, <span class="va">None</span>]).<span class="bu">sum</span>(<span class="dv">0</span>)</span>
-<span id="cb201-48"><a href="#cb201-48" aria-hidden="true" tabindex="-1"></a>        <span class="co"># The 4 forward inputs (x, r, w, eps) need 4 gradients in the same order. Since h = x + r, dh is the gradient of both x and r.</span></span>
-<span id="cb201-49"><a href="#cb201-49" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> dh.to(h.dtype), dh.to(h.dtype), dw.to(w.dtype), <span class="va">None</span></span>
-<span id="cb201-50"><a href="#cb201-50" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb201-51"><a href="#cb201-51" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> fused_add_rmsnorm_op(x, r, w, eps<span class="op">=</span><span class="fl">1e-6</span>):         <span class="co"># public API: training and inference paths are separate</span></span>
-<span id="cb201-52"><a href="#cb201-52" aria-hidden="true" tabindex="-1"></a>    <span class="cf">assert</span> x.is_contiguous() <span class="kw">and</span> r.is_contiguous() <span class="kw">and</span> w.is_contiguous()   <span class="co"># the kernel takes no strides (cost of .contiguous(): section 7)</span></span>
-<span id="cb201-53"><a href="#cb201-53" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> torch.is_grad_enabled() <span class="kw">and</span> <span class="bu">any</span>(t.requires_grad <span class="cf">for</span> t <span class="kw">in</span> (x, r, w)):   <span class="co"># even if only w (a trained parameter) needs grad, use the Function</span></span>
-<span id="cb201-54"><a href="#cb201-54" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> FusedAddRMSNorm.<span class="bu">apply</span>(x, r, w, eps)</span>
-<span id="cb201-55"><a href="#cb201-55" aria-hidden="true" tabindex="-1"></a>    y, h, _ <span class="op">=</span> fused_add_rmsnorm_cute(x, r, w, eps)    <span class="co"># inference: forward only, no save_for_backward</span></span>
-<span id="cb201-56"><a href="#cb201-56" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> y, h</span></code></pre></div>
+<div class="sourceCode" id="cb197"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb197-1"><a href="#cb197-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> torch</span>
+<span id="cb197-2"><a href="#cb197-2" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cuda.bindings.driver <span class="im">as</span> cuda</span>
+<span id="cb197-3"><a href="#cb197-3" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> cutlass.cute.runtime <span class="im">import</span> from_dlpack</span>
+<span id="cb197-4"><a href="#cb197-4" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> torch.autograd.function <span class="im">import</span> once_differentiable</span>
+<span id="cb197-5"><a href="#cb197-5" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb197-6"><a href="#cb197-6" aria-hidden="true" tabindex="-1"></a><span class="at">@torch.library.custom_op</span>(<span class="st">&quot;bible::fused_add_rmsnorm_cute&quot;</span>, mutates_args<span class="op">=</span>())</span>
+<span id="cb197-7"><a href="#cb197-7" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> fused_add_rmsnorm_cute(x: torch.Tensor, r: torch.Tensor, w: torch.Tensor, eps: <span class="bu">float</span></span>
+<span id="cb197-8"><a href="#cb197-8" aria-hidden="true" tabindex="-1"></a>                           ) <span class="op">-&gt;</span> <span class="bu">tuple</span>[torch.Tensor, torch.Tensor, torch.Tensor]:  <span class="co"># return annotation required</span></span>
+<span id="cb197-9"><a href="#cb197-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">assert</span> x.dim() <span class="op">==</span> <span class="dv">2</span> <span class="kw">and</span> x.shape <span class="op">==</span> r.shape <span class="kw">and</span> w.shape <span class="op">==</span> (x.shape[<span class="dv">1</span>],)</span>
+<span id="cb197-10"><a href="#cb197-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">assert</span> x.is_contiguous() <span class="kw">and</span> r.is_contiguous() <span class="kw">and</span> w.is_contiguous()</span>
+<span id="cb197-11"><a href="#cb197-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">assert</span> x.device <span class="op">==</span> r.device <span class="op">==</span> w.device <span class="kw">and</span> x.dtype <span class="op">==</span> r.dtype <span class="op">==</span> w.dtype</span>
+<span id="cb197-12"><a href="#cb197-12" aria-hidden="true" tabindex="-1"></a>    M, D <span class="op">=</span> x.shape</span>
+<span id="cb197-13"><a href="#cb197-13" aria-hidden="true" tabindex="-1"></a>    y, h <span class="op">=</span> torch.empty_like(x), torch.empty_like(x)</span>
+<span id="cb197-14"><a href="#cb197-14" aria-hidden="true" tabindex="-1"></a>    rstd <span class="op">=</span> torch.empty(M, device<span class="op">=</span>x.device, dtype<span class="op">=</span>torch.float32)</span>
+<span id="cb197-15"><a href="#cb197-15" aria-hidden="true" tabindex="-1"></a>    fn <span class="op">=</span> _get_1pass_compiled(x, r, w, y, h, rstd, eps)          <span class="co"># cached cute.compile launcher from section 1.2</span></span>
+<span id="cb197-16"><a href="#cb197-16" aria-hidden="true" tabindex="-1"></a>    cur_stream <span class="op">=</span> cuda.CUstream(torch.cuda.current_stream().cuda_stream)</span>
+<span id="cb197-17"><a href="#cb197-17" aria-hidden="true" tabindex="-1"></a>    fn(from_dlpack(x.detach(), assumed_align<span class="op">=</span><span class="dv">16</span>), from_dlpack(r.detach(), assumed_align<span class="op">=</span><span class="dv">16</span>),</span>
+<span id="cb197-18"><a href="#cb197-18" aria-hidden="true" tabindex="-1"></a>       from_dlpack(w.detach().view(<span class="dv">1</span>, D), assumed_align<span class="op">=</span><span class="dv">16</span>),</span>
+<span id="cb197-19"><a href="#cb197-19" aria-hidden="true" tabindex="-1"></a>       from_dlpack(y, assumed_align<span class="op">=</span><span class="dv">16</span>), from_dlpack(h, assumed_align<span class="op">=</span><span class="dv">16</span>),</span>
+<span id="cb197-20"><a href="#cb197-20" aria-hidden="true" tabindex="-1"></a>       from_dlpack(rstd), M, D, eps, cur_stream)</span>
+<span id="cb197-21"><a href="#cb197-21" aria-hidden="true" tabindex="-1"></a>    <span class="co"># Triton equivalent: _fused_add_rmsnorm_kernel[(M,)](x, r, w, y, h, rstd, D, eps, BLOCK=triton.next_power_of_2(D))</span></span>
+<span id="cb197-22"><a href="#cb197-22" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> y, h, rstd</span>
+<span id="cb197-23"><a href="#cb197-23" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb197-24"><a href="#cb197-24" aria-hidden="true" tabindex="-1"></a><span class="at">@fused_add_rmsnorm_cute.register_fake</span></span>
+<span id="cb197-25"><a href="#cb197-25" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> _(x, r, w, eps):</span>
+<span id="cb197-26"><a href="#cb197-26" aria-hidden="true" tabindex="-1"></a>    <span class="co"># FakeTensor path: return only the right shape and dtype. No real computation (this is for torch.compile tracing).</span></span>
+<span id="cb197-27"><a href="#cb197-27" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> torch.empty_like(x), torch.empty_like(x), x.new_empty(x.shape[<span class="dv">0</span>], dtype<span class="op">=</span>torch.float32)</span>
+<span id="cb197-28"><a href="#cb197-28" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb197-29"><a href="#cb197-29" aria-hidden="true" tabindex="-1"></a><span class="kw">class</span> FusedAddRMSNorm(torch.autograd.Function):</span>
+<span id="cb197-30"><a href="#cb197-30" aria-hidden="true" tabindex="-1"></a>    <span class="at">@staticmethod</span></span>
+<span id="cb197-31"><a href="#cb197-31" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> forward(ctx, x, r, w, eps<span class="op">=</span><span class="fl">1e-6</span>):</span>
+<span id="cb197-32"><a href="#cb197-32" aria-hidden="true" tabindex="-1"></a>        y, h, rstd <span class="op">=</span> fused_add_rmsnorm_cute(x, r, w, eps)</span>
+<span id="cb197-33"><a href="#cb197-33" aria-hidden="true" tabindex="-1"></a>        ctx.save_for_backward(h, rstd, w)          <span class="co"># always save tensors with save_for_backward (never as plain attributes)</span></span>
+<span id="cb197-34"><a href="#cb197-34" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> y, h                                <span class="co"># two outputs (y: next op, h: residual stream)</span></span>
+<span id="cb197-35"><a href="#cb197-35" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb197-36"><a href="#cb197-36" aria-hidden="true" tabindex="-1"></a>    <span class="at">@staticmethod</span></span>
+<span id="cb197-37"><a href="#cb197-37" aria-hidden="true" tabindex="-1"></a>    <span class="at">@once_differentiable</span>                           <span class="co"># a double backward raises an error instead of silently going wrong</span></span>
+<span id="cb197-38"><a href="#cb197-38" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> backward(ctx, gy, gh):                     <span class="co"># one gradient arrives for each of the two outputs</span></span>
+<span id="cb197-39"><a href="#cb197-39" aria-hidden="true" tabindex="-1"></a>        h, rstd, w <span class="op">=</span> ctx.saved_tensors</span>
+<span id="cb197-40"><a href="#cb197-40" aria-hidden="true" tabindex="-1"></a>        D <span class="op">=</span> h.shape[<span class="op">-</span><span class="dv">1</span>]</span>
+<span id="cb197-41"><a href="#cb197-41" aria-hidden="true" tabindex="-1"></a>        hf, gyf <span class="op">=</span> h.<span class="bu">float</span>(), gy.<span class="bu">float</span>()</span>
+<span id="cb197-42"><a href="#cb197-42" aria-hidden="true" tabindex="-1"></a>        gw_ <span class="op">=</span> gyf <span class="op">*</span> w.<span class="bu">float</span>()</span>
+<span id="cb197-43"><a href="#cb197-43" aria-hidden="true" tabindex="-1"></a>        dot <span class="op">=</span> (gw_ <span class="op">*</span> hf).<span class="bu">sum</span>(<span class="op">-</span><span class="dv">1</span>, keepdim<span class="op">=</span><span class="va">True</span>)</span>
+<span id="cb197-44"><a href="#cb197-44" aria-hidden="true" tabindex="-1"></a>        dh <span class="op">=</span> rstd[:, <span class="va">None</span>] <span class="op">*</span> gw_ <span class="op">-</span> rstd[:, <span class="va">None</span>] <span class="op">**</span> <span class="dv">3</span> <span class="op">*</span> hf <span class="op">*</span> dot <span class="op">/</span> D   <span class="co"># closed-form RMSNorm backward</span></span>
+<span id="cb197-45"><a href="#cb197-45" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> gh <span class="kw">is</span> <span class="kw">not</span> <span class="va">None</span>:</span>
+<span id="cb197-46"><a href="#cb197-46" aria-hidden="true" tabindex="-1"></a>            dh <span class="op">=</span> dh <span class="op">+</span> gh.<span class="bu">float</span>()                   <span class="co"># add the gradient that came through the residual stream</span></span>
+<span id="cb197-47"><a href="#cb197-47" aria-hidden="true" tabindex="-1"></a>        dw <span class="op">=</span> (gyf <span class="op">*</span> hf <span class="op">*</span> rstd[:, <span class="va">None</span>]).<span class="bu">sum</span>(<span class="dv">0</span>)</span>
+<span id="cb197-48"><a href="#cb197-48" aria-hidden="true" tabindex="-1"></a>        <span class="co"># The 4 forward inputs (x, r, w, eps) need 4 gradients in the same order. Since h = x + r, dh is the gradient of both x and r.</span></span>
+<span id="cb197-49"><a href="#cb197-49" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> dh.to(h.dtype), dh.to(h.dtype), dw.to(w.dtype), <span class="va">None</span></span>
+<span id="cb197-50"><a href="#cb197-50" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb197-51"><a href="#cb197-51" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> fused_add_rmsnorm_op(x, r, w, eps<span class="op">=</span><span class="fl">1e-6</span>):         <span class="co"># public API: training and inference paths are separate</span></span>
+<span id="cb197-52"><a href="#cb197-52" aria-hidden="true" tabindex="-1"></a>    <span class="cf">assert</span> x.is_contiguous() <span class="kw">and</span> r.is_contiguous() <span class="kw">and</span> w.is_contiguous()   <span class="co"># the kernel takes no strides (cost of .contiguous(): section 7)</span></span>
+<span id="cb197-53"><a href="#cb197-53" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> torch.is_grad_enabled() <span class="kw">and</span> <span class="bu">any</span>(t.requires_grad <span class="cf">for</span> t <span class="kw">in</span> (x, r, w)):   <span class="co"># even if only w (a trained parameter) needs grad, use the Function</span></span>
+<span id="cb197-54"><a href="#cb197-54" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> FusedAddRMSNorm.<span class="bu">apply</span>(x, r, w, eps)</span>
+<span id="cb197-55"><a href="#cb197-55" aria-hidden="true" tabindex="-1"></a>    y, h, _ <span class="op">=</span> fused_add_rmsnorm_cute(x, r, w, eps)    <span class="co"># inference: forward only, no save_for_backward</span></span>
+<span id="cb197-56"><a href="#cb197-56" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> y, h</span></code></pre></div>
 </div>
 <p>Spot-checking row 1 with
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>h</mi><mo>=</mo><mo stretchy="false" form="prefix">[</mo><mn>1.5</mn><mo>,</mo><mi>−</mi><mn>1.5</mn><mo>,</mo><mn>2</mn><mo>,</mo><mi>−</mi><mn>3</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">h = [1.5, -1.5, 2, -3]</annotation></semantics></math>,
@@ -2360,29 +2360,29 @@ limit <code>0.1</code>):</p>
 <p>test_fused_rmsnorm.py · reference comparison skeleton ·
 GPU-runnable</p>
 </div>
-<div class="sourceCode" id="cb202"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb202-1"><a href="#cb202-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> torch</span>
-<span id="cb202-2"><a href="#cb202-2" aria-hidden="true" tabindex="-1"></a><span class="co"># Assume FusedAddRMSNorm is imported from autograd_bridge_cute.py of section 4 above (from autograd_bridge_cute import FusedAddRMSNorm)</span></span>
-<span id="cb202-3"><a href="#cb202-3" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb202-4"><a href="#cb202-4" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> rmsnorm_ref(x, r, w, eps<span class="op">=</span><span class="fl">1e-6</span>):                 <span class="co"># reference implementation computed in float64</span></span>
-<span id="cb202-5"><a href="#cb202-5" aria-hidden="true" tabindex="-1"></a>    h <span class="op">=</span> x.double() <span class="op">+</span> r.double()</span>
-<span id="cb202-6"><a href="#cb202-6" aria-hidden="true" tabindex="-1"></a>    rstd <span class="op">=</span> torch.rsqrt(h.<span class="bu">pow</span>(<span class="dv">2</span>).mean(<span class="op">-</span><span class="dv">1</span>, keepdim<span class="op">=</span><span class="va">True</span>) <span class="op">+</span> eps)</span>
-<span id="cb202-7"><a href="#cb202-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> (h <span class="op">*</span> rstd <span class="op">*</span> w.double()), h</span>
-<span id="cb202-8"><a href="#cb202-8" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb202-9"><a href="#cb202-9" aria-hidden="true" tabindex="-1"></a><span class="at">@torch.no_grad</span>()</span>
-<span id="cb202-10"><a href="#cb202-10" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> check_forward(M, D, dtype<span class="op">=</span>torch.bfloat16):</span>
-<span id="cb202-11"><a href="#cb202-11" aria-hidden="true" tabindex="-1"></a>    x, r <span class="op">=</span> (torch.randn(M, D, device<span class="op">=</span><span class="st">&quot;cuda&quot;</span>, dtype<span class="op">=</span>dtype) <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">2</span>))</span>
-<span id="cb202-12"><a href="#cb202-12" aria-hidden="true" tabindex="-1"></a>    w <span class="op">=</span> torch.randn(D, device<span class="op">=</span><span class="st">&quot;cuda&quot;</span>, dtype<span class="op">=</span>dtype)</span>
-<span id="cb202-13"><a href="#cb202-13" aria-hidden="true" tabindex="-1"></a>    y, h <span class="op">=</span> FusedAddRMSNorm.<span class="bu">apply</span>(x, r, w)</span>
-<span id="cb202-14"><a href="#cb202-14" aria-hidden="true" tabindex="-1"></a>    yr, hr <span class="op">=</span> rmsnorm_ref(x, r, w)</span>
-<span id="cb202-15"><a href="#cb202-15" aria-hidden="true" tabindex="-1"></a>    torch.testing.assert_close(y.double(), yr, atol<span class="op">=</span><span class="fl">5e-2</span>, rtol<span class="op">=</span><span class="fl">5e-2</span>)   <span class="co"># bf16: write the tolerance down explicitly</span></span>
-<span id="cb202-16"><a href="#cb202-16" aria-hidden="true" tabindex="-1"></a>    torch.testing.assert_close(h.double(), hr, atol<span class="op">=</span><span class="fl">5e-2</span>, rtol<span class="op">=</span><span class="fl">5e-2</span>)   <span class="co"># check h with the same tolerance (use hr)</span></span>
-<span id="cb202-17"><a href="#cb202-17" aria-hidden="true" tabindex="-1"></a>    <span class="cf">assert</span> torch.isfinite(y).<span class="bu">all</span>()</span>
-<span id="cb202-18"><a href="#cb202-18" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb202-19"><a href="#cb202-19" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> M, D <span class="kw">in</span> [(<span class="dv">1</span>, <span class="dv">4096</span>), (<span class="dv">7</span>, <span class="dv">5000</span>), (<span class="dv">4096</span>, <span class="dv">4096</span>), (<span class="dv">3</span>, <span class="dv">16384</span>)]:   <span class="co"># M=1, D not a power of 2, large D</span></span>
-<span id="cb202-20"><a href="#cb202-20" aria-hidden="true" tabindex="-1"></a>    check_forward(M, D)</span>
-<span id="cb202-21"><a href="#cb202-21" aria-hidden="true" tabindex="-1"></a><span class="co"># backward: feed the same inputs with requires_grad=True, call (y.float().sum() + h.float().sum()).backward(), then</span></span>
-<span id="cb202-22"><a href="#cb202-22" aria-hidden="true" tabindex="-1"></a><span class="co">#           compare x.grad, r.grad, w.grad one by one with the autograd result of the float64 reference.</span></span></code></pre></div>
+<div class="sourceCode" id="cb198"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb198-1"><a href="#cb198-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> torch</span>
+<span id="cb198-2"><a href="#cb198-2" aria-hidden="true" tabindex="-1"></a><span class="co"># Assume FusedAddRMSNorm is imported from autograd_bridge_cute.py of section 4 above (from autograd_bridge_cute import FusedAddRMSNorm)</span></span>
+<span id="cb198-3"><a href="#cb198-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb198-4"><a href="#cb198-4" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> rmsnorm_ref(x, r, w, eps<span class="op">=</span><span class="fl">1e-6</span>):                 <span class="co"># reference implementation computed in float64</span></span>
+<span id="cb198-5"><a href="#cb198-5" aria-hidden="true" tabindex="-1"></a>    h <span class="op">=</span> x.double() <span class="op">+</span> r.double()</span>
+<span id="cb198-6"><a href="#cb198-6" aria-hidden="true" tabindex="-1"></a>    rstd <span class="op">=</span> torch.rsqrt(h.<span class="bu">pow</span>(<span class="dv">2</span>).mean(<span class="op">-</span><span class="dv">1</span>, keepdim<span class="op">=</span><span class="va">True</span>) <span class="op">+</span> eps)</span>
+<span id="cb198-7"><a href="#cb198-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> (h <span class="op">*</span> rstd <span class="op">*</span> w.double()), h</span>
+<span id="cb198-8"><a href="#cb198-8" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb198-9"><a href="#cb198-9" aria-hidden="true" tabindex="-1"></a><span class="at">@torch.no_grad</span>()</span>
+<span id="cb198-10"><a href="#cb198-10" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> check_forward(M, D, dtype<span class="op">=</span>torch.bfloat16):</span>
+<span id="cb198-11"><a href="#cb198-11" aria-hidden="true" tabindex="-1"></a>    x, r <span class="op">=</span> (torch.randn(M, D, device<span class="op">=</span><span class="st">&quot;cuda&quot;</span>, dtype<span class="op">=</span>dtype) <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">2</span>))</span>
+<span id="cb198-12"><a href="#cb198-12" aria-hidden="true" tabindex="-1"></a>    w <span class="op">=</span> torch.randn(D, device<span class="op">=</span><span class="st">&quot;cuda&quot;</span>, dtype<span class="op">=</span>dtype)</span>
+<span id="cb198-13"><a href="#cb198-13" aria-hidden="true" tabindex="-1"></a>    y, h <span class="op">=</span> FusedAddRMSNorm.<span class="bu">apply</span>(x, r, w)</span>
+<span id="cb198-14"><a href="#cb198-14" aria-hidden="true" tabindex="-1"></a>    yr, hr <span class="op">=</span> rmsnorm_ref(x, r, w)</span>
+<span id="cb198-15"><a href="#cb198-15" aria-hidden="true" tabindex="-1"></a>    torch.testing.assert_close(y.double(), yr, atol<span class="op">=</span><span class="fl">5e-2</span>, rtol<span class="op">=</span><span class="fl">5e-2</span>)   <span class="co"># bf16: write the tolerance down explicitly</span></span>
+<span id="cb198-16"><a href="#cb198-16" aria-hidden="true" tabindex="-1"></a>    torch.testing.assert_close(h.double(), hr, atol<span class="op">=</span><span class="fl">5e-2</span>, rtol<span class="op">=</span><span class="fl">5e-2</span>)   <span class="co"># check h with the same tolerance (use hr)</span></span>
+<span id="cb198-17"><a href="#cb198-17" aria-hidden="true" tabindex="-1"></a>    <span class="cf">assert</span> torch.isfinite(y).<span class="bu">all</span>()</span>
+<span id="cb198-18"><a href="#cb198-18" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb198-19"><a href="#cb198-19" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> M, D <span class="kw">in</span> [(<span class="dv">1</span>, <span class="dv">4096</span>), (<span class="dv">7</span>, <span class="dv">5000</span>), (<span class="dv">4096</span>, <span class="dv">4096</span>), (<span class="dv">3</span>, <span class="dv">16384</span>)]:   <span class="co"># M=1, D not a power of 2, large D</span></span>
+<span id="cb198-20"><a href="#cb198-20" aria-hidden="true" tabindex="-1"></a>    check_forward(M, D)</span>
+<span id="cb198-21"><a href="#cb198-21" aria-hidden="true" tabindex="-1"></a><span class="co"># backward: feed the same inputs with requires_grad=True, call (y.float().sum() + h.float().sum()).backward(), then</span></span>
+<span id="cb198-22"><a href="#cb198-22" aria-hidden="true" tabindex="-1"></a><span class="co">#           compare x.grad, r.grad, w.grad one by one with the autograd result of the float64 reference.</span></span></code></pre></div>
 </div>
 </section>
 </section>
@@ -2842,9 +2842,9 @@ companion byte analyzer:</p>
 <div class="code-title">
 <p>shell</p>
 </div>
-<div class="sourceCode" id="cb203"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb203-1"><a href="#cb203-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch10_fused_rmsnorm_triton.py</span>
-<span id="cb203-2"><a href="#cb203-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch10_cute_fusion_b300.py   <span class="co"># NVIDIA B300 (nvidia-cutlass-dsl 4.9.0)</span></span></code></pre></div>
+<div class="sourceCode" id="cb199"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb199-1"><a href="#cb199-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch10_fused_rmsnorm_triton.py</span>
+<span id="cb199-2"><a href="#cb199-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch10_cute_fusion_b300.py   <span class="co"># NVIDIA B300 (nvidia-cutlass-dsl 4.9.0)</span></span></code></pre></div>
 </div>
 <p><strong>Exercise ex10 (<code>ex10_fusion_traffic.md</code>,
 <code>exercises.html#ex10</code>):</strong> Seven auto-graded problems
@@ -2854,8 +2854,8 @@ programmatic traffic accounting:</p>
 <div class="code-title">
 <p>shell</p>
 </div>
-<div class="sourceCode" id="cb204"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb204-1"><a href="#cb204-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-m</span> pytest exercises/test_part2.py <span class="at">-k</span> ex10 <span class="at">-q</span></span></code></pre></div>
+<div class="sourceCode" id="cb200"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb200-1"><a href="#cb200-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-m</span> pytest exercises/test_part2.py <span class="at">-k</span> ex10 <span class="at">-q</span></span></code></pre></div>
 </div>
 <section id="ch10:b300-measured" class="level3 unnumbered">
 <h3 class="unnumbered">Measured: this lab on NVIDIA B300</h3>
@@ -3200,8 +3200,8 @@ per kernel.</p>
 <div class="code-title">
 <p>Practice problem tests · run from the book root</p>
 </div>
-<div class="sourceCode" id="cb207"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb207-1"><a href="#cb207-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-m</span> pytest <span class="at">-q</span> exercises/test_practice_ch10.py</span></code></pre></div>
+<div class="sourceCode" id="cb203"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb203-1"><a href="#cb203-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-m</span> pytest <span class="at">-q</span> exercises/test_practice_ch10.py</span></code></pre></div>
 </div>
 </div>
 <div class="practice">
@@ -3225,20 +3225,20 @@ are “a bit too big”.</p>
 <div class="code-title">
 <p>buggy_rmsnorm.py · code to review</p>
 </div>
-<div class="sourceCode" id="cb208"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb208-1"><a href="#cb208-1" aria-hidden="true" tabindex="-1"></a><span class="at">@triton.autotune</span>(</span>
-<span id="cb208-2"><a href="#cb208-2" aria-hidden="true" tabindex="-1"></a>    configs<span class="op">=</span>[triton.Config({<span class="st">&quot;BLOCK&quot;</span>: b}, num_warps<span class="op">=</span>w) <span class="cf">for</span> b <span class="kw">in</span> (<span class="dv">1024</span>, <span class="dv">2048</span>, <span class="dv">4096</span>) <span class="cf">for</span> w <span class="kw">in</span> (<span class="dv">4</span>, <span class="dv">8</span>)],</span>
-<span id="cb208-3"><a href="#cb208-3" aria-hidden="true" tabindex="-1"></a>    key<span class="op">=</span>[<span class="st">&quot;D&quot;</span>],</span>
-<span id="cb208-4"><a href="#cb208-4" aria-hidden="true" tabindex="-1"></a>)</span>
-<span id="cb208-5"><a href="#cb208-5" aria-hidden="true" tabindex="-1"></a><span class="at">@triton.jit</span></span>
-<span id="cb208-6"><a href="#cb208-6" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> rmsnorm_kernel(X, W, Y, D, eps, BLOCK: tl.constexpr):</span>
-<span id="cb208-7"><a href="#cb208-7" aria-hidden="true" tabindex="-1"></a>    row <span class="op">=</span> tl.program_id(<span class="dv">0</span>)</span>
-<span id="cb208-8"><a href="#cb208-8" aria-hidden="true" tabindex="-1"></a>    cols <span class="op">=</span> tl.arange(<span class="dv">0</span>, BLOCK)</span>
-<span id="cb208-9"><a href="#cb208-9" aria-hidden="true" tabindex="-1"></a>    m <span class="op">=</span> cols <span class="op">&lt;</span> D</span>
-<span id="cb208-10"><a href="#cb208-10" aria-hidden="true" tabindex="-1"></a>    x <span class="op">=</span> tl.load(X <span class="op">+</span> row <span class="op">*</span> D <span class="op">+</span> cols, mask<span class="op">=</span>m, other<span class="op">=</span><span class="fl">0.0</span>).to(tl.float32)</span>
-<span id="cb208-11"><a href="#cb208-11" aria-hidden="true" tabindex="-1"></a>    w <span class="op">=</span> tl.load(W <span class="op">+</span> cols, mask<span class="op">=</span>m, other<span class="op">=</span><span class="fl">0.0</span>).to(tl.float32)</span>
-<span id="cb208-12"><a href="#cb208-12" aria-hidden="true" tabindex="-1"></a>    rstd <span class="op">=</span> <span class="fl">1.0</span> <span class="op">/</span> tl.sqrt(tl.<span class="bu">sum</span>(x <span class="op">*</span> x, axis<span class="op">=</span><span class="dv">0</span>) <span class="op">/</span> BLOCK <span class="op">+</span> eps)     <span class="co"># ← one suspicious line</span></span>
-<span id="cb208-13"><a href="#cb208-13" aria-hidden="true" tabindex="-1"></a>    tl.store(Y <span class="op">+</span> row <span class="op">*</span> D <span class="op">+</span> cols, (x <span class="op">*</span> rstd <span class="op">*</span> w).to(Y.dtype.element_ty), mask<span class="op">=</span>m)</span></code></pre></div>
+<div class="sourceCode" id="cb204"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb204-1"><a href="#cb204-1" aria-hidden="true" tabindex="-1"></a><span class="at">@triton.autotune</span>(</span>
+<span id="cb204-2"><a href="#cb204-2" aria-hidden="true" tabindex="-1"></a>    configs<span class="op">=</span>[triton.Config({<span class="st">&quot;BLOCK&quot;</span>: b}, num_warps<span class="op">=</span>w) <span class="cf">for</span> b <span class="kw">in</span> (<span class="dv">1024</span>, <span class="dv">2048</span>, <span class="dv">4096</span>) <span class="cf">for</span> w <span class="kw">in</span> (<span class="dv">4</span>, <span class="dv">8</span>)],</span>
+<span id="cb204-3"><a href="#cb204-3" aria-hidden="true" tabindex="-1"></a>    key<span class="op">=</span>[<span class="st">&quot;D&quot;</span>],</span>
+<span id="cb204-4"><a href="#cb204-4" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb204-5"><a href="#cb204-5" aria-hidden="true" tabindex="-1"></a><span class="at">@triton.jit</span></span>
+<span id="cb204-6"><a href="#cb204-6" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> rmsnorm_kernel(X, W, Y, D, eps, BLOCK: tl.constexpr):</span>
+<span id="cb204-7"><a href="#cb204-7" aria-hidden="true" tabindex="-1"></a>    row <span class="op">=</span> tl.program_id(<span class="dv">0</span>)</span>
+<span id="cb204-8"><a href="#cb204-8" aria-hidden="true" tabindex="-1"></a>    cols <span class="op">=</span> tl.arange(<span class="dv">0</span>, BLOCK)</span>
+<span id="cb204-9"><a href="#cb204-9" aria-hidden="true" tabindex="-1"></a>    m <span class="op">=</span> cols <span class="op">&lt;</span> D</span>
+<span id="cb204-10"><a href="#cb204-10" aria-hidden="true" tabindex="-1"></a>    x <span class="op">=</span> tl.load(X <span class="op">+</span> row <span class="op">*</span> D <span class="op">+</span> cols, mask<span class="op">=</span>m, other<span class="op">=</span><span class="fl">0.0</span>).to(tl.float32)</span>
+<span id="cb204-11"><a href="#cb204-11" aria-hidden="true" tabindex="-1"></a>    w <span class="op">=</span> tl.load(W <span class="op">+</span> cols, mask<span class="op">=</span>m, other<span class="op">=</span><span class="fl">0.0</span>).to(tl.float32)</span>
+<span id="cb204-12"><a href="#cb204-12" aria-hidden="true" tabindex="-1"></a>    rstd <span class="op">=</span> <span class="fl">1.0</span> <span class="op">/</span> tl.sqrt(tl.<span class="bu">sum</span>(x <span class="op">*</span> x, axis<span class="op">=</span><span class="dv">0</span>) <span class="op">/</span> BLOCK <span class="op">+</span> eps)     <span class="co"># ← one suspicious line</span></span>
+<span id="cb204-13"><a href="#cb204-13" aria-hidden="true" tabindex="-1"></a>    tl.store(Y <span class="op">+</span> row <span class="op">*</span> D <span class="op">+</span> cols, (x <span class="op">*</span> rstd <span class="op">*</span> w).to(Y.dtype.element_ty), mask<span class="op">=</span>m)</span></code></pre></div>
 </div>
 <p>(a) Find the two bugs. At D = 8192, what share of a row does each
 config handle?</p>
@@ -3339,24 +3339,24 @@ a float64 reference.</p>
 <div class="code-title">
 <p>fixed_rmsnorm.py</p>
 </div>
-<div class="sourceCode" id="cb209"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb209-1"><a href="#cb209-1" aria-hidden="true" tabindex="-1"></a><span class="at">@triton.autotune</span>(configs<span class="op">=</span>[triton.Config({}, num_warps<span class="op">=</span>w) <span class="cf">for</span> w <span class="kw">in</span> (<span class="dv">4</span>, <span class="dv">8</span>, <span class="dv">16</span>)], key<span class="op">=</span>[<span class="st">&quot;D&quot;</span>])</span>
-<span id="cb209-2"><a href="#cb209-2" aria-hidden="true" tabindex="-1"></a><span class="at">@triton.jit</span></span>
-<span id="cb209-3"><a href="#cb209-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> rmsnorm_kernel(X, W, Y, D, eps, BLOCK: tl.constexpr):</span>
-<span id="cb209-4"><a href="#cb209-4" aria-hidden="true" tabindex="-1"></a>    ...</span>
-<span id="cb209-5"><a href="#cb209-5" aria-hidden="true" tabindex="-1"></a>    rstd <span class="op">=</span> <span class="fl">1.0</span> <span class="op">/</span> tl.sqrt(tl.<span class="bu">sum</span>(x <span class="op">*</span> x, axis<span class="op">=</span><span class="dv">0</span>) <span class="op">/</span> D <span class="op">+</span> eps)         <span class="co"># the divisor is the real column count D</span></span>
-<span id="cb209-6"><a href="#cb209-6" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb209-7"><a href="#cb209-7" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> rmsnorm(x, w, eps<span class="op">=</span><span class="fl">1e-6</span>):</span>
-<span id="cb209-8"><a href="#cb209-8" aria-hidden="true" tabindex="-1"></a>    M, D <span class="op">=</span> x.shape</span>
-<span id="cb209-9"><a href="#cb209-9" aria-hidden="true" tabindex="-1"></a>    BLOCK <span class="op">=</span> triton.next_power_of_2(D)</span>
-<span id="cb209-10"><a href="#cb209-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">assert</span> BLOCK <span class="op">&gt;=</span> D, <span class="st">&quot;a single-pass kernel needs the whole row to fit in BLOCK&quot;</span></span>
-<span id="cb209-11"><a href="#cb209-11" aria-hidden="true" tabindex="-1"></a>    y <span class="op">=</span> torch.empty_like(x)</span>
-<span id="cb209-12"><a href="#cb209-12" aria-hidden="true" tabindex="-1"></a>    rmsnorm_kernel[(M,)](x, w, y, D, eps, BLOCK<span class="op">=</span>BLOCK)</span>
-<span id="cb209-13"><a href="#cb209-13" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> y</span>
-<span id="cb209-14"><a href="#cb209-14" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb209-15"><a href="#cb209-15" aria-hidden="true" tabindex="-1"></a><span class="co"># Regression test: always include a D that is not a power of 2 and a large D, and compare with a float64 reference.</span></span>
-<span id="cb209-16"><a href="#cb209-16" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> M, D <span class="kw">in</span> [(<span class="dv">1</span>, <span class="dv">4096</span>), (<span class="dv">7</span>, <span class="dv">5000</span>), (<span class="dv">3</span>, <span class="dv">8192</span>), (<span class="dv">2</span>, <span class="dv">12288</span>)]:</span>
-<span id="cb209-17"><a href="#cb209-17" aria-hidden="true" tabindex="-1"></a>    ...   <span class="co"># torch.testing.assert_close(y.double(), ref, atol=2e-2, rtol=2e-2) and torch.isfinite(y).all()</span></span></code></pre></div>
+<div class="sourceCode" id="cb205"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb205-1"><a href="#cb205-1" aria-hidden="true" tabindex="-1"></a><span class="at">@triton.autotune</span>(configs<span class="op">=</span>[triton.Config({}, num_warps<span class="op">=</span>w) <span class="cf">for</span> w <span class="kw">in</span> (<span class="dv">4</span>, <span class="dv">8</span>, <span class="dv">16</span>)], key<span class="op">=</span>[<span class="st">&quot;D&quot;</span>])</span>
+<span id="cb205-2"><a href="#cb205-2" aria-hidden="true" tabindex="-1"></a><span class="at">@triton.jit</span></span>
+<span id="cb205-3"><a href="#cb205-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> rmsnorm_kernel(X, W, Y, D, eps, BLOCK: tl.constexpr):</span>
+<span id="cb205-4"><a href="#cb205-4" aria-hidden="true" tabindex="-1"></a>    ...</span>
+<span id="cb205-5"><a href="#cb205-5" aria-hidden="true" tabindex="-1"></a>    rstd <span class="op">=</span> <span class="fl">1.0</span> <span class="op">/</span> tl.sqrt(tl.<span class="bu">sum</span>(x <span class="op">*</span> x, axis<span class="op">=</span><span class="dv">0</span>) <span class="op">/</span> D <span class="op">+</span> eps)         <span class="co"># the divisor is the real column count D</span></span>
+<span id="cb205-6"><a href="#cb205-6" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb205-7"><a href="#cb205-7" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> rmsnorm(x, w, eps<span class="op">=</span><span class="fl">1e-6</span>):</span>
+<span id="cb205-8"><a href="#cb205-8" aria-hidden="true" tabindex="-1"></a>    M, D <span class="op">=</span> x.shape</span>
+<span id="cb205-9"><a href="#cb205-9" aria-hidden="true" tabindex="-1"></a>    BLOCK <span class="op">=</span> triton.next_power_of_2(D)</span>
+<span id="cb205-10"><a href="#cb205-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">assert</span> BLOCK <span class="op">&gt;=</span> D, <span class="st">&quot;a single-pass kernel needs the whole row to fit in BLOCK&quot;</span></span>
+<span id="cb205-11"><a href="#cb205-11" aria-hidden="true" tabindex="-1"></a>    y <span class="op">=</span> torch.empty_like(x)</span>
+<span id="cb205-12"><a href="#cb205-12" aria-hidden="true" tabindex="-1"></a>    rmsnorm_kernel[(M,)](x, w, y, D, eps, BLOCK<span class="op">=</span>BLOCK)</span>
+<span id="cb205-13"><a href="#cb205-13" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> y</span>
+<span id="cb205-14"><a href="#cb205-14" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb205-15"><a href="#cb205-15" aria-hidden="true" tabindex="-1"></a><span class="co"># Regression test: always include a D that is not a power of 2 and a large D, and compare with a float64 reference.</span></span>
+<span id="cb205-16"><a href="#cb205-16" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> M, D <span class="kw">in</span> [(<span class="dv">1</span>, <span class="dv">4096</span>), (<span class="dv">7</span>, <span class="dv">5000</span>), (<span class="dv">3</span>, <span class="dv">8192</span>), (<span class="dv">2</span>, <span class="dv">12288</span>)]:</span>
+<span id="cb205-17"><a href="#cb205-17" aria-hidden="true" tabindex="-1"></a>    ...   <span class="co"># torch.testing.assert_close(y.double(), ref, atol=2e-2, rtol=2e-2) and torch.isfinite(y).all()</span></span></code></pre></div>
 </div>
 <p>If D is so large that a row no longer fits in one program instance
 (the register budget), the design must change. Practice <a
@@ -3591,38 +3591,38 @@ in that best answer.</p></li>
 <div class="code-title">
 <p>Pick the buckets (pure Python)</p>
 </div>
-<div class="sourceCode" id="cb211"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb211-1"><a href="#cb211-1" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> collections <span class="im">import</span> Counter</span>
-<span id="cb211-2"><a href="#cb211-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb211-3"><a href="#cb211-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> best_buckets(lengths, k):</span>
-<span id="cb211-4"><a href="#cb211-4" aria-hidden="true" tabindex="-1"></a>    cnt <span class="op">=</span> Counter(lengths)</span>
-<span id="cb211-5"><a href="#cb211-5" aria-hidden="true" tabindex="-1"></a>    v <span class="op">=</span> <span class="bu">sorted</span>(cnt)                              <span class="co"># distinct lengths, ascending (n of them)</span></span>
-<span id="cb211-6"><a href="#cb211-6" aria-hidden="true" tabindex="-1"></a>    n <span class="op">=</span> <span class="bu">len</span>(v)</span>
-<span id="cb211-7"><a href="#cb211-7" aria-hidden="true" tabindex="-1"></a>    pc <span class="op">=</span> [<span class="dv">0</span>] <span class="op">*</span> (n <span class="op">+</span> <span class="dv">1</span>)                           <span class="co"># pc[j] = number of requests with lengths v[0..j-1]</span></span>
-<span id="cb211-8"><a href="#cb211-8" aria-hidden="true" tabindex="-1"></a>    pw <span class="op">=</span> [<span class="dv">0</span>] <span class="op">*</span> (n <span class="op">+</span> <span class="dv">1</span>)                           <span class="co"># pw[j] = sum of (count × length) over v[0..j-1]</span></span>
-<span id="cb211-9"><a href="#cb211-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> i <span class="kw">in</span> <span class="bu">range</span>(n):</span>
-<span id="cb211-10"><a href="#cb211-10" aria-hidden="true" tabindex="-1"></a>        pc[i <span class="op">+</span> <span class="dv">1</span>] <span class="op">=</span> pc[i] <span class="op">+</span> cnt[v[i]]</span>
-<span id="cb211-11"><a href="#cb211-11" aria-hidden="true" tabindex="-1"></a>        pw[i <span class="op">+</span> <span class="dv">1</span>] <span class="op">=</span> pw[i] <span class="op">+</span> cnt[v[i]] <span class="op">*</span> v[i]</span>
-<span id="cb211-12"><a href="#cb211-12" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb211-13"><a href="#cb211-13" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> cost(i, j):                              <span class="co"># waste of padding all of v[i..j] up to v[j]</span></span>
-<span id="cb211-14"><a href="#cb211-14" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> (pc[j <span class="op">+</span> <span class="dv">1</span>] <span class="op">-</span> pc[i]) <span class="op">*</span> v[j] <span class="op">-</span> (pw[j <span class="op">+</span> <span class="dv">1</span>] <span class="op">-</span> pw[i])</span>
-<span id="cb211-15"><a href="#cb211-15" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb211-16"><a href="#cb211-16" aria-hidden="true" tabindex="-1"></a>    INF <span class="op">=</span> <span class="bu">float</span>(<span class="st">&quot;inf&quot;</span>)</span>
-<span id="cb211-17"><a href="#cb211-17" aria-hidden="true" tabindex="-1"></a>    best <span class="op">=</span> [[INF] <span class="op">*</span> (n <span class="op">+</span> <span class="dv">1</span>) <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(k <span class="op">+</span> <span class="dv">1</span>)]</span>
-<span id="cb211-18"><a href="#cb211-18" aria-hidden="true" tabindex="-1"></a>    cut <span class="op">=</span> [[<span class="dv">0</span>] <span class="op">*</span> (n <span class="op">+</span> <span class="dv">1</span>) <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(k <span class="op">+</span> <span class="dv">1</span>)]</span>
-<span id="cb211-19"><a href="#cb211-19" aria-hidden="true" tabindex="-1"></a>    best[<span class="dv">0</span>][<span class="dv">0</span>] <span class="op">=</span> <span class="dv">0</span></span>
-<span id="cb211-20"><a href="#cb211-20" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> g <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">1</span>, k <span class="op">+</span> <span class="dv">1</span>):                    <span class="co"># least waste to cover the first j lengths with g ranges</span></span>
-<span id="cb211-21"><a href="#cb211-21" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> j <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">1</span>, n <span class="op">+</span> <span class="dv">1</span>):</span>
-<span id="cb211-22"><a href="#cb211-22" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> i <span class="kw">in</span> <span class="bu">range</span>(g <span class="op">-</span> <span class="dv">1</span>, j):            <span class="co"># the last range is v[i..j-1]</span></span>
-<span id="cb211-23"><a href="#cb211-23" aria-hidden="true" tabindex="-1"></a>                val <span class="op">=</span> best[g <span class="op">-</span> <span class="dv">1</span>][i] <span class="op">+</span> cost(i, j <span class="op">-</span> <span class="dv">1</span>)</span>
-<span id="cb211-24"><a href="#cb211-24" aria-hidden="true" tabindex="-1"></a>                <span class="cf">if</span> val <span class="op">&lt;</span> best[g][j]:</span>
-<span id="cb211-25"><a href="#cb211-25" aria-hidden="true" tabindex="-1"></a>                    best[g][j], cut[g][j] <span class="op">=</span> val, i</span>
-<span id="cb211-26"><a href="#cb211-26" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb211-27"><a href="#cb211-27" aria-hidden="true" tabindex="-1"></a>    buckets, j <span class="op">=</span> [], n                           <span class="co"># trace back: start from best[k][n]</span></span>
-<span id="cb211-28"><a href="#cb211-28" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> g <span class="kw">in</span> <span class="bu">range</span>(k, <span class="dv">0</span>, <span class="op">-</span><span class="dv">1</span>):</span>
-<span id="cb211-29"><a href="#cb211-29" aria-hidden="true" tabindex="-1"></a>        buckets.append(v[j <span class="op">-</span> <span class="dv">1</span>])                 <span class="co"># the maximum of this range is the bucket</span></span>
-<span id="cb211-30"><a href="#cb211-30" aria-hidden="true" tabindex="-1"></a>        j <span class="op">=</span> cut[g][j]                            <span class="co"># move to the end of the previous range</span></span>
-<span id="cb211-31"><a href="#cb211-31" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">sorted</span>(buckets)</span></code></pre></div>
+<div class="sourceCode" id="cb207"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb207-1"><a href="#cb207-1" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> collections <span class="im">import</span> Counter</span>
+<span id="cb207-2"><a href="#cb207-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb207-3"><a href="#cb207-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> best_buckets(lengths, k):</span>
+<span id="cb207-4"><a href="#cb207-4" aria-hidden="true" tabindex="-1"></a>    cnt <span class="op">=</span> Counter(lengths)</span>
+<span id="cb207-5"><a href="#cb207-5" aria-hidden="true" tabindex="-1"></a>    v <span class="op">=</span> <span class="bu">sorted</span>(cnt)                              <span class="co"># distinct lengths, ascending (n of them)</span></span>
+<span id="cb207-6"><a href="#cb207-6" aria-hidden="true" tabindex="-1"></a>    n <span class="op">=</span> <span class="bu">len</span>(v)</span>
+<span id="cb207-7"><a href="#cb207-7" aria-hidden="true" tabindex="-1"></a>    pc <span class="op">=</span> [<span class="dv">0</span>] <span class="op">*</span> (n <span class="op">+</span> <span class="dv">1</span>)                           <span class="co"># pc[j] = number of requests with lengths v[0..j-1]</span></span>
+<span id="cb207-8"><a href="#cb207-8" aria-hidden="true" tabindex="-1"></a>    pw <span class="op">=</span> [<span class="dv">0</span>] <span class="op">*</span> (n <span class="op">+</span> <span class="dv">1</span>)                           <span class="co"># pw[j] = sum of (count × length) over v[0..j-1]</span></span>
+<span id="cb207-9"><a href="#cb207-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> i <span class="kw">in</span> <span class="bu">range</span>(n):</span>
+<span id="cb207-10"><a href="#cb207-10" aria-hidden="true" tabindex="-1"></a>        pc[i <span class="op">+</span> <span class="dv">1</span>] <span class="op">=</span> pc[i] <span class="op">+</span> cnt[v[i]]</span>
+<span id="cb207-11"><a href="#cb207-11" aria-hidden="true" tabindex="-1"></a>        pw[i <span class="op">+</span> <span class="dv">1</span>] <span class="op">=</span> pw[i] <span class="op">+</span> cnt[v[i]] <span class="op">*</span> v[i]</span>
+<span id="cb207-12"><a href="#cb207-12" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb207-13"><a href="#cb207-13" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> cost(i, j):                              <span class="co"># waste of padding all of v[i..j] up to v[j]</span></span>
+<span id="cb207-14"><a href="#cb207-14" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> (pc[j <span class="op">+</span> <span class="dv">1</span>] <span class="op">-</span> pc[i]) <span class="op">*</span> v[j] <span class="op">-</span> (pw[j <span class="op">+</span> <span class="dv">1</span>] <span class="op">-</span> pw[i])</span>
+<span id="cb207-15"><a href="#cb207-15" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb207-16"><a href="#cb207-16" aria-hidden="true" tabindex="-1"></a>    INF <span class="op">=</span> <span class="bu">float</span>(<span class="st">&quot;inf&quot;</span>)</span>
+<span id="cb207-17"><a href="#cb207-17" aria-hidden="true" tabindex="-1"></a>    best <span class="op">=</span> [[INF] <span class="op">*</span> (n <span class="op">+</span> <span class="dv">1</span>) <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(k <span class="op">+</span> <span class="dv">1</span>)]</span>
+<span id="cb207-18"><a href="#cb207-18" aria-hidden="true" tabindex="-1"></a>    cut <span class="op">=</span> [[<span class="dv">0</span>] <span class="op">*</span> (n <span class="op">+</span> <span class="dv">1</span>) <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(k <span class="op">+</span> <span class="dv">1</span>)]</span>
+<span id="cb207-19"><a href="#cb207-19" aria-hidden="true" tabindex="-1"></a>    best[<span class="dv">0</span>][<span class="dv">0</span>] <span class="op">=</span> <span class="dv">0</span></span>
+<span id="cb207-20"><a href="#cb207-20" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> g <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">1</span>, k <span class="op">+</span> <span class="dv">1</span>):                    <span class="co"># least waste to cover the first j lengths with g ranges</span></span>
+<span id="cb207-21"><a href="#cb207-21" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> j <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">1</span>, n <span class="op">+</span> <span class="dv">1</span>):</span>
+<span id="cb207-22"><a href="#cb207-22" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> i <span class="kw">in</span> <span class="bu">range</span>(g <span class="op">-</span> <span class="dv">1</span>, j):            <span class="co"># the last range is v[i..j-1]</span></span>
+<span id="cb207-23"><a href="#cb207-23" aria-hidden="true" tabindex="-1"></a>                val <span class="op">=</span> best[g <span class="op">-</span> <span class="dv">1</span>][i] <span class="op">+</span> cost(i, j <span class="op">-</span> <span class="dv">1</span>)</span>
+<span id="cb207-24"><a href="#cb207-24" aria-hidden="true" tabindex="-1"></a>                <span class="cf">if</span> val <span class="op">&lt;</span> best[g][j]:</span>
+<span id="cb207-25"><a href="#cb207-25" aria-hidden="true" tabindex="-1"></a>                    best[g][j], cut[g][j] <span class="op">=</span> val, i</span>
+<span id="cb207-26"><a href="#cb207-26" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb207-27"><a href="#cb207-27" aria-hidden="true" tabindex="-1"></a>    buckets, j <span class="op">=</span> [], n                           <span class="co"># trace back: start from best[k][n]</span></span>
+<span id="cb207-28"><a href="#cb207-28" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> g <span class="kw">in</span> <span class="bu">range</span>(k, <span class="dv">0</span>, <span class="op">-</span><span class="dv">1</span>):</span>
+<span id="cb207-29"><a href="#cb207-29" aria-hidden="true" tabindex="-1"></a>        buckets.append(v[j <span class="op">-</span> <span class="dv">1</span>])                 <span class="co"># the maximum of this range is the bucket</span></span>
+<span id="cb207-30"><a href="#cb207-30" aria-hidden="true" tabindex="-1"></a>        j <span class="op">=</span> cut[g][j]                            <span class="co"># move to the end of the previous range</span></span>
+<span id="cb207-31"><a href="#cb207-31" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">sorted</span>(buckets)</span></code></pre></div>
 </div>
 <p>The time is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi mathvariant="script">𝒪</mi><mo stretchy="false" form="prefix">(</mo><mi>k</mi><msup><mi>n</mi><mn>2</mn></msup><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\mathcal{O}(k n^2)</annotation></semantics></math>,
@@ -3673,14 +3673,14 @@ reference. The backward code was changed to this:</p>
 <div class="code-title">
 <p>pr_backward.py · code to review (it also runs on CPU)</p>
 </div>
-<div class="sourceCode" id="cb212"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb212-1"><a href="#cb212-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> backward(ctx, gy, gh):</span>
-<span id="cb212-2"><a href="#cb212-2" aria-hidden="true" tabindex="-1"></a>    h, rstd, w <span class="op">=</span> ctx.saved_tensors</span>
-<span id="cb212-3"><a href="#cb212-3" aria-hidden="true" tabindex="-1"></a>    gw_ <span class="op">=</span> gy.<span class="bu">float</span>() <span class="op">*</span> w.<span class="bu">float</span>()</span>
-<span id="cb212-4"><a href="#cb212-4" aria-hidden="true" tabindex="-1"></a>    dot <span class="op">=</span> (gw_ <span class="op">*</span> h.<span class="bu">float</span>()).<span class="bu">sum</span>(<span class="op">-</span><span class="dv">1</span>, keepdim<span class="op">=</span><span class="va">True</span>)</span>
-<span id="cb212-5"><a href="#cb212-5" aria-hidden="true" tabindex="-1"></a>    dh <span class="op">=</span> rstd[:, <span class="va">None</span>] <span class="op">*</span> gw_ <span class="op">-</span> rstd[:, <span class="va">None</span>] <span class="op">**</span> <span class="dv">3</span> <span class="op">*</span> h.<span class="bu">float</span>() <span class="op">*</span> dot        <span class="co"># ← A</span></span>
-<span id="cb212-6"><a href="#cb212-6" aria-hidden="true" tabindex="-1"></a>    dw <span class="op">=</span> (gy.<span class="bu">float</span>() <span class="op">*</span> h.<span class="bu">float</span>() <span class="op">*</span> rstd[:, <span class="va">None</span>]).<span class="bu">sum</span>(<span class="dv">0</span>)                    <span class="co"># (gh is not added) ← B</span></span>
-<span id="cb212-7"><a href="#cb212-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> dh.to(h.dtype), dh.to(h.dtype), dw.to(w.dtype), <span class="va">None</span></span></code></pre></div>
+<div class="sourceCode" id="cb208"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb208-1"><a href="#cb208-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> backward(ctx, gy, gh):</span>
+<span id="cb208-2"><a href="#cb208-2" aria-hidden="true" tabindex="-1"></a>    h, rstd, w <span class="op">=</span> ctx.saved_tensors</span>
+<span id="cb208-3"><a href="#cb208-3" aria-hidden="true" tabindex="-1"></a>    gw_ <span class="op">=</span> gy.<span class="bu">float</span>() <span class="op">*</span> w.<span class="bu">float</span>()</span>
+<span id="cb208-4"><a href="#cb208-4" aria-hidden="true" tabindex="-1"></a>    dot <span class="op">=</span> (gw_ <span class="op">*</span> h.<span class="bu">float</span>()).<span class="bu">sum</span>(<span class="op">-</span><span class="dv">1</span>, keepdim<span class="op">=</span><span class="va">True</span>)</span>
+<span id="cb208-5"><a href="#cb208-5" aria-hidden="true" tabindex="-1"></a>    dh <span class="op">=</span> rstd[:, <span class="va">None</span>] <span class="op">*</span> gw_ <span class="op">-</span> rstd[:, <span class="va">None</span>] <span class="op">**</span> <span class="dv">3</span> <span class="op">*</span> h.<span class="bu">float</span>() <span class="op">*</span> dot        <span class="co"># ← A</span></span>
+<span id="cb208-6"><a href="#cb208-6" aria-hidden="true" tabindex="-1"></a>    dw <span class="op">=</span> (gy.<span class="bu">float</span>() <span class="op">*</span> h.<span class="bu">float</span>() <span class="op">*</span> rstd[:, <span class="va">None</span>]).<span class="bu">sum</span>(<span class="dv">0</span>)                    <span class="co"># (gh is not added) ← B</span></span>
+<span id="cb208-7"><a href="#cb208-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> dh.to(h.dtype), dh.to(h.dtype), dw.to(w.dtype), <span class="va">None</span></span></code></pre></div>
 </div>
 <p>(a) Explain how to use <code>gradcheck</code> with float64 NumPy and
 a central difference. Here <code>gradcheck</code> is a test that
@@ -3916,50 +3916,50 @@ The sum is complete only when pass 1 ends.</p>
 <p>add_rmsnorm_two_pass_cute.py · CuTe Python two-pass store_h
 (labs/ch10_cute_fusion_b300.py)</p>
 </div>
-<div class="sourceCode" id="cb213"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb213-1"><a href="#cb213-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb213-2"><a href="#cb213-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> _add_rmsnorm_2pass_kernel(</span>
-<span id="cb213-3"><a href="#cb213-3" aria-hidden="true" tabindex="-1"></a>    mX: cute.Tensor, mR: cute.Tensor, mW: cute.Tensor,</span>
-<span id="cb213-4"><a href="#cb213-4" aria-hidden="true" tabindex="-1"></a>    mY: cute.Tensor, mH: cute.Tensor, mRstd: cute.Tensor,</span>
-<span id="cb213-5"><a href="#cb213-5" aria-hidden="true" tabindex="-1"></a>    D: cutlass.Int32, eps: cutlass.Float32,</span>
-<span id="cb213-6"><a href="#cb213-6" aria-hidden="true" tabindex="-1"></a>):</span>
-<span id="cb213-7"><a href="#cb213-7" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb213-8"><a href="#cb213-8" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
-<span id="cb213-9"><a href="#cb213-9" aria-hidden="true" tabindex="-1"></a>    row, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb213-10"><a href="#cb213-10" aria-hidden="true" tabindex="-1"></a>    lane, warp <span class="op">=</span> cute.arch.lane_idx(), cute.arch.warp_idx()</span>
-<span id="cb213-11"><a href="#cb213-11" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
-<span id="cb213-12"><a href="#cb213-12" aria-hidden="true" tabindex="-1"></a>    sWarp <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout((<span class="dv">8</span>,)), byte_alignment<span class="op">=</span><span class="dv">16</span>)</span>
-<span id="cb213-13"><a href="#cb213-13" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb213-14"><a href="#cb213-14" aria-hidden="true" tabindex="-1"></a>    acc <span class="op">=</span> cutlass.Float32(<span class="fl">0.0</span>)                           <span class="co"># O(1) scalar accumulator per thread</span></span>
-<span id="cb213-15"><a href="#cb213-15" aria-hidden="true" tabindex="-1"></a>    col <span class="op">=</span> tid</span>
-<span id="cb213-16"><a href="#cb213-16" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> col <span class="op">&lt;</span> D:                                       <span class="co"># pass 1: read x, r; store rounded h; sum h^2</span></span>
-<span id="cb213-17"><a href="#cb213-17" aria-hidden="true" tabindex="-1"></a>        hq <span class="op">=</span> cutlass.BFloat16(cutlass.Float32(mX[row, col]) <span class="op">+</span> cutlass.Float32(mR[row, col]))</span>
-<span id="cb213-18"><a href="#cb213-18" aria-hidden="true" tabindex="-1"></a>        mH[row, col] <span class="op">=</span> hq</span>
-<span id="cb213-19"><a href="#cb213-19" aria-hidden="true" tabindex="-1"></a>        hf <span class="op">=</span> cutlass.Float32(hq)                         <span class="co"># statistics from the exact BF16 value pass 2 reads</span></span>
-<span id="cb213-20"><a href="#cb213-20" aria-hidden="true" tabindex="-1"></a>        acc <span class="op">=</span> acc <span class="op">+</span> hf <span class="op">*</span> hf</span>
-<span id="cb213-21"><a href="#cb213-21" aria-hidden="true" tabindex="-1"></a>        col <span class="op">=</span> col <span class="op">+</span> bdim</span>
-<span id="cb213-22"><a href="#cb213-22" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb213-23"><a href="#cb213-23" aria-hidden="true" tabindex="-1"></a>    warp_sq <span class="op">=</span> cute.arch.warp_reduction_sum(acc)          <span class="co"># reduce only after pass 1 finishes</span></span>
-<span id="cb213-24"><a href="#cb213-24" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> lane <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb213-25"><a href="#cb213-25" aria-hidden="true" tabindex="-1"></a>        sWarp[warp] <span class="op">=</span> warp_sq</span>
-<span id="cb213-26"><a href="#cb213-26" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
-<span id="cb213-27"><a href="#cb213-27" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> warp <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb213-28"><a href="#cb213-28" aria-hidden="true" tabindex="-1"></a>        v <span class="op">=</span> sWarp[lane] <span class="cf">if</span> lane <span class="op">&lt;</span> <span class="dv">8</span> <span class="cf">else</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
-<span id="cb213-29"><a href="#cb213-29" aria-hidden="true" tabindex="-1"></a>        row_sq <span class="op">=</span> cute.arch.warp_reduction_sum(v)</span>
-<span id="cb213-30"><a href="#cb213-30" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> lane <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb213-31"><a href="#cb213-31" aria-hidden="true" tabindex="-1"></a>            rstd <span class="op">=</span> cute.math.rsqrt(row_sq <span class="op">/</span> cutlass.Float32(D) <span class="op">+</span> eps)</span>
-<span id="cb213-32"><a href="#cb213-32" aria-hidden="true" tabindex="-1"></a>            sWarp[<span class="dv">0</span>], mRstd[row] <span class="op">=</span> rstd, rstd</span>
-<span id="cb213-33"><a href="#cb213-33" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
-<span id="cb213-34"><a href="#cb213-34" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb213-35"><a href="#cb213-35" aria-hidden="true" tabindex="-1"></a>    rstd <span class="op">=</span> sWarp[<span class="dv">0</span>]</span>
-<span id="cb213-36"><a href="#cb213-36" aria-hidden="true" tabindex="-1"></a>    col <span class="op">=</span> tid</span>
-<span id="cb213-37"><a href="#cb213-37" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> col <span class="op">&lt;</span> D:                                       <span class="co"># pass 2: read h (store_h), read w, write y</span></span>
-<span id="cb213-38"><a href="#cb213-38" aria-hidden="true" tabindex="-1"></a>        mY[row, col] <span class="op">=</span> cutlass.BFloat16(cutlass.Float32(mH[row, col]) <span class="op">*</span> rstd <span class="op">*</span> cutlass.Float32(mW[col]))</span>
-<span id="cb213-39"><a href="#cb213-39" aria-hidden="true" tabindex="-1"></a>        col <span class="op">=</span> col <span class="op">+</span> bdim</span>
-<span id="cb213-40"><a href="#cb213-40" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb213-41"><a href="#cb213-41" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
-<span id="cb213-42"><a href="#cb213-42" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> _add_rmsnorm_2pass_jit(mX, mR, mW, mY, mH, mRstd, M: cutlass.Int32, D: cutlass.Int32, eps: cutlass.Float32):</span>
-<span id="cb213-43"><a href="#cb213-43" aria-hidden="true" tabindex="-1"></a>    _add_rmsnorm_2pass_kernel(mX, mR, mW, mY, mH, mRstd, D, eps).launch(grid<span class="op">=</span>(M, <span class="dv">1</span>, <span class="dv">1</span>), block<span class="op">=</span>(<span class="dv">256</span>, <span class="dv">1</span>, <span class="dv">1</span>))</span></code></pre></div>
+<div class="sourceCode" id="cb209"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb209-1"><a href="#cb209-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb209-2"><a href="#cb209-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> _add_rmsnorm_2pass_kernel(</span>
+<span id="cb209-3"><a href="#cb209-3" aria-hidden="true" tabindex="-1"></a>    mX: cute.Tensor, mR: cute.Tensor, mW: cute.Tensor,</span>
+<span id="cb209-4"><a href="#cb209-4" aria-hidden="true" tabindex="-1"></a>    mY: cute.Tensor, mH: cute.Tensor, mRstd: cute.Tensor,</span>
+<span id="cb209-5"><a href="#cb209-5" aria-hidden="true" tabindex="-1"></a>    D: cutlass.Int32, eps: cutlass.Float32,</span>
+<span id="cb209-6"><a href="#cb209-6" aria-hidden="true" tabindex="-1"></a>):</span>
+<span id="cb209-7"><a href="#cb209-7" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb209-8"><a href="#cb209-8" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
+<span id="cb209-9"><a href="#cb209-9" aria-hidden="true" tabindex="-1"></a>    row, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb209-10"><a href="#cb209-10" aria-hidden="true" tabindex="-1"></a>    lane, warp <span class="op">=</span> cute.arch.lane_idx(), cute.arch.warp_idx()</span>
+<span id="cb209-11"><a href="#cb209-11" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
+<span id="cb209-12"><a href="#cb209-12" aria-hidden="true" tabindex="-1"></a>    sWarp <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout((<span class="dv">8</span>,)), byte_alignment<span class="op">=</span><span class="dv">16</span>)</span>
+<span id="cb209-13"><a href="#cb209-13" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb209-14"><a href="#cb209-14" aria-hidden="true" tabindex="-1"></a>    acc <span class="op">=</span> cutlass.Float32(<span class="fl">0.0</span>)                           <span class="co"># O(1) scalar accumulator per thread</span></span>
+<span id="cb209-15"><a href="#cb209-15" aria-hidden="true" tabindex="-1"></a>    col <span class="op">=</span> tid</span>
+<span id="cb209-16"><a href="#cb209-16" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> col <span class="op">&lt;</span> D:                                       <span class="co"># pass 1: read x, r; store rounded h; sum h^2</span></span>
+<span id="cb209-17"><a href="#cb209-17" aria-hidden="true" tabindex="-1"></a>        hq <span class="op">=</span> cutlass.BFloat16(cutlass.Float32(mX[row, col]) <span class="op">+</span> cutlass.Float32(mR[row, col]))</span>
+<span id="cb209-18"><a href="#cb209-18" aria-hidden="true" tabindex="-1"></a>        mH[row, col] <span class="op">=</span> hq</span>
+<span id="cb209-19"><a href="#cb209-19" aria-hidden="true" tabindex="-1"></a>        hf <span class="op">=</span> cutlass.Float32(hq)                         <span class="co"># statistics from the exact BF16 value pass 2 reads</span></span>
+<span id="cb209-20"><a href="#cb209-20" aria-hidden="true" tabindex="-1"></a>        acc <span class="op">=</span> acc <span class="op">+</span> hf <span class="op">*</span> hf</span>
+<span id="cb209-21"><a href="#cb209-21" aria-hidden="true" tabindex="-1"></a>        col <span class="op">=</span> col <span class="op">+</span> bdim</span>
+<span id="cb209-22"><a href="#cb209-22" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb209-23"><a href="#cb209-23" aria-hidden="true" tabindex="-1"></a>    warp_sq <span class="op">=</span> cute.arch.warp_reduction_sum(acc)          <span class="co"># reduce only after pass 1 finishes</span></span>
+<span id="cb209-24"><a href="#cb209-24" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> lane <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb209-25"><a href="#cb209-25" aria-hidden="true" tabindex="-1"></a>        sWarp[warp] <span class="op">=</span> warp_sq</span>
+<span id="cb209-26"><a href="#cb209-26" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
+<span id="cb209-27"><a href="#cb209-27" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> warp <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb209-28"><a href="#cb209-28" aria-hidden="true" tabindex="-1"></a>        v <span class="op">=</span> sWarp[lane] <span class="cf">if</span> lane <span class="op">&lt;</span> <span class="dv">8</span> <span class="cf">else</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
+<span id="cb209-29"><a href="#cb209-29" aria-hidden="true" tabindex="-1"></a>        row_sq <span class="op">=</span> cute.arch.warp_reduction_sum(v)</span>
+<span id="cb209-30"><a href="#cb209-30" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> lane <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb209-31"><a href="#cb209-31" aria-hidden="true" tabindex="-1"></a>            rstd <span class="op">=</span> cute.math.rsqrt(row_sq <span class="op">/</span> cutlass.Float32(D) <span class="op">+</span> eps)</span>
+<span id="cb209-32"><a href="#cb209-32" aria-hidden="true" tabindex="-1"></a>            sWarp[<span class="dv">0</span>], mRstd[row] <span class="op">=</span> rstd, rstd</span>
+<span id="cb209-33"><a href="#cb209-33" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
+<span id="cb209-34"><a href="#cb209-34" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb209-35"><a href="#cb209-35" aria-hidden="true" tabindex="-1"></a>    rstd <span class="op">=</span> sWarp[<span class="dv">0</span>]</span>
+<span id="cb209-36"><a href="#cb209-36" aria-hidden="true" tabindex="-1"></a>    col <span class="op">=</span> tid</span>
+<span id="cb209-37"><a href="#cb209-37" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> col <span class="op">&lt;</span> D:                                       <span class="co"># pass 2: read h (store_h), read w, write y</span></span>
+<span id="cb209-38"><a href="#cb209-38" aria-hidden="true" tabindex="-1"></a>        mY[row, col] <span class="op">=</span> cutlass.BFloat16(cutlass.Float32(mH[row, col]) <span class="op">*</span> rstd <span class="op">*</span> cutlass.Float32(mW[col]))</span>
+<span id="cb209-39"><a href="#cb209-39" aria-hidden="true" tabindex="-1"></a>        col <span class="op">=</span> col <span class="op">+</span> bdim</span>
+<span id="cb209-40"><a href="#cb209-40" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb209-41"><a href="#cb209-41" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
+<span id="cb209-42"><a href="#cb209-42" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> _add_rmsnorm_2pass_jit(mX, mR, mW, mY, mH, mRstd, M: cutlass.Int32, D: cutlass.Int32, eps: cutlass.Float32):</span>
+<span id="cb209-43"><a href="#cb209-43" aria-hidden="true" tabindex="-1"></a>    _add_rmsnorm_2pass_kernel(mX, mR, mW, mY, mH, mRstd, D, eps).launch(grid<span class="op">=</span>(M, <span class="dv">1</span>, <span class="dv">1</span>), block<span class="op">=</span>(<span class="dv">256</span>, <span class="dv">1</span>, <span class="dv">1</span>))</span></code></pre></div>
 </div>
 <p>Three lines matter. ① The rounded value <code>hq</code> also feeds
 the statistics. If pass 1 summed the FP32 h, but pass 2 read the rounded

@@ -589,52 +589,52 @@ poisons the entire batch with <code>NaN</code>.</p>
 <p>labs/ch15/exp_p2_cute_py_kernels_b300.py · DeepSeek-V3 grouped
 sigmoid + dynamic bias CuTe Python router</p>
 </div>
-<div class="sourceCode" id="cb395"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb395-1"><a href="#cb395-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb395-2"><a href="#cb395-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> dsv3_grouped_router_kernel(</span>
-<span id="cb395-3"><a href="#cb395-3" aria-hidden="true" tabindex="-1"></a>    gLogits: cute.Tensor, gBias: cute.Tensor, gWeights: cute.Tensor, gIds: cute.Tensor,</span>
-<span id="cb395-4"><a href="#cb395-4" aria-hidden="true" tabindex="-1"></a>    routed_scale: cutlass.Float32,</span>
-<span id="cb395-5"><a href="#cb395-5" aria-hidden="true" tabindex="-1"></a>    E: cutlass.Constexpr[<span class="bu">int</span>], G: cutlass.Constexpr[<span class="bu">int</span>],</span>
-<span id="cb395-6"><a href="#cb395-6" aria-hidden="true" tabindex="-1"></a>    TOPK_GROUP: cutlass.Constexpr[<span class="bu">int</span>], K: cutlass.Constexpr[<span class="bu">int</span>], USE_EPS: cutlass.Constexpr[<span class="bu">int</span>],</span>
-<span id="cb395-7"><a href="#cb395-7" aria-hidden="true" tabindex="-1"></a>):</span>
-<span id="cb395-8"><a href="#cb395-8" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb395-9"><a href="#cb395-9" aria-hidden="true" tabindex="-1"></a>    t, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb395-10"><a href="#cb395-10" aria-hidden="true" tabindex="-1"></a>    t64, E_PER_G <span class="op">=</span> cutlass.Int64(t), E <span class="op">//</span> G</span>
-<span id="cb395-11"><a href="#cb395-11" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
-<span id="cb395-12"><a href="#cb395-12" aria-hidden="true" tabindex="-1"></a>    s_aff    <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout((E,)), <span class="dv">16</span>)</span>
-<span id="cb395-13"><a href="#cb395-13" aria-hidden="true" tabindex="-1"></a>    s_biased <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout((E,)), <span class="dv">16</span>)</span>
-<span id="cb395-14"><a href="#cb395-14" aria-hidden="true" tabindex="-1"></a>    s_gscore <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout((G,)), <span class="dv">16</span>)</span>
-<span id="cb395-15"><a href="#cb395-15" aria-hidden="true" tabindex="-1"></a>    s_keep   <span class="op">=</span> smem.allocate_tensor(cutlass.Int32,   cute.make_layout((G,)), <span class="dv">16</span>)</span>
-<span id="cb395-16"><a href="#cb395-16" aria-hidden="true" tabindex="-1"></a>    s <span class="op">=</span> cutlass.Float32(<span class="fl">1.0</span>) <span class="op">/</span> (cutlass.Float32(<span class="fl">1.0</span>) <span class="op">+</span> cute.math.exp(<span class="op">-</span>cutlass.Float32(gLogits[t64, tid])))</span>
-<span id="cb395-17"><a href="#cb395-17" aria-hidden="true" tabindex="-1"></a>    s_aff[tid], s_biased[tid] <span class="op">=</span> s, s <span class="op">+</span> cutlass.Float32(gBias[tid])   <span class="co"># unbiased s vs biased s + bias</span></span>
-<span id="cb395-18"><a href="#cb395-18" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
-<span id="cb395-19"><a href="#cb395-19" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tid <span class="op">&lt;</span> G:                                      <span class="co"># top-2 biased score sum per group</span></span>
-<span id="cb395-20"><a href="#cb395-20" aria-hidden="true" tabindex="-1"></a>        m1, m2 <span class="op">=</span> cutlass.Float32(<span class="op">-</span><span class="fl">1e30</span>), cutlass.Float32(<span class="op">-</span><span class="fl">1e30</span>)</span>
-<span id="cb395-21"><a href="#cb395-21" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(E_PER_G):</span>
-<span id="cb395-22"><a href="#cb395-22" aria-hidden="true" tabindex="-1"></a>            v <span class="op">=</span> s_biased[tid <span class="op">*</span> E_PER_G <span class="op">+</span> j]</span>
-<span id="cb395-23"><a href="#cb395-23" aria-hidden="true" tabindex="-1"></a>            <span class="cf">if</span> v <span class="op">&gt;</span> m1: m2, m1 <span class="op">=</span> m1, v</span>
-<span id="cb395-24"><a href="#cb395-24" aria-hidden="true" tabindex="-1"></a>            <span class="cf">elif</span> v <span class="op">&gt;</span> m2: m2 <span class="op">=</span> v</span>
-<span id="cb395-25"><a href="#cb395-25" aria-hidden="true" tabindex="-1"></a>        s_gscore[tid], s_keep[tid] <span class="op">=</span> m1 <span class="op">+</span> m2, cutlass.Int32(<span class="dv">0</span>)</span>
-<span id="cb395-26"><a href="#cb395-26" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
-<span id="cb395-27"><a href="#cb395-27" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tid <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb395-28"><a href="#cb395-28" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> _ <span class="kw">in</span> cutlass.range_constexpr(TOPK_GROUP):</span>
-<span id="cb395-29"><a href="#cb395-29" aria-hidden="true" tabindex="-1"></a>            best_g, best_v <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>), cutlass.Float32(<span class="op">-</span><span class="fl">1e30</span>)</span>
-<span id="cb395-30"><a href="#cb395-30" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> g <span class="kw">in</span> cutlass.range_constexpr(G):</span>
-<span id="cb395-31"><a href="#cb395-31" aria-hidden="true" tabindex="-1"></a>                <span class="cf">if</span> s_gscore[g] <span class="op">&gt;</span> best_v: best_v, best_g <span class="op">=</span> s_gscore[g], cutlass.Int32(g)</span>
-<span id="cb395-32"><a href="#cb395-32" aria-hidden="true" tabindex="-1"></a>            s_keep[best_g], s_gscore[best_g] <span class="op">=</span> cutlass.Int32(<span class="dv">1</span>), cutlass.Float32(<span class="op">-</span><span class="fl">1e30</span>)</span>
-<span id="cb395-33"><a href="#cb395-33" aria-hidden="true" tabindex="-1"></a>        denom <span class="op">=</span> cutlass.Float32(<span class="fl">1e-20</span>) <span class="cf">if</span> USE_EPS <span class="op">!=</span> <span class="dv">0</span> <span class="cf">else</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
-<span id="cb395-34"><a href="#cb395-34" aria-hidden="true" tabindex="-1"></a>        picked_s <span class="op">=</span> cute.make_rmem_tensor(cute.make_layout((K,)), cutlass.Float32)</span>
-<span id="cb395-35"><a href="#cb395-35" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> k <span class="kw">in</span> cutlass.range_constexpr(K):</span>
-<span id="cb395-36"><a href="#cb395-36" aria-hidden="true" tabindex="-1"></a>            best_e, best_v <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>), cutlass.Float32(<span class="op">-</span><span class="fl">1e30</span>)</span>
-<span id="cb395-37"><a href="#cb395-37" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> e <span class="kw">in</span> cutlass.range_constexpr(E):</span>
-<span id="cb395-38"><a href="#cb395-38" aria-hidden="true" tabindex="-1"></a>                <span class="cf">if</span> s_keep[e <span class="op">//</span> E_PER_G] <span class="op">!=</span> <span class="dv">0</span> <span class="kw">and</span> s_biased[e] <span class="op">&gt;</span> best_v:</span>
-<span id="cb395-39"><a href="#cb395-39" aria-hidden="true" tabindex="-1"></a>                    best_v, best_e <span class="op">=</span> s_biased[e], cutlass.Int32(e)</span>
-<span id="cb395-40"><a href="#cb395-40" aria-hidden="true" tabindex="-1"></a>            s_biased[best_e] <span class="op">=</span> cutlass.Float32(<span class="op">-</span><span class="fl">1e30</span>)</span>
-<span id="cb395-41"><a href="#cb395-41" aria-hidden="true" tabindex="-1"></a>            gIds[t64, k] <span class="op">=</span> best_e</span>
-<span id="cb395-42"><a href="#cb395-42" aria-hidden="true" tabindex="-1"></a>            picked_s[k] <span class="op">=</span> s_aff[best_e]              <span class="co"># gather UNBIASED s, never s + bias</span></span>
-<span id="cb395-43"><a href="#cb395-43" aria-hidden="true" tabindex="-1"></a>            denom <span class="op">=</span> denom <span class="op">+</span> picked_s[k]</span>
-<span id="cb395-44"><a href="#cb395-44" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> k <span class="kw">in</span> cutlass.range_constexpr(K):</span>
-<span id="cb395-45"><a href="#cb395-45" aria-hidden="true" tabindex="-1"></a>            gWeights[t64, k] <span class="op">=</span> (picked_s[k] <span class="op">/</span> denom) <span class="op">*</span> routed_scale</span></code></pre></div>
+<div class="sourceCode" id="cb391"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb391-1"><a href="#cb391-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb391-2"><a href="#cb391-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> dsv3_grouped_router_kernel(</span>
+<span id="cb391-3"><a href="#cb391-3" aria-hidden="true" tabindex="-1"></a>    gLogits: cute.Tensor, gBias: cute.Tensor, gWeights: cute.Tensor, gIds: cute.Tensor,</span>
+<span id="cb391-4"><a href="#cb391-4" aria-hidden="true" tabindex="-1"></a>    routed_scale: cutlass.Float32,</span>
+<span id="cb391-5"><a href="#cb391-5" aria-hidden="true" tabindex="-1"></a>    E: cutlass.Constexpr[<span class="bu">int</span>], G: cutlass.Constexpr[<span class="bu">int</span>],</span>
+<span id="cb391-6"><a href="#cb391-6" aria-hidden="true" tabindex="-1"></a>    TOPK_GROUP: cutlass.Constexpr[<span class="bu">int</span>], K: cutlass.Constexpr[<span class="bu">int</span>], USE_EPS: cutlass.Constexpr[<span class="bu">int</span>],</span>
+<span id="cb391-7"><a href="#cb391-7" aria-hidden="true" tabindex="-1"></a>):</span>
+<span id="cb391-8"><a href="#cb391-8" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb391-9"><a href="#cb391-9" aria-hidden="true" tabindex="-1"></a>    t, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb391-10"><a href="#cb391-10" aria-hidden="true" tabindex="-1"></a>    t64, E_PER_G <span class="op">=</span> cutlass.Int64(t), E <span class="op">//</span> G</span>
+<span id="cb391-11"><a href="#cb391-11" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
+<span id="cb391-12"><a href="#cb391-12" aria-hidden="true" tabindex="-1"></a>    s_aff    <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout((E,)), <span class="dv">16</span>)</span>
+<span id="cb391-13"><a href="#cb391-13" aria-hidden="true" tabindex="-1"></a>    s_biased <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout((E,)), <span class="dv">16</span>)</span>
+<span id="cb391-14"><a href="#cb391-14" aria-hidden="true" tabindex="-1"></a>    s_gscore <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout((G,)), <span class="dv">16</span>)</span>
+<span id="cb391-15"><a href="#cb391-15" aria-hidden="true" tabindex="-1"></a>    s_keep   <span class="op">=</span> smem.allocate_tensor(cutlass.Int32,   cute.make_layout((G,)), <span class="dv">16</span>)</span>
+<span id="cb391-16"><a href="#cb391-16" aria-hidden="true" tabindex="-1"></a>    s <span class="op">=</span> cutlass.Float32(<span class="fl">1.0</span>) <span class="op">/</span> (cutlass.Float32(<span class="fl">1.0</span>) <span class="op">+</span> cute.math.exp(<span class="op">-</span>cutlass.Float32(gLogits[t64, tid])))</span>
+<span id="cb391-17"><a href="#cb391-17" aria-hidden="true" tabindex="-1"></a>    s_aff[tid], s_biased[tid] <span class="op">=</span> s, s <span class="op">+</span> cutlass.Float32(gBias[tid])   <span class="co"># unbiased s vs biased s + bias</span></span>
+<span id="cb391-18"><a href="#cb391-18" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
+<span id="cb391-19"><a href="#cb391-19" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tid <span class="op">&lt;</span> G:                                      <span class="co"># top-2 biased score sum per group</span></span>
+<span id="cb391-20"><a href="#cb391-20" aria-hidden="true" tabindex="-1"></a>        m1, m2 <span class="op">=</span> cutlass.Float32(<span class="op">-</span><span class="fl">1e30</span>), cutlass.Float32(<span class="op">-</span><span class="fl">1e30</span>)</span>
+<span id="cb391-21"><a href="#cb391-21" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(E_PER_G):</span>
+<span id="cb391-22"><a href="#cb391-22" aria-hidden="true" tabindex="-1"></a>            v <span class="op">=</span> s_biased[tid <span class="op">*</span> E_PER_G <span class="op">+</span> j]</span>
+<span id="cb391-23"><a href="#cb391-23" aria-hidden="true" tabindex="-1"></a>            <span class="cf">if</span> v <span class="op">&gt;</span> m1: m2, m1 <span class="op">=</span> m1, v</span>
+<span id="cb391-24"><a href="#cb391-24" aria-hidden="true" tabindex="-1"></a>            <span class="cf">elif</span> v <span class="op">&gt;</span> m2: m2 <span class="op">=</span> v</span>
+<span id="cb391-25"><a href="#cb391-25" aria-hidden="true" tabindex="-1"></a>        s_gscore[tid], s_keep[tid] <span class="op">=</span> m1 <span class="op">+</span> m2, cutlass.Int32(<span class="dv">0</span>)</span>
+<span id="cb391-26"><a href="#cb391-26" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
+<span id="cb391-27"><a href="#cb391-27" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tid <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb391-28"><a href="#cb391-28" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> _ <span class="kw">in</span> cutlass.range_constexpr(TOPK_GROUP):</span>
+<span id="cb391-29"><a href="#cb391-29" aria-hidden="true" tabindex="-1"></a>            best_g, best_v <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>), cutlass.Float32(<span class="op">-</span><span class="fl">1e30</span>)</span>
+<span id="cb391-30"><a href="#cb391-30" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> g <span class="kw">in</span> cutlass.range_constexpr(G):</span>
+<span id="cb391-31"><a href="#cb391-31" aria-hidden="true" tabindex="-1"></a>                <span class="cf">if</span> s_gscore[g] <span class="op">&gt;</span> best_v: best_v, best_g <span class="op">=</span> s_gscore[g], cutlass.Int32(g)</span>
+<span id="cb391-32"><a href="#cb391-32" aria-hidden="true" tabindex="-1"></a>            s_keep[best_g], s_gscore[best_g] <span class="op">=</span> cutlass.Int32(<span class="dv">1</span>), cutlass.Float32(<span class="op">-</span><span class="fl">1e30</span>)</span>
+<span id="cb391-33"><a href="#cb391-33" aria-hidden="true" tabindex="-1"></a>        denom <span class="op">=</span> cutlass.Float32(<span class="fl">1e-20</span>) <span class="cf">if</span> USE_EPS <span class="op">!=</span> <span class="dv">0</span> <span class="cf">else</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
+<span id="cb391-34"><a href="#cb391-34" aria-hidden="true" tabindex="-1"></a>        picked_s <span class="op">=</span> cute.make_rmem_tensor(cute.make_layout((K,)), cutlass.Float32)</span>
+<span id="cb391-35"><a href="#cb391-35" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> k <span class="kw">in</span> cutlass.range_constexpr(K):</span>
+<span id="cb391-36"><a href="#cb391-36" aria-hidden="true" tabindex="-1"></a>            best_e, best_v <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>), cutlass.Float32(<span class="op">-</span><span class="fl">1e30</span>)</span>
+<span id="cb391-37"><a href="#cb391-37" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> e <span class="kw">in</span> cutlass.range_constexpr(E):</span>
+<span id="cb391-38"><a href="#cb391-38" aria-hidden="true" tabindex="-1"></a>                <span class="cf">if</span> s_keep[e <span class="op">//</span> E_PER_G] <span class="op">!=</span> <span class="dv">0</span> <span class="kw">and</span> s_biased[e] <span class="op">&gt;</span> best_v:</span>
+<span id="cb391-39"><a href="#cb391-39" aria-hidden="true" tabindex="-1"></a>                    best_v, best_e <span class="op">=</span> s_biased[e], cutlass.Int32(e)</span>
+<span id="cb391-40"><a href="#cb391-40" aria-hidden="true" tabindex="-1"></a>            s_biased[best_e] <span class="op">=</span> cutlass.Float32(<span class="op">-</span><span class="fl">1e30</span>)</span>
+<span id="cb391-41"><a href="#cb391-41" aria-hidden="true" tabindex="-1"></a>            gIds[t64, k] <span class="op">=</span> best_e</span>
+<span id="cb391-42"><a href="#cb391-42" aria-hidden="true" tabindex="-1"></a>            picked_s[k] <span class="op">=</span> s_aff[best_e]              <span class="co"># gather UNBIASED s, never s + bias</span></span>
+<span id="cb391-43"><a href="#cb391-43" aria-hidden="true" tabindex="-1"></a>            denom <span class="op">=</span> denom <span class="op">+</span> picked_s[k]</span>
+<span id="cb391-44"><a href="#cb391-44" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> k <span class="kw">in</span> cutlass.range_constexpr(K):</span>
+<span id="cb391-45"><a href="#cb391-45" aria-hidden="true" tabindex="-1"></a>            gWeights[t64, k] <span class="op">=</span> (picked_s[k] <span class="op">/</span> denom) <span class="op">*</span> routed_scale</span></code></pre></div>
 </div>
 <div class="workedexample callout-tip">
 <div class="callout-title">
@@ -1103,45 +1103,45 @@ Triton), avoiding multi-kernel histogram launch overhead:</p>
 <p>labs/ch15/exp_p2_cute_py_kernels_b300.py · Single-CTA CuTe Python
 moe_align_block_size fast path</p>
 </div>
-<div class="sourceCode" id="cb396"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb396-1"><a href="#cb396-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb396-2"><a href="#cb396-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> align_small_fused_kernel(</span>
-<span id="cb396-3"><a href="#cb396-3" aria-hidden="true" tabindex="-1"></a>    gTopkIds: cute.Tensor, gCounts: cute.Tensor, gOffs: cute.Tensor, gOffsPad: cute.Tensor,</span>
-<span id="cb396-4"><a href="#cb396-4" aria-hidden="true" tabindex="-1"></a>    gPostPad: cute.Tensor, gSortedIds: cute.Tensor, gExpertIds: cute.Tensor,</span>
-<span id="cb396-5"><a href="#cb396-5" aria-hidden="true" tabindex="-1"></a>    R: cutlass.Int32, M_alloc: cutlass.Int32, max_tiles: cutlass.Int32, tile_M: cutlass.Int32,</span>
-<span id="cb396-6"><a href="#cb396-6" aria-hidden="true" tabindex="-1"></a>    E: cutlass.Constexpr[<span class="bu">int</span>], BLOCK_THREADS: cutlass.Constexpr[<span class="bu">int</span>],</span>
-<span id="cb396-7"><a href="#cb396-7" aria-hidden="true" tabindex="-1"></a>):</span>
-<span id="cb396-8"><a href="#cb396-8" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb396-9"><a href="#cb396-9" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
-<span id="cb396-10"><a href="#cb396-10" aria-hidden="true" tabindex="-1"></a>    s_counts   <span class="op">=</span> smem.allocate_tensor(cutlass.Int32, cute.make_layout((E,)), <span class="dv">16</span>)</span>
-<span id="cb396-11"><a href="#cb396-11" aria-hidden="true" tabindex="-1"></a>    s_offs_pad <span class="op">=</span> smem.allocate_tensor(cutlass.Int32, cute.make_layout((E,)), <span class="dv">16</span>)</span>
-<span id="cb396-12"><a href="#cb396-12" aria-hidden="true" tabindex="-1"></a>    s_cursor   <span class="op">=</span> smem.allocate_tensor(cutlass.Int32, cute.make_layout((E,)), <span class="dv">16</span>)</span>
-<span id="cb396-13"><a href="#cb396-13" aria-hidden="true" tabindex="-1"></a>    pos <span class="op">=</span> tid</span>
-<span id="cb396-14"><a href="#cb396-14" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> pos <span class="op">&lt;</span> M_alloc:</span>
-<span id="cb396-15"><a href="#cb396-15" aria-hidden="true" tabindex="-1"></a>        gSortedIds[pos] <span class="op">=</span> R<span class="op">;</span> pos <span class="op">=</span> pos <span class="op">+</span> BLOCK_THREADS                 <span class="co"># sentinel R for padded slots</span></span>
-<span id="cb396-16"><a href="#cb396-16" aria-hidden="true" tabindex="-1"></a>    pos <span class="op">=</span> tid</span>
-<span id="cb396-17"><a href="#cb396-17" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> pos <span class="op">&lt;</span> max_tiles:</span>
-<span id="cb396-18"><a href="#cb396-18" aria-hidden="true" tabindex="-1"></a>        gExpertIds[pos] <span class="op">=</span> cutlass.Int32(<span class="op">-</span><span class="dv">1</span>)<span class="op">;</span> pos <span class="op">=</span> pos <span class="op">+</span> BLOCK_THREADS <span class="co"># sentinel -1 exits CTAs</span></span>
-<span id="cb396-19"><a href="#cb396-19" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tid <span class="op">&lt;</span> E: s_counts[tid] <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>)</span>
-<span id="cb396-20"><a href="#cb396-20" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
-<span id="cb396-21"><a href="#cb396-21" aria-hidden="true" tabindex="-1"></a>    r <span class="op">=</span> tid</span>
-<span id="cb396-22"><a href="#cb396-22" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> r <span class="op">&lt;</span> R:</span>
-<span id="cb396-23"><a href="#cb396-23" aria-hidden="true" tabindex="-1"></a>        ev <span class="op">=</span> gTopkIds[r]</span>
-<span id="cb396-24"><a href="#cb396-24" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> ev <span class="op">&gt;=</span> <span class="dv">0</span> <span class="kw">and</span> ev <span class="op">&lt;</span> E:</span>
-<span id="cb396-25"><a href="#cb396-25" aria-hidden="true" tabindex="-1"></a>            cute.arch.atomic_add(s_counts.iterator <span class="op">+</span> ev, cutlass.Int32(<span class="dv">1</span>))</span>
-<span id="cb396-26"><a href="#cb396-26" aria-hidden="true" tabindex="-1"></a>        r <span class="op">=</span> r <span class="op">+</span> BLOCK_THREADS</span>
-<span id="cb396-27"><a href="#cb396-27" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
-<span id="cb396-28"><a href="#cb396-28" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tid <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb396-29"><a href="#cb396-29" aria-hidden="true" tabindex="-1"></a>        run, run_pad <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>), cutlass.Int32(<span class="dv">0</span>)</span>
-<span id="cb396-30"><a href="#cb396-30" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> e <span class="kw">in</span> cutlass.range_constexpr(E):</span>
-<span id="cb396-31"><a href="#cb396-31" aria-hidden="true" tabindex="-1"></a>            c <span class="op">=</span> s_counts[e]</span>
-<span id="cb396-32"><a href="#cb396-32" aria-hidden="true" tabindex="-1"></a>            gCounts[e], gOffs[e] <span class="op">=</span> c, run<span class="op">;</span> run <span class="op">=</span> run <span class="op">+</span> c</span>
-<span id="cb396-33"><a href="#cb396-33" aria-hidden="true" tabindex="-1"></a>            pad_c <span class="op">=</span> ((c <span class="op">+</span> tile_M <span class="op">-</span> cutlass.Int32(<span class="dv">1</span>)) <span class="op">//</span> tile_M) <span class="op">*</span> tile_M  <span class="co"># m_e = 0 -&gt; 0 tiles</span></span>
-<span id="cb396-34"><a href="#cb396-34" aria-hidden="true" tabindex="-1"></a>            s_offs_pad[e], gOffsPad[e], s_cursor[e] <span class="op">=</span> run_pad, run_pad, run_pad</span>
-<span id="cb396-35"><a href="#cb396-35" aria-hidden="true" tabindex="-1"></a>            run_pad <span class="op">=</span> run_pad <span class="op">+</span> pad_c</span>
-<span id="cb396-36"><a href="#cb396-36" aria-hidden="true" tabindex="-1"></a>        gPostPad[<span class="dv">0</span>] <span class="op">=</span> run_pad                                          <span class="co"># device-only M_post_pad</span></span>
-<span id="cb396-37"><a href="#cb396-37" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
-<span id="cb396-38"><a href="#cb396-38" aria-hidden="true" tabindex="-1"></a>    <span class="co"># ... parallel fill gExpertIds[t0..t0+n_tiles) and scatter valid r -&gt; gSortedIds[s_cursor[ev]++] ...</span></span></code></pre></div>
+<div class="sourceCode" id="cb392"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb392-1"><a href="#cb392-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb392-2"><a href="#cb392-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> align_small_fused_kernel(</span>
+<span id="cb392-3"><a href="#cb392-3" aria-hidden="true" tabindex="-1"></a>    gTopkIds: cute.Tensor, gCounts: cute.Tensor, gOffs: cute.Tensor, gOffsPad: cute.Tensor,</span>
+<span id="cb392-4"><a href="#cb392-4" aria-hidden="true" tabindex="-1"></a>    gPostPad: cute.Tensor, gSortedIds: cute.Tensor, gExpertIds: cute.Tensor,</span>
+<span id="cb392-5"><a href="#cb392-5" aria-hidden="true" tabindex="-1"></a>    R: cutlass.Int32, M_alloc: cutlass.Int32, max_tiles: cutlass.Int32, tile_M: cutlass.Int32,</span>
+<span id="cb392-6"><a href="#cb392-6" aria-hidden="true" tabindex="-1"></a>    E: cutlass.Constexpr[<span class="bu">int</span>], BLOCK_THREADS: cutlass.Constexpr[<span class="bu">int</span>],</span>
+<span id="cb392-7"><a href="#cb392-7" aria-hidden="true" tabindex="-1"></a>):</span>
+<span id="cb392-8"><a href="#cb392-8" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb392-9"><a href="#cb392-9" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
+<span id="cb392-10"><a href="#cb392-10" aria-hidden="true" tabindex="-1"></a>    s_counts   <span class="op">=</span> smem.allocate_tensor(cutlass.Int32, cute.make_layout((E,)), <span class="dv">16</span>)</span>
+<span id="cb392-11"><a href="#cb392-11" aria-hidden="true" tabindex="-1"></a>    s_offs_pad <span class="op">=</span> smem.allocate_tensor(cutlass.Int32, cute.make_layout((E,)), <span class="dv">16</span>)</span>
+<span id="cb392-12"><a href="#cb392-12" aria-hidden="true" tabindex="-1"></a>    s_cursor   <span class="op">=</span> smem.allocate_tensor(cutlass.Int32, cute.make_layout((E,)), <span class="dv">16</span>)</span>
+<span id="cb392-13"><a href="#cb392-13" aria-hidden="true" tabindex="-1"></a>    pos <span class="op">=</span> tid</span>
+<span id="cb392-14"><a href="#cb392-14" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> pos <span class="op">&lt;</span> M_alloc:</span>
+<span id="cb392-15"><a href="#cb392-15" aria-hidden="true" tabindex="-1"></a>        gSortedIds[pos] <span class="op">=</span> R<span class="op">;</span> pos <span class="op">=</span> pos <span class="op">+</span> BLOCK_THREADS                 <span class="co"># sentinel R for padded slots</span></span>
+<span id="cb392-16"><a href="#cb392-16" aria-hidden="true" tabindex="-1"></a>    pos <span class="op">=</span> tid</span>
+<span id="cb392-17"><a href="#cb392-17" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> pos <span class="op">&lt;</span> max_tiles:</span>
+<span id="cb392-18"><a href="#cb392-18" aria-hidden="true" tabindex="-1"></a>        gExpertIds[pos] <span class="op">=</span> cutlass.Int32(<span class="op">-</span><span class="dv">1</span>)<span class="op">;</span> pos <span class="op">=</span> pos <span class="op">+</span> BLOCK_THREADS <span class="co"># sentinel -1 exits CTAs</span></span>
+<span id="cb392-19"><a href="#cb392-19" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tid <span class="op">&lt;</span> E: s_counts[tid] <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>)</span>
+<span id="cb392-20"><a href="#cb392-20" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
+<span id="cb392-21"><a href="#cb392-21" aria-hidden="true" tabindex="-1"></a>    r <span class="op">=</span> tid</span>
+<span id="cb392-22"><a href="#cb392-22" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> r <span class="op">&lt;</span> R:</span>
+<span id="cb392-23"><a href="#cb392-23" aria-hidden="true" tabindex="-1"></a>        ev <span class="op">=</span> gTopkIds[r]</span>
+<span id="cb392-24"><a href="#cb392-24" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> ev <span class="op">&gt;=</span> <span class="dv">0</span> <span class="kw">and</span> ev <span class="op">&lt;</span> E:</span>
+<span id="cb392-25"><a href="#cb392-25" aria-hidden="true" tabindex="-1"></a>            cute.arch.atomic_add(s_counts.iterator <span class="op">+</span> ev, cutlass.Int32(<span class="dv">1</span>))</span>
+<span id="cb392-26"><a href="#cb392-26" aria-hidden="true" tabindex="-1"></a>        r <span class="op">=</span> r <span class="op">+</span> BLOCK_THREADS</span>
+<span id="cb392-27"><a href="#cb392-27" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
+<span id="cb392-28"><a href="#cb392-28" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tid <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb392-29"><a href="#cb392-29" aria-hidden="true" tabindex="-1"></a>        run, run_pad <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>), cutlass.Int32(<span class="dv">0</span>)</span>
+<span id="cb392-30"><a href="#cb392-30" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> e <span class="kw">in</span> cutlass.range_constexpr(E):</span>
+<span id="cb392-31"><a href="#cb392-31" aria-hidden="true" tabindex="-1"></a>            c <span class="op">=</span> s_counts[e]</span>
+<span id="cb392-32"><a href="#cb392-32" aria-hidden="true" tabindex="-1"></a>            gCounts[e], gOffs[e] <span class="op">=</span> c, run<span class="op">;</span> run <span class="op">=</span> run <span class="op">+</span> c</span>
+<span id="cb392-33"><a href="#cb392-33" aria-hidden="true" tabindex="-1"></a>            pad_c <span class="op">=</span> ((c <span class="op">+</span> tile_M <span class="op">-</span> cutlass.Int32(<span class="dv">1</span>)) <span class="op">//</span> tile_M) <span class="op">*</span> tile_M  <span class="co"># m_e = 0 -&gt; 0 tiles</span></span>
+<span id="cb392-34"><a href="#cb392-34" aria-hidden="true" tabindex="-1"></a>            s_offs_pad[e], gOffsPad[e], s_cursor[e] <span class="op">=</span> run_pad, run_pad, run_pad</span>
+<span id="cb392-35"><a href="#cb392-35" aria-hidden="true" tabindex="-1"></a>            run_pad <span class="op">=</span> run_pad <span class="op">+</span> pad_c</span>
+<span id="cb392-36"><a href="#cb392-36" aria-hidden="true" tabindex="-1"></a>        gPostPad[<span class="dv">0</span>] <span class="op">=</span> run_pad                                          <span class="co"># device-only M_post_pad</span></span>
+<span id="cb392-37"><a href="#cb392-37" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
+<span id="cb392-38"><a href="#cb392-38" aria-hidden="true" tabindex="-1"></a>    <span class="co"># ... parallel fill gExpertIds[t0..t0+n_tiles) and scatter valid r -&gt; gSortedIds[s_cursor[ev]++] ...</span></span></code></pre></div>
 </div>
 <ul>
 <li><p><strong>Last safe 32-bit row
@@ -1460,19 +1460,19 @@ SMEM stage while reading identical B200/B300 GMEM weights.</p>
 <p>labs/ch15/exp4_fused_swiglu_nvfp4_quant_b300.py &amp;
 sm103_grouped_blockscaled_gemm.py · 512 B scale atom</p>
 </div>
-<div class="sourceCode" id="cb397"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb397-1"><a href="#cb397-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> to_blocked_1d(sf_2d: torch.Tensor) <span class="op">-&gt;</span> torch.Tensor:</span>
-<span id="cb397-2"><a href="#cb397-2" aria-hidden="true" tabindex="-1"></a>    <span class="co">&quot;&quot;&quot;Pack row-major [M, K // 16] UE4M3 scales into 512 B SWIZZLE_32_4_4 atoms.&quot;&quot;&quot;</span></span>
-<span id="cb397-3"><a href="#cb397-3" aria-hidden="true" tabindex="-1"></a>    rows, cols <span class="op">=</span> sf_2d.shape</span>
-<span id="cb397-4"><a href="#cb397-4" aria-hidden="true" tabindex="-1"></a>    rm, rk <span class="op">=</span> (rows <span class="op">+</span> <span class="dv">127</span>) <span class="op">//</span> <span class="dv">128</span>, (cols <span class="op">+</span> <span class="dv">3</span>) <span class="op">//</span> <span class="dv">4</span></span>
-<span id="cb397-5"><a href="#cb397-5" aria-hidden="true" tabindex="-1"></a>    u8 <span class="op">=</span> sf_2d.view(torch.uint8)</span>
-<span id="cb397-6"><a href="#cb397-6" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> rm <span class="op">*</span> <span class="dv">128</span> <span class="op">!=</span> rows <span class="kw">or</span> rk <span class="op">*</span> <span class="dv">4</span> <span class="op">!=</span> cols:</span>
-<span id="cb397-7"><a href="#cb397-7" aria-hidden="true" tabindex="-1"></a>        u8 <span class="op">=</span> F.pad(u8, (<span class="dv">0</span>, rk <span class="op">*</span> <span class="dv">4</span> <span class="op">-</span> cols, <span class="dv">0</span>, rm <span class="op">*</span> <span class="dv">128</span> <span class="op">-</span> rows), value<span class="op">=</span><span class="dv">0</span>)</span>
-<span id="cb397-8"><a href="#cb397-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> u8.view(rm, <span class="dv">4</span>, <span class="dv">32</span>, rk, <span class="dv">4</span>).permute(<span class="dv">0</span>, <span class="dv">3</span>, <span class="dv">2</span>, <span class="dv">1</span>, <span class="dv">4</span>).contiguous().reshape(<span class="op">-</span><span class="dv">1</span>).view(sf_2d.dtype)</span>
-<span id="cb397-9"><a href="#cb397-9" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb397-10"><a href="#cb397-10" aria-hidden="true" tabindex="-1"></a><span class="co"># In Sm103GroupedBlockScaledGemmKernel.Sm103BlockScaledBasicChunk (CuTe DSL):</span></span>
-<span id="cb397-11"><a href="#cb397-11" aria-hidden="true" tabindex="-1"></a><span class="co">#   atom_shape  = ((8, 4, 4), (sf_vec_size, 4))</span></span>
-<span id="cb397-12"><a href="#cb397-12" aria-hidden="true" tabindex="-1"></a><span class="co">#   atom_stride = ((16, 128, 4), (0, 1))   # coalesces (8, 4):(16, 128) -&gt; 32:16 == SM100!</span></span></code></pre></div>
+<div class="sourceCode" id="cb393"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb393-1"><a href="#cb393-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> to_blocked_1d(sf_2d: torch.Tensor) <span class="op">-&gt;</span> torch.Tensor:</span>
+<span id="cb393-2"><a href="#cb393-2" aria-hidden="true" tabindex="-1"></a>    <span class="co">&quot;&quot;&quot;Pack row-major [M, K // 16] UE4M3 scales into 512 B SWIZZLE_32_4_4 atoms.&quot;&quot;&quot;</span></span>
+<span id="cb393-3"><a href="#cb393-3" aria-hidden="true" tabindex="-1"></a>    rows, cols <span class="op">=</span> sf_2d.shape</span>
+<span id="cb393-4"><a href="#cb393-4" aria-hidden="true" tabindex="-1"></a>    rm, rk <span class="op">=</span> (rows <span class="op">+</span> <span class="dv">127</span>) <span class="op">//</span> <span class="dv">128</span>, (cols <span class="op">+</span> <span class="dv">3</span>) <span class="op">//</span> <span class="dv">4</span></span>
+<span id="cb393-5"><a href="#cb393-5" aria-hidden="true" tabindex="-1"></a>    u8 <span class="op">=</span> sf_2d.view(torch.uint8)</span>
+<span id="cb393-6"><a href="#cb393-6" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> rm <span class="op">*</span> <span class="dv">128</span> <span class="op">!=</span> rows <span class="kw">or</span> rk <span class="op">*</span> <span class="dv">4</span> <span class="op">!=</span> cols:</span>
+<span id="cb393-7"><a href="#cb393-7" aria-hidden="true" tabindex="-1"></a>        u8 <span class="op">=</span> F.pad(u8, (<span class="dv">0</span>, rk <span class="op">*</span> <span class="dv">4</span> <span class="op">-</span> cols, <span class="dv">0</span>, rm <span class="op">*</span> <span class="dv">128</span> <span class="op">-</span> rows), value<span class="op">=</span><span class="dv">0</span>)</span>
+<span id="cb393-8"><a href="#cb393-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> u8.view(rm, <span class="dv">4</span>, <span class="dv">32</span>, rk, <span class="dv">4</span>).permute(<span class="dv">0</span>, <span class="dv">3</span>, <span class="dv">2</span>, <span class="dv">1</span>, <span class="dv">4</span>).contiguous().reshape(<span class="op">-</span><span class="dv">1</span>).view(sf_2d.dtype)</span>
+<span id="cb393-9"><a href="#cb393-9" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb393-10"><a href="#cb393-10" aria-hidden="true" tabindex="-1"></a><span class="co"># In Sm103GroupedBlockScaledGemmKernel.Sm103BlockScaledBasicChunk (CuTe DSL):</span></span>
+<span id="cb393-11"><a href="#cb393-11" aria-hidden="true" tabindex="-1"></a><span class="co">#   atom_shape  = ((8, 4, 4), (sf_vec_size, 4))</span></span>
+<span id="cb393-12"><a href="#cb393-12" aria-hidden="true" tabindex="-1"></a><span class="co">#   atom_stride = ((16, 128, 4), (0, 1))   # coalesces (8, 4):(16, 128) -&gt; 32:16 == SM100!</span></span></code></pre></div>
 </div>
 <figure id="ch15-fig03">
 <img src="../figures/ch15-fig03.png"
@@ -1967,21 +1967,21 @@ href="ch08.html#ch07:warp-spec">chapter 8, section 7</a>).</p>
 <p>labs/ch15/kernels/sm103_grouped_blockscaled_gemm.py · Circular
 next_src SMEM wrap on MMA2 &amp; MMA5</p>
 </div>
-<div class="sourceCode" id="cb398"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb398-1"><a href="#cb398-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Inside Sm103GroupedBlockScaledGemmKernel MMA warp (warp 4):</span></span>
-<span id="cb398-2"><a href="#cb398-2" aria-hidden="true" tabindex="-1"></a><span class="co"># Three 128 B SMEM buffers (ab_full0, ab_full1, ab_full2) feed eight 48 B UTCOMMA.BLOCK16 steps:</span></span>
-<span id="cb398-3"><a href="#cb398-3" aria-hidden="true" tabindex="-1"></a><span class="co">#   MMA0: cur=(..., 0, ab_full0), next=(..., 0, ab_full0)  # [0..48) B of buf0</span></span>
-<span id="cb398-4"><a href="#cb398-4" aria-hidden="true" tabindex="-1"></a><span class="co">#   MMA1: cur=(..., 3, ab_full0), next=(..., 0, ab_full0)  # [48..96) B of buf0</span></span>
-<span id="cb398-5"><a href="#cb398-5" aria-hidden="true" tabindex="-1"></a>ab_full1 <span class="op">=</span> ab_consumer.wait_and_advance(peek_ab_full_status)</span>
-<span id="cb398-6"><a href="#cb398-6" aria-hidden="true" tabindex="-1"></a><span class="co">#   MMA2 straddles buf0[96..128) + buf1[0..16) -&gt; next_src points to ab_full1.index (lbo_mode=1)!</span></span>
-<span id="cb398-7"><a href="#cb398-7" aria-hidden="true" tabindex="-1"></a>k_block_coord_cur  <span class="op">=</span> (<span class="va">None</span>, <span class="dv">0</span>, <span class="dv">6</span>, ab_full0.index)</span>
-<span id="cb398-8"><a href="#cb398-8" aria-hidden="true" tabindex="-1"></a>k_block_coord_next <span class="op">=</span> (<span class="va">None</span>, <span class="dv">0</span>, <span class="dv">0</span>, ab_full1.index)</span>
-<span id="cb398-9"><a href="#cb398-9" aria-hidden="true" tabindex="-1"></a><span class="va">self</span>.make_desc_and_call_mma(</span>
-<span id="cb398-10"><a href="#cb398-10" aria-hidden="true" tabindex="-1"></a>    tiled_mma, tCtAcc,</span>
-<span id="cb398-11"><a href="#cb398-11" aria-hidden="true" tabindex="-1"></a>    sA[k_block_coord_cur], sA[k_block_coord_next],</span>
-<span id="cb398-12"><a href="#cb398-12" aria-hidden="true" tabindex="-1"></a>    sB[k_block_coord_cur], sB[k_block_coord_next], tCtAcc,</span>
-<span id="cb398-13"><a href="#cb398-13" aria-hidden="true" tabindex="-1"></a>)</span>
-<span id="cb398-14"><a href="#cb398-14" aria-hidden="true" tabindex="-1"></a><span class="co"># Likewise MMA5 straddles buf1[112..128) + buf2[0..32) via cur=(..., 7, ab_full1), next=(..., 0, ab_full2).</span></span></code></pre></div>
+<div class="sourceCode" id="cb394"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb394-1"><a href="#cb394-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Inside Sm103GroupedBlockScaledGemmKernel MMA warp (warp 4):</span></span>
+<span id="cb394-2"><a href="#cb394-2" aria-hidden="true" tabindex="-1"></a><span class="co"># Three 128 B SMEM buffers (ab_full0, ab_full1, ab_full2) feed eight 48 B UTCOMMA.BLOCK16 steps:</span></span>
+<span id="cb394-3"><a href="#cb394-3" aria-hidden="true" tabindex="-1"></a><span class="co">#   MMA0: cur=(..., 0, ab_full0), next=(..., 0, ab_full0)  # [0..48) B of buf0</span></span>
+<span id="cb394-4"><a href="#cb394-4" aria-hidden="true" tabindex="-1"></a><span class="co">#   MMA1: cur=(..., 3, ab_full0), next=(..., 0, ab_full0)  # [48..96) B of buf0</span></span>
+<span id="cb394-5"><a href="#cb394-5" aria-hidden="true" tabindex="-1"></a>ab_full1 <span class="op">=</span> ab_consumer.wait_and_advance(peek_ab_full_status)</span>
+<span id="cb394-6"><a href="#cb394-6" aria-hidden="true" tabindex="-1"></a><span class="co">#   MMA2 straddles buf0[96..128) + buf1[0..16) -&gt; next_src points to ab_full1.index (lbo_mode=1)!</span></span>
+<span id="cb394-7"><a href="#cb394-7" aria-hidden="true" tabindex="-1"></a>k_block_coord_cur  <span class="op">=</span> (<span class="va">None</span>, <span class="dv">0</span>, <span class="dv">6</span>, ab_full0.index)</span>
+<span id="cb394-8"><a href="#cb394-8" aria-hidden="true" tabindex="-1"></a>k_block_coord_next <span class="op">=</span> (<span class="va">None</span>, <span class="dv">0</span>, <span class="dv">0</span>, ab_full1.index)</span>
+<span id="cb394-9"><a href="#cb394-9" aria-hidden="true" tabindex="-1"></a><span class="va">self</span>.make_desc_and_call_mma(</span>
+<span id="cb394-10"><a href="#cb394-10" aria-hidden="true" tabindex="-1"></a>    tiled_mma, tCtAcc,</span>
+<span id="cb394-11"><a href="#cb394-11" aria-hidden="true" tabindex="-1"></a>    sA[k_block_coord_cur], sA[k_block_coord_next],</span>
+<span id="cb394-12"><a href="#cb394-12" aria-hidden="true" tabindex="-1"></a>    sB[k_block_coord_cur], sB[k_block_coord_next], tCtAcc,</span>
+<span id="cb394-13"><a href="#cb394-13" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb394-14"><a href="#cb394-14" aria-hidden="true" tabindex="-1"></a><span class="co"># Likewise MMA5 straddles buf1[112..128) + buf2[0..32) via cur=(..., 7, ab_full1), next=(..., 0, ab_full2).</span></span></code></pre></div>
 </div>
 <div class="practice quickdrill">
 <div class="practice-title">
@@ -2226,18 +2226,18 @@ tiles multiply weight reuse per SMEM load:</p>
 <p>labs/ch15/exp5_e2e_moe_shared_overlap_cudagraph_b300.py · Regular
 (tile_M=128) vs Swap-AB (MMA_N=16) MoE</p>
 </div>
-<div class="sourceCode" id="cb399"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb399-1"><a href="#cb399-1" aria-hidden="true" tabindex="-1"></a>qcfg <span class="op">=</span> QuantConfig(QuantFormat.NVFP4, QuantFormat.NVFP4, QuantFormat.BF16)</span>
-<span id="cb399-2"><a href="#cb399-2" aria-hidden="true" tabindex="-1"></a>v_reg <span class="op">=</span> prepare_cute_dsl_weights(w1_bf16, w2_bf16, quant<span class="op">=</span>qcfg, num_local_experts<span class="op">=</span>E,</span>
-<span id="cb399-3"><a href="#cb399-3" aria-hidden="true" tabindex="-1"></a>                                 hidden_size<span class="op">=</span>H, intermediate_size<span class="op">=</span>I, swap_ab<span class="op">=</span><span class="va">False</span>)</span>
-<span id="cb399-4"><a href="#cb399-4" aria-hidden="true" tabindex="-1"></a>v_swp <span class="op">=</span> prepare_cute_dsl_weights(w1_bf16, w2_bf16, quant<span class="op">=</span>qcfg, num_local_experts<span class="op">=</span>E,</span>
-<span id="cb399-5"><a href="#cb399-5" aria-hidden="true" tabindex="-1"></a>                                 hidden_size<span class="op">=</span>H, intermediate_size<span class="op">=</span>I, swap_ab<span class="op">=</span><span class="va">True</span>)</span>
-<span id="cb399-6"><a href="#cb399-6" aria-hidden="true" tabindex="-1"></a>moe_reg <span class="op">=</span> CuteDslMoEWrapper(num_experts<span class="op">=</span>E, top_k<span class="op">=</span>K_TOP, hidden_size<span class="op">=</span>H, intermediate_size<span class="op">=</span>I,</span>
-<span id="cb399-7"><a href="#cb399-7" aria-hidden="true" tabindex="-1"></a>                            quant_mode<span class="op">=</span><span class="st">&quot;w4a4&quot;</span>, swap_ab<span class="op">=</span><span class="va">False</span>, use_cuda_graph<span class="op">=</span><span class="va">True</span>)</span>
-<span id="cb399-8"><a href="#cb399-8" aria-hidden="true" tabindex="-1"></a>moe_swp <span class="op">=</span> CuteDslMoEWrapper(num_experts<span class="op">=</span>E, top_k<span class="op">=</span>K_TOP, hidden_size<span class="op">=</span>H, intermediate_size<span class="op">=</span>I,</span>
-<span id="cb399-9"><a href="#cb399-9" aria-hidden="true" tabindex="-1"></a>                            quant_mode<span class="op">=</span><span class="st">&quot;w4a4&quot;</span>, swap_ab<span class="op">=</span><span class="va">True</span>, use_cuda_graph<span class="op">=</span><span class="va">True</span>)</span>
-<span id="cb399-10"><a href="#cb399-10" aria-hidden="true" tabindex="-1"></a><span class="co"># Decode tactic: route_tile=16, FC1/FC2 MMA=(128, 16), cluster=(1, 1) -&gt; 8x less token padding!</span></span>
-<span id="cb399-11"><a href="#cb399-11" aria-hidden="true" tabindex="-1"></a>tactic_swp16 <span class="op">=</span> (<span class="dv">16</span>, ((<span class="dv">128</span>, <span class="dv">16</span>), (<span class="dv">1</span>, <span class="dv">1</span>), <span class="va">False</span>), ((<span class="dv">128</span>, <span class="dv">16</span>), (<span class="dv">1</span>, <span class="dv">1</span>), <span class="va">False</span>), (<span class="dv">4</span>, <span class="dv">4</span>), <span class="va">True</span>)</span></code></pre></div>
+<div class="sourceCode" id="cb395"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb395-1"><a href="#cb395-1" aria-hidden="true" tabindex="-1"></a>qcfg <span class="op">=</span> QuantConfig(QuantFormat.NVFP4, QuantFormat.NVFP4, QuantFormat.BF16)</span>
+<span id="cb395-2"><a href="#cb395-2" aria-hidden="true" tabindex="-1"></a>v_reg <span class="op">=</span> prepare_cute_dsl_weights(w1_bf16, w2_bf16, quant<span class="op">=</span>qcfg, num_local_experts<span class="op">=</span>E,</span>
+<span id="cb395-3"><a href="#cb395-3" aria-hidden="true" tabindex="-1"></a>                                 hidden_size<span class="op">=</span>H, intermediate_size<span class="op">=</span>I, swap_ab<span class="op">=</span><span class="va">False</span>)</span>
+<span id="cb395-4"><a href="#cb395-4" aria-hidden="true" tabindex="-1"></a>v_swp <span class="op">=</span> prepare_cute_dsl_weights(w1_bf16, w2_bf16, quant<span class="op">=</span>qcfg, num_local_experts<span class="op">=</span>E,</span>
+<span id="cb395-5"><a href="#cb395-5" aria-hidden="true" tabindex="-1"></a>                                 hidden_size<span class="op">=</span>H, intermediate_size<span class="op">=</span>I, swap_ab<span class="op">=</span><span class="va">True</span>)</span>
+<span id="cb395-6"><a href="#cb395-6" aria-hidden="true" tabindex="-1"></a>moe_reg <span class="op">=</span> CuteDslMoEWrapper(num_experts<span class="op">=</span>E, top_k<span class="op">=</span>K_TOP, hidden_size<span class="op">=</span>H, intermediate_size<span class="op">=</span>I,</span>
+<span id="cb395-7"><a href="#cb395-7" aria-hidden="true" tabindex="-1"></a>                            quant_mode<span class="op">=</span><span class="st">&quot;w4a4&quot;</span>, swap_ab<span class="op">=</span><span class="va">False</span>, use_cuda_graph<span class="op">=</span><span class="va">True</span>)</span>
+<span id="cb395-8"><a href="#cb395-8" aria-hidden="true" tabindex="-1"></a>moe_swp <span class="op">=</span> CuteDslMoEWrapper(num_experts<span class="op">=</span>E, top_k<span class="op">=</span>K_TOP, hidden_size<span class="op">=</span>H, intermediate_size<span class="op">=</span>I,</span>
+<span id="cb395-9"><a href="#cb395-9" aria-hidden="true" tabindex="-1"></a>                            quant_mode<span class="op">=</span><span class="st">&quot;w4a4&quot;</span>, swap_ab<span class="op">=</span><span class="va">True</span>, use_cuda_graph<span class="op">=</span><span class="va">True</span>)</span>
+<span id="cb395-10"><a href="#cb395-10" aria-hidden="true" tabindex="-1"></a><span class="co"># Decode tactic: route_tile=16, FC1/FC2 MMA=(128, 16), cluster=(1, 1) -&gt; 8x less token padding!</span></span>
+<span id="cb395-11"><a href="#cb395-11" aria-hidden="true" tabindex="-1"></a>tactic_swp16 <span class="op">=</span> (<span class="dv">16</span>, ((<span class="dv">128</span>, <span class="dv">16</span>), (<span class="dv">1</span>, <span class="dv">1</span>), <span class="va">False</span>), ((<span class="dv">128</span>, <span class="dv">16</span>), (<span class="dv">1</span>, <span class="dv">1</span>), <span class="va">False</span>), (<span class="dv">4</span>, <span class="dv">4</span>), <span class="va">True</span>)</span></code></pre></div>
 </div>
 <div class="practice quickdrill">
 <div class="practice-title">
@@ -2353,43 +2353,43 @@ mantissa truncation:</p>
 <p>labs/ch15/exp_p2_cute_py_kernels_b300.py · Fused CuTe Python SwiGLU +
 NVFP4 quant + SWIZZLE_32_4_4</p>
 </div>
-<div class="sourceCode" id="cb400"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb400-1"><a href="#cb400-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb400-2"><a href="#cb400-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> fused_swiglu_nvfp4_quant_swizzle_kernel(</span>
-<span id="cb400-3"><a href="#cb400-3" aria-hidden="true" tabindex="-1"></a>    gFc1: cute.Tensor, gOutFp4: cute.Tensor, gOutSf: cute.Tensor, gSEnc: cute.Tensor,</span>
-<span id="cb400-4"><a href="#cb400-4" aria-hidden="true" tabindex="-1"></a>    R_valid: cutlass.Int32, M_pad: cutlass.Int32,</span>
-<span id="cb400-5"><a href="#cb400-5" aria-hidden="true" tabindex="-1"></a>    I: cutlass.Constexpr[<span class="bu">int</span>], BLOCK_BLK: cutlass.Constexpr[<span class="bu">int</span>], rk_blocks: cutlass.Constexpr[<span class="bu">int</span>],</span>
-<span id="cb400-6"><a href="#cb400-6" aria-hidden="true" tabindex="-1"></a>):</span>
-<span id="cb400-7"><a href="#cb400-7" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb400-8"><a href="#cb400-8" aria-hidden="true" tabindex="-1"></a>    row_i, blk_tile, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb400-9"><a href="#cb400-9" aria-hidden="true" tabindex="-1"></a>    blk <span class="op">=</span> blk_tile <span class="op">*</span> BLOCK_BLK <span class="op">+</span> tid                                   <span class="co"># 1 thread = one 16-elem NVFP4 block</span></span>
-<span id="cb400-10"><a href="#cb400-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> row_i <span class="op">&lt;</span> M_pad <span class="kw">and</span> blk <span class="op">&lt;</span> (I <span class="op">//</span> <span class="dv">16</span>):</span>
-<span id="cb400-11"><a href="#cb400-11" aria-hidden="true" tabindex="-1"></a>        row <span class="op">=</span> cutlass.Int64(row_i)                                     <span class="co"># 64-bit row index safety!</span></span>
-<span id="cb400-12"><a href="#cb400-12" aria-hidden="true" tabindex="-1"></a>        swz_off <span class="op">=</span> ((((row <span class="op">//</span> <span class="dv">128</span>) <span class="op">*</span> rk_blocks <span class="op">+</span> (blk <span class="op">//</span> <span class="dv">4</span>)) <span class="op">*</span> <span class="dv">32</span> <span class="op">+</span> (row <span class="op">%</span> <span class="dv">32</span>)) <span class="op">*</span> <span class="dv">4</span> <span class="op">+</span> ((row <span class="op">%</span> <span class="dv">128</span>) <span class="op">//</span> <span class="dv">32</span>)) <span class="op">*</span> <span class="dv">4</span> <span class="op">+</span> (blk <span class="op">%</span> <span class="dv">4</span>)</span>
-<span id="cb400-13"><a href="#cb400-13" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> row_i <span class="op">&lt;</span> R_valid:</span>
-<span id="cb400-14"><a href="#cb400-14" aria-hidden="true" tabindex="-1"></a>            s_enc <span class="op">=</span> cutlass.Float32(gSEnc[<span class="dv">0</span>])</span>
-<span id="cb400-15"><a href="#cb400-15" aria-hidden="true" tabindex="-1"></a>            r_act <span class="op">=</span> cute.make_rmem_tensor(cute.make_layout((<span class="dv">16</span>,)), cutlass.Float32)</span>
-<span id="cb400-16"><a href="#cb400-16" aria-hidden="true" tabindex="-1"></a>            amax <span class="op">=</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
-<span id="cb400-17"><a href="#cb400-17" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">16</span>):</span>
-<span id="cb400-18"><a href="#cb400-18" aria-hidden="true" tabindex="-1"></a>                up <span class="op">=</span> cutlass.Float32(gFc1[row, cutlass.Int64(blk <span class="op">*</span> <span class="dv">16</span> <span class="op">+</span> j)])</span>
-<span id="cb400-19"><a href="#cb400-19" aria-hidden="true" tabindex="-1"></a>                gt <span class="op">=</span> cutlass.Float32(gFc1[row, cutlass.Int64(I <span class="op">+</span> blk <span class="op">*</span> <span class="dv">16</span> <span class="op">+</span> j)])</span>
-<span id="cb400-20"><a href="#cb400-20" aria-hidden="true" tabindex="-1"></a>                act <span class="op">=</span> (gt <span class="op">/</span> (cutlass.Float32(<span class="fl">1.0</span>) <span class="op">+</span> cute.math.exp(<span class="op">-</span>gt))) <span class="op">*</span> up</span>
-<span id="cb400-21"><a href="#cb400-21" aria-hidden="true" tabindex="-1"></a>                r_act[j] <span class="op">=</span> act</span>
-<span id="cb400-22"><a href="#cb400-22" aria-hidden="true" tabindex="-1"></a>                <span class="cf">if</span> cute.math.absf(act) <span class="op">&gt;</span> amax: amax <span class="op">=</span> cute.math.absf(act)</span>
-<span id="cb400-23"><a href="#cb400-23" aria-hidden="true" tabindex="-1"></a>            sf_fp32 <span class="op">=</span> (amax <span class="op">/</span> cutlass.Float32(<span class="fl">6.0</span>)) <span class="op">*</span> s_enc</span>
-<span id="cb400-24"><a href="#cb400-24" aria-hidden="true" tabindex="-1"></a>            <span class="cf">if</span> sf_fp32 <span class="op">&gt;</span> cutlass.Float32(<span class="fl">448.0</span>): sf_fp32 <span class="op">=</span> cutlass.Float32(<span class="fl">448.0</span>)</span>
-<span id="cb400-25"><a href="#cb400-25" aria-hidden="true" tabindex="-1"></a>            sf_e4m3 <span class="op">=</span> cutlass.Float8E4M3FN(sf_fp32)</span>
-<span id="cb400-26"><a href="#cb400-26" aria-hidden="true" tabindex="-1"></a>            real_scale <span class="op">=</span> cutlass.Float32(sf_e4m3) <span class="op">/</span> s_enc              <span class="co"># divide by ROUNDED UE4M3 scale!</span></span>
-<span id="cb400-27"><a href="#cb400-27" aria-hidden="true" tabindex="-1"></a>            inv_scale <span class="op">=</span> cutlass.Float32(<span class="fl">1.0</span>) <span class="op">/</span> real_scale <span class="cf">if</span> real_scale <span class="op">&gt;</span> cutlass.Float32(<span class="fl">0.0</span>) <span class="cf">else</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
-<span id="cb400-28"><a href="#cb400-28" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> p <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
-<span id="cb400-29"><a href="#cb400-29" aria-hidden="true" tabindex="-1"></a>                q_e <span class="op">=</span> _round_e2m1_nibble(r_act[<span class="dv">2</span> <span class="op">*</span> p] <span class="op">*</span> inv_scale)</span>
-<span id="cb400-30"><a href="#cb400-30" aria-hidden="true" tabindex="-1"></a>                q_o <span class="op">=</span> _round_e2m1_nibble(r_act[<span class="dv">2</span> <span class="op">*</span> p <span class="op">+</span> <span class="dv">1</span>] <span class="op">*</span> inv_scale)</span>
-<span id="cb400-31"><a href="#cb400-31" aria-hidden="true" tabindex="-1"></a>                gOutFp4[row, cutlass.Int64(blk <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> p)] <span class="op">=</span> q_e <span class="op">|</span> (q_o <span class="op">&lt;&lt;</span> cutlass.Uint8(<span class="dv">4</span>))</span>
-<span id="cb400-32"><a href="#cb400-32" aria-hidden="true" tabindex="-1"></a>            gOutSf[swz_off] <span class="op">=</span> sf_e4m3</span>
-<span id="cb400-33"><a href="#cb400-33" aria-hidden="true" tabindex="-1"></a>        <span class="cf">else</span>:                                                          <span class="co"># zero-fill padded rows</span></span>
-<span id="cb400-34"><a href="#cb400-34" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> p <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
-<span id="cb400-35"><a href="#cb400-35" aria-hidden="true" tabindex="-1"></a>                gOutFp4[row, cutlass.Int64(blk <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> p)] <span class="op">=</span> cutlass.Uint8(<span class="dv">0</span>)</span>
-<span id="cb400-36"><a href="#cb400-36" aria-hidden="true" tabindex="-1"></a>            gOutSf[swz_off] <span class="op">=</span> cutlass.Float8E4M3FN(<span class="fl">0.0</span>)</span></code></pre></div>
+<div class="sourceCode" id="cb396"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb396-1"><a href="#cb396-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb396-2"><a href="#cb396-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> fused_swiglu_nvfp4_quant_swizzle_kernel(</span>
+<span id="cb396-3"><a href="#cb396-3" aria-hidden="true" tabindex="-1"></a>    gFc1: cute.Tensor, gOutFp4: cute.Tensor, gOutSf: cute.Tensor, gSEnc: cute.Tensor,</span>
+<span id="cb396-4"><a href="#cb396-4" aria-hidden="true" tabindex="-1"></a>    R_valid: cutlass.Int32, M_pad: cutlass.Int32,</span>
+<span id="cb396-5"><a href="#cb396-5" aria-hidden="true" tabindex="-1"></a>    I: cutlass.Constexpr[<span class="bu">int</span>], BLOCK_BLK: cutlass.Constexpr[<span class="bu">int</span>], rk_blocks: cutlass.Constexpr[<span class="bu">int</span>],</span>
+<span id="cb396-6"><a href="#cb396-6" aria-hidden="true" tabindex="-1"></a>):</span>
+<span id="cb396-7"><a href="#cb396-7" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb396-8"><a href="#cb396-8" aria-hidden="true" tabindex="-1"></a>    row_i, blk_tile, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb396-9"><a href="#cb396-9" aria-hidden="true" tabindex="-1"></a>    blk <span class="op">=</span> blk_tile <span class="op">*</span> BLOCK_BLK <span class="op">+</span> tid                                   <span class="co"># 1 thread = one 16-elem NVFP4 block</span></span>
+<span id="cb396-10"><a href="#cb396-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> row_i <span class="op">&lt;</span> M_pad <span class="kw">and</span> blk <span class="op">&lt;</span> (I <span class="op">//</span> <span class="dv">16</span>):</span>
+<span id="cb396-11"><a href="#cb396-11" aria-hidden="true" tabindex="-1"></a>        row <span class="op">=</span> cutlass.Int64(row_i)                                     <span class="co"># 64-bit row index safety!</span></span>
+<span id="cb396-12"><a href="#cb396-12" aria-hidden="true" tabindex="-1"></a>        swz_off <span class="op">=</span> ((((row <span class="op">//</span> <span class="dv">128</span>) <span class="op">*</span> rk_blocks <span class="op">+</span> (blk <span class="op">//</span> <span class="dv">4</span>)) <span class="op">*</span> <span class="dv">32</span> <span class="op">+</span> (row <span class="op">%</span> <span class="dv">32</span>)) <span class="op">*</span> <span class="dv">4</span> <span class="op">+</span> ((row <span class="op">%</span> <span class="dv">128</span>) <span class="op">//</span> <span class="dv">32</span>)) <span class="op">*</span> <span class="dv">4</span> <span class="op">+</span> (blk <span class="op">%</span> <span class="dv">4</span>)</span>
+<span id="cb396-13"><a href="#cb396-13" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> row_i <span class="op">&lt;</span> R_valid:</span>
+<span id="cb396-14"><a href="#cb396-14" aria-hidden="true" tabindex="-1"></a>            s_enc <span class="op">=</span> cutlass.Float32(gSEnc[<span class="dv">0</span>])</span>
+<span id="cb396-15"><a href="#cb396-15" aria-hidden="true" tabindex="-1"></a>            r_act <span class="op">=</span> cute.make_rmem_tensor(cute.make_layout((<span class="dv">16</span>,)), cutlass.Float32)</span>
+<span id="cb396-16"><a href="#cb396-16" aria-hidden="true" tabindex="-1"></a>            amax <span class="op">=</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
+<span id="cb396-17"><a href="#cb396-17" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">16</span>):</span>
+<span id="cb396-18"><a href="#cb396-18" aria-hidden="true" tabindex="-1"></a>                up <span class="op">=</span> cutlass.Float32(gFc1[row, cutlass.Int64(blk <span class="op">*</span> <span class="dv">16</span> <span class="op">+</span> j)])</span>
+<span id="cb396-19"><a href="#cb396-19" aria-hidden="true" tabindex="-1"></a>                gt <span class="op">=</span> cutlass.Float32(gFc1[row, cutlass.Int64(I <span class="op">+</span> blk <span class="op">*</span> <span class="dv">16</span> <span class="op">+</span> j)])</span>
+<span id="cb396-20"><a href="#cb396-20" aria-hidden="true" tabindex="-1"></a>                act <span class="op">=</span> (gt <span class="op">/</span> (cutlass.Float32(<span class="fl">1.0</span>) <span class="op">+</span> cute.math.exp(<span class="op">-</span>gt))) <span class="op">*</span> up</span>
+<span id="cb396-21"><a href="#cb396-21" aria-hidden="true" tabindex="-1"></a>                r_act[j] <span class="op">=</span> act</span>
+<span id="cb396-22"><a href="#cb396-22" aria-hidden="true" tabindex="-1"></a>                <span class="cf">if</span> cute.math.absf(act) <span class="op">&gt;</span> amax: amax <span class="op">=</span> cute.math.absf(act)</span>
+<span id="cb396-23"><a href="#cb396-23" aria-hidden="true" tabindex="-1"></a>            sf_fp32 <span class="op">=</span> (amax <span class="op">/</span> cutlass.Float32(<span class="fl">6.0</span>)) <span class="op">*</span> s_enc</span>
+<span id="cb396-24"><a href="#cb396-24" aria-hidden="true" tabindex="-1"></a>            <span class="cf">if</span> sf_fp32 <span class="op">&gt;</span> cutlass.Float32(<span class="fl">448.0</span>): sf_fp32 <span class="op">=</span> cutlass.Float32(<span class="fl">448.0</span>)</span>
+<span id="cb396-25"><a href="#cb396-25" aria-hidden="true" tabindex="-1"></a>            sf_e4m3 <span class="op">=</span> cutlass.Float8E4M3FN(sf_fp32)</span>
+<span id="cb396-26"><a href="#cb396-26" aria-hidden="true" tabindex="-1"></a>            real_scale <span class="op">=</span> cutlass.Float32(sf_e4m3) <span class="op">/</span> s_enc              <span class="co"># divide by ROUNDED UE4M3 scale!</span></span>
+<span id="cb396-27"><a href="#cb396-27" aria-hidden="true" tabindex="-1"></a>            inv_scale <span class="op">=</span> cutlass.Float32(<span class="fl">1.0</span>) <span class="op">/</span> real_scale <span class="cf">if</span> real_scale <span class="op">&gt;</span> cutlass.Float32(<span class="fl">0.0</span>) <span class="cf">else</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
+<span id="cb396-28"><a href="#cb396-28" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> p <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
+<span id="cb396-29"><a href="#cb396-29" aria-hidden="true" tabindex="-1"></a>                q_e <span class="op">=</span> _round_e2m1_nibble(r_act[<span class="dv">2</span> <span class="op">*</span> p] <span class="op">*</span> inv_scale)</span>
+<span id="cb396-30"><a href="#cb396-30" aria-hidden="true" tabindex="-1"></a>                q_o <span class="op">=</span> _round_e2m1_nibble(r_act[<span class="dv">2</span> <span class="op">*</span> p <span class="op">+</span> <span class="dv">1</span>] <span class="op">*</span> inv_scale)</span>
+<span id="cb396-31"><a href="#cb396-31" aria-hidden="true" tabindex="-1"></a>                gOutFp4[row, cutlass.Int64(blk <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> p)] <span class="op">=</span> q_e <span class="op">|</span> (q_o <span class="op">&lt;&lt;</span> cutlass.Uint8(<span class="dv">4</span>))</span>
+<span id="cb396-32"><a href="#cb396-32" aria-hidden="true" tabindex="-1"></a>            gOutSf[swz_off] <span class="op">=</span> sf_e4m3</span>
+<span id="cb396-33"><a href="#cb396-33" aria-hidden="true" tabindex="-1"></a>        <span class="cf">else</span>:                                                          <span class="co"># zero-fill padded rows</span></span>
+<span id="cb396-34"><a href="#cb396-34" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> p <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
+<span id="cb396-35"><a href="#cb396-35" aria-hidden="true" tabindex="-1"></a>                gOutFp4[row, cutlass.Int64(blk <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> p)] <span class="op">=</span> cutlass.Uint8(<span class="dv">0</span>)</span>
+<span id="cb396-36"><a href="#cb396-36" aria-hidden="true" tabindex="-1"></a>            gOutSf[swz_off] <span class="op">=</span> cutlass.Float8E4M3FN(<span class="fl">0.0</span>)</span></code></pre></div>
 </div>
 <p>Never multiply routed tokens by the router weight
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>w</mi><mrow><mi>t</mi><mo>,</mo><mi>k</mi></mrow></msub><annotation encoding="application/x-tex">w_{t,k}</annotation></semantics></math>
@@ -2471,19 +2471,19 @@ capture cleanly into a single multi-stream
 <p>labs/ch15/exp5_e2e_moe_shared_overlap_cudagraph_b300.py · Dual-stream
 shared-expert CUDA Graph</p>
 </div>
-<div class="sourceCode" id="cb401"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb401-1"><a href="#cb401-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> step_dual_stream():</span>
-<span id="cb401-2"><a href="#cb401-2" aria-hidden="true" tabindex="-1"></a>    main_s <span class="op">=</span> torch.cuda.current_stream()</span>
-<span id="cb401-3"><a href="#cb401-3" aria-hidden="true" tabindex="-1"></a>    fork_ev.record(main_s)                    <span class="co"># fork aux_stream BEFORE router &amp; permutation</span></span>
-<span id="cb401-4"><a href="#cb401-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">with</span> torch.cuda.stream(aux_stream):</span>
-<span id="cb401-5"><a href="#cb401-5" aria-hidden="true" tabindex="-1"></a>        aux_stream.wait_event(fork_ev)</span>
-<span id="cb401-6"><a href="#cb401-6" aria-hidden="true" tabindex="-1"></a>        s_out <span class="op">=</span> shared_mlp_bf16(x, w_sh_ug, w_sh_dn)</span>
-<span id="cb401-7"><a href="#cb401-7" aria-hidden="true" tabindex="-1"></a>        join_ev.record(aux_stream)</span>
-<span id="cb401-8"><a href="#cb401-8" aria-hidden="true" tabindex="-1"></a>    r_out <span class="op">=</span> run_routed_only()                 <span class="co"># router + fp4_quantize + CuteDslMoEWrapper</span></span>
-<span id="cb401-9"><a href="#cb401-9" aria-hidden="true" tabindex="-1"></a>    main_s.wait_event(join_ev)                <span class="co"># join right before residual add</span></span>
-<span id="cb401-10"><a href="#cb401-10" aria-hidden="true" tabindex="-1"></a>    torch.add(x, r_out, out<span class="op">=</span>out_ovl)</span>
-<span id="cb401-11"><a href="#cb401-11" aria-hidden="true" tabindex="-1"></a>    out_ovl.add_(s_out)</span>
-<span id="cb401-12"><a href="#cb401-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> out_ovl</span></code></pre></div>
+<div class="sourceCode" id="cb397"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb397-1"><a href="#cb397-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> step_dual_stream():</span>
+<span id="cb397-2"><a href="#cb397-2" aria-hidden="true" tabindex="-1"></a>    main_s <span class="op">=</span> torch.cuda.current_stream()</span>
+<span id="cb397-3"><a href="#cb397-3" aria-hidden="true" tabindex="-1"></a>    fork_ev.record(main_s)                    <span class="co"># fork aux_stream BEFORE router &amp; permutation</span></span>
+<span id="cb397-4"><a href="#cb397-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">with</span> torch.cuda.stream(aux_stream):</span>
+<span id="cb397-5"><a href="#cb397-5" aria-hidden="true" tabindex="-1"></a>        aux_stream.wait_event(fork_ev)</span>
+<span id="cb397-6"><a href="#cb397-6" aria-hidden="true" tabindex="-1"></a>        s_out <span class="op">=</span> shared_mlp_bf16(x, w_sh_ug, w_sh_dn)</span>
+<span id="cb397-7"><a href="#cb397-7" aria-hidden="true" tabindex="-1"></a>        join_ev.record(aux_stream)</span>
+<span id="cb397-8"><a href="#cb397-8" aria-hidden="true" tabindex="-1"></a>    r_out <span class="op">=</span> run_routed_only()                 <span class="co"># router + fp4_quantize + CuteDslMoEWrapper</span></span>
+<span id="cb397-9"><a href="#cb397-9" aria-hidden="true" tabindex="-1"></a>    main_s.wait_event(join_ev)                <span class="co"># join right before residual add</span></span>
+<span id="cb397-10"><a href="#cb397-10" aria-hidden="true" tabindex="-1"></a>    torch.add(x, r_out, out<span class="op">=</span>out_ovl)</span>
+<span id="cb397-11"><a href="#cb397-11" aria-hidden="true" tabindex="-1"></a>    out_ovl.add_(s_out)</span>
+<span id="cb397-12"><a href="#cb397-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> out_ovl</span></code></pre></div>
 </div>
 <p>At small-to-medium decode batches
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>≤</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">T \le 128</annotation></semantics></math>),
@@ -3078,10 +3078,18 @@ in <strong>6.18–8.25 µs</strong>
 and <strong>10.28–12.34 µs</strong>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>E</mi><mo>=</mo><mn>256</mn><mo>,</mo><mi>T</mi><mo>≤</mo><mn>1</mn><mo>,</mo><mn>024</mn></mrow><annotation encoding="application/x-tex">E = 256, T \le 1,024</annotation></semantics></math>;
 69.57 µs at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>=</mo><mn>8</mn><mo>,</mo><mn>192</mn></mrow><annotation encoding="application/x-tex">T = 8,192</annotation></semantics></math>)—<strong>16<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>×</mi><annotation encoding="application/x-tex">\times</annotation></semantics></math>–22<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>×</mi><annotation encoding="application/x-tex">\times</annotation></semantics></math>
-faster</strong> than <code>torch.compile</code> (131.70–138.37 µs at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>≤</mo><mn>1</mn><mo>,</mo><mn>024</mn></mrow><annotation encoding="application/x-tex">T \le 1,024</annotation></semantics></math>;
-214.95–265.91 µs at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>=</mo><mn>8</mn><mo>,</mo><mn>192</mn></mrow><annotation encoding="application/x-tex">T = 8,192</annotation></semantics></math>)—<strong>11.2<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>×</mi><annotation encoding="application/x-tex">\times</annotation></semantics></math>–21.6<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>×</mi><annotation encoding="application/x-tex">\times</annotation></semantics></math>
+faster</strong> than <code>torch.compile</code>
+(<strong>16.1<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>×</mi><annotation encoding="application/x-tex">\times</annotation></semantics></math>–21.6<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>×</mi><annotation encoding="application/x-tex">\times</annotation></semantics></math></strong>
+at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>E</mi><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">E = 64</annotation></semantics></math>
+and
+<strong>11.2<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>×</mi><annotation encoding="application/x-tex">\times</annotation></semantics></math>–13.4<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>×</mi><annotation encoding="application/x-tex">\times</annotation></semantics></math></strong>
+at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>E</mi><mo>=</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">E = 256</annotation></semantics></math>,
+vs 131.70–138.37 µs at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>≤</mo><mn>1</mn><mo>,</mo><mn>024</mn></mrow><annotation encoding="application/x-tex">T \le 1,024</annotation></semantics></math>
+and 214.95–265.91 µs at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>=</mo><mn>8</mn><mo>,</mo><mn>192</mn></mrow><annotation encoding="application/x-tex">T = 8,192</annotation></semantics></math>)—and
 running single-CTA <code>align_small_fused_kernel</code> in
 <strong>6.21–8.24 µs</strong>
@@ -3094,7 +3102,9 @@ For secondary comparison, the Triton
 <code>dsv3_grouped_router_kernel</code> runs in <strong>10.05–10.81
 µs</strong> for
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>≤</mo><mn>1</mn><mo>,</mo><mn>024</mn></mrow><annotation encoding="application/x-tex">T \le 1,024</annotation></semantics></math>
-(within 1.5 µs of softmax Top-8 at 8.80–9.85 µs, scaling to 26.91 µs at
+(<strong>12.4<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>×</mi><annotation encoding="application/x-tex">\times</annotation></semantics></math>–13.8<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>×</mi><annotation encoding="application/x-tex">\times</annotation></semantics></math></strong>
+over <code>torch.compile</code> and within 1.5 µs of softmax Top-8 at
+8.80–9.85 µs, scaling to 26.91 µs at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>E</mi><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">E = 64</annotation></semantics></math>
 and 45.35 µs at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>E</mi><mo>=</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">E = 256</annotation></semantics></math>
@@ -3402,7 +3412,11 @@ reruns, 1,914.9 GB/s initial,
 <strong>26.56<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>×</mi><annotation encoding="application/x-tex">\times</annotation></semantics></math></strong>
 over unfused and
 <strong>1.48<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>×</mi><annotation encoding="application/x-tex">\times</annotation></semantics></math>–2.48<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>×</mi><annotation encoding="application/x-tex">\times</annotation></semantics></math></strong>
-over <code>torch.compile</code>) at
+over <code>torch.compile</code>, with
+<strong>2.22<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>×</mi><annotation encoding="application/x-tex">\times</annotation></semantics></math>–2.48<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>×</mi><annotation encoding="application/x-tex">\times</annotation></semantics></math></strong>
+above
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>,</mo><mn>024</mn><mo>×</mo><mn>1</mn><mo>,</mo><mn>536</mn></mrow><annotation encoding="application/x-tex">1{,}024 \times 1{,}536</annotation></semantics></math>)
+at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo>,</mo><mn>768</mn><mo>×</mo><mn>4</mn><mo>,</mo><mn>096</mn></mrow><annotation encoding="application/x-tex">32{,}768 \times 4{,}096</annotation></semantics></math>.
 At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>M</mi><mtext mathvariant="normal">post_pad</mtext></msub><mo>=</mo><mn>8</mn><mo>,</mo><mn>192</mn><mo>,</mo><mi>I</mi><mo>=</mo><mn>4</mn><mo>,</mo><mn>096</mn></mrow><annotation encoding="application/x-tex">M_{\text{post\_pad}} = 8,192, I = 4,096</annotation></semantics></math>

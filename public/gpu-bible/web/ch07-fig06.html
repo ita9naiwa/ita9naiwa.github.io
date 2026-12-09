@@ -101,35 +101,10 @@ body { overflow-x: hidden; }
         <div class="table-wrap c7-scroll" id="c7-bars"></div>
         <div class="c7-sub">Event log (blue = producer · teal = TMA · purple = consumer · red = fault)</div>
         <div class="c7-log" id="c7-log"></div>
-        <div class="c7-sub">PipelineState table: the result of applying CUTLASS <code>operator++</code> k times</div>
+        <div class="c7-sub">PipelineState table: the result of calling CuTe Python <code>state.advance()</code> k times (<code>PipelineTmaAsync</code>)</div>
         <div class="table-wrap c7-scroll" id="c7-phase"></div>
         <p class="c7-note">Model assumptions: the producer takes zero time to issue. The A and B TMA loads arrive together, but each one calls complete_tx separately, first A and then B.</p>
-        <p class="c7-note">The consumer warpgroups (WG) compute each tile together, and each WG arrives once on empty. In the CUTLASS cluster-of-1 setup, every consumer thread arrives, so the count is the number of consumer threads. Both setups follow one rule: count = real arrival count.</p>
-      </div></div>
-<div hidden><div class="lab-box">
-        <div class="lab-header"><span class="lab-title">Appendix calculator: setmaxnreg budget &amp; wave quantization</span></div>
-        <div class="lab-controls">
-          <div class="control-group"><label for="c7-rp">Producer registers (registers/thread)</label><input class="lab-input" type="number" id="c7-rp" value="40" min="24" max="256" step="8"></div>
-          <div class="control-group"><label for="c7-rc">Consumer registers (registers/thread)</label><input class="lab-input" type="number" id="c7-rc" value="232" min="24" max="256" step="8"></div>
-          <div class="control-group"><label for="c7-nc">Consumer WG count (warpgroups)</label><input class="lab-input" type="number" id="c7-nc" value="2" min="1" max="3"></div>
-        </div>
-        <div class="grid-2">
-          <div class="stat-card"><div class="stat-value" id="c7-rused">–</div><div class="stat-label">128 × producer + WG × 128 × consumer (32-bit registers per CTA)</div></div>
-          <div class="stat-card"><div class="stat-value" id="c7-rok">–</div><div class="stat-label">Verdict (24 to 256, multiple of 8, ≤ 65,536)</div></div>
-        </div>
-        <div class="lab-controls">
-          <div class="control-group"><label for="c7-wm">M (elements)</label><input class="lab-input" type="number" id="c7-wm" value="4096" min="1"></div>
-          <div class="control-group"><label for="c7-wn">N (elements)</label><input class="lab-input" type="number" id="c7-wn" value="4096" min="1"></div>
-          <div class="control-group"><label for="c7-wbm">bM (elements)</label><input class="lab-input" type="number" id="c7-wbm" value="128" min="1"></div>
-          <div class="control-group"><label for="c7-wbn">bN (elements)</label><input class="lab-input" type="number" id="c7-wbn" value="256" min="1"></div>
-          <div class="control-group"><label for="c7-wsm">SM count (per GPU)</label><input class="lab-input" type="number" id="c7-wsm" value="148" min="1"></div>
-        </div>
-        <div class="grid-3">
-          <div class="stat-card"><div class="stat-value" id="c7-wtiles">–</div><div class="stat-label">Tile count ⌈M/bM⌉ · ⌈N/bN⌉ (tiles)</div></div>
-          <div class="stat-card"><div class="stat-value" id="c7-wwaves">–</div><div class="stat-label">wave = ⌈tiles / SMs⌉ (waves)</div></div>
-          <div class="stat-card"><div class="stat-value" id="c7-weff">–</div><div class="stat-label">Efficiency = tiles / (waves · SMs)</div></div>
-        </div>
-        <p class="c7-note">The default, 148 SMs/GPU, is the SM count measured on our reference B300. For another GPU, enter the SM count from that product's official specification.</p>
+        <p class="c7-note">The consumer warpgroups (WG) compute each tile together, and each WG arrives once on empty. In CuTe Python PipelineTmaAsync, CooperativeGroup(Agent.Thread, num_warps) sets empty[s] arrival count to match the signaling consumer warps/warpgroups.</p>
       </div></div>
 
 <script>
@@ -154,7 +129,7 @@ body { overflow-x: hidden; }
   function minStages(tL, tM, tX) { return Math.max(1, Math.ceil((tL + tM) / Math.max(tM, tX))); }
   // Lower bound: first tile latency + bottleneck interval × (N-1) + last MMA
   function lowerBound(N, tL, tM, tX) { return N ? tL + tM + (N - 1) * Math.max(tM, tX) : 0; }
-  // Repeat CUTLASS PipelineState::operator++ exactly
+  // Repeat CuTe Python PipelineState.advance() k times
   function pipeState(k, S, initPhase) {
     var idx = 0, ph = initPhase;
     for (var i = 0; i < k; i++) { idx++; if (idx === S) { idx = 0; ph ^= 1; } }
@@ -386,7 +361,7 @@ body { overflow-x: hidden; }
     $("c7-gantt").innerHTML = out.join("");
   }
   function drawBarriers(p, st) {
-    var h = ['<table><thead><tr><th>stage</th><th>full[s] pending (count)</th><th>full tx (B)</th><th>full phase</th><th>empty[s] pending</th><th>empty phase</th><th>actual SMEM contents (ground truth)</th></tr></thead><tbody>'];
+    var h = ['<table><thead><tr><th>stage</th><th>full[s] pending</th><th>full tx (B)</th><th>full phase</th><th>empty[s] pending</th><th>empty phase</th><th>SMEM contents</th></tr></thead><tbody>'];
     for (var s = 0; s < p.S; s++) {
       var f = st.full[s], e = st.empty[s], sl = st.slot[s];
       var hiF = st.hl && st.hl.kind === "full" && st.hl.s === s, hiE = st.hl && st.hl.kind === "empty" && st.hl.s === s;
@@ -439,7 +414,7 @@ body { overflow-x: hidden; }
     $("c7-total").textContent = res.status === "ok" ? res.total + " units" : "—";
     $("c7-rec").textContent = rcv.total + " units" + (res.status === "ok" ? (rcv.total === res.total ? " ✓ match" : " ✗ mismatch") : " (normal protocol basis)");
     $("c7-lb").textContent = lb + " units";
-    $("c7-smin").textContent = sm + " stage" + (p.S >= sm ? " (current S is enough)" : " (current S is too small)");
+    $("c7-smin").textContent = sm + " stages" + (p.S >= sm ? " (S ≥ S_min)" : " (S < S_min)");
     $("c7-util").textContent = res.status === "ok" ? (100 * p.N * p.tM / res.total).toFixed(1) + "%" : "—";
     $("c7-serial").textContent = (p.N * (p.tL + p.tM)) + " units";
     $("c7-expect-bytes").textContent = stageB.toLocaleString() + " B";
@@ -473,19 +448,7 @@ body { overflow-x: hidden; }
     $("c7-tx").value = pr.tX; $("c7-c").value = pr.C; $("c7-fault").value = pr.fault;
     run();
   });
-  function runAux() {
-    var rb = regBudget(Number($("c7-rp").value), Number($("c7-rc").value), Number($("c7-nc").value));
-    $("c7-rused").textContent = rb.used.toLocaleString() + " / 65,536 regs/SM";
-    $("c7-rok").textContent = !rb.okRange ? "✗ values must be 24..256 and a multiple of 8" : (rb.fits ? "✓ inside the register file" : "✗ over the limit: setmaxnreg.inc hangs forever or the kernel ends abnormally");
-    $("c7-rok").style.color = rb.okRange && rb.fits ? "var(--green)" : "var(--rose)";
-    var w = waves(Number($("c7-wm").value), Number($("c7-wn").value), Number($("c7-wbm").value), Number($("c7-wbn").value), Number($("c7-wsm").value));
-    $("c7-wtiles").textContent = w.tiles.toLocaleString() + " tiles";
-    $("c7-wwaves").textContent = w.waves + " (last wave " + w.lastWave + " tiles)";
-    $("c7-weff").textContent = (100 * w.eff).toFixed(1) + "%";
-  }
-  ["c7-rp", "c7-rc", "c7-nc", "c7-wm", "c7-wn", "c7-wbm", "c7-wbn", "c7-wsm"].forEach(function (id) { $(id).addEventListener("change", runAux); $(id).addEventListener("input", runAux); });
   run();
-  runAux();
 })();
 
 </script>

@@ -372,7 +372,7 @@ cp.async.cg.shared.global.L2::128B [%r1], [%rd1], 16;
 cp.async.commit_group;
 cp.async.wait_group 0;
 bar.sync 0;
-ld.shared.f32 %f0, [%r0];`, "PTX emitted for CuTe Python cpasync.CopyG2SOp + arch.cp_async_commit_group() / cp_async_wait_group(0) + arch.sync_threads(): global→shared, 16 B ×2."],
+ld.shared.f32 %f0, [%r0];`, "PTX emitted for CuTe Python cpasync.CopyG2SOp (Chapter 7) + arch.cp_async_commit_group() / cp_async_wait_group(0) + arch.sync_threads(): global→shared, 16 B ×2."],
     mbar: [`.reg .b32 %r<4>;
 .reg .b64 %rd<2>;
 .reg .pred %p<2>;
@@ -387,7 +387,7 @@ mbarrier.try_wait.parity.shared::cta.b64 %p1, [%r0], 0;
 fence.proxy.async.shared::cta;
 cp.async.bulk.global.shared::cta.bulk_group [%rd1], [%r1], 4096;
 cp.async.bulk.commit_group;
-cp.async.bulk.wait_group.read 0;`, "PTX round-trip for CuTe Python arch.mbarrier_* + cpasync.CopyBulkTensorTileG2SOp / S2GOp + arch.fence_view_async_shared() on a 4,096 B tile."]
+cp.async.bulk.wait_group.read 0;`, "PTX round-trip for CuTe Python arch.mbarrier_* + cpasync.CopyBulkTensorTileG2SOp / S2GOp (Chapter 8) + arch.fence_view_async_shared() on a 4,096 B tile."]
   };
   const OP_PRESETS = {
     good: "# Correct epilogue: everyone writes, then each thread fences, then barrier, then one thread stores, then wait until the read is done\nST all\nFENCE all\nBAR\nBULK_STORE\nBULK_WAIT",
@@ -420,21 +420,21 @@ cp.async.bulk.wait_group.read 0;`, "PTX round-trip for CuTe Python arch.mbarrier
     }
     if (i.op === "cp" && i.mods[0] === "async") {
       if (i.mods.indexOf("bulk") >= 0) {
-        if (i.mods.indexOf("commit_group") >= 0) return "UBLKCP.COMMIT";
+        if (i.mods.indexOf("commit_group") >= 0) return "UTMACMDFLUSH";
         if (i.mods.indexOf("wait_group") >= 0) return "DEPBAR.LE (bulk read)";
-        return i.mods.indexOf("global") === 2 ? "UTMASTG / UBLKCP.S2G" : "UTMALDG / UBLKCP.G2S";
+        return i.mods.indexOf("global") === 2 ? "UTMASTG / UBLKCP.G.S" : "UTMALDG / UBLKCP.S.G";
       }
       if (i.mods.indexOf("commit_group") >= 0) return "DEPBAR / LDGDEPBAR";
       if (i.mods.indexOf("wait_group") >= 0) return "DEPBAR.LE";
       return "LDGSTS.E.BYPASS.128";
     }
     if (i.op === "mbarrier") {
-      if (i.mods[0] === "init") return "MBARRIER.INIT";
-      if (i.mods.indexOf("expect_tx") >= 0) return "SYNCS.ARRIVES.TRANS64";
-      if (i.mods.indexOf("try_wait") >= 0) return "SYNCS.PHASECHK.TRYWAIT";
+      if (i.mods[0] === "init") return "SYNCS.EXCH.64";
+      if (i.mods.indexOf("expect_tx") >= 0) return "SYNCS.ARRIVE.TRANS64";
+      if (i.mods.indexOf("try_wait") >= 0) return "SYNCS.PHASECHK.TRANS64.TRYWAIT";
       return "SYNCS.*";
     }
-    if (i.op === "fence") return i.mods.indexOf("proxy") >= 0 ? "FENCE.VIEW.ASYNC.S" : "MEMBAR / FENCE";
+    if (i.op === "fence") return i.mods.indexOf("proxy") >= 0 ? "MEMBAR.ALL.CTA + FENCE.VIEW.ASYNC.S" : "MEMBAR.ALL.CTA";
     if (i.op === "bar") return "BAR.SYNC";
     if (i.op === "mov") return /%(tid|ctaid|ntid|laneid)/.test(i.operands) ? "S2R R, SR_*" : "MOV";
     if (i.op === "mad" || i.op === "mul") return i.mods.indexOf("wide") >= 0 ? "IMAD.WIDE" : "IMAD";

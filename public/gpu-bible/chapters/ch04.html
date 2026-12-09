@@ -1364,15 +1364,15 @@ occupancy).</p></li>
 <p>In CuTe Python, <code>cutlass.cute.arch</code> exposes first-class
 intrinsics (<code>cp_async_commit_group</code>,
 <code>cp_async_wait_group</code>, <code>mbarrier_*</code>,
-<code>fence_view_async_shared</code>, <code>elect_one</code>) that emit
-NVVM MLIR ops directly, while tiled abstractions
-(<code>cpasync.CopyG2SOp</code> in <a href="ch07.html#ch04:step8">Chapter 7,
-section 8</a> and <code>CopyBulkTensorTileG2SOp</code> in <a
-href="ch08.html#ch07:tma">Chapter 8, section 4</a>) wrap complete copy stages.
-When you read or write custom C++/CUTLASS extensions—or microbenchmark
-exact hardware instructions—primitives without native C++ syntax are
-emitted via GCC-style <strong>inline PTX</strong> <code>asm</code>
-statements:</p>
+<code>fence_view_async_shared</code>, and <code>elect_one</code> in <a
+href="ch08.html#ch07:mbarrier">Chapter 8, section 3</a>) that emit NVVM MLIR ops
+directly, while tiled abstractions (<code>cpasync.CopyG2SOp</code> in <a
+href="ch07.html#ch04:step8">Chapter 7, section 8</a> and
+<code>CopyBulkTensorTileG2SOp</code> in <a href="ch08.html#ch07:tma">Chapter 8,
+section 4</a>) wrap complete copy stages. When you read or write custom
+C++/CUTLASS extensions—or microbenchmark exact hardware
+instructions—primitives without native C++ syntax are emitted via
+GCC-style <strong>inline PTX</strong> <code>asm</code> statements:</p>
 <div class="formula">
 <p><code>asm volatile("PTX template %0, %1, %2;" : "=r"(output) : "r"(input1), "l"(pointer) : "memory");</code></p>
 </div>
@@ -1893,8 +1893,9 @@ Most runs pass by luck, because the copy usually finishes first.</p>
 match the bug report, which says only the last two tiles are wrong. Part
 (c) explains that symptom.</p>
 <p>(c) What we want: the iteration and the tile that break. The loop
-issues a tile only when k + 3 &lt; 8. That is k ≤ 4, so commits happen
-only in iterations 0 to 4.</p>
+issues a tile only when k + 3 &lt; 8. That is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>≤</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">k \le 4</annotation></semantics></math>,
+so commits happen only in iterations 0 to 4.</p>
 <p>The cumulative commit count before the wait is 3 + k up to k = 5,
 where it reaches 8. It stays at 8 for k = 6 and k = 7, because there is
 no commit in iterations 5, 6 and 7.</p>
@@ -2141,8 +2142,9 @@ class="sourceCode c++"><code class="sourceCode cpp"><span id="cb69-1"><a href="#
 </div>
 <p>In this single-CTA producer/consumer pattern, thread 0 initializes 8
 B-aligned <code>bar</code> (<code>count = 1</code>) behind
-<code>fence.mbarrier_init</code> + <code>__syncthreads()</code>, calls
-<code>arrive.expect_tx 4096</code> and launches <code>tile[1024]</code>
+<code>fence.mbarrier_init</code> + <code>cute.arch.sync_threads()</code>
+(<code>bar.sync</code>), calls <code>arrive.expect_tx 4096</code> and
+launches <code>tile[1024]</code>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1024</mn><mo>×</mo><mn>4</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>=</mo><mn>4</mn><mo>,</mo><mn>096</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>=</mo><mn>4</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> KiB</mtext></mrow></mrow><annotation encoding="application/x-tex">1024 \times 4\text{ B} = 4,096\text{ B} = 4\text{ KiB}</annotation></semantics></math>,
 a valid multiple of 16 B; by contrast, a
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mo>×</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">3 \times 5</annotation></semantics></math>
@@ -2154,9 +2156,10 @@ threads spin on brace-scoped <code>LAB_WAIT</code> with
 <code>suspendTimeHint</code> <code>ticks = 0x989680</code>, update
 <code>tile</code> via the generic proxy, execute
 <code>fence.proxy.async.shared::cta</code> +
-<code>__syncthreads()</code>, and thread 0 issues the bulk store
-followed by <code>cp.async.bulk.wait_group.read 0</code> before SMEM
-reuse or kernel exit. For a BF16 GEMM stage loading both
+<code>cute.arch.sync_threads()</code> (<code>bar.sync</code>), and
+thread 0 issues the bulk store followed by
+<code>cp.async.bulk.wait_group.read 0</code> before SMEM reuse or kernel
+exit. For a BF16 GEMM stage loading both
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>A</mi><annotation encoding="application/x-tex">A</annotation></semantics></math>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>64</mn><mo>×</mo><mn>2</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>=</mo><mn>16</mn><mo>,</mo><mn>384</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">128 \times 64 \times 2\text{ B} = 16,384\text{ B}</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>B</mi><mi>M</mi></msub><msub><mi>B</mi><mi>K</mi></msub><mo>×</mo><mn>2</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">B_{M} B_{K} \times 2\text{ B}</annotation></semantics></math>)
@@ -3669,9 +3672,11 @@ in flight.</p>
 store groups are the groups of tiles 0 to t − 1, which is t groups. For
 t = 0 and t = 1, each buffer is written for the first time, so there is
 no store to wait for.</p>
-<p>For t ≥ 2, the buffers alternate. The store that last read this
-buffer is tile t − 2, two steps back. That store must finish reading,
-and it needs (t − 2) + 1 = t − 1 groups.</p>
+<p>For
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>t</mi><mo>≥</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">t \ge 2</annotation></semantics></math>,
+the buffers alternate. The store that last read this buffer is tile t −
+2, two steps back. That store must finish reading, and it needs (t − 2)
++ 1 = t − 1 groups.</p>
 <p>After <code>wait_group.read N</code>, the groups that finished
 reading are
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>t</mi><mo>−</mo><mi>N</mi></mrow><annotation encoding="application/x-tex">t - N</annotation></semantics></math>.
@@ -3791,9 +3796,10 @@ finish, so some slots go out with the old value.</p></li>
 data-reference="ch03:proxy">8</a>).</p>
 <p>(d) What we want: a loop that never overwrites a buffer that is still
 being read. Only one elected thread (<code>tidx == 0</code> /
-<code>with cute.arch.elect_one():</code>) issues the bulk wait; the
-remaining threads cannot see that <code>wait_group.read</code> retired
-until a CTA barrier (<code>cute.arch.sync_threads()</code> /
+<code>with cute.arch.elect_one():</code>, <a
+href="ch08.html#ch07:mbarrier">Chapter 8, section 3</a>) issues the bulk wait;
+the remaining threads cannot see that <code>wait_group.read</code>
+retired until a CTA barrier (<code>cute.arch.sync_threads()</code> /
 <code>bar.sync</code>) orders them. The listing below writes the exact
 inline-PTX instructions in CUDA C++ before <a href="ch08.html#ch07:tma">Chapter
 8, section 4</a> wraps them in <code>CopyBulkTensorTileS2GOp</code>:</p>
