@@ -1,11 +1,11 @@
-import { cp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const output = path.join(root, '.astro-public');
 
-export async function preparePublic() {
+export async function preparePublic(production) {
   // Copy only public assets, never the repository root or draft/source folders.
   await rm(output, { recursive: true, force: true });
   await mkdir(output, { recursive: true });
@@ -20,6 +20,17 @@ export async function preparePublic() {
       recursive: true,
       filter: source => !path.basename(source).startsWith('.'),
     });
+  }
+  if (production) {
+    const analytics = await readFile(new URL('../src/layouts/analytics.html', import.meta.url), 'utf8');
+    const book = path.join(output, 'gpu-bible');
+    for (const name of await readdir(book, { recursive: true })) {
+      if (!name.endsWith('.html')) continue;
+      const file = path.join(book, name);
+      const html = await readFile(file, 'utf8');
+      const tagged = html.replace(/<\/head>|<body\b/i, match => analytics + match);
+      await writeFile(file, tagged);
+    }
   }
   await writeFile(path.join(output, '.nojekyll'), '');
   await writeFile(path.join(output, 'robots.txt'), 'User-agent: *\nAllow: /\nDisallow: /404.html\n\nSitemap: https://ita9naiwa.github.io/sitemap.xml\n');

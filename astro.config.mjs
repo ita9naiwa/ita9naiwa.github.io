@@ -15,7 +15,7 @@ export default defineConfig({
   integrations: [{
     name: 'published-assets',
     hooks: {
-      'astro:config:setup': () => preparePublic(),
+      'astro:config:setup': ({ command }) => preparePublic(command === 'build'),
       'astro:build:done': async ({ dir }) => {
         // Keep old /page2/ links working alongside Astro's /page2.html pages.
         const output = fileURLToPath(dir);
