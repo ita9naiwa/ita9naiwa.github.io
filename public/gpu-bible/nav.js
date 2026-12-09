@@ -7,6 +7,8 @@
   t.addEventListener('click', function () { b.classList.toggle(narrow() ? 'sidebar-open' : 'sidebar-collapsed'); });
   var s = document.getElementById('sidebar');
   if (s) s.addEventListener('click', function (e) { if (e.target.tagName === 'A') b.classList.remove('sidebar-open'); });
+  var curA = document.querySelector('aside.sidebar li.current > details > summary > a');
+  if (curA) curA.addEventListener('click', function (e) { e.preventDefault(); var d = curA.closest('details'); d.open = !d.open; });
 })();
 
 // Interactive labs are same-page iframes that size themselves: each lab page (web/*.html, with the snippet that
@@ -29,12 +31,21 @@
   function mark() {
     var ms = document.querySelectorAll('main math:not([display=block])');
     for (var i = 0; i < ms.length; i++) {
-      var m = ms[i], box = m.parentElement;
-      m.classList.remove('wide');
+      var m = ms[i];
+      if (m.parentElement && m.parentElement.classList.contains('math-scroll')) {
+        var sp = m.parentElement;
+        sp.replaceWith(m);
+      }
+      var box = m.parentElement;
       while (box && getComputedStyle(box).display.indexOf('inline') === 0) box = box.parentElement;
       if (!box) continue;
       var bw = box.getBoundingClientRect(), mw = m.getBoundingClientRect();
-      if (mw.width > bw.width - 1 || mw.right > bw.right + 1) m.classList.add('wide');
+      if (mw.width > bw.width - 1 || mw.right > bw.right + 1) {
+        var wrap = document.createElement('span');
+        wrap.className = 'math-scroll';
+        m.replaceWith(wrap);
+        wrap.appendChild(m);
+      }
     }
   }
   var t = null;
