@@ -171,7 +171,7 @@
     topbar.className = "mobile-topbar";
     topbar.innerHTML = `
       <button type="button" class="icon-btn" id="mobile-menu-btn" aria-expanded="false" aria-controls="book-sidebar">Contents</button>
-      <strong style="font-size:14px;">GPU Engineering Bible</strong>
+      <strong style="font-size:14px;">Modern GPU Programming</strong>
       <span></span>
     `;
     document.body.prepend(topbar);
@@ -192,7 +192,7 @@
         <div class="sidebar-header">
           <div>
             <div class="brand-kicker">GPU Systems Textbook</div>
-            <div class="brand-title"><a href="${resolveHref("index.html", isSubdir)}">GPU Engineering Bible</a></div>
+            <div class="brand-title"><a href="${resolveHref("index.html", isSubdir)}">Modern GPU Programming</a></div>
           </div>
           <div class="sidebar-tools">
             <button type="button" class="icon-btn" id="sidebar-collapse-btn" title="Hide sidebar ([)">◀</button>
