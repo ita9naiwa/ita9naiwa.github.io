@@ -40,7 +40,7 @@ pytorch 코드 내에 FIXME로 검색한 결과이다. 저 중 몇 개는 분명
 #### 2. 꼬우면 내가 하지
 (내가 기계학습을 공부하고 있어서 다른 분야는 어떤지 모르겠다). 텐서플로우던, 파이토치던 그다지 완벽하지 않다. 이를 만든 사람들이 훌륭하지 않아서가 아니라, 훌륭함에도 불구하고. 암튼, Tensorflow에서 어떤 함수의 Gradient가 정의되지 않았다는 에러를 마주쳤을 땐 적당히 미분을 해서 그 식을 구현해서 처리할 수 있을 것이다. 단점은, 내가 잘 모르는 분야에 대해서는 (VS Code에서 기능상 한계를 찾았는데, 난 Electron은커녕 javascript도 해본 적이 없다면?) 아무 의미가 없다는 점이다.
 
-![img2]({{ "/assets/images/do-github/img2.png" | absolute_url }})
+![img2]({{ "/assets/images/do-github/img2.jpg" | absolute_url }})
 기능이 없어서 안될 때
 
 
@@ -112,7 +112,7 @@ PyTorch のコード内を FIXME で検索した結果だ。あのうちいく�
 #### 2. 気に食わないなら俺がやる
 （僕は機械学習を勉強しているので、他の分野はどうなのか分からない）。TensorFlow も PyTorch も、それほど完璧ではない。それを作った人たちが優秀でないからではなく、優秀であるにもかかわらず。とにかく、TensorFlow である関数の Gradient が定義されていないというエラーに出くわしたときは、適当に微分してその式を実装すれば対処できるだろう。欠点は、僕がよく知らない分野については（VS Code で機能上の限界を見つけたのに、僕が Electron はおろか javascript すらやったことがないなら？）何の意味もないという点だ。
 
-![img2]({{ "/assets/images/do-github/img2.png" | absolute_url }})
+![img2]({{ "/assets/images/do-github/img2.jpg" | absolute_url }})
 機能がなくてできないとき
 
 
@@ -184,7 +184,7 @@ PyTorch のコード内を FIXME で検索した結果だ。あのうちいく�
 #### 2. 不爽我就自己干
 （我在学习机器学习，所以不知道其他领域怎么样）。无论 TensorFlow 还是 PyTorch，都没有多么完美。不是因为做出它们的人不优秀，而是尽管他们很优秀，依然如此。总之，在 TensorFlow 中遇到某个函数的 Gradient 未定义的错误时，可以适当地求导，把那个公式实现出来解决。缺点是，对于我不熟悉的领域（比如在 VS Code 中发现了功能上的局限，但我别说 Electron，连 javascript 都没用过？），这就毫无意义。
 
-![img2]({{ "/assets/images/do-github/img2.png" | absolute_url }})
+![img2]({{ "/assets/images/do-github/img2.jpg" | absolute_url }})
 因为没有功能而做不到的时候
 
 
@@ -256,7 +256,7 @@ Actually, the more important part is being able to get reviews of the work I’v
 #### 2. If it pisses me off, I’ll do it myself
 (I study machine learning, so I don’t know what other fields are like.) Neither TensorFlow nor PyTorch is all that perfect. Not because the people who made them aren’t excellent, but despite the fact that they are. Anyway, when you run into an error saying that the Gradient of some function isn’t defined in TensorFlow, you could differentiate it as appropriate, implement the resulting expression, and deal with it that way. The downside is that this means nothing for fields I don’t know well (what if I find a functional limitation in VS Code, but I’ve never used Electron—or even javascript?).
 
-![img2]({{ "/assets/images/do-github/img2.png" | absolute_url }})
+![img2]({{ "/assets/images/do-github/img2.jpg" | absolute_url }})
 When it doesn’t work because the feature isn’t there
 
 

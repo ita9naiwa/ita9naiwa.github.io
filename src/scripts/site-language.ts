@@ -48,7 +48,8 @@ let saved;
 try { saved = normalize(localStorage.getItem('blog.language')); } catch {}
 let language: Language = saved && supported(saved) ? saved : (navigator.languages || [navigator.language]).map(normalize).find(supported) || 'en';
 const originalTitle = document.title;
-function translate(key: string, args: Record<string, unknown> = {}) {
+export function translate(key: string, args: Record<string, unknown> = {}) {
+  if (key === 'postCount' && language === 'en' && args.count === 1) return '1 post';
   return (labels[language][key as Key] || labels.en[key as Key] || '').replace(/\{(\w+)\}/g, (_, name) => String(args[name] ?? ''));
 }
 function updateText() {
@@ -69,16 +70,19 @@ function updateText() {
   document.querySelectorAll<HTMLTimeElement>('[data-localized-date]').forEach(element => {
     element.textContent = new Date(element.dataset.localizedDate!).toLocaleDateString(language, { year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC' });
   });
+  updateControls();
+  const titleKey = ({ 'All Posts':'allPosts', 'Page not found':'notFound' } as Record<string,string>)[originalTitle.split(' - ')[0]];
+  if (titleKey) document.title = translate(titleKey) + " - Hyunsung Lee's Blog";
+  const pagination = originalTitle.match(/^Blog — Page (\d+)/);
+  if (pagination) document.title = translate('pageTitle', {page: pagination[1]}) + " - Hyunsung Lee's Blog";
+}
+function updateControls() {
   const menu = document.querySelector('#menu-btn');
   menu?.setAttribute('aria-label', translate(menu.getAttribute('aria-expanded') === 'true' ? 'closeMenu' : 'openMenu'));
   const theme = document.querySelector('#theme-btn');
   const themeLabel = translate(document.documentElement.dataset.theme === 'dark' ? 'lightTheme' : 'darkTheme');
   theme?.setAttribute('aria-label', themeLabel);
   theme?.setAttribute('title', themeLabel);
-  const titleKey = ({ 'All Posts':'allPosts', 'Page not found':'notFound' } as Record<string,string>)[originalTitle.split(' - ')[0]];
-  if (titleKey) document.title = translate(titleKey) + " - Hyunsung Lee's Blog";
-  const pagination = originalTitle.match(/^Blog — Page (\d+)/);
-  if (pagination) document.title = translate('pageTitle', {page: pagination[1]}) + " - Hyunsung Lee's Blog";
 }
 function apply(value: string, persist = false) {
   const selected = normalize(value);
@@ -92,6 +96,6 @@ function apply(value: string, persist = false) {
   document.dispatchEvent(new CustomEvent('blog:languagechange', {detail: {language}}));
 }
 document.querySelectorAll<HTMLSelectElement>('[data-site-language]').forEach(select => select.addEventListener('change', () => apply(select.value, true)));
-document.addEventListener('blog:uiupdate', updateText);
+document.addEventListener('blog:uiupdate', updateControls);
 window.addEventListener('storage', event => { if (event.key === 'blog.language' && event.newValue) apply(event.newValue); });
 apply(language);

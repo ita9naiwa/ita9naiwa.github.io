@@ -13,7 +13,7 @@ key: lmf
 카카오에서 영입 제의를 받았다(예이!!). 근데 내가 미필이라 어떻게 될 지 모르겠다(ㅠㅠ)
 
 
-(내 생각에) 요즘 추천 시스템은 Implicit feedback을 어떻게 해석하는가에 관한 문제인 것 같다. 솔직히 어떻게 해석해야 좋은지 잘 모르겠다. 이를 확률인 $p(l_{ui} \vert \theta)$로 보는게 가장 좋을 것 같긴 한데, WMF는 확률적 해석을 하지 않는, Regression이다.(WMF에 관한 내용은 다른 글, 혹은 내 [블로그 포스트](https://ita9naiwa.github.io/recommender%20systems/2018/06/10/wmf.html)을 봐도...)
+(내 생각에) 요즘 추천 시스템은 Implicit feedback을 어떻게 해석하는가에 관한 문제인 것 같다. 솔직히 어떻게 해석해야 좋은지 잘 모르겠다. 이를 확률인 $p(l_{ui} \vert \theta)$로 보는게 가장 좋을 것 같긴 한데, WMF는 확률적 해석을 하지 않는, Regression이다.(WMF에 관한 내용은 다른 글, 혹은 내 [블로그 포스트](/recsys/2018/06/10/wmf.html)을 봐도...)
 
 "유저가 어떤 아이템을 좋아하는 것을 regression으로 해결하는 것이 좋은 일인가"에 대해 조금 답답한 점이 있었는데, 이를 확률적으로 표현한 뒤 해결하는 방법이 있는지 찾아보다, logistic matrix factorization이라는 [논문](https://web.stanford.edu/~rezab/nips2014workshop/submits/logmat.pdf)을 알게 되었다.
 

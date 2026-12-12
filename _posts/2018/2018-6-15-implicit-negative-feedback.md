@@ -35,7 +35,7 @@ State-of-the-art Collaborative Filtering 기술은 대부분 implicit feedback�
 
 위 제안된 방법의 한계 중 하나는 유저가 남긴 positive feedback만을 모델의 input으로 사용하고 있다는 점이다.
 
-실제 웹 사이트나 커머스 사이트에서는 제공하는 컨텐츠에 대해 '좋아요'와 같은 positve feedback 뿐만이 아니라, '싫어요'와 같은 negative feedback을 남기는 기능 또한 제공하고 있다.[네거티브 피드백에 관해 이전에 남긴 포스트](https://ita9naiwa.github.io/recommender%20systems/2018/05/29/Why.html)
+실제 웹 사이트나 커머스 사이트에서는 제공하는 컨텐츠에 대해 '좋아요'와 같은 positve feedback 뿐만이 아니라, '싫어요'와 같은 negative feedback을 남기는 기능 또한 제공하고 있다.[네거티브 피드백에 관해 이전에 남긴 포스트](/recsys/2018/06/03/rating-set-distributions.html)
 하지만 WMF나, BPR 같은 모델은 이러한 negative feedback을 활용할 수 없다. 개인적으로는 이런 데이터들이 모델에 직접 이용되지 못하는 점이 너무 아쉽다. 추천 시스템에서 사용하는 input 데이터의 본질적인 특성인 sparsity 때문에, 추천 엔진을 만드는 사람은 항상 **조금이라도 더 많은 데이터를 이용하고 싶기 때문이다**
 
 다행히도 negative feedback이 버려지는 것을 아쉬워하는 사람이 나 혼자는 아니었다. 추천 시스템 알고리즘 중 가장 많이 사용되는 WMF 모델에 Negative feedback을 적용하려는 시도가 존재한다. link [ #1](https://gite.lirmm.fr/yagoubi/spark/commit/9e63f80e75bb6d9bbe6df268908c3219de6852d9),

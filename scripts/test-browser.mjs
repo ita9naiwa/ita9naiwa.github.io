@@ -10,7 +10,7 @@ import { getPosts } from '../src/lib/content.ts';
 const root = path.resolve(import.meta.dirname, '../dist');
 const screenshots = path.join(os.tmpdir(), 'astro-migration-preview');
 await mkdir(screenshots, { recursive: true });
-const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/json', '.xml': 'application/xml', '.png': 'image/png', '.woff2': 'font/woff2' };
+const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/json', '.xml': 'application/xml', '.png': 'image/png', '.gif': 'image/gif', '.woff2': 'font/woff2' };
 const server = createServer(async (request, response) => {
   try {
     let file = path.resolve(root, '.' + decodeURIComponent(new URL(request.url, 'http://localhost').pathname));
@@ -171,9 +171,17 @@ try {
   assert.equal(await sadCard.locator('.excerpt').textContent(), sad.excerpts.ko || sad.excerpt);
   await page.goto(origin + '/archive.html');
   await selectLanguage('ja');
+  const firstDate = await page.locator('.archive-list time').first().evaluateHandle(time => time.firstChild);
   await page.locator('#post-search').fill(sad.titles.ja);
+  assert(await firstDate.evaluate(node => node.isConnected), 'Filtering does not rerender every localized date');
+  await firstDate.dispose();
   assert.equal(await page.locator('.archive-list li:visible').count(), 1, 'Archive searches translated titles');
   assert.equal(await page.locator('.archive-list li:visible a').textContent(), sad.titles.ja);
+  assert.equal(await page.locator('#post-count').textContent(), '1件の記事');
+  await selectLanguage('en');
+  assert.equal(await page.locator('#post-count').textContent(), '1 post');
+  assert.equal(await page.locator('.archive-list li:visible a').getAttribute('href'), sad.url, 'Language switch keeps translated search results');
+  await selectLanguage('ja');
   for (const post of posts.filter(post => post.languages.length > 1)) {
     await page.goto(origin + post.url);
     assert.equal(await page.locator('article [data-language], article .language-switcher').count(), 0, 'Article must use only the global header language selector');
@@ -213,8 +221,33 @@ try {
   await page.reload();
   assert.equal(await page.locator('.main__title h1').textContent(), sad.title, 'Language persists after refresh');
   await page.screenshot({ path: path.join(screenshots, 'article.png'), fullPage: true });
+  await page.setViewportSize({ width: 320, height: 750 });
+  for (const article of ['neuralsort', 'on-cogswell-reg']) {
+    const post = posts.find(post => post.id.endsWith(`-${article}.md`));
+    assert(post, `Missing long inline math fixture: ${article}`);
+    await page.goto(origin + post.url);
+    await page.evaluate(() => document.fonts.ready);
+    await noOverflow(article);
+  }
+  await page.goto(origin + '/archive.html');
+  await page.locator('#menu-btn').click();
+  await page.locator('#menu-items a[href$="#tags"]').click();
+  assert.equal(new URL(page.url()).hash, '#tags');
+  assert.equal(await page.locator('#menu-btn').getAttribute('aria-expanded'), 'false', 'Same-page navigation closes mobile menu');
+  for (const width of [320, 640, 768]) {
+    await page.setViewportSize({ width, height: 750 });
+    for (const language of ['ko', 'ja', 'zh', 'en']) {
+      await selectLanguage(language);
+      await page.evaluate(() => document.fonts.ready);
+      const aligned = await page.evaluate(() => {
+        const title = document.querySelector('.site-title').getBoundingClientRect();
+        const actions = document.querySelector('.header-actions').getBoundingClientRect();
+        return actions.top < title.bottom && actions.bottom > title.top;
+      });
+      assert(aligned, `Header actions wrap at ${width}px in ${language}`);
+    }
+  }
   await page.setViewportSize({ width: 390, height: 844 });
-  await noOverflow('Article');
   for (const [url, label] of [['/', 'Home'], [sad.url, 'Article'], ['/archive.html', 'Archive']]) {
     await page.goto(origin + url);
     for (const language of ['ko', 'ja', 'zh', 'en']) {
@@ -254,8 +287,49 @@ try {
   assert.equal(await page.locator('.archive-list li:visible').count(), posts.length);
   await page.goto(origin + '/temp.html');
   assert.equal(await page.locator('#method-picker').count(), 1);
+
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto(origin + '/gpu-bible/chapters/ch03.html');
+  const diagram = page.locator('figure#ch02-fig01');
+  await diagram.scrollIntoViewIfNeeded();
+  const expectFrame = index => diagram.locator('.diagram-controls span span')
+    .filter({ hasText: index + ' / 3' }).waitFor({ state: 'visible', timeout: 5000 });
+  await expectFrame(1);
+  await diagram.getByRole('button', { name: 'Previous frame' }).click();
+  await expectFrame(3);
+  await diagram.getByRole('button', { name: 'Next frame' }).click();
+  await expectFrame(1);
+  await diagram.getByRole('button', { name: 'Play', exact: true }).click();
+  await expectFrame(2);
+  await diagram.getByRole('button', { name: 'Pause' }).click();
+  await diagram.getByRole('button', { name: 'Zoom in' }).click();
+  assert(await diagram.locator('.diagram').evaluate(el => el.scrollWidth > el.clientWidth));
+  await diagram.getByRole('button', { name: 'Fit width' }).click();
+  assert(await diagram.locator('.diagram').evaluate(el => el.scrollWidth === el.clientWidth));
+  await diagram.screenshot({ path: path.join(screenshots, 'book-mobile.png') });
+  await page.goto(origin + '/gpu-bible/visuals.html');
+  const search = page.getByRole('searchbox', { name: 'Search examples' });
+  await search.fill('larger score');
+  await page.getByRole('combobox', { name: 'Chapter' }).selectOption('11');
+  const result = page.locator('.visual-card:visible');
+  assert.equal(await result.count(), 1);
+  await result.click();
+  await page.waitForURL('**/chapters/ch11.html#c11-rescale');
+  const example = page.locator('#c11-rescale.ready');
+  await example.getByRole('button', { name: /Divide/ }).click();
+  assert.match(await example.locator('svg').textContent(), /0\.49894/);
+  const score = example.getByRole('slider');
+  await score.press('Home');
+  assert.equal(await score.inputValue(), '1');
+  await example.getByRole('button', { name: 'Zoom in' }).click();
+  await example.getByRole('button', { name: 'Reset' }).click();
+  assert.equal(await score.inputValue(), '5');
+  assert.equal(await example.locator('.visual-large').count(), 0);
+  const reference = page.locator('.visual-reference').filter({ has: page.locator('#ch09-fig02') });
+  await reference.locator('summary').click();
+  assert(await reference.locator('.diagram').isVisible());
   assert.deepEqual(errors, [], 'Browser runtime errors');
-  console.log(`Browser verified: ${posts.filter(post => post.languages.length > 1).length} multilingual articles, title/body/persistence, global locale + translated cards/archive/search + source fallback, pagination, archive, light/dark persistence + code colors + prose contrast, keyboard mobile menu + overflow, private-path 404s. Screenshots: ${screenshots}`);
+  console.log(`Browser verified: ${posts.filter(post => post.languages.length > 1).length} multilingual articles, title/body/persistence, global locale + translated cards/archive/search + source fallback, pagination, archive, light/dark persistence + code colors + prose contrast, keyboard mobile menu + overflow, private-path 404s, book playback and zoom. Screenshots: ${screenshots}`);
 } finally {
   await browser?.close();
   await new Promise(resolve => server.close(resolve));

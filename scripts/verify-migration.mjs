@@ -7,6 +7,7 @@ import { parse } from 'yaml';
 const root = resolve(import.meta.dirname, '..');
 const dist = join(root, 'dist');
 const origin = 'https://ita9naiwa.github.io';
+const hostname = new URL(origin).hostname;
 assert(existsSync(dist), 'dist is missing: run npm run build first');
 function files(directory) {
   if (!existsSync(directory)) return [];
@@ -66,6 +67,12 @@ for (const post of posts) {
   assert(!post.source?.split('/').some(part => /^_drafts?$/.test(part)), `Draft loaded as a post: ${post.source}`);
   assert(!post.draft && post.published !== false, `Unpublished post loaded: ${post.url}`);
   assert(!html.includes('class="katex-error"'), `Math rendering error: ${post.url}`);
+  assert(!/\{\{[^{}]*\|\s*(?:absolute|relative)_url\s*\}\}/.test(html), `Unprocessed URL: ${post.url}`);
+  for (const [, value] of html.matchAll(/<(?:a|img)\b[^>]*?\s(?:href|src)=["']([^"']+)["']/gi)) {
+    const url = new URL(value.replaceAll('&amp;', '&'), new URL(post.url, origin));
+    if (url.hostname !== hostname || !/^https?:$/.test(url.protocol)) continue;
+    assert(existsSync(outputFor(url.href)), `Broken local link in ${post.url}: ${value}`);
+  }
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]);
   assert.equal(new Set(ids).size, ids.length, `Duplicate heading/footnote IDs: ${post.url}`);
   for (const match of html.matchAll(/href="#([^"]+)"/g)) assert(ids.includes(decodeURIComponent(match[1])), `Broken fragment #${match[1]} in ${post.url}`);
@@ -94,7 +101,7 @@ const htmlFiles = artifactFiles.filter(path => /\.html$/.test(path));
 const missingAssets = new Set();
 for (const path of htmlFiles) {
   const html = readFileSync(path, 'utf8');
-  // Source-defined scripts/styles/images must survive the move; already-broken legacy assets are reported separately.
+  // Check generated assets as well as authored links.
   for (const match of html.matchAll(/\b(?:src|href)=["']([^"']+)["']/g)) {
     const value = match[1].replaceAll('&amp;', '&');
     if (!value.startsWith('/assets/') && !value.startsWith('/_astro/')) continue;
@@ -103,10 +110,5 @@ for (const path of htmlFiles) {
   }
   assert(!/\{%\s*(?:raw|endraw|include|assign|for|endfor)\b/.test(html), `Unprocessed Liquid: ${relative(dist, path)}`);
 }
-const introducedMissing = [...missingAssets].filter(item => {
-  const path = decodeURIComponent(item.split(' (in ')[0]);
-  return path.startsWith('/_astro/') || existsSync(join(root, path));
-});
-assert.equal(introducedMissing.length, 0, `Assets lost in migration:\n${introducedMissing.join('\n')}`);
-if (missingAssets.size) console.warn(`Existing content references ${missingAssets.size} missing local assets (not introduced by migration):\n${[...missingAssets].join('\n')}`);
+assert.equal(missingAssets.size, 0, `Missing local assets:\n${[...missingAssets].join('\n')}`);
 console.log(`Migration verified: ${posts.length} posts, ${multilingual} multilingual posts, ${oldRoutes.length} legacy routes, ${htmlFiles.length} HTML pages; no source/draft directories published.`);
