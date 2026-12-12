@@ -28,7 +28,9 @@ export async function preparePublic(production) {
       if (!name.endsWith('.html')) continue;
       const file = path.join(book, name);
       const html = await readFile(file, 'utf8');
-      const tagged = html.replace(/<\/head>|<body\b/i, match => analytics + match);
+      if (/<meta\s+http-equiv="refresh"/i.test(html)) continue;
+      const bookScripts = analytics + '<script defer src="/gpu-bible/analytics.js"></script>';
+      const tagged = html.replace(/<\/head>|<body\b/i, match => bookScripts + match);
       await writeFile(file, tagged);
     }
   }
