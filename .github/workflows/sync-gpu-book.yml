@@ -2,22 +2,57 @@ name: Sync Modern GPU Programming Web Book
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: sync-gpu-book
+  cancel-in-progress: false
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      changed: ${{ steps.source.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          sparse-checkout: .github
+      - id: source
+        run: |
+          ref=$(git ls-remote --exit-code https://github.com/sizigi/modern-gpu-programming.git refs/heads/main)
+          sha=${ref%%$'\t'*}
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if [[ -f .github/gpu-book-revision && $(cat .github/gpu-book-revision) == "$sha" ]]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
   sync:
+    needs: check
+    if: needs.check.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
+      actions: write
     runs-on: ubuntu-latest
     steps:
       - name: Checkout blog (ita9naiwa.github.io)
         uses: actions/checkout@v4
 
+        with:
+          ref: main
+
       - name: Checkout Modern GPU Programming source
         uses: actions/checkout@v4
         with:
           repository: sizigi/modern-gpu-programming
-          ref: main
+          ref: ${{ needs.check.outputs.sha }}
           path: _gpu-book-src
 
       - uses: actions/setup-python@v5
@@ -40,16 +75,25 @@ jobs:
         run: |
           rsync -a --exclude '*.pdf' --exclude '*.epub' --exclude '.DS_Store' \
             _gpu-book-src/dist/html/ public/gpu-bible/
-          rm -rf _gpu-book-src
 
       - name: Commit and push if changed
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add public/gpu-bible
+          git -C _gpu-book-src rev-parse HEAD > .github/gpu-book-revision
+          git add public/gpu-bible .github/gpu-book-revision
           if git diff --cached --quiet; then
             echo "No changes to sync."
           else
             git commit -m "Sync Modern GPU Programming web book from sizigi/modern-gpu-programming"
-            git push origin HEAD:main
+            for attempt in 1 2 3; do
+              git pull --rebase origin main
+              if git push origin HEAD:main; then break; fi
+              if [[ $attempt == 3 ]]; then exit 1; fi
+            done
           fi
+
+      - name: Deploy updated blog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run deploy.yml --ref main
