@@ -14,17 +14,12 @@ class="chapter-title">CuTe Layouts and Tensor Views</span></h1>
 <p><em>Mapping tensor coordinates to memory offsets and warp
 lanes</em></p>
 <div class="chapterlead">
-<p>Chapter 1 mapped 1-D vectors onto warps with
-<code>i = bidx * bdim + tidx</code>, yet real GPU workloads—2-D
-matrices, 4-D attention tensors, multi-level tiles, and vectorized
-per-thread fragments—turn hand-written offset math into an error-prone
-tangle. Most kernel indexing bugs come down to one question: which
-linear memory offset does a given thread read or write for a given
-logical coordinate? CuTe answers that question through the algebra of
-integer functions, progressing from <code>IntTuple</code>,
-colexicographic coordinates, <code>Shape:Stride</code>, and hierarchy to
-<code>coalesce</code>, composition, complement, logical divide/product,
-and thread-value (TV) layouts.</p>
+<p>In Chapter 1, <code>i = bidx * bdim + tidx</code> identified a
+thread’s element in a vector. Now give that thread a cell in a matrix.
+To find the cell in memory we need its row and column, the distance
+between rows and the distance between columns. CuTe packages those sizes
+and strides into a layout. The same calculation works when a thread owns
+several cells or a tile has smaller tiles inside it.</p>
 </div>
 <div class="objectives">
 <p><strong>After this chapter you can</strong></p>
@@ -88,13 +83,22 @@ calculator</strong></p>
 addressable cells, whereas algorithms index multi-dimensional logical
 coordinates <code>(m, n)</code>. A layout is the pure integer mapping
 from logical coordinates to linear offsets.</p>
-<p>For a 4-row by 3-column column-major matrix, each 4-cell column
-advances the offset by 4, placing <code>(m, n)</code> at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>m</mi><mo>+</mo><mn>4</mn><mi>n</mi></mrow><annotation encoding="application/x-tex">m + 4n</annotation></semantics></math>
-and <code>(2, 1)</code> at <code>2 + 4·1 = 6</code>. CuTe writes this
-mapping as <code>(4,3):(1,4)</code>: shape <code>(4,3)</code> (4 rows, 3
-columns) paired with stride <code>(1,4)</code> (+1 cell per row, +4
-cells per column).</p>
+<p>Take a
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><mn>3</mn></mrow><annotation encoding="application/x-tex">4\times3</annotation></semantics></math>
+matrix. We can use the same offset calculation as in Chapter 1 once we
+know how the elements are stored. Count rows and columns from zero. In
+column-major order, moving down one row advances one element and moving
+across one column advances four. Thus
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>L</mi><mo stretchy="false" form="prefix">(</mo><mi>m</mi><mo>,</mo><mi>n</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mi>m</mi><mo>+</mo><mn>4</mn><mi>n</mi></mrow><annotation encoding="application/x-tex">L(m,n)=m+4n</annotation></semantics></math>
+and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>L</mi><mo stretchy="false" form="prefix">(</mo><mn>2</mn><mo>,</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>2</mn><mo>+</mo><mn>4</mn><mo>⋅</mo><mn>1</mn><mo>=</mo><mn>6</mn></mrow><annotation encoding="application/x-tex">L(2,1)=2+4\cdot1=6</annotation></semantics></math>.
+In row-major order those steps are 3 and 1, so
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>L</mi><mo stretchy="false" form="prefix">(</mo><mn>2</mn><mo>,</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>3</mn><mo>⋅</mo><mn>2</mn><mo>+</mo><mn>1</mn><mo>=</mo><mn>7</mn></mrow><annotation encoding="application/x-tex">L(2,1)=3\cdot2+1=7</annotation></semantics></math>.
+Both offsets count elements. For FP32, multiply by 4 to get byte offsets
+24 and 28. CuTe writes the column-major mapping as
+<code>(4,3):(1,4)</code>: shape <code>(4,3)</code> (4 rows, 3 columns)
+paired with stride <code>(1,4)</code> (+1 cell per row, +4 cells per
+column).</p>
 <p><strong>Common mistake:</strong> A <code>Layout</code> holds no
 tensor elements—only integer shapes and strides. A <code>Tensor</code>
 pairs a data pointer (its Engine) with a <code>Layout</code> (section <a
@@ -273,17 +277,17 @@ coordinate
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>c</mi><mo>=</mo><mtext mathvariant="monospace">((𝟹,𝟷),(𝟷,(𝟶,𝟸)))</mtext></mrow><annotation encoding="application/x-tex">c = \texttt{((3,1),(1,(0,2)))}</annotation></semantics></math>.</p>
 <p><strong>Solution.</strong> Top-level modes are <code>(4,2)</code> and
 <code>(2,(2,4))</code>, giving
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>rank</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>S</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">\operatorname{rank}(S) = 2</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>depth</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>S</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>3</mn></mrow><annotation encoding="application/x-tex">\operatorname{depth}(S) = 3</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">rank</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>S</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">\operatorname{rank}(S) = 2</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">depth</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>S</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>3</mn></mrow><annotation encoding="application/x-tex">\operatorname{depth}(S) = 3</annotation></semantics></math>,
 and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>size</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>S</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>4</mn><mo>⋅</mo><mn>2</mn><mo>⋅</mo><mn>2</mn><mo>⋅</mo><mn>2</mn><mo>⋅</mo><mn>4</mn><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">\operatorname{size}(S) = 4 \cdot 2 \cdot 2 \cdot 2 \cdot 4 = 128</annotation></semantics></math>.
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">size</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>S</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>4</mn><mo>⋅</mo><mn>2</mn><mo>⋅</mo><mn>2</mn><mo>⋅</mo><mn>2</mn><mo>⋅</mo><mn>4</mn><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">\operatorname{size}(S) = 4 \cdot 2 \cdot 2 \cdot 2 \cdot 4 = 128</annotation></semantics></math>.
 Exclusive prefix products
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>d</mi><mi>k</mi></msub><mo>=</mo><msub><mo>∏</mo><mrow><mi>j</mi><mo>&lt;</mo><mi>k</mi></mrow></msub><msub><mi>M</mi><mi>j</mi></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(d_k = \prod_{j &lt; k} M_j)</annotation></semantics></math>
 across leaf sizes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>4</mn><mo>,</mo><mn>2</mn><mo>,</mo><mn>2</mn><mo>,</mo><mn>2</mn><mo>,</mo><mn>4</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(4, 2, 2, 2, 4)</annotation></semantics></math>
 produce congruent <code>LayoutLeft</code> stride
 <code>((1,4),(8,(16,32)))</code>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>cosize</mi><mo>&#8289;</mo></mrow><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">\operatorname{cosize} = 128</annotation></semantics></math>).
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">cosize</mi><mo>&#8289;</mo></mrow><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">\operatorname{cosize} = 128</annotation></semantics></math>).
 Dotting leaf coordinates
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>3</mn><mo>,</mo><mn>1</mn><mo>,</mo><mn>1</mn><mo>,</mo><mn>0</mn><mo>,</mo><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(3, 1, 1, 0, 2)</annotation></semantics></math>
 with
@@ -303,17 +307,15 @@ five sizes multiply to 128.</figcaption>
 </section>
 <section id="ch05:colex" class="level2">
 <h2>3. Colex: the bridge between a 1-D index and a coordinate</h2>
-<p>A layout accepts either a multi-dimensional coordinate or a single
-1-D integer index <code>i</code>, unpacking <code>i</code> via
-<strong>colexicographic (colex)</strong> order—the reverse of dictionary
-order, with the leftmost coordinate advancing fastest. This is a
-mixed-radix representation with radices
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>M</mi><mn>0</mn></msub><mo>,</mo><msub><mi>M</mi><mn>1</mn></msub><mo>,</mo><mi>…</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(M_0, M_1, \dots)</annotation></semantics></math>
-(just as base-10 extracts ones via <code>i mod 10</code> and tens via
-<code>⌊i/10⌋ mod 10</code>): for shape <code>(3,4)</code>, mode 0 cycles
-through 0, 1, 2 via <code>i mod 3</code> before mode 1 increments via
-<code>⌊i/3⌋ mod 4</code>. CuTe implements this bijection in
-<code>idx2crd</code>:</p>
+<p>To find the element at index 7, first ask for the shape. The strides
+can wait. CuTe’s <code>idx2crd</code> expands a scalar index in
+<strong>colexicographic (colex)</strong> order. The leftmost coordinate
+changes fastest. For shape <code>(3,4)</code>, write
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>7</mn><mo>=</mo><mn>2</mn><mo>×</mo><mn>3</mn><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">7=2\times3+1</annotation></semantics></math>.
+Two complete columns take six indices, leaving row 1 of column 2. For
+more modes, repeat this division on the quotient using the next mode
+size. This is a mixed-radix representation with radices
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>M</mi><mn>0</mn></msub><mo>,</mo><msub><mi>M</mi><mn>1</mn></msub><mo>,</mo><mi>…</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(M_0,M_1,\ldots)</annotation></semantics></math>.</p>
 <div class="tablewrap">
 <table>
 <thead>
@@ -355,7 +357,7 @@ through 0, 1, 2 via <code>i mod 3</code> before mode 1 increments via
 </div>
 <div class="formula">
 <p>(mod = remainder after division)
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>idx2crd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>i</mi><mo>,</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>M</mi><mn>0</mn></msub><mo>,</mo><msub><mi>M</mi><mn>1</mn></msub><mo>,</mo><msub><mi>M</mi><mn>2</mn></msub><mo>,</mo><mi>…</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo minsize="120%" maxsize="120%" stretchy="true" form="prefix">(</mo><mi>i</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><msub><mi>M</mi><mn>0</mn></msub></mrow><mo>,</mo><mspace width="0.278em"></mspace><mo stretchy="false" form="prefix">⌊</mo><mi>i</mi><mi>/</mi><msub><mi>M</mi><mn>0</mn></msub><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><msub><mi>M</mi><mn>1</mn></msub></mrow><mo>,</mo><mspace width="0.278em"></mspace><mo stretchy="false" form="prefix">⌊</mo><mi>i</mi><mi>/</mi><mo stretchy="false" form="prefix">(</mo><msub><mi>M</mi><mn>0</mn></msub><mo>⋅</mo><msub><mi>M</mi><mn>1</mn></msub><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><msub><mi>M</mi><mn>2</mn></msub></mrow><mo>,</mo><mspace width="0.278em"></mspace><mi>…</mi><mo minsize="120%" maxsize="120%" stretchy="true" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{idx2crd}(i, (M_0, M_1, M_2, \dots)) = \bigl(i \bmod M_0,\; \lfloor i / M_0 \rfloor \bmod M_1,\; \lfloor i / (M_0 \cdot M_1) \rfloor \bmod M_2,\; \dots\bigr)</annotation></semantics></math></p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">idx2crd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>i</mi><mo>,</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>M</mi><mn>0</mn></msub><mo>,</mo><msub><mi>M</mi><mn>1</mn></msub><mo>,</mo><msub><mi>M</mi><mn>2</mn></msub><mo>,</mo><mi>…</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo minsize="120%" maxsize="120%" stretchy="true" form="prefix">(</mo><mi>i</mi><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><msub><mi>M</mi><mn>0</mn></msub></mrow><mo>,</mo><mspace width="0.278em"></mspace><mo stretchy="false" form="prefix">⌊</mo><mi>i</mi><mi>/</mi><msub><mi>M</mi><mn>0</mn></msub><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><msub><mi>M</mi><mn>1</mn></msub></mrow><mo>,</mo><mspace width="0.278em"></mspace><mo stretchy="false" form="prefix">⌊</mo><mi>i</mi><mi>/</mi><mo stretchy="false" form="prefix">(</mo><msub><mi>M</mi><mn>0</mn></msub><mo>⋅</mo><msub><mi>M</mi><mn>1</mn></msub><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><msub><mi>M</mi><mn>2</mn></msub></mrow><mo>,</mo><mspace width="0.278em"></mspace><mi>…</mi><mo minsize="120%" maxsize="120%" stretchy="true" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{idx2crd}(i, (M_0, M_1, M_2, \dots)) = \bigl(i \bmod M_0,\; \lfloor i / M_0 \rfloor \bmod M_1,\; \lfloor i / (M_0 \cdot M_1) \rfloor \bmod M_2,\; \dots\bigr)</annotation></semantics></math></p>
 </div>
 <ul>
 <li><p><strong>Shape <code>(4,8)</code>, i = 13</strong>:
@@ -370,13 +372,19 @@ size 4, so <code>7 mod 4 = 3</code> (which unpacks in <code>(2,2)</code>
 to <code>(1,1)</code>) and <code>⌊7/4⌋ = 1</code>, giving
 <code>((1,1),1)</code>.</p></li>
 </ul>
-<p>In the <code>(3,4)</code> table, <code>i = 7</code> yields
-<code>(7 mod 3, ⌊7/3⌋) = (1,2)</code>. <strong>Common mistake:</strong>
-C programmers expect row-major <code>(0,0), (0,1), (0,2), …</code> where
-the rightmost index varies fastest; forgetting CuTe’s colex convention
-is the #1 source of layout bugs (section <a href="#ch05:pitfalls"
-data-reference-type="ref" data-reference="ch05:pitfalls">14</a>, item
-1).</p>
+<p>Now apply the strides to
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mo>,</mo><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(1,2)</annotation></semantics></math>.
+Column-major strides
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mo>,</mo><mn>3</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(1,3)</annotation></semantics></math>
+give offset
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>+</mo><mn>2</mn><mo>×</mo><mn>3</mn><mo>=</mo><mn>7</mn></mrow><annotation encoding="application/x-tex">1+2\times3=7</annotation></semantics></math>.
+Row-major strides
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>4</mn><mo>,</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(4,1)</annotation></semantics></math>
+give
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>+</mo><mn>2</mn><mo>=</mo><mn>6</mn></mrow><annotation encoding="application/x-tex">4+2=6</annotation></semantics></math>.
+Changing storage order leaves the coordinate unchanged (section <a
+href="#ch05:pitfalls" data-reference-type="ref"
+data-reference="ch05:pitfalls">14</a>, item 1).</p>
 <figure id="c02-colex" class="visual">
 <img src="../figures/c02-colex.png"
 alt="In shape (3, 4), three consecutive colex indices fill a column. Dividing 7 by 3 gives column 2 and remainder 1, the row." />
@@ -450,7 +458,7 @@ class="level3 unnumbered">
 </div>
 <p>In reverse, <code>crd2idx</code> on shape <code>(M0, M1)</code>
 computes
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>crd2idx</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>c</mi><mn>0</mn></msub><mo>,</mo><msub><mi>c</mi><mn>1</mn></msub><mo stretchy="false" form="postfix">)</mo><mo>,</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>M</mi><mn>0</mn></msub><mo>,</mo><msub><mi>M</mi><mn>1</mn></msub><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo><mo>=</mo><msub><mi>c</mi><mn>0</mn></msub><mo>+</mo><msub><mi>M</mi><mn>0</mn></msub><msub><mi>c</mi><mn>1</mn></msub></mrow><annotation encoding="application/x-tex">\operatorname{crd2idx}((c_0, c_1), (M_0, M_1)) = c_0 + M_0 c_1</annotation></semantics></math>;
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">crd2idx</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>c</mi><mn>0</mn></msub><mo>,</mo><msub><mi>c</mi><mn>1</mn></msub><mo stretchy="false" form="postfix">)</mo><mo>,</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>M</mi><mn>0</mn></msub><mo>,</mo><msub><mi>M</mi><mn>1</mn></msub><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo><mo>=</mo><msub><mi>c</mi><mn>0</mn></msub><mo>+</mo><msub><mi>M</mi><mn>0</mn></msub><msub><mi>c</mi><mn>1</mn></msub></mrow><annotation encoding="application/x-tex">\operatorname{crd2idx}((c_0, c_1), (M_0, M_1)) = c_0 + M_0 c_1</annotation></semantics></math>;
 with
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>M</mi><mn>0</mn></msub><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">M_0 = 2</annotation></semantics></math>,
 coordinate <code>(1,2)</code> maps back to
@@ -522,7 +530,7 @@ the inner product of the flattened coordinate and flattened stride—for
 example, coordinate <code>(2,1)</code> with stride <code>(1,4)</code>
 gives <code>2·1 + 1·4 = 6</code>:</p>
 <div class="formula">
-<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>L</mi><mo stretchy="false" form="prefix">(</mo><mi>i</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><msub><mo>∑</mo><mi>k</mi></msub><msub><mi>c</mi><mi>k</mi></msub><mo>⋅</mo><msub><mi>d</mi><mi>k</mi></msub></mrow><annotation encoding="application/x-tex">L(i) = \sum_{k} c_{k} \cdot d_{k}</annotation></semantics></math>,<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>c</mi><mn>0</mn></msub><mo>,</mo><msub><mi>c</mi><mn>1</mn></msub><mo>,</mo><mi>…</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mrow><mi>flatten</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mrow><mi>idx2crd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>i</mi><mo>,</mo><mtext mathvariant="normal">Shape</mtext><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo><mo>,</mo><mspace width="0.278em"></mspace><mo stretchy="false" form="prefix">(</mo><msub><mi>d</mi><mn>0</mn></msub><mo>,</mo><msub><mi>d</mi><mn>1</mn></msub><mo>,</mo><mi>…</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mrow><mi>flatten</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">Stride</mtext><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(c_{0}, c_{1}, \dots) = \operatorname{flatten}(\operatorname{idx2crd}(i, \text{Shape})), \; (d_{0}, d_{1}, \dots) = \operatorname{flatten}(\text{Stride})</annotation></semantics></math></p>
+<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>L</mi><mo stretchy="false" form="prefix">(</mo><mi>i</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><msub><mo>∑</mo><mi>k</mi></msub><msub><mi>c</mi><mi>k</mi></msub><mo>⋅</mo><msub><mi>d</mi><mi>k</mi></msub></mrow><annotation encoding="application/x-tex">L(i) = \sum_{k} c_{k} \cdot d_{k}</annotation></semantics></math>,<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>c</mi><mn>0</mn></msub><mo>,</mo><msub><mi>c</mi><mn>1</mn></msub><mo>,</mo><mi>…</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mrow><mi mathvariant="normal">flatten</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mrow><mi mathvariant="normal">idx2crd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>i</mi><mo>,</mo><mtext mathvariant="normal">Shape</mtext><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo><mo>,</mo><mspace width="0.278em"></mspace><mo stretchy="false" form="prefix">(</mo><msub><mi>d</mi><mn>0</mn></msub><mo>,</mo><msub><mi>d</mi><mn>1</mn></msub><mo>,</mo><mi>…</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mrow><mi mathvariant="normal">flatten</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">Stride</mtext><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(c_{0}, c_{1}, \dots) = \operatorname{flatten}(\operatorname{idx2crd}(i, \text{Shape})), \; (d_{0}, d_{1}, \dots) = \operatorname{flatten}(\text{Stride})</annotation></semantics></math></p>
 </div>
 <p>Reading the formula symbol by symbol:
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>i</mi><annotation encoding="application/x-tex">i</annotation></semantics></math>
@@ -688,105 +696,161 @@ slot <code>0..7</code>.</figcaption>
 class="level3 unnumbered">
 <h3 class="unnumbered">size and cosize: the input count and the output
 range</h3>
-<p>Viewed as a function, a layout
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>L</mi><annotation encoding="application/x-tex">L</annotation></semantics></math>
-has two fundamental extents: <code>size(L)</code> is the number of valid
-input coordinates in its domain
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>size</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>L</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><msub><mo>∏</mo><mi>k</mi></msub><msub><mi>s</mi><mi>k</mi></msub></mrow><annotation encoding="application/x-tex">\operatorname{size}(L) = \prod_{k} s_k</annotation></semantics></math>),
-and <code>cosize(L)</code> is the span of its output offset range
-(codomain), defined in CuTe as
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>cosize</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mi>A</mi><mo stretchy="false" form="prefix">(</mo><mrow><mi>size</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo stretchy="false" form="postfix">)</mo><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">\operatorname{cosize}(A) = A(\operatorname{size}(A) - 1) + 1</annotation></semantics></math>.
-When all strides are non-negative, the final coordinate attains the
-maximum offset, yielding
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>cosize</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>L</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>1</mn><mo>+</mo><msub><mo>∑</mo><mi>k</mi></msub><mo stretchy="false" form="prefix">(</mo><msub><mi>s</mi><mi>k</mi></msub><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><msub><mi>d</mi><mi>k</mi></msub></mrow><annotation encoding="application/x-tex">\operatorname{cosize}(L) = 1 + \sum_{k} (s_k - 1) d_k</annotation></semantics></math>
-where
+<p>Imagine writing one mark above a memory slot each time a coordinate
+maps to it. Count the marks to get <code>size</code>. Measure the span
+from slot 0 through the largest offset, including empty slots, to get
+<code>cosize</code> for a layout with non-negative strides.</p>
+<p>For example, <code>(4,8):(1,5)</code> has
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><mn>8</mn><mo>=</mo><mn>32</mn></mrow><annotation encoding="application/x-tex">4 \times 8 = 32</annotation></semantics></math>
+coordinates. Each column starts five slots after the previous one and
+uses four slots. The last coordinate
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>3</mn><mo>,</mo><mn>7</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(3,7)</annotation></semantics></math>
+lands at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mo>+</mo><mn>7</mn><mo>×</mo><mn>5</mn><mo>=</mo><mn>38</mn></mrow><annotation encoding="application/x-tex">3+7 \times 5=38</annotation></semantics></math>,
+so the span is 39 slots. There are seven gaps between the eight columns.
+No gap is needed after the last column.</p>
+<p>For non-negative strides, the last coordinate maximizes the offset.
+With leaf sizes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>s</mi><mi>k</mi></msub><annotation encoding="application/x-tex">s_k</annotation></semantics></math>
-is the
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math>-th
-leaf shape: on <code>(4,8):(1,5)</code>, the last coordinate
-<code>(3,7)</code> lands at offset <code>3·1 + 7·5 = 38</code>, so
-<code>cosize = 1 + 3·1 + 7·5 = 39</code>.</p>
-<p>Three mapping properties classify any layout: it is
-<strong>injective</strong> when distinct coordinates never map to the
-same offset
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>c</mi><mo>≠</mo><msup><mi>c</mi><mo>′</mo></msup><mo>⇒</mo><mi>L</mi><mo stretchy="false" form="prefix">(</mo><mi>c</mi><mo stretchy="false" form="postfix">)</mo><mo>≠</mo><mi>L</mi><mo stretchy="false" form="prefix">(</mo><msup><mi>c</mi><mo>′</mo></msup><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">c \neq c&#39; \Rightarrow L(c) \neq L(c&#39;)</annotation></semantics></math>),
-<strong>surjective</strong> when every integer offset in
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>0</mn><mo>,</mo><mrow><mi>cosize</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>L</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">[0, \operatorname{cosize}(L))</annotation></semantics></math>
-is hit by at least one coordinate, and <strong>compact</strong> when it
-is injective and satisfies
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>size</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>L</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mrow><mi>cosize</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>L</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{size}(L) = \operatorname{cosize}(L)</annotation></semantics></math>
-(covering every cell in its span exactly once). Equal size and cosize
-alone do not guarantee compactness—broadcast layout
-<code>(2,2):(0,3)</code> has size 4 and cosize 4, yet maps pairs of
-coordinates to colliding offsets 0, 0, 3, 3—whereas
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>cosize</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>L</mi><mo stretchy="false" form="postfix">)</mo><mo>&lt;</mo><mrow><mi>size</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>L</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{cosize}(L) &lt; \operatorname{size}(L)</annotation></semantics></math>
-leaves fewer target offsets than input coordinates and therefore forces
-collisions.</p>
+and strides
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>d</mi><mi>k</mi></msub><annotation encoding="application/x-tex">d_k</annotation></semantics></math>,</p>
+<div class="formula">
+<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">size</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>L</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><msub><mo>∏</mo><mi>k</mi></msub><msub><mi>s</mi><mi>k</mi></msub><mspace width="2.0em"></mspace><mrow><mi mathvariant="normal">cosize</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>L</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>1</mn><mo>+</mo><msub><mo>∑</mo><mi>k</mi></msub><mo stretchy="false" form="prefix">(</mo><msub><mi>s</mi><mi>k</mi></msub><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><msub><mi>d</mi><mi>k</mi></msub></mrow><annotation encoding="application/x-tex">\operatorname{size}(L)=\prod_k s_k \qquad
+\operatorname{cosize}(L)=1+\sum_k (s_k-1)d_k</annotation></semantics></math></p>
+</div>
+<p>Now inspect the marks. At most one mark per slot means the layout is
+<strong>injective</strong>. At least one mark per slot means it is
+<strong>surjective</strong> onto its span. Exactly one mark in every
+slot makes it <strong>compact</strong>. If the span is shorter than the
+number of marks, a collision is inevitable. Equal counts leave two
+possibilities. To construct a counterexample, keep the first and last
+slots far enough apart to give the desired span, then make two
+coordinates share an offset. For a two-row matrix, a zero row stride
+sends both rows to the same slots. Choose the column stride so the last
+column still reaches the last slot. Each extra mark on an occupied slot
+now accounts for one hole.</p>
 <figure id="c02-layout-collisions" class="visual">
 <img src="../figures/c02-layout-collisions.png"
-alt="A 2 by 2 layout with strides (0, 3) maps four cells to offsets 0, 0, 3 and 3. Size and cosize both equal four despite two holes and two collisions." />
-<figcaption aria-hidden="true">A 2 by 2 layout with strides (0, 3) maps
-four cells to offsets 0, 0, 3 and 3. Size and cosize both equal four
-despite two holes and two collisions.</figcaption>
+alt="Follow the arrows in pairs. Changing the row adds zero, so both rows of column 0 land at offset 0 and both rows of column 1 land at offset 3. The empty slots at 1 and 2 explain how four coordinates can occupy only two places in a span of four." />
+<figcaption aria-hidden="true">Follow the arrows in pairs. Changing the
+row adds zero, so both rows of column 0 land at offset 0 and both rows
+of column 1 land at offset 3. The empty slots at 1 and 2 explain how
+four coordinates can occupy only two places in a span of
+four.</figcaption>
 </figure>
+<div class="practice quickdrill">
+<div class="practice-title">
+<p><strong>Quick Drill 1 · ★</strong> Repair the layout without adding
+storage</p>
+</div>
+<p>Keep the shape
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>2</mn><mo>,</mo><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(2,2)</annotation></semantics></math>
+and the span of four slots in the diagram. Choose non-negative integer
+strides so that every cell has a different offset. Find both solutions
+and explain why there are no others.</p>
+<details class="solution"><summary>Solution</summary>
+<p>The four offsets in colex order are
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mo>,</mo><msub><mi>d</mi><mi>m</mi></msub><mo>,</mo><msub><mi>d</mi><mi>n</mi></msub><mo>,</mo><msub><mi>d</mi><mi>m</mi></msub><mo>+</mo><msub><mi>d</mi><mi>n</mi></msub></mrow><annotation encoding="application/x-tex">0,d_m,d_n,d_m+d_n</annotation></semantics></math>.
+The span requires
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>d</mi><mi>m</mi></msub><mo>+</mo><msub><mi>d</mi><mi>n</mi></msub><mo>=</mo><mn>3</mn></mrow><annotation encoding="application/x-tex">d_m+d_n=3</annotation></semantics></math>.
+A zero stride would send two cells to the same slot, so both strides
+must be positive. The only pairs are
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mo>,</mo><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(1,2)</annotation></semantics></math>
+and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>2</mn><mo>,</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(2,1)</annotation></semantics></math>.
+Their offset sequences are
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>0</mn><mo>,</mo><mn>1</mn><mo>,</mo><mn>2</mn><mo>,</mo><mn>3</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(0,1,2,3)</annotation></semantics></math>
+and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>0</mn><mo>,</mo><mn>2</mn><mo>,</mo><mn>1</mn><mo>,</mo><mn>3</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(0,2,1,3)</annotation></semantics></math>.
+Each sequence visits all four slots exactly once.</p>
+</details>
+</div>
 </section>
 <section id="worked-example-compact-padded-and-broadcast-24-layouts"
 class="level3 unnumbered">
 <h3 class="unnumbered">Worked example: compact, padded, and broadcast
 2×4 layouts</h3>
-<p>Compare three strides on shape <code>(2,4)</code>:</p>
+<p>Read each row as a strip of memory for the same eight coordinates. A
+letter identifies the mapping. Each number counts the coordinates that
+land in that slot. A dot marks a slot beyond the span, while a zero
+marks an unused slot inside it.</p>
 <div class="tablewrap">
-<table style="width:34%;">
-<colgroup>
-<col />
-<col />
-<col />
-<col style="width: 34%" />
-<col />
-<col />
-</colgroup>
+<table>
 <thead>
 <tr>
-<th style="text-align: left;"><strong>Layout</strong></th>
-<th style="text-align: right;"><strong>size</strong></th>
-<th style="text-align: left;"><strong>cosize</strong></th>
-<th style="text-align: left;"><strong>Offsets for (m,n), m = 0 to 1, n =
-0 to 3</strong></th>
-<th style="text-align: left;"><strong>Holes</strong></th>
-<th style="text-align: left;"><strong>Injective</strong></th>
+<th style="text-align: left;">Offset</th>
+<th style="text-align: right;">0</th>
+<th style="text-align: right;">1</th>
+<th style="text-align: right;">2</th>
+<th style="text-align: right;">3</th>
+<th style="text-align: right;">4</th>
+<th style="text-align: right;">5</th>
+<th style="text-align: right;">6</th>
+<th style="text-align: right;">7</th>
+<th style="text-align: right;">8</th>
+<th style="text-align: right;">9</th>
+<th style="text-align: right;">10</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td style="text-align: left;">Compact <code>(2,4):(1,2)</code></td>
-<td style="text-align: right;">8</td>
-<td style="text-align: left;">1 + 1·1 + 3·2 = 8</td>
-<td style="text-align: left;">0, 1, 2, 3, 4, 5, 6, 7</td>
-<td style="text-align: left;">none</td>
-<td style="text-align: left;">yes</td>
+<td style="text-align: left;">A</td>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;">.</td>
+<td style="text-align: right;">.</td>
+<td style="text-align: right;">.</td>
 </tr>
 <tr>
-<td style="text-align: left;">Padded <code>(2,4):(1,3)</code></td>
-<td style="text-align: right;">8</td>
-<td style="text-align: left;">1 + 1·1 + 3·3 = 11</td>
-<td style="text-align: left;">0, 1, 3, 4, 6, 7, 9, 10</td>
-<td style="text-align: left;">2, 5, 8</td>
-<td style="text-align: left;">yes</td>
+<td style="text-align: left;">B</td>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;"><strong>0</strong></td>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;"><strong>0</strong></td>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;"><strong>0</strong></td>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;">1</td>
 </tr>
 <tr>
-<td style="text-align: left;">Broadcast <code>(2,4):(0,1)</code></td>
-<td style="text-align: right;">8</td>
-<td style="text-align: left;">1 + 1·0 + 3·1 = 4</td>
-<td style="text-align: left;">0, 1, 2, 3, each used by two
-coordinates</td>
-<td style="text-align: left;">none</td>
-<td style="text-align: left;">no</td>
+<td style="text-align: left;">C</td>
+<td style="text-align: right;"><strong>2</strong></td>
+<td style="text-align: right;"><strong>2</strong></td>
+<td style="text-align: right;"><strong>2</strong></td>
+<td style="text-align: right;"><strong>2</strong></td>
+<td style="text-align: right;">.</td>
+<td style="text-align: right;">.</td>
+<td style="text-align: right;">.</td>
+<td style="text-align: right;">.</td>
+<td style="text-align: right;">.</td>
+<td style="text-align: right;">.</td>
+<td style="text-align: right;">.</td>
 </tr>
 </tbody>
 </table>
 </div>
+<ul>
+<li><p><strong>A, compact</strong> <code>(2,4):(1,2)</code>. Each column
+begins just after the preceding pair. All eight slots have one
+mark.</p></li>
+<li><p><strong>B, padded</strong> <code>(2,4):(1,3)</code>. Move the
+column starts to 0, 3, 6 and 9. The last pair ends at 10, so the span
+grows to 11.</p></li>
+<li><p><strong>C, broadcast</strong> <code>(2,4):(0,1)</code>. Both rows
+use the same four slots. The span falls to four, but the marks still add
+up to eight.</p></li>
+</ul>
 <p>An unhit offset inside
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>0</mn><mo>,</mo><mrow><mi>cosize</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>L</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">[0, \operatorname{cosize}(L))</annotation></semantics></math>—such
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>0</mn><mo>,</mo><mrow><mi mathvariant="normal">cosize</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>L</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">[0, \operatorname{cosize}(L))</annotation></semantics></math>—such
 as 2, 5, and 8 in <code>(2,4):(1,3)</code>—is a <strong>hole</strong>,
 while a stride-0 mode repeats offsets across coordinates:</p>
 <ul>
@@ -838,7 +902,7 @@ calculation with sliders.</figcaption>
 </figure>
 <div class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 1 · ★</strong> Drill: holes in a 2x4 layout</p>
+<p><strong>Quick Drill 2 · ★</strong> Drill: holes in a 2x4 layout</p>
 </div>
 <p><span id="ch05:p01" data-label="ch05:p01"></span> Take the layout
 <code>L = (2,4):(1,4)</code>: shape <code>(2,4)</code> has 2 rows and 4
@@ -1154,13 +1218,13 @@ as <code>12:1</code> (size 12, depth 0, rank 1).
 core layout inspection primitives) simplifies a layout to minimal flat
 form—distinct from <a href="ch03.html#ch02:transactions">Chapter 3</a>’s hardware
 warp memory coalescing—subject to three postconditions on
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>R</mi><mo>=</mo><mrow><mi>coalesce</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>L</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">R = \operatorname{coalesce}(L)</annotation></semantics></math>:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>size</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>R</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mrow><mi>size</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>L</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{size}(R) = \operatorname{size}(L)</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>depth</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>R</mi><mo stretchy="false" form="postfix">)</mo><mo>≤</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">\operatorname{depth}(R) \le 1</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>R</mi><mo>=</mo><mrow><mi mathvariant="normal">coalesce</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>L</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">R = \operatorname{coalesce}(L)</annotation></semantics></math>:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">size</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>R</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mrow><mi mathvariant="normal">size</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>L</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{size}(R) = \operatorname{size}(L)</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">depth</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>R</mi><mo stretchy="false" form="postfix">)</mo><mo>≤</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">\operatorname{depth}(R) \le 1</annotation></semantics></math>,
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>R</mi><mo stretchy="false" form="prefix">(</mo><mi>i</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mi>L</mi><mo stretchy="false" form="prefix">(</mo><mi>i</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">R(i) = L(i)</annotation></semantics></math>
 for all
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mo>≤</mo><mi>i</mi><mo>&lt;</mo><mrow><mi>size</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>L</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">0 \le i &lt; \operatorname{size}(L)</annotation></semantics></math>.</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mo>≤</mo><mi>i</mi><mo>&lt;</mo><mrow><mi mathvariant="normal">size</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>L</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">0 \le i &lt; \operatorname{size}(L)</annotation></semantics></math>.</p>
 <p>Coalesce first runs <strong>flatten</strong> to strip nested
 parentheses—turning <code>(2,(1,6)):(1,(6,2))</code> into depth-1
 <code>(2,1,6):(1,6,2)</code>—and then repeatedly applies four pairwise
@@ -1293,7 +1357,7 @@ coalesce returns 8:2.</figcaption>
 </div>
 <p>CuTe’s auto-vectorizing copy logic determines load/store width via
 <code>max_common_vector(src, dst)</code>, computed as
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>coalesce</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>a</mi><mo>∘</mo><msup><mi>b</mi><mo>†</mo></msup><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{coalesce}(a \circ b^{\dagger})</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">coalesce</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>a</mi><mo>∘</mo><msup><mi>b</mi><mo>†</mo></msup><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{coalesce}(a \circ b^{\dagger})</annotation></semantics></math>
 (<code>cute.coalesce(cute.composition(a, cute.right_inverse(b)))</code>,
 using composition
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>∘</mi><annotation encoding="application/x-tex">\circ</annotation></semantics></math>
@@ -1320,7 +1384,7 @@ so common vector width is 1; when <code>dst = (2,4):(1,2)</code>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mo>∘</mo><msup><mi>b</mi><mo>†</mo></msup></mrow><annotation encoding="application/x-tex">a \circ b^{\dagger}</annotation></semantics></math>
 coalesces to <code>8:1</code> for a common vector of 8.</p>
 <p>The vector length is the size of mode 0
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mrow><mi>size</mi><mo>&#8289;</mo></mrow><mn>0</mn></msub><annotation encoding="application/x-tex">\operatorname{size}_0</annotation></semantics></math>)
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mrow><mi mathvariant="normal">size</mi><mo>&#8289;</mo></mrow><mn>0</mn></msub><annotation encoding="application/x-tex">\operatorname{size}_0</annotation></semantics></math>)
 when mode 0 has compile-time static unit stride
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>1</mn><annotation encoding="application/x-tex">1</annotation></semantics></math>
 (otherwise vectorization falls back to width
@@ -1330,7 +1394,7 @@ copying one element at a time) and respects pointer alignment via
 and <code>vec_bits = gcd(common_elem·bits, align_bits)</code>—for a 16 B
 aligned 2-D tile with leading dimension <code>ld</code>, element width
 is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>w</mi><mo>=</mo><mrow><mi>gcd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">contiguous_run</mtext><mo>,</mo><mspace width="0.167em"></mspace><mtext mathvariant="normal">ld</mtext><mo>,</mo><mspace width="0.167em"></mspace><mtext mathvariant="normal">max_vec_elems</mtext><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">w = \gcd(\text{contiguous\_run},\, \text{ld},\, \text{max\_vec\_elems})</annotation></semantics></math>.
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>w</mi><mo>=</mo><mrow><mi mathvariant="normal">gcd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">contiguous_run</mtext><mo>,</mo><mspace width="0.167em"></mspace><mtext mathvariant="normal">ld</mtext><mo>,</mo><mspace width="0.167em"></mspace><mtext mathvariant="normal">max_vec_elems</mtext><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">w = \gcd(\text{contiguous\_run},\, \text{ld},\, \text{max\_vec\_elems})</annotation></semantics></math>.
 When a mode becomes dynamic or non-contiguous, copies silently degrade
 to scalar instructions, so inspect <code>coalesce(layout)</code> first
 whenever copy bandwidth drops. Note that <code>coalesce</code> preserves
@@ -1356,7 +1420,7 @@ loads.</p>
 </div>
 <div class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 2 · ★</strong> Drill: merge the modes of a
+<p><strong>Quick Drill 3 · ★</strong> Drill: merge the modes of a
 column-major 2x4 layout</p>
 </div>
 <p><span id="ch05:p02" data-label="ch05:p02"></span> Take the unpadded
@@ -1391,7 +1455,7 @@ against the second stride.</p>
 </div>
 <div class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 3 · ★★★</strong> Find the bug: a row-major tile
+<p><strong>Quick Drill 4 · ★★★</strong> Find the bug: a row-major tile
 in a copy that expects column-major</p>
 </div>
 <p><span id="ch05:p06" data-label="ch05:p06"></span> A copy routine
@@ -1465,9 +1529,9 @@ switches between row-major and column-major (section <a href="#ch05:tv"
 data-reference-type="ref" data-reference="ch05:tv">11</a>; <a
 href="ch09.html#ch08">Chapter 09</a>).</p></li>
 <li><p><strong>Zero-copy GEMM and attention tiling:</strong>
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>logical_divide</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo>,</mo><mi>B</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mi>A</mi><mo>∘</mo><mo stretchy="false" form="prefix">(</mo><mi>B</mi><mo>,</mo><mspace width="0.278em"></mspace><mrow><mi>complement</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>B</mi><mo>,</mo><mrow><mi>shape</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mrow><mi>coalesce</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{logical\_divide}(A, B) = A \circ (B,\; \operatorname{complement}(B, \operatorname{shape}(\operatorname{coalesce}(A))))</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">logical_divide</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo>,</mo><mi>B</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mi>A</mi><mo>∘</mo><mo stretchy="false" form="prefix">(</mo><mi>B</mi><mo>,</mo><mspace width="0.278em"></mspace><mrow><mi mathvariant="normal">complement</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>B</mi><mo>,</mo><mrow><mi mathvariant="normal">shape</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mrow><mi mathvariant="normal">coalesce</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{logical\_divide}(A, B) = A \circ (B,\; \operatorname{complement}(B, \operatorname{shape}(\operatorname{coalesce}(A))))</annotation></semantics></math>
 (agreeing with
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>size</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{size}(A)</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">size</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{size}(A)</annotation></semantics></math>
 on evenly divisible tiles) splits weight and activation matrices into
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">in-tile</mtext><mo>,</mo><mtext mathvariant="normal">tile-id</mtext><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(\text{in-tile}, \text{tile-id})</annotation></semantics></math>
 modes with zero copies (section <a href="#ch05:divide"
@@ -2220,7 +2284,7 @@ once. The complement lists the start of each copy.</figcaption>
 <p>Formally (<em>02_layout_algebra</em>),
 <code>R = complement(A, M)</code> satisfies three postconditions:</p>
 <ul>
-<li><p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>cosize</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="monospace">𝚖𝚊𝚔𝚎_𝚕𝚊𝚢𝚘𝚞𝚝</mtext><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo>,</mo><mi>R</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo><mo>≥</mo><mi>M</mi></mrow><annotation encoding="application/x-tex">\operatorname{cosize}(\texttt{make\_layout}(A, R)) \ge M</annotation></semantics></math>:
+<li><p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">cosize</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="monospace">𝚖𝚊𝚔𝚎_𝚕𝚊𝚢𝚘𝚞𝚝</mtext><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo>,</mo><mi>R</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo><mo>≥</mo><mi>M</mi></mrow><annotation encoding="application/x-tex">\operatorname{cosize}(\texttt{make\_layout}(A, R)) \ge M</annotation></semantics></math>:
 cosize (largest offset plus 1) is at least
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>M</mi><annotation encoding="application/x-tex">M</annotation></semantics></math>,
 which bounds the span without by itself proving every offset in
@@ -2253,11 +2317,11 @@ and size-1 modes—and coalescing adjacent compatible modes. Walking the
 remaining modes in ascending stride order, each gap where
 <code>min_stride / last_stride &gt; 1</code> emits a mode with
 <code>new_shape = min_stride / last_stride</code>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>s</mi><mtext mathvariant="normal">new</mtext></msub><mo>=</mo><msub><mi>d</mi><mi>min</mi></msub><mi>/</mi><msub><mi>d</mi><mtext mathvariant="normal">last</mtext></msub></mrow><annotation encoding="application/x-tex">s_{\text{new}} = d_{\min} / d_{\text{last}}</annotation></semantics></math>)
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>s</mi><mtext mathvariant="normal">new</mtext></msub><mo>=</mo><msub><mi>d</mi><mi mathvariant="normal">min</mi></msub><mi>/</mi><msub><mi>d</mi><mtext mathvariant="normal">last</mtext></msub></mrow><annotation encoding="application/x-tex">s_{\text{new}} = d_{\min} / d_{\text{last}}</annotation></semantics></math>)
 and <code>new_stride = last_stride</code>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>d</mi><mtext mathvariant="normal">new</mtext></msub><mo>=</mo><msub><mi>d</mi><mtext mathvariant="normal">last</mtext></msub></mrow><annotation encoding="application/x-tex">d_{\text{new}} = d_{\text{last}}</annotation></semantics></math>),
 then updates <code>last_stride</code> to <code>min_stride * shape</code>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>d</mi><mtext mathvariant="normal">last</mtext></msub><mo>←</mo><msub><mi>d</mi><mi>min</mi></msub><mo>⋅</mo><mi>s</mi></mrow><annotation encoding="application/x-tex">d_{\text{last}} \leftarrow d_{\min} \cdot s</annotation></semantics></math>).
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>d</mi><mtext mathvariant="normal">last</mtext></msub><mo>←</mo><msub><mi>d</mi><mi mathvariant="normal">min</mi></msub><mo>⋅</mo><mi>s</mi></mrow><annotation encoding="application/x-tex">d_{\text{last}} \leftarrow d_{\min} \cdot s</annotation></semantics></math>).
 After the walk,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌈</mo><mi>M</mi><mi>/</mi><msub><mi>d</mi><mtext mathvariant="normal">last</mtext></msub><mo stretchy="false" form="postfix">⌉</mo></mrow><annotation encoding="application/x-tex">\lceil M / d_{\text{last}} \rceil</annotation></semantics></math>
 repeats at stride <code>last_stride</code> cover the remainder before
@@ -2368,10 +2432,10 @@ divisibility.</p>
 <p>A 32-thread warp loads 2 contiguous elements per thread with stride 4
 between threads, giving tile
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>A</mi><mo>=</mo><mtext mathvariant="monospace">(𝟸,𝟹𝟸):(𝟷,𝟺)</mtext></mrow><annotation encoding="application/x-tex">A = \texttt{(2,32):(1,4)}</annotation></semantics></math>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>size</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">\operatorname{size}(A) = 64</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>cosize</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>126</mn></mrow><annotation encoding="application/x-tex">\operatorname{cosize}(A) = 126</annotation></semantics></math>).
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">size</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">\operatorname{size}(A) = 64</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">cosize</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>126</mn></mrow><annotation encoding="application/x-tex">\operatorname{cosize}(A) = 126</annotation></semantics></math>).
 Find
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>R</mi><mo>=</mo><mrow><mi>complement</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo>,</mo><mn>256</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">R = \operatorname{complement}(A, 256)</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>R</mi><mo>=</mo><mrow><mi mathvariant="normal">complement</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo>,</mo><mn>256</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">R = \operatorname{complement}(A, 256)</annotation></semantics></math>
 so
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo>,</mo><mi>R</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(A, R)</annotation></semantics></math>
 covers
@@ -2382,7 +2446,7 @@ without overlap.</p>
 and advances covered width to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>d</mi><mtext mathvariant="normal">last</mtext></msub><mo>=</mo><mn>2</mn><mo>⋅</mo><mn>1</mn><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">d_{\text{last}} = 2 \cdot 1 = 2</annotation></semantics></math>.
 Mode 1 (<code>32:4</code>) has ratio
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>d</mi><mi>min</mi></msub><mi>/</mi><msub><mi>d</mi><mtext mathvariant="normal">last</mtext></msub><mo>=</mo><mn>4</mn><mi>/</mi><mn>2</mn><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">d_{\min} / d_{\text{last}} = 4 / 2 = 2</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>d</mi><mi mathvariant="normal">min</mi></msub><mi>/</mi><msub><mi>d</mi><mtext mathvariant="normal">last</mtext></msub><mo>=</mo><mn>4</mn><mi>/</mi><mn>2</mn><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">d_{\min} / d_{\text{last}} = 4 / 2 = 2</annotation></semantics></math>,
 emitting hole-fill mode <code>2:2</code> and advancing
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>d</mi><mtext mathvariant="normal">last</mtext></msub><mo>=</mo><mn>32</mn><mo>⋅</mo><mn>4</mn><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">d_{\text{last}} = 32 \cdot 4 = 128</annotation></semantics></math>.
 Target
@@ -2394,7 +2458,7 @@ outer repeats at stride 128 (<code>2:128</code>), yielding
 with copy starts
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mo>,</mo><mn>2</mn><mo>,</mo><mn>128</mn><mo>,</mo><mn>130</mn></mrow><annotation encoding="application/x-tex">0, 2, 128, 130</annotation></semantics></math>
 and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>cosize</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo>,</mo><mi>R</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">\operatorname{cosize}((A, R)) = 256</annotation></semantics></math>.</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">cosize</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo>,</mo><mi>R</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">\operatorname{cosize}((A, R)) = 256</annotation></semantics></math>.</p>
 </div>
 </section>
 <section id="ch05:divide" class="level2">
@@ -2428,8 +2492,8 @@ tile 0 gathers even offsets (0, 2, 4, 6) and tile 1 gathers odd offsets
 elements. For any layout A and tiler B, CuTe defines divide and product
 from complement and composition:</p>
 <div class="formula">
-<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>logical_divide</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo>,</mo><mi>B</mi><mo stretchy="false" form="postfix">)</mo><mo>:=</mo><mi>A</mi><mo>∘</mo><mo stretchy="false" form="prefix">(</mo><mi>B</mi><mo>,</mo><msup><mi>B</mi><mo>*</mo></msup><mo stretchy="false" form="postfix">)</mo><mo>,</mo><mspace width="1.0em"></mspace><msup><mi>B</mi><mo>*</mo></msup><mo>=</mo><mrow><mi>complement</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>B</mi><mo>,</mo><mrow><mi>size</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{logical\_divide}(A, B) := A \circ (B, B^*),\quad B^* = \operatorname{complement}(B, \operatorname{size}(A))</annotation></semantics></math><br />
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>logical_product</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo>,</mo><mi>B</mi><mo stretchy="false" form="postfix">)</mo><mo>:=</mo><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo>,</mo><msup><mi>A</mi><mo>*</mo></msup><mo>∘</mo><mi>B</mi><mo stretchy="false" form="postfix">)</mo><mo>,</mo><mspace width="1.0em"></mspace><msup><mi>A</mi><mo>*</mo></msup><mo>=</mo><mrow><mi>complement</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo>,</mo><mrow><mi>size</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo stretchy="false" form="postfix">)</mo><mo>⋅</mo><mrow><mi>cosize</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>B</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{logical\_product}(A, B) := (A, A^* \circ B),\quad A^* = \operatorname{complement}(A, \operatorname{size}(A) \cdot \operatorname{cosize}(B))</annotation></semantics></math></p>
+<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">logical_divide</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo>,</mo><mi>B</mi><mo stretchy="false" form="postfix">)</mo><mo>:=</mo><mi>A</mi><mo>∘</mo><mo stretchy="false" form="prefix">(</mo><mi>B</mi><mo>,</mo><msup><mi>B</mi><mo>*</mo></msup><mo stretchy="false" form="postfix">)</mo><mo>,</mo><mspace width="1.0em"></mspace><msup><mi>B</mi><mo>*</mo></msup><mo>=</mo><mrow><mi mathvariant="normal">complement</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>B</mi><mo>,</mo><mrow><mi mathvariant="normal">size</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{logical\_divide}(A, B) := A \circ (B, B^*),\quad B^* = \operatorname{complement}(B, \operatorname{size}(A))</annotation></semantics></math><br />
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">logical_product</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo>,</mo><mi>B</mi><mo stretchy="false" form="postfix">)</mo><mo>:=</mo><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo>,</mo><msup><mi>A</mi><mo>*</mo></msup><mo>∘</mo><mi>B</mi><mo stretchy="false" form="postfix">)</mo><mo>,</mo><mspace width="1.0em"></mspace><msup><mi>A</mi><mo>*</mo></msup><mo>=</mo><mrow><mi mathvariant="normal">complement</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo>,</mo><mrow><mi mathvariant="normal">size</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mo stretchy="false" form="postfix">)</mo><mo>⋅</mo><mrow><mi mathvariant="normal">cosize</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>B</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{logical\_product}(A, B) := (A, A^* \circ B),\quad A^* = \operatorname{complement}(A, \operatorname{size}(A) \cdot \operatorname{cosize}(B))</annotation></semantics></math></p>
 </div>
 <p>In <code>layout.hpp</code>, <code>logical_divide</code> returns
 <code>composition(layout, make_layout(tiler, complement(tiler, shape(coalesce(layout)))))</code>
@@ -2444,7 +2508,7 @@ and <code>logical_divide</code> bijectively reorders A into
 <code>size(A)</code> evenly, ceiling division inside
 <code>complement</code> silently extends tiles past the end of A without
 error (as Practice <a href="#ch05:p10" data-reference-type="ref"
-data-reference="ch05:p10">10</a> shows with 1000 and 128).</p>
+data-reference="ch05:p10">11</a> shows with 1000 and 128).</p>
 <p>Now trace a non-contiguous 1-D example: divide
 <code>A = (4,2,3):(2,1,8)</code> (offsets
 <code>0, 2, 4, 6, 1, 3, 5, 7, 8, 10, …</code> for
@@ -3152,16 +3216,16 @@ LayoutC_TV = ((4, 8), (2, 2)):((32, 1), (16, 8))</p>
 column-major output tile (<code>m + 16n</code>), split lane
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>l</mi><annotation encoding="application/x-tex">l</annotation></semantics></math>
 by thread mode <code>(4,8)</code> into
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>l</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo>,</mo><mspace width="0.167em"></mspace><mo stretchy="false" form="prefix">⌊</mo><mi>l</mi><mi>/</mi><mn>4</mn><mo stretchy="false" form="postfix">⌋</mo><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(l \bmod 4,\, \lfloor l / 4 \rfloor)</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>l</mi><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo>,</mo><mspace width="0.167em"></mspace><mo stretchy="false" form="prefix">⌊</mo><mi>l</mi><mi>/</mi><mn>4</mn><mo stretchy="false" form="postfix">⌋</mo><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(l \bmod 4,\, \lfloor l / 4 \rfloor)</annotation></semantics></math>
 (remainder and quotient) and multiply by stride <code>(32,1)</code> for
 base offset
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo stretchy="false" form="prefix">(</mo><mi>l</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mo stretchy="false" form="prefix">⌊</mo><mi>l</mi><mi>/</mi><mn>4</mn><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">32(l \bmod 4) + \lfloor l / 4 \rfloor</annotation></semantics></math>.
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo stretchy="false" form="prefix">(</mo><mi>l</mi><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mo stretchy="false" form="prefix">⌊</mo><mi>l</mi><mi>/</mi><mn>4</mn><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">32(l \bmod 4) + \lfloor l / 4 \rfloor</annotation></semantics></math>.
 Because 32 = 16 × 2 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mi>l</mi><mi>/</mi><mn>4</mn><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">\lfloor l/4 \rfloor</annotation></semantics></math>
 is less than 16, each lane starts at row
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>m</mi><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mi>l</mi><mi>/</mi><mn>4</mn><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">m = \lfloor l/4 \rfloor</annotation></semantics></math>
 and column
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>n</mi><mo>=</mo><mn>2</mn><mo>⋅</mo><mo stretchy="false" form="prefix">(</mo><mi>l</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">n = 2 \cdot (l \bmod 4)</annotation></semantics></math>.
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>n</mi><mo>=</mo><mn>2</mn><mo>⋅</mo><mo stretchy="false" form="prefix">(</mo><mi>l</mi><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">n = 2 \cdot (l \bmod 4)</annotation></semantics></math>.
 The value mode <code>(2,2):(16,8)</code> adds two bits—stride 16
 advances n by 1, and stride 8 advances m by 8—placing values V0 to V3 at
 the base offset plus 0, 16, 8, and 24:</p>
@@ -3313,7 +3377,7 @@ data-reference="ch05:coalesce">6</a>), which <a
 href="ch09.html#ch08:tmem">Chapter 9</a> continues.</p>
 <div class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 4 · ★★★</strong> Read a TV layout: which lane
+<p><strong>Quick Drill 5 · ★★★</strong> Read a TV layout: which lane
 holds C[5][3]?</p>
 </div>
 <p><span id="ch05:p08" data-label="ch05:p08"></span> A 32-lane warp
@@ -3376,7 +3440,7 @@ both thread terms are 0 (thread offset 0), and the value mode adds 16·v0
 <p>For offset 24, 24 mod 16 = 8 and 24 ÷ 16 = 1 give cell (8, 1): lane 0
 holds <strong>(0,0), (0,1), (8,0), and (8,1)</strong>.</p>
 <p><strong>(b)</strong> Thread offset
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">lane</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mo stretchy="false" form="prefix">⌊</mo><mtext mathvariant="normal">lane</mtext><mi>/</mi><mn>4</mn><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">32(\text{lane} \bmod 4) + \lfloor \text{lane} / 4 \rfloor</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">lane</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mo stretchy="false" form="prefix">⌊</mo><mtext mathvariant="normal">lane</mtext><mi>/</mi><mn>4</mn><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">32(\text{lane} \bmod 4) + \lfloor \text{lane} / 4 \rfloor</annotation></semantics></math>
 and value offset
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><msub><mi>v</mi><mn>0</mn></msub><mo>+</mo><mn>8</mn><msub><mi>v</mi><mn>1</mn></msub></mrow><annotation encoding="application/x-tex">16 v_0 + 8 v_1</annotation></semantics></math>
 give row
@@ -3386,7 +3450,7 @@ give row
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><msub><mi>v</mi><mn>1</mn></msub></mrow><annotation encoding="application/x-tex">8 v_1</annotation></semantics></math>
 selects the lower half) and column
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>n</mi><mo>=</mo><mn>2</mn><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">lane</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo stretchy="false" form="postfix">)</mo><mo>+</mo><msub><mi>v</mi><mn>0</mn></msub></mrow><annotation encoding="application/x-tex">n = 2(\text{lane} \bmod 4) + v_0</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>n</mi><mo>=</mo><mn>2</mn><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">lane</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo stretchy="false" form="postfix">)</mo><mo>+</mo><msub><mi>v</mi><mn>0</mn></msub></mrow><annotation encoding="application/x-tex">n = 2(\text{lane} \bmod 4) + v_0</annotation></semantics></math>
 (since
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo>=</mo><mn>2</mn><mo>×</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">32 = 2 \times 16</annotation></semantics></math>
 spans two 16-cell columns and
@@ -3582,7 +3646,7 @@ or transpositions change.</p>
 data-reference="ch05:colex">3</a> unfolds integers in colex order,
 <code>local_partition</code> unfolds a thread index along the stride
 order of the thread layout itself: each mode coordinate is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mtext mathvariant="normal">idx</mtext><mi>/</mi><msub><mi>d</mi><mi>k</mi></msub><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><msub><mi>s</mi><mi>k</mi></msub></mrow></mrow><annotation encoding="application/x-tex">\lfloor \text{idx} / d_k \rfloor \bmod s_k</annotation></semantics></math>.
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mtext mathvariant="normal">idx</mtext><mi>/</mi><msub><mi>d</mi><mi>k</mi></msub><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><msub><mi>s</mi><mi>k</mi></msub></mrow></mrow><annotation encoding="application/x-tex">\lfloor \text{idx} / d_k \rfloor \bmod s_k</annotation></semantics></math>.
 For <code>tA = (32,8):(8,1)</code>
 (<code>make_ordered_layout((32, 8), order=(1, 0))</code>), thread 37
 gets <code>(⌊37/8⌋ mod 32, 37 mod 8) = (4,5)</code> rather than colex
@@ -3630,11 +3694,11 @@ starts at
 (base GMEM offset
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>192</mn><mo>⋅</mo><mn>4096</mn><mo>+</mo><mn>80</mn><mo>=</mo><mn>786</mn><mo>,</mo><mn>512</mn></mrow><annotation encoding="application/x-tex">192 \cdot 4096 + 80 = 786{,}512</annotation></semantics></math>).
 Stride-ordered unfolding
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mtext mathvariant="monospace">𝚝𝚒𝚍𝚡</mtext><mi>/</mi><msub><mi>d</mi><mi>k</mi></msub><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><msub><mi>s</mi><mi>k</mi></msub></mrow></mrow><annotation encoding="application/x-tex">\lfloor \texttt{tidx} / d_k \rfloor \bmod s_k</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mtext mathvariant="monospace">𝚝𝚒𝚍𝚡</mtext><mi>/</mi><msub><mi>d</mi><mi>k</mi></msub><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><msub><mi>s</mi><mi>k</mi></msub></mrow></mrow><annotation encoding="application/x-tex">\lfloor \texttt{tidx} / d_k \rfloor \bmod s_k</annotation></semantics></math>
 on <code>(16,16):(16,1)</code> maps
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="monospace">𝚝𝚒𝚍𝚡</mtext><mo>=</mo><mn>37</mn></mrow><annotation encoding="application/x-tex">\texttt{tidx} = 37</annotation></semantics></math>
 to
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mi>r</mi></msub><mo>,</mo><msub><mi>t</mi><mi>c</mi></msub><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mo stretchy="false" form="prefix">⌊</mo><mn>37</mn><mi>/</mi><mn>16</mn><mo stretchy="false" form="postfix">⌋</mo><mo>,</mo><mn>37</mn><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>16</mn></mrow><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mn>2</mn><mo>,</mo><mn>5</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(t_r, t_c) = (\lfloor 37 / 16 \rfloor, 37 \bmod 16) = (2, 5)</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mi>r</mi></msub><mo>,</mo><msub><mi>t</mi><mi>c</mi></msub><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mo stretchy="false" form="prefix">⌊</mo><mn>37</mn><mi>/</mi><mn>16</mn><mo stretchy="false" form="postfix">⌋</mo><mo>,</mo><mn>37</mn><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>16</mn></mrow><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mn>2</mn><mo>,</mo><mn>5</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(t_r, t_c) = (\lfloor 37 / 16 \rfloor, 37 \bmod 16) = (2, 5)</annotation></semantics></math>
 (whereas colex <code>LayoutLeft</code> would give
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>5</mn><mo>,</mo><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(5, 2)</annotation></semantics></math>).
 Partitioning
@@ -4137,9 +4201,9 @@ stride 1) indexes offsets 0, 1, 2, 3 within a vector, and mode 1 (shape
 Python layout and Tensor operation in this chapter on B300
 (<code>layout_algebra_dsl.py</code>, <code>partition_dsl.py</code>,
 <code>hand_vs_cute_dsl.py</code>, and Practices <a href="#ch05:p05"
-data-reference-type="ref" data-reference="ch05:p05">7</a> and <a
+data-reference-type="ref" data-reference="ch05:p05">8</a> and <a
 href="#ch05:p09" data-reference-type="ref"
-data-reference="ch05:p09">9</a>) and executes GPU kernel checks
+data-reference="ch05:p09">10</a>) and executes GPU kernel checks
 verifying exact agreement with our hand derivations
 (<code>labs/ch05_cute_layout_dsl_b300.log</code>).</p>
 <div class="callout callout-tip">
@@ -4264,7 +4328,7 @@ class="sourceCode bash"><code class="sourceCode bash"><span id="cb29-1"><a href=
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 5 · ★★</strong> Mixed: coalesce, composition,
+<p><strong>Practice 6 · ★★</strong> Mixed: coalesce, composition,
 complement, and divide on a 4x2 tile</p>
 </div>
 <p><span id="ch05:p03" data-label="ch05:p03"></span> Take the packed
@@ -4307,7 +4371,7 @@ as tile <code>4:1</code> itself rather than the list of tile starts
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 6 · ★★</strong> The SMEM log says 8,688 B: how much
+<p><strong>Practice 7 · ★★</strong> The SMEM log says 8,688 B: how much
 does a padded tile really use?</p>
 </div>
 <p><span id="ch05:p04" data-label="ch05:p04"></span> To avoid SMEM bank
@@ -4343,7 +4407,10 @@ are positive): 127·1 + 31·136 = 127 + 4,216 = 4,343 cells. Because
 offsets start at 0, the cell count is 4,343 + 1 = 4,344 (cosize = 1 +
 127·1 + 31·136 = 4,344 cells), so one stage reserves 4,344 × 2 B = 8,688
 B: <strong>size = 4,096 elements, cosize = 4,344 cells, and 8,688 B per
-stage.</strong></p>
+stage.</strong> To check which dimension carries the padding, follow the
+stride of 136. It advances one column, so there are 31 such steps before
+the last column. Reserving 32 full pitches would add eight unused cells
+after the last value.</p>
 <p><strong>(b)</strong> A hole is an unused cell inside the span: column
 n uses 128 cells from offset 136n to 136n + 127 before column n+1 starts
 at 136(n+1) = 136n + 136, leaving 8 empty cells at offsets 136n + 128 to
@@ -4375,13 +4442,13 @@ B/bank (Chapter 06), unpadded column pitch is 128 × 2 B/element = 256 B
 columns hit the same bank, causing a 32-way conflict when 32 threads
 read one row across columns. With padding, column pitch is 136 × 2
 B/element = 272 B = 272 B ÷ 4 B/word = 68 four-byte words; since
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>68</mn><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">68 \bmod 32 = 4</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>68</mn><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">68 \bmod 32 = 4</annotation></semantics></math>
 and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>gcd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>68</mn><mo>,</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">\gcd(68, 32) = 4</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">gcd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>68</mn><mo>,</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">\gcd(68, 32) = 4</annotation></semantics></math>,
 the 32 columns span
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mi>/</mi><mrow><mi>gcd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>68</mn><mo>,</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">32 / \gcd(68, 32) = 8</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mi>/</mi><mrow><mi mathvariant="normal">gcd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>68</mn><mo>,</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">32 / \gcd(68, 32) = 8</annotation></semantics></math>
 banks with
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>gcd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>68</mn><mo>,</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">\gcd(68, 32) = 4</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">gcd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>68</mn><mo>,</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">\gcd(68, 32) = 4</annotation></semantics></math>
 columns per bank (a 4-way conflict).</p>
 <p><strong>Check.</strong> Size 4,096 ≤ cosize 4,344 (difference 248 =
 31 × 8), and extra bytes are 26,064 − 24,576 = 1,488 B.</p>
@@ -4392,7 +4459,7 @@ formula already reflects.</p>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 7 · ★★★</strong> Broadcast layout in an epilogue: a
+<p><strong>Practice 8 · ★★★</strong> Broadcast layout in an epilogue: a
 store that writes 256 addresses</p>
 </div>
 <p><span id="ch05:p05" data-label="ch05:p05"></span> A GEMM epilogue
@@ -4454,7 +4521,7 @@ most 2; fix <code>(4,8):(1,4)</code> maps injectively onto offsets 0 to
 31).</p>
 <p><strong>(d)</strong> Mapping 32 coordinates into offsets 0 to cosize
 − 1 when
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>cosize</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>L</mi><mo stretchy="false" form="postfix">)</mo><mo>&lt;</mo><mrow><mi>size</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>L</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{cosize}(L) &lt; \operatorname{size}(L)</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">cosize</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>L</mi><mo stretchy="false" form="postfix">)</mo><mo>&lt;</mo><mrow><mi mathvariant="normal">size</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>L</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{cosize}(L) &lt; \operatorname{size}(L)</annotation></semantics></math>
 (e.g., 25 &lt; 32 in part (c) and 256 &lt; 32,768 in part (a)) leaves
 fewer offsets than coordinates, forcing a collision by the pigeonhole
 principle. The converse fails: <code>(2,2):(2,2)</code> produces offsets
@@ -4495,16 +4562,18 @@ layouts to check injectivity automatically.</p>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 8 · ★★★</strong> LDG.E.64 in the SASS: choose the
+<p><strong>Practice 9 · ★★★</strong> LDG.E.64 in the SASS: choose the
 vector width for K = 4100</p>
 </div>
 <p><span id="ch05:p07" data-label="ch05:p07"></span> An FP16
 GMEM-to-SMEM tile copy uses layout <code>((8,16),64):((1,8),lda)</code>
 (128 contiguous FP16 values per column) with compile-time
-<code>cutlass.Constexpr</code> <code>lda = K = 4100</code>. Hardware
-vector load width must be verified directly in the emitted SM103 SASS
-machine instructions (<a href="ch04.html#ch03:sass">Chapter 4</a>); dumping SASS
-shows 8 B <code>LDG.E.64</code> instructions instead of a 16 B
+<code>cutlass.Constexpr</code> <code>lda = K = 4100</code>. Assume the
+base address is a multiple of 16 B. Choose one load width that works for
+every column, with no special path for odd columns. Hardware vector load
+width must be verified directly in the emitted SM103 SASS machine
+instructions (<a href="ch04.html#ch03:sass">Chapter 4</a>); dumping SASS shows 8
+B <code>LDG.E.64</code> instructions instead of a 16 B
 <code>LDG.E.128</code> load (8 FP16 values):</p>
 <div class="code-block">
 <div class="code-title">
@@ -4533,7 +4602,7 @@ later).</p>
 width <code>w</code> must divide run length 128, column-1 start
 <code>lda</code>, and the 128-bit hardware cap (for 16-bit FP16, 128 ÷
 16 = 8 elements per load), so
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>w</mi><mo>=</mo><mrow><mi>gcd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>128</mn><mo>,</mo><mspace width="0.167em"></mspace><mtext mathvariant="normal">lda</mtext><mo>,</mo><mspace width="0.167em"></mspace><mn>8</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">w = \gcd(128,\, \text{lda},\, 8)</annotation></semantics></math>:</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>w</mi><mo>=</mo><mrow><mi mathvariant="normal">gcd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>128</mn><mo>,</mo><mspace width="0.167em"></mspace><mtext mathvariant="normal">lda</mtext><mo>,</mo><mspace width="0.167em"></mspace><mn>8</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">w = \gcd(128,\, \text{lda},\, 8)</annotation></semantics></math>:</p>
 <div class="tablewrap">
 <table style="width:34%;">
 <colgroup>
@@ -4593,11 +4662,16 @@ multiple of 8, not 16, odd n gives 8,200·n mod 16 = 8. A 16 B load
 requires a 16 B-aligned address and fails on odd columns, capping all
 columns at 8 B = 4 FP16 values and matching 8 B <code>LDG.E.64</code> in
 SASS.</p>
-<p><strong>(d)</strong> Pad <code>lda</code> up to a multiple of 8:
-⌈4100 / 8⌉ × 8 = 513 × 8 = 4,104 (+4 elements per column, 4 / 4100 ≈
-0.098 % of the matrix), doubling width from 4 to 8 FP16 values per load
-and halving load instructions (if external tensors cannot be padded,
-peel the K tail separately; measure actual speedup with a profiler, <a
+<p><strong>(d)</strong> Round the column stride up to a multiple of 8
+elements. The next choice is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌈</mo><mn>4100</mn><mi>/</mi><mn>8</mn><mo stretchy="false" form="postfix">⌉</mo><mo>×</mo><mn>8</mn><mo>=</mo><mn>4</mn><mo>,</mo><mn>104</mn></mrow><annotation encoding="application/x-tex">\lceil4100/8\rceil\times8=4{,}104</annotation></semantics></math>,
+an increase of four elements per column
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mi>/</mi><mn>4100</mn><mo>≈</mo><mn>0.098</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">4/4100\approx0.098\%</annotation></semantics></math>).
+Every column can now use eight FP16 values per load, halving the number
+of load instructions compared with width four. If the storage must stay
+as it is, use 8 B loads throughout or handle the misaligned start of
+each odd column separately. Handling only the tail leaves the start
+address unchanged. Measure the effect with a profiler (<a
 href="ch05.html#ch11">Chapter 5</a>).</p>
 <p><strong>(e)</strong> In FP32 (4 B/value), a 128-bit load holds 128 ÷
 32 = 4 values, giving gcd(128, 4100, 4) = 4 values (4 × 4 B = 16
@@ -4617,7 +4691,7 @@ guarantees such as <code>max_alignment</code>.</p>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 9 · ★★★★</strong> Design a TV layout: overlap,
+<p><strong>Practice 10 · ★★★★</strong> Design a TV layout: overlap,
 holes, and contiguity</p>
 </div>
 <p><span id="ch05:p09" data-label="ch05:p09"></span> One warp of 32
@@ -4708,7 +4782,7 @@ contiguity are separate checks.</p>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 10 · ★★★★</strong> A 1000 by 500 matrix in 128 by 64
+<p><strong>Practice 11 · ★★★★</strong> A 1000 by 500 matrix in 128 by 64
 tiles: edge tiles and waste</p>
 </div>
 <p><span id="ch05:p10" data-label="ch05:p10"></span> Each CTA (thread
@@ -4764,7 +4838,7 @@ coordinate identity tensors in <a href="ch03.html#ch02:vector">Chapter 3, sectio
 3</a>); for vectorized loads, row tail 104 divides by 8, whereas column
 tail 52 divides only by 4, requiring width-4 vectors or element-wise
 cleanup (as in Practice <a href="#ch05:p07" data-reference-type="ref"
-data-reference="ch05:p07">8</a>).</p>
+data-reference="ch05:p07">9</a>).</p>
 <p><strong>Check.</strong> Grid (8, 8) = 64 CTAs covers 524,288 cells
 versus 500,000 real cells (24,288 waste, 104 by 52 corner), and
 <code>(128,8):(1,128)</code> has size 1,024 with 24 out-of-range
@@ -4777,7 +4851,7 @@ tensors.</p>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 11 · ★★★★</strong> Store an SM80 accumulator
+<p><strong>Practice 12 · ★★★★</strong> Store an SM80 accumulator
 fragment row-major: why the sector efficiency is 40 %</p>
 </div>
 <p><span id="ch05:p11" data-label="ch05:p11"></span> An FP16 epilogue
@@ -4857,7 +4931,7 @@ to 127 across 4 sectors (4 × 32 B = 128 B, 100 %); for
 <p><strong>(c)</strong> Unlike sector-aligned <code>ldc = 4096</code>,
 <code>ldc = 4100</code> starts row m at 8,200·m B (since 8,200 = 256 ×
 32 + 8), cycling sector offsets
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>2</mn><mo>⋅</mo><mtext mathvariant="normal">ldc</mtext><mo>⋅</mo><mi>m</mi><mo stretchy="false" form="postfix">)</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mn>8</mn><mi>m</mi><mo stretchy="false" form="postfix">)</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow></mrow><annotation encoding="application/x-tex">(2 \cdot \text{ldc} \cdot m) \bmod 32 = (8 m) \bmod 32</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>2</mn><mo>⋅</mo><mtext mathvariant="normal">ldc</mtext><mo>⋅</mo><mi>m</mi><mo stretchy="false" form="postfix">)</mo><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mn>8</mn><mi>m</mi><mo stretchy="false" form="postfix">)</mo><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow></mrow><annotation encoding="application/x-tex">(2 \cdot \text{ldc} \cdot m) \bmod 32 = (8 m) \bmod 32</annotation></semantics></math>
 through 0, 8, 16, 24, 0, 8, 16, 24 for m = 0 to 7. Writing 16 B from
 offsets 0, 8, or 16 stays within 1 sector (six rows), whereas offset 24
 spans bytes 24 to 39 across boundary 32 (rows 3 and 7, 2 sectors each),
@@ -4895,7 +4969,7 @@ warp-coalesced when rows change every 4 lanes; (2) designing from toy
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 12 · ★★★★★</strong> A composition that is wrong only
+<p><strong>Practice 13 · ★★★★★</strong> A composition that is wrong only
 for some tile sizes: a full scan sets the risk</p>
 </div>
 <p><span id="ch05:p12" data-label="ch05:p12"></span> On row-major 4 by 6
@@ -4997,7 +5071,7 @@ outside <code>A</code>’s domain.</p>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 13 · ★★★★★</strong> Design: choose the leading
+<p><strong>Practice 14 · ★★★★★</strong> Design: choose the leading
 dimension of a shared memory tile</p>
 </div>
 <p><span id="ch05:p13" data-label="ch05:p13"></span> A warp copies a
@@ -5019,7 +5093,7 @@ padding waste small.</p>
 <code>ld·k</code>, byte address
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>⋅</mo><mtext mathvariant="normal">ld</mtext><mo>⋅</mo><mi>k</mi></mrow><annotation encoding="application/x-tex">2 \cdot \text{ld} \cdot k</annotation></semantics></math>
 (at 2 B/element), and bank group
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>2</mn><mo>⋅</mo><mtext mathvariant="normal">ld</mtext><mo>⋅</mo><mi>k</mi><mi>/</mi><mn>16</mn><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>8</mn></mrow></mrow><annotation encoding="application/x-tex">\lfloor 2 \cdot \text{ld} \cdot k / 16 \rfloor \bmod 8</annotation></semantics></math>:</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>2</mn><mo>⋅</mo><mtext mathvariant="normal">ld</mtext><mo>⋅</mo><mi>k</mi><mi>/</mi><mn>16</mn><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>8</mn></mrow></mrow><annotation encoding="application/x-tex">\lfloor 2 \cdot \text{ld} \cdot k / 16 \rfloor \bmod 8</annotation></semantics></math>:</p>
 <div class="tablewrap">
 <table style="width:34%;">
 <colgroup>
@@ -5068,7 +5142,7 @@ and 9k mod 8 = k (8 threads hit 8 distinct groups: conflict-free); for
 cycling 0, 2, 4, 6, 0, 2, 4, 6 (2 threads per group: 2-way).</p>
 <p><strong>(b)</strong> Cosize of <code>(64,32):(1,ld)</code> from
 offset 0 is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>cosize</mi><mo>&#8289;</mo></mrow><mo>=</mo><mn>1</mn><mo>+</mo><mo stretchy="false" form="prefix">(</mo><mn>64</mn><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mo>⋅</mo><mn>1</mn><mo>+</mo><mo stretchy="false" form="prefix">(</mo><mn>32</mn><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mo>⋅</mo><mtext mathvariant="normal">ld</mtext><mo>=</mo><mn>64</mn><mo>+</mo><mn>31</mn><mo>⋅</mo><mtext mathvariant="normal">ld</mtext></mrow><annotation encoding="application/x-tex">\operatorname{cosize} = 1 + (64-1) \cdot 1 + (32-1) \cdot \text{ld} = 64 + 31 \cdot \text{ld}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">cosize</mi><mo>&#8289;</mo></mrow><mo>=</mo><mn>1</mn><mo>+</mo><mo stretchy="false" form="prefix">(</mo><mn>64</mn><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mo>⋅</mo><mn>1</mn><mo>+</mo><mo stretchy="false" form="prefix">(</mo><mn>32</mn><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mo>⋅</mo><mtext mathvariant="normal">ld</mtext><mo>=</mo><mn>64</mn><mo>+</mo><mn>31</mn><mo>⋅</mo><mtext mathvariant="normal">ld</mtext></mrow><annotation encoding="application/x-tex">\operatorname{cosize} = 1 + (64-1) \cdot 1 + (32-1) \cdot \text{ld} = 64 + 31 \cdot \text{ld}</annotation></semantics></math>
 versus size 64 × 32 = 2,048: <code>ld = 64</code> gives 64 + 31 × 64 =
 2,048 cells (2 × 2,048 = 4,096 B, zero holes); <code>ld = 72</code>
 gives 64 + 31 × 72 = 2,296 cells (2 × 2,296 = <strong>4,592 B</strong>,
@@ -5102,39 +5176,40 @@ byte addresses without dividing by 16 for the 16 B chunk.</p>
 <h2>18. Summary and the bridge to the next chapter</h2>
 <p><strong>A layout is an integer-to-integer function</strong>: on
 <code>(2,4):(4,1)</code> from Drill 1, colex maps 1-D index 5 to (1,2)
-and the stride dot product gives 4·1 + 1·2 = 6. Comparing domain
-<code>size</code> against codomain <code>cosize</code> reveals padding,
-holes, and broadcast; <code>coalesce</code> simplifies a layout’s form
-without altering its function; composition
+and the stride dot product gives 4·1 + 1·2 = 6. The <code>size</code>
+counts coordinates and the <code>cosize</code> gives the span of a
+layout with nonnegative strides. Equal counts can hide a collision and a
+hole, so check which offsets occur. Use <code>coalesce</code> to
+simplify the layout without changing its offsets. Composition
 <code>A </code><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>∘</mi><annotation encoding="application/x-tex">\circ</annotation></semantics></math><code> B</code>
-views A through B’s shape via divide-out/mod-out and divisibility rules;
-and <code>complement</code> captures tile repetition so divide and
-product (in zipped, tiled, and flat forms) partition CTA and thread
-work. Pairing a pointer engine with a Layout forms a
-<code>Tensor</code>, MMA TV layouts express PTX register-fragment
-ownership in the same algebra, and every identity is CPU-provable by
-enumerating index <code>i</code>.</p>
+applies B first and then A. The <code>complement</code> supplies the
+missing steps between tiles for divide and product, including their
+zipped, tiled and flat forms. Pairing a pointer engine with a Layout
+forms a <code>Tensor</code>, MMA TV layouts express PTX
+register-fragment ownership in the same algebra, and every identity is
+CPU-provable by enumerating index <code>i</code>.</p>
 <div class="callout callout-info">
 <div class="callout-title">
 <p><strong>Bridge to the next chapter</strong></p>
 </div>
-<p>With <code>Layout</code>, <code>zipped_divide</code>, and
-<code>make_layout_tv</code> in hand, <a
-href="ch03.html#ch02:transactions">Chapter 3</a> connects layout algebra directly
-to GPU memory and warp hardware: how 32 warp lanes coalesce into 32 B
-sectors and 128 B cache lines, how <code>make_tiled_copy_tv</code> turns
-a <code>TV-Layout</code> into 128-bit vectorized
-<code>CopyUniversalOp</code> transfers with predicated tail handling,
-and how lanes cooperate across registers and CTAs via warp shuffles,
-scans, and warp-aggregated atomics. Later in Part III, <a
-href="ch06.html#ch06:compose">Chapter 6</a> composes shared-memory layouts with
-XOR swizzles
-(<code>cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, ...)</code>,
-formalized by Cecka over
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>F</mi><mn>2</mn></msub><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mi>ℤ</mi><mo>,</mo><mtext mathvariant="normal">XOR</mtext><mo>,</mo><mi>⋅</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">F_{2} = (\mathbb{Z}, \text{XOR}, \cdot)</annotation></semantics></math>)
-to eliminate 32-bank conflicts with zero padding waste before <a
-href="ch07.html#ch04:step3">Chapter 7</a> climbs the tiled GEMM optimization
-ladder.</p>
+<p>Fix one value index in a thread-value layout and vary the lane
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>t</mi><annotation encoding="application/x-tex">t</annotation></semantics></math>
+from 0 to 31. Suppose the element offsets are
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>t</mi><annotation encoding="application/x-tex">t</annotation></semantics></math>
+in one layout and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mi>t</mi></mrow><annotation encoding="application/x-tex">8t</annotation></semantics></math>
+in another. For FP32 the byte offsets are
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mi>t</mi></mrow><annotation encoding="application/x-tex">4t</annotation></semantics></math>
+and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mi>t</mi></mrow><annotation encoding="application/x-tex">32t</annotation></semantics></math>.
+Both warps want 128 B of data. Will they request the same number of
+bytes? <a href="ch03.html#ch02:transactions">Chapter 3</a> groups the resulting
+addresses into 32 B sectors and 128 B cache lines. When the warp copies
+those values to shared memory, the destination has its own layout. Which
+lanes need different words from the same bank? <a
+href="ch06.html#ch06:compose">Chapter 6</a> uses Cecka’s XOR swizzles to change
+that mapping without padding the tile. <a href="ch07.html#ch04:step3">Chapter
+7</a> applies it to GEMM.</p>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">

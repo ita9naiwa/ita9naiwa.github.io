@@ -14,19 +14,13 @@ class="chapter-title">Kernel Fusion with PyTorch and Triton</span></h1>
 <p><em>Fusing operator chains with TorchInductor and custom autograd
 operators</em></p>
 <div class="chapterlead">
-<p>Chapters 7 to 9 pushed matrix multiplication onto Tensor Cores, TMA
-pipelines, and TMEM; surrounding every GEMM, however, sit normalization,
-positional, and activation chains—RMSNorm + Residual, RoPE, SwiGLU, and
-AdaLN—that perform barely 1 FLOP per byte moved. Because HBM
-(high-bandwidth memory) transfers set their run time, eliminating
-intermediate tensor round trips delivers the primary speedup. This
-chapter counts those bytes, implements single-pass fused kernels in CuTe
-Python alongside Triton and <code>torch.compile</code>, captures
-launch-bound decode chains in <code>torch.cuda.CUDAGraph</code>,
-connects custom kernels to PyTorch training via
-<code>torch.library.custom_op</code> and
-<code>torch.autograd.Function</code>, and establishes an evidence-driven
-framework ladder.</p>
+<p>A residual add followed by RMSNorm produces two results the model may
+need later, the residual and the normalized output. Between them, a
+sequence of separate kernels also writes intermediates that the next
+kernel immediately reads back. For operations doing about one FLOP per
+byte, those transfers can dominate the arithmetic. We will count which
+reads and writes fusion can remove, then separate the time saved on
+memory traffic from the time saved on launches.</p>
 </div>
 <div class="objectives">
 <p><strong>After this chapter you can</strong></p>
@@ -75,19 +69,19 @@ extended to multi-GPU serving in <a
 href="ch14.html#ch12:cuda-graphs-the-fix-when-many-small-">Chapter 14, section
 6.4</a>).</p>
 </div>
-<div class="callout callout-tip">
+<div class="callout callout-info">
 <div class="callout-title">
-<p><strong>Earlier chapters and terms you need first</strong></p>
+<p><strong>Which results have to leave the kernel?</strong></p>
 </div>
-<p><strong>Prerequisites:</strong> Roofline, arithmetic intensity, ridge
-point, launch overhead, and occupancy (Chapter 1); CuTe
-<code>Layout</code> algebra, <code>local_tile</code>, and
-<code>SmemAllocator</code> (Chapter 2); 128-bit vectorized
-<code>CopyUniversalOp</code>, <code>make_tiled_copy_tv</code>, and
-<code>warp_reduction_sum</code> (Chapter 3); PTX/SASS inspection and
-register spills (Chapter 4); CUDA Event timing and
-<code>nsys</code>/<code>ncu</code> profiling (Chapter 5); and GEMM
-tiling, TMA, and <code>tcgen05</code> pipelines (Chapters 7–9).
+<p>At the end of a matrix multiply, the <a href="ch09.html#ch08">epilogue</a>
+reads the finished sums and prepares the output. If the next operation
+adds a bias, the thread holding each sum can add the bias before it
+stores the result. That saves one write and one read of the unmodified
+matrix.</p>
+<p>RMSNorm adds a dependency. To scale the first element of a row, we
+need the sum of squares over the whole row. If a thread block owns the
+row, its threads can combine their partial sums and share the scale. If
+the row spans blocks, we need a way to combine their results first.
 <strong>Fusion</strong> merges multiple operators into one kernel.</p>
 <ul>
 <li><p><em>RMSNorm</em> / <em>residual connection</em>: row-wise scaling
@@ -96,9 +90,9 @@ to its output.</p></li>
 <li><p><em>RoPE</em> (rotary position embedding): position encoding that
 rotates paired query and key coordinates.</p></li>
 <li><p><em>SwiGLU</em>: FFN (feed-forward network) activation
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>SiLU</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>g</mi><mo stretchy="false" form="postfix">)</mo><mo>⊙</mo><mi>u</mi></mrow><annotation encoding="application/x-tex">\operatorname{SiLU}(g) \odot u</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">SiLU</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>g</mi><mo stretchy="false" form="postfix">)</mo><mo>⊙</mo><mi>u</mi></mrow><annotation encoding="application/x-tex">\operatorname{SiLU}(g) \odot u</annotation></semantics></math>,
 where
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>SiLU</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>x</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mi>x</mi><mi>σ</mi><mo stretchy="false" form="prefix">(</mo><mi>x</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{SiLU}(x) = x \sigma(x)</annotation></semantics></math>.</p></li>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">SiLU</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>x</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mi>x</mi><mi>σ</mi><mo stretchy="false" form="prefix">(</mo><mi>x</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{SiLU}(x) = x \sigma(x)</annotation></semantics></math>.</p></li>
 <li><p><em>AdaLN</em> (adaptive LayerNorm): LayerNorm (subtract mean,
 divide by standard deviation) modulated by conditioning scale and shift
 (e.g., diffusion timestep).</p></li>
@@ -119,9 +113,11 @@ next in <a href="ch11.html#ch09:memory-bound">Chapter 11, section
 arithmetic intensity
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">AI</mtext><mo>=</mo><mtext mathvariant="normal">FLOP</mtext><mi>/</mi><mtext mathvariant="normal">Bytes</mtext></mrow><annotation encoding="application/x-tex">\text{AI} = \text{FLOP} / \text{Bytes}</annotation></semantics></math>)
 near 1 FLOP/B sits far below B300’s 281.25 FLOP/B BF16 Tensor Core ridge
-point (2250 TFLOP/s ÷ 8 TB/s). Its run time is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>t</mi><mo>≈</mo><mtext mathvariant="normal">Bytes</mtext><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mi>η</mi><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">t \approx \text{Bytes} / (\eta B_{\text{peak}})</annotation></semantics></math>,
-so cutting byte traffic is the only lever.</p>
+point (2250 TFLOP/s ÷ 8 TB/s). When bandwidth limits the kernel,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>t</mi><mo>≈</mo><mtext mathvariant="normal">Bytes</mtext><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mi>η</mi><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">t \approx \text{Bytes} / (\eta B_{\text{peak}})</annotation></semantics></math>.
+At a fixed sustained bandwidth
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>η</mi><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub></mrow><annotation encoding="application/x-tex">\eta B_{\text{peak}}</annotation></semantics></math>,
+halving the traffic halves this estimate.</p>
 <p>PyTorch eager executes Python line by line, launching one kernel per
 operator. Each intermediate tensor written by one kernel and consumed
 only by the next incurs a redundant HBM write plus read (two transfers);
@@ -275,31 +271,25 @@ operators)</strong></th>
 </tbody>
 </table>
 </div>
-<p>(Eager PyTorch actually dispatches seven kernels—traced step by step
-in Practice <a href="#ch10:p01" data-reference-type="ref"
-data-reference="ch10:p01">1</a> below—though the
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>M</mi><annotation encoding="application/x-tex">M</annotation></semantics></math>-element
-<code>eps</code>/<code>rsqrt</code> ops add negligible traffic.) Summing
-the four stages gives
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mo>+</mo><mn>1</mn><mo>+</mo><mn>2</mn><mo>+</mo><mn>2</mn><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">3 + 1 + 2 + 2 = 8</annotation></semantics></math>
-tensor sweeps plus vector terms
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mi>M</mi><mi>D</mi><mo>+</mo><mn>2</mn><mi>M</mi><mo>+</mo><mi>D</mi></mrow><annotation encoding="application/x-tex">8MD + 2M + D</annotation></semantics></math>),
-whereas one fused kernel reads
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>x</mi><mo>,</mo><mi>r</mi><mo>,</mo><mi>w</mi></mrow><annotation encoding="application/x-tex">x, r, w</annotation></semantics></math>
-and writes
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>y</mi><mo>,</mo><mi>h</mi></mrow><annotation encoding="application/x-tex">y, h</annotation></semantics></math>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mi>M</mi><mi>D</mi><mo>+</mo><mi>D</mi></mrow><annotation encoding="application/x-tex">4MD + D</annotation></semantics></math>):
-fusion eliminates the two re-reads of
+<p>Read the table by following
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>h</mi><annotation encoding="application/x-tex">h</annotation></semantics></math>.
+The first stage writes it once. The next two stages each read it. Fusion
+can keep
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>h</mi><annotation encoding="application/x-tex">h</annotation></semantics></math>
-in ②–③
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mi>M</mi><mi>D</mi></mrow><annotation encoding="application/x-tex">2MD</annotation></semantics></math>)
-and the write/read round trip of
+on chip for both reads, but the downstream residual path still needs the
+write. Keeping
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>n</mi><annotation encoding="application/x-tex">n</annotation></semantics></math>
-across ③–④
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mi>M</mi><mi>D</mi></mrow><annotation encoding="application/x-tex">2MD</annotation></semantics></math>),
-while keeping the single write of
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>h</mi><annotation encoding="application/x-tex">h</annotation></semantics></math>
-required by the downstream residual stream.</p>
+local saves another write and read. Those four saved sweeps account for
+the drop from
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mi>M</mi><mi>D</mi><mo>+</mo><mn>2</mn><mi>M</mi><mo>+</mo><mi>D</mi></mrow><annotation encoding="application/x-tex">8MD+2M+D</annotation></semantics></math>
+to
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mi>M</mi><mi>D</mi><mo>+</mo><mi>D</mi></mrow><annotation encoding="application/x-tex">4MD+D</annotation></semantics></math>
+elements. The four rows describe operations. Eager PyTorch dispatches
+seven kernels in Practice <a href="#ch10:p01" data-reference-type="ref"
+data-reference="ch10:p01">1</a>, since the
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>M</mi><annotation encoding="application/x-tex">M</annotation></semantics></math>-element
+<code>eps</code> and <code>rsqrt</code> operations also run
+separately.</p>
 <figure id="c10-sweeps" class="visual">
 <img src="../figures/c10-sweeps.png"
 alt="For Add + RMSNorm, two rereads of h and the write and read of n disappear. Returning the residual h still costs a write. Counts omit row statistics and the weight vector." />
@@ -320,23 +310,17 @@ keeping intermediates in SM registers cuts HBM traffic
 on B300; small vectors <code>ms</code> and <code>w</code>
 omitted).</figcaption>
 </figure>
-<p>In decimal SI
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> GB</mtext></mrow><mo>=</mo><msup><mn>10</mn><mn>9</mn></msup><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">1\text{ GB} = 10^{9}\text{ B}</annotation></semantics></math>,
-7.4% smaller than
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> GiB</mtext></mrow><mo>=</mo><msup><mn>2</mn><mn>30</mn></msup><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">1\text{ GiB} = 2^{30}\text{ B}</annotation></semantics></math>),
-the unfused chain transfers
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mo>×</mo><mn>67</mn><mo>,</mo><mn>108</mn><mo>,</mo><mn>864</mn><mo>=</mo><mn>536</mn><mo>,</mo><mn>870</mn><mo>,</mo><mn>912</mn></mrow><annotation encoding="application/x-tex">8 \times 67,108,864 = 536,870,912</annotation></semantics></math>
-tensor elements plus
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>×</mo><mn>8192</mn><mo>+</mo><mn>8192</mn><mo>=</mo><mn>24</mn><mo>,</mo><mn>576</mn></mrow><annotation encoding="application/x-tex">2 \times 8192 + 8192 = 24,576</annotation></semantics></math>
-vector elements = 536,895,488 elements = <strong>1,073,790,976 B ≈ 1.074
-GB ≈ 1024 MiB</strong>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.0738</mn><mo>×</mo><msup><mn>10</mn><mn>9</mn></msup><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">1.0738 \times 10^{9}\text{ B}</annotation></semantics></math>).
-The fused kernel transfers
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><mn>67</mn><mo>,</mo><mn>108</mn><mo>,</mo><mn>864</mn><mo>+</mo><mn>8192</mn><mo>=</mo><mn>268</mn><mo>,</mo><mn>443</mn><mo>,</mo><mn>648</mn></mrow><annotation encoding="application/x-tex">4 \times 67,108,864 + 8192 = 268,443,648</annotation></semantics></math>
-elements = <strong>536,887,296 B ≈ 0.537 GB ≈ 512 MiB</strong>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.5369</mn><mo>×</mo><msup><mn>10</mn><mn>9</mn></msup><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">0.5369 \times 10^{9}\text{ B}</annotation></semantics></math>),
-a byte ratio of 2.00003
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>≈</mo><mn>2.0</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">\approx 2.0\times</annotation></semantics></math>).</p>
+<p>One full BF16 sweep at this shape moves
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mn>8192</mn><mn>2</mn></msup><mo>×</mo><mn>2</mn><mo>=</mo><mn>134</mn><mo>,</mo><mn>217</mn><mo>,</mo><mn>728</mn></mrow><annotation encoding="application/x-tex">8192^2 \times 2 = 134{,}217{,}728</annotation></semantics></math>
+B (128 MiB). The eight unfused sweeps move 1,024 MiB. Including the
+24,576 vector elements gives 536,895,488 elements or 1,073,790,976 B
+(1.074 GB). Four fused sweeps move 512 MiB. Including the 8,192 weights
+gives 268,443,648 elements or 536,887,296 B (0.537 GB). The ratio is
+2.00003. Here
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> GB</mtext></mrow><mo>=</mo><msup><mn>10</mn><mn>9</mn></msup></mrow><annotation encoding="application/x-tex">1\text{ GB}=10^9</annotation></semantics></math>
+B and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> GiB</mtext></mrow><mo>=</mo><msup><mn>2</mn><mn>30</mn></msup></mrow><annotation encoding="application/x-tex">1\text{ GiB}=2^{30}</annotation></semantics></math>
+B.</p>
 <p>At B300’s
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.8</mn><mo>×</mo><mn>8</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> TB/s</mtext></mrow><mo>=</mo><mn>6.4</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> TB/s</mtext></mrow><mo>=</mo><mn>6.4</mn><mo>×</mo><msup><mn>10</mn><mn>12</mn></msup><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B/s</mtext></mrow></mrow><annotation encoding="application/x-tex">0.8 \times 8\text{ TB/s} = 6.4\text{ TB/s} = 6.4 \times 10^{12}\text{ B/s}</annotation></semantics></math>
 model bandwidth (close to B300’s 6221.7 GB/s measured copy rate; profile
@@ -475,13 +459,35 @@ is 46 B/element × 16,777,216 elements = <strong>771,751,936 B ≈ 0.772 GB
 B).</p>
 <p>The <code>ms + eps</code> and <code>rsqrt</code> steps touch only M
 elements, so their traffic is tiny and the table leaves them out.</p>
-<p><strong>(b) The fused kernel.</strong> Only x and r are read from
-HBM, and only y and h are written to HBM.</p>
+<p><strong>(b) The fused kernel.</strong> The return statement asks for
+both
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>y</mi><annotation encoding="application/x-tex">y</annotation></semantics></math>
+and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>h</mi><mo>=</mo><mi>x</mi><mo>+</mo><mi>r</mi></mrow><annotation encoding="application/x-tex">h=x+r</annotation></semantics></math>.
+Even if the normalization uses
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>h</mi><annotation encoding="application/x-tex">h</annotation></semantics></math>
+directly from registers, the kernel still has to write
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>h</mi><annotation encoding="application/x-tex">h</annotation></semantics></math>
+for the caller. Ignoring the small weight vector as in part (a), the
+kernel reads
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>x</mi><annotation encoding="application/x-tex">x</annotation></semantics></math>
+and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>r</mi><annotation encoding="application/x-tex">r</annotation></semantics></math>
+and writes
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>y</mi><annotation encoding="application/x-tex">y</annotation></semantics></math>
+and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>h</mi><annotation encoding="application/x-tex">h</annotation></semantics></math>.</p>
 <p>Registers hold the intermediate tensors hf, sq, n, and nw, so their
 FP32 values never reach HBM.</p>
 <p>Two inputs of 2 B each, x and r, are read. Two outputs of 2 B each, y
 and h, are written. The sum is 8 B/element, so the total is 8 B/element
-× 16,777,216 elements = <strong>134,217,728 B</strong>.</p>
+× 16,777,216 elements = <strong>134,217,728 B</strong>. The <a
+href="ch01.html#ch01:p05">plain RMSNorm example</a> read one BF16 input and wrote
+one BF16 output for 4 B per element after fusion. Here the extra input
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>r</mi><annotation encoding="application/x-tex">r</annotation></semantics></math>
+and output
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>h</mi><annotation encoding="application/x-tex">h</annotation></semantics></math>
+account for the other 4 B.</p>
 <p>Time equals bytes divided by effective bandwidth. Here the effective
 bandwidth is 0.8 × 8 TB/s = 6.4 TB/s =
 6.4×<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>10</mn><mn>12</mn></msup><annotation encoding="application/x-tex">10^{12}</annotation></semantics></math>
@@ -698,9 +704,9 @@ boundary accounting to four more transformer chains:</p>
 and reading
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>M</mi><mo>×</mo><mi>D</mi></mrow><annotation encoding="application/x-tex">M \times D</annotation></semantics></math>
 expanded <code>cos</code>/<code>sin</code> across
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>x</mi><mo>⋅</mo><mrow><mi>cos</mi><mo>&#8289;</mo></mrow><mo>→</mo><mi>a</mi></mrow><annotation encoding="application/x-tex">x \cdot \cos \to a</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>x</mi><mo>⋅</mo><mrow><mi mathvariant="normal">cos</mi><mo>&#8289;</mo></mrow><mo>→</mo><mi>a</mi></mrow><annotation encoding="application/x-tex">x \cdot \cos \to a</annotation></semantics></math>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mi>M</mi><mi>D</mi></mrow><annotation encoding="application/x-tex">3MD</annotation></semantics></math>),
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>x</mi><mi>r</mi><mo>⋅</mo><mrow><mi>sin</mi><mo>&#8289;</mo></mrow><mo>→</mo><mi>b</mi></mrow><annotation encoding="application/x-tex">xr \cdot \sin \to b</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>x</mi><mi>r</mi><mo>⋅</mo><mrow><mi mathvariant="normal">sin</mi><mo>&#8289;</mo></mrow><mo>→</mo><mi>b</mi></mrow><annotation encoding="application/x-tex">xr \cdot \sin \to b</annotation></semantics></math>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mi>M</mi><mi>D</mi></mrow><annotation encoding="application/x-tex">3MD</annotation></semantics></math>),
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mo>+</mo><mi>b</mi><mo>→</mo><mtext mathvariant="normal">out</mtext></mrow><annotation encoding="application/x-tex">a + b \to \text{out}</annotation></semantics></math>
@@ -709,16 +715,16 @@ totals
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>11</mn><mi>M</mi><mi>D</mi></mrow><annotation encoding="application/x-tex">11MD</annotation></semantics></math>,
 vs. <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mi>M</mi><mi>D</mi></mrow><annotation encoding="application/x-tex">4MD</annotation></semantics></math>
 fused (read
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>x</mi><mo>,</mo><mrow><mi>cos</mi><mo>&#8289;</mo></mrow><mo>,</mo><mi>sin</mi></mrow><annotation encoding="application/x-tex">x, \cos, \sin</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>x</mi><mo>,</mo><mrow><mi mathvariant="normal">cos</mi><mo>&#8289;</mo></mrow><mo>,</mo><mi mathvariant="normal">sin</mi></mrow><annotation encoding="application/x-tex">x, \cos, \sin</annotation></semantics></math>,
 write
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mtext mathvariant="normal">out</mtext><annotation encoding="application/x-tex">\text{out}</annotation></semantics></math>)
 = <strong>2.75×</strong> (broadcasting a head-dimension table changes
 the baseline; Practice <a href="#ch10:p02" data-reference-type="ref"
 data-reference="ch10:p02">2</a>).</p></li>
 <li><p><strong>SwiGLU</strong>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>y</mi><mo>=</mo><mrow><mi>SiLU</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>g</mi><mo stretchy="false" form="postfix">)</mo><mo>⊙</mo><mi>u</mi></mrow><annotation encoding="application/x-tex">y = \operatorname{SiLU}(g) \odot u</annotation></semantics></math>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>y</mi><mo>=</mo><mrow><mi mathvariant="normal">SiLU</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>g</mi><mo stretchy="false" form="postfix">)</mo><mo>⊙</mo><mi>u</mi></mrow><annotation encoding="application/x-tex">y = \operatorname{SiLU}(g) \odot u</annotation></semantics></math>
 with
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>SiLU</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>g</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mi>g</mi><mi>σ</mi><mo stretchy="false" form="prefix">(</mo><mi>g</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{SiLU}(g) = g \sigma(g)</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">SiLU</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>g</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mi>g</mi><mi>σ</mi><mo stretchy="false" form="prefix">(</mo><mi>g</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{SiLU}(g) = g \sigma(g)</annotation></semantics></math>
 at FFN width
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>F</mi><annotation encoding="application/x-tex">F</annotation></semantics></math>):
 Splitting SiLU into <code>sigmoid</code>
@@ -746,7 +752,7 @@ unfused
 if <code>F.silu</code> is already fused into
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>+</mo><mn>3</mn><mo>=</mo><mn>5</mn><mi>M</mi><mi>F</mi></mrow><annotation encoding="application/x-tex">2 + 3 = 5MF</annotation></semantics></math>).</p></li>
 <li><p><strong>AdaLN</strong>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>y</mi><mo>=</mo><mrow><mi>LN</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>x</mi><mo stretchy="false" form="postfix">)</mo><mo>⊙</mo><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mo>+</mo><mtext mathvariant="normal">scale</mtext><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mtext mathvariant="normal">shift</mtext></mrow><annotation encoding="application/x-tex">y = \operatorname{LN}(x) \odot (1 + \text{scale}) + \text{shift}</annotation></semantics></math>):
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>y</mi><mo>=</mo><mrow><mi mathvariant="normal">LN</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>x</mi><mo stretchy="false" form="postfix">)</mo><mo>⊙</mo><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mo>+</mo><mtext mathvariant="normal">scale</mtext><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mtext mathvariant="normal">shift</mtext></mrow><annotation encoding="application/x-tex">y = \operatorname{LN}(x) \odot (1 + \text{scale}) + \text{shift}</annotation></semantics></math>):
 Assuming batch size 1 so broadcast <code>scale</code> and
 <code>shift</code> have length
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>D</mi><annotation encoding="application/x-tex">D</annotation></semantics></math>,
@@ -804,12 +810,12 @@ with
 at position angle
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>θ</mi><mo>∝</mo><mtext mathvariant="monospace">𝚙𝚘𝚜</mtext></mrow><annotation encoding="application/x-tex">\theta \propto \texttt{pos}</annotation></semantics></math>
 gives
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>x</mi><mi>i</mi></msub><mrow><mi>cos</mi><mo>&#8289;</mo></mrow><mi>θ</mi><mo>−</mo><msub><mi>x</mi><mrow><mi>i</mi><mo>+</mo><mi>h</mi></mrow></msub><mrow><mi>sin</mi><mo>&#8289;</mo></mrow><mi>θ</mi><mo>,</mo><mspace width="0.278em"></mspace><msub><mi>x</mi><mrow><mi>i</mi><mo>+</mo><mi>h</mi></mrow></msub><mrow><mi>cos</mi><mo>&#8289;</mo></mrow><mi>θ</mi><mo>+</mo><msub><mi>x</mi><mi>i</mi></msub><mrow><mi>sin</mi><mo>&#8289;</mo></mrow><mi>θ</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(x_i \cos\theta - x_{i+h}\sin\theta,\; x_{i+h}\cos\theta + x_i\sin\theta)</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>x</mi><mi>i</mi></msub><mrow><mi mathvariant="normal">cos</mi><mo>&#8289;</mo></mrow><mi>θ</mi><mo>−</mo><msub><mi>x</mi><mrow><mi>i</mi><mo>+</mo><mi>h</mi></mrow></msub><mrow><mi mathvariant="normal">sin</mi><mo>&#8289;</mo></mrow><mi>θ</mi><mo>,</mo><mspace width="0.278em"></mspace><msub><mi>x</mi><mrow><mi>i</mi><mo>+</mo><mi>h</mi></mrow></msub><mrow><mi mathvariant="normal">cos</mi><mo>&#8289;</mo></mrow><mi>θ</mi><mo>+</mo><msub><mi>x</mi><mi>i</mi></msub><mrow><mi mathvariant="normal">sin</mi><mo>&#8289;</mo></mrow><mi>θ</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(x_i \cos\theta - x_{i+h}\sin\theta,\; x_{i+h}\cos\theta + x_i\sin\theta)</annotation></semantics></math>,
 written vectorially as
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>x</mi><mo>⊙</mo><mrow><mi>cos</mi><mo>&#8289;</mo></mrow><mi>θ</mi><mo>+</mo><mrow><mi>rotate_half</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>x</mi><mo stretchy="false" form="postfix">)</mo><mo>⊙</mo><mrow><mi>sin</mi><mo>&#8289;</mo></mrow><mi>θ</mi></mrow><annotation encoding="application/x-tex">x \odot \cos\theta + \operatorname{rotate\_half}(x) \odot \sin\theta</annotation></semantics></math>.
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>x</mi><mo>⊙</mo><mrow><mi mathvariant="normal">cos</mi><mo>&#8289;</mo></mrow><mi>θ</mi><mo>+</mo><mrow><mi mathvariant="normal">rotate_half</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>x</mi><mo stretchy="false" form="postfix">)</mo><mo>⊙</mo><mrow><mi mathvariant="normal">sin</mi><mo>&#8289;</mo></mrow><mi>θ</mi></mrow><annotation encoding="application/x-tex">x \odot \cos\theta + \operatorname{rotate\_half}(x) \odot \sin\theta</annotation></semantics></math>.
 For head dimension 4 and <code>x = [a, b, c, d]</code>,
 <code>rotate_half(x) = [−c, −d, a, b]</code>, yielding first component
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mrow><mi>cos</mi><mo>&#8289;</mo></mrow><mi>θ</mi><mo>−</mo><mi>c</mi><mrow><mi>sin</mi><mo>&#8289;</mo></mrow><mi>θ</mi></mrow><annotation encoding="application/x-tex">a\cos\theta - c\sin\theta</annotation></semantics></math>.</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mrow><mi mathvariant="normal">cos</mi><mo>&#8289;</mo></mrow><mi>θ</mi><mo>−</mo><mi>c</mi><mrow><mi mathvariant="normal">sin</mi><mo>&#8289;</mo></mrow><mi>θ</mi></mrow><annotation encoding="application/x-tex">a\cos\theta - c\sin\theta</annotation></semantics></math>.</p>
 <p><strong>Stepwise element counts:</strong> RoPE: ①
 <code>xr = rotate_half(x)</code>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mi>M</mi><mi>D</mi><mo>+</mo><mn>1</mn><mi>M</mi><mi>D</mi><mo>=</mo><mn>2</mn><mi>M</mi><mi>D</mi></mrow><annotation encoding="application/x-tex">1MD + 1MD = 2MD</annotation></semantics></math>),
@@ -1023,17 +1029,17 @@ the token, and the partner column for rotate_half.</p>
 <p>One program instance handles one token row, where
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">row</mtext><mo>=</mo><mi>b</mi><mo>⋅</mo><mtext mathvariant="normal">seq</mtext><mo>+</mo><mi>s</mi></mrow><annotation encoding="application/x-tex">\text{row} = b \cdot \text{seq} + s</annotation></semantics></math>.
 The table row is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">pos</mtext><mo>=</mo><mtext mathvariant="normal">row</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mtext mathvariant="normal">seq</mtext></mrow></mrow><annotation encoding="application/x-tex">\text{pos} = \text{row} \bmod \text{seq}</annotation></semantics></math>.
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">pos</mtext><mo>=</mo><mtext mathvariant="normal">row</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mtext mathvariant="normal">seq</mtext></mrow></mrow><annotation encoding="application/x-tex">\text{pos} = \text{row} \bmod \text{seq}</annotation></semantics></math>.
 If <code>cols</code> is the column inside the row, the column inside the
 head is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>d</mi><mtext mathvariant="normal">in</mtext></msub><mo>=</mo><mtext mathvariant="normal">col</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><msub><mi>d</mi><mtext mathvariant="normal">head</mtext></msub></mrow></mrow><annotation encoding="application/x-tex">d_{\text{in}} = \text{col} \bmod d_{\text{head}}</annotation></semantics></math>.</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>d</mi><mtext mathvariant="normal">in</mtext></msub><mo>=</mo><mtext mathvariant="normal">col</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><msub><mi>d</mi><mtext mathvariant="normal">head</mtext></msub></mrow></mrow><annotation encoding="application/x-tex">d_{\text{in}} = \text{col} \bmod d_{\text{head}}</annotation></semantics></math>.</p>
 <p><code>rotate_half</code> moves the back half of a head to the front
 with its sign flipped, and it moves the front half to the back. Column
 <code>cols − d_in</code> is the first column of the head. Inside the
 head, the partner of column <code>d_in</code> sits in the other half, at
 <code>(d_in + head_dim/2) % head_dim</code>.</p>
 <p>So the partner column is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">partner</mtext><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">col</mtext><mo>−</mo><msub><mi>d</mi><mtext mathvariant="normal">in</mtext></msub><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mo minsize="120%" maxsize="120%" stretchy="true" form="prefix">(</mo><mo minsize="120%" maxsize="120%" stretchy="true" form="prefix">(</mo><msub><mi>d</mi><mtext mathvariant="normal">in</mtext></msub><mo>+</mo><mfrac><msub><mi>d</mi><mtext mathvariant="normal">head</mtext></msub><mn>2</mn></mfrac><mo minsize="120%" maxsize="120%" stretchy="true" form="postfix">)</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><msub><mi>d</mi><mtext mathvariant="normal">head</mtext></msub></mrow><mo minsize="120%" maxsize="120%" stretchy="true" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\text{partner} = (\text{col} - d_{\text{in}}) + \bigl(\bigl(d_{\text{in}} + \frac{d_{\text{head}}}{2}\bigr) \bmod d_{\text{head}}\bigr)</annotation></semantics></math>.
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">partner</mtext><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">col</mtext><mo>−</mo><msub><mi>d</mi><mtext mathvariant="normal">in</mtext></msub><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mo minsize="120%" maxsize="120%" stretchy="true" form="prefix">(</mo><mo minsize="120%" maxsize="120%" stretchy="true" form="prefix">(</mo><msub><mi>d</mi><mtext mathvariant="normal">in</mtext></msub><mo>+</mo><mfrac><msub><mi>d</mi><mtext mathvariant="normal">head</mtext></msub><mn>2</mn></mfrac><mo minsize="120%" maxsize="120%" stretchy="true" form="postfix">)</mo><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><msub><mi>d</mi><mtext mathvariant="normal">head</mtext></msub></mrow><mo minsize="120%" maxsize="120%" stretchy="true" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\text{partner} = (\text{col} - d_{\text{in}}) + \bigl(\bigl(d_{\text{in}} + \frac{d_{\text{head}}}{2}\bigr) \bmod d_{\text{head}}\bigr)</annotation></semantics></math>.
 The sign factor is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">sign</mtext><mo>=</mo><mi>−</mi><mn>1</mn></mrow><annotation encoding="application/x-tex">\text{sign} = -1</annotation></semantics></math>
 when
@@ -1042,7 +1048,7 @@ and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>+</mi><mn>1</mn></mrow><annotation encoding="application/x-tex">+1</annotation></semantics></math>
 otherwise.</p>
 <p>The final formula is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">out</mtext><mrow><mtext mathvariant="normal">row</mtext><mo>,</mo><mtext mathvariant="normal">col</mtext></mrow></msub><mo>=</mo><msub><mi>x</mi><mrow><mtext mathvariant="normal">row</mtext><mo>,</mo><mtext mathvariant="normal">col</mtext></mrow></msub><msub><mrow><mi>cos</mi><mo>&#8289;</mo></mrow><mrow><mtext mathvariant="normal">pos</mtext><mo>,</mo><msub><mi>d</mi><mtext mathvariant="normal">in</mtext></msub></mrow></msub><mo>+</mo><mtext mathvariant="normal">sign</mtext><mo>⋅</mo><msub><mi>x</mi><mrow><mtext mathvariant="normal">row</mtext><mo>,</mo><mtext mathvariant="normal">partner</mtext></mrow></msub><msub><mrow><mi>sin</mi><mo>&#8289;</mo></mrow><mrow><mtext mathvariant="normal">pos</mtext><mo>,</mo><msub><mi>d</mi><mtext mathvariant="normal">in</mtext></msub></mrow></msub></mrow><annotation encoding="application/x-tex">\text{out}_{\text{row},\text{col}} = x_{\text{row},\text{col}} \cos_{\text{pos}, d_{\text{in}}} + \text{sign} \cdot x_{\text{row},\text{partner}} \sin_{\text{pos}, d_{\text{in}}}</annotation></semantics></math>.</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">out</mtext><mrow><mtext mathvariant="normal">row</mtext><mo>,</mo><mtext mathvariant="normal">col</mtext></mrow></msub><mo>=</mo><msub><mi>x</mi><mrow><mtext mathvariant="normal">row</mtext><mo>,</mo><mtext mathvariant="normal">col</mtext></mrow></msub><msub><mrow><mi mathvariant="normal">cos</mi><mo>&#8289;</mo></mrow><mrow><mtext mathvariant="normal">pos</mtext><mo>,</mo><msub><mi>d</mi><mtext mathvariant="normal">in</mtext></msub></mrow></msub><mo>+</mo><mtext mathvariant="normal">sign</mtext><mo>⋅</mo><msub><mi>x</mi><mrow><mtext mathvariant="normal">row</mtext><mo>,</mo><mtext mathvariant="normal">partner</mtext></mrow></msub><msub><mrow><mi mathvariant="normal">sin</mi><mo>&#8289;</mo></mrow><mrow><mtext mathvariant="normal">pos</mtext><mo>,</mo><msub><mi>d</mi><mtext mathvariant="normal">in</mtext></msub></mrow></msub></mrow><annotation encoding="application/x-tex">\text{out}_{\text{row},\text{col}} = x_{\text{row},\text{col}} \cos_{\text{pos}, d_{\text{in}}} + \text{sign} \cdot x_{\text{row},\text{partner}} \sin_{\text{pos}, d_{\text{in}}}</annotation></semantics></math>.</p>
 <p>Small example with head_dim = 128. Take cols = 5. Then d_in = 5 &lt;
 64, so sign = −1, and partner = 5 − 5 + (5 + 64) % 128 = 69.</p>
 <p>Next take cols = 69. Then d_in = 69 ≥ 64, so sign = +1, and partner =
@@ -1255,7 +1261,7 @@ thread)</strong></th>
 local-memory spills (Chapters 1, 4; inspectable in <code>ncu</code>,
 Chapter 5). Switching explicitly to a chunked two-pass kernel
 (Practice <a href="#ch10:p07" data-reference-type="ref"
-data-reference="ch10:p07">7</a>, ex10) writes
+data-reference="ch10:p07">8</a>, ex10) writes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>h</mi><annotation encoding="application/x-tex">h</annotation></semantics></math>
 in pass 1 to accumulate
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>∑</mo><msubsup><mi>h</mi><mi>j</mi><mn>2</mn></msubsup></mrow><annotation encoding="application/x-tex">\sum h_j^2</annotation></semantics></math>
@@ -1578,6 +1584,30 @@ alt="With D = 5, program 1 owns H offsets 5 through 9. Without a store mask its 
 through 9. Without a store mask its three padded zeros also target
 offsets 10 through 12 in row 2.</figcaption>
 </figure>
+<div class="practice quickdrill">
+<div class="practice-title">
+<p><strong>Quick Drill 4 · ★</strong> Can a zero spill into a valid
+row?</p>
+</div>
+<p>There are three rows of five values and eight positions per program.
+Loads use zero for missing values. Suppose only the store of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>h</mi><annotation encoding="application/x-tex">h</annotation></semantics></math>
+loses its mask. Which incorrect stores stay inside the allocation? Which
+ones cross its end?</p>
+<details class="solution"><summary>Solution</summary>
+<p>Program
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>r</mi><annotation encoding="application/x-tex">r</annotation></semantics></math>
+writes offsets
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mi>r</mi></mrow><annotation encoding="application/x-tex">5r</annotation></semantics></math>
+through
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mi>r</mi><mo>+</mo><mn>7</mn></mrow><annotation encoding="application/x-tex">5r+7</annotation></semantics></math>.
+Program 0 overlaps the first three entries of row 1 at offsets 5 through
+7. Program 1 overlaps row 2 at offsets 10 through 12. Both can race with
+valid writes. Program 2 writes offsets 15 through 17 beyond the
+allocation. A masked load defines the value of a padded lane but gives
+it no destination.</p>
+</details>
+</div>
 <div class="code-block">
 <div class="code-title">
 <p>eager · one kernel per operator (rows ② and ③ of the table group
@@ -1665,7 +1695,7 @@ vector to
 dividing by <em>D, not BLOCK</em>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mfrac><mn>1</mn><mi>D</mi></mfrac><msubsup><mo>∑</mo><mrow><mi>j</mi><mo>=</mo><mn>0</mn></mrow><mrow><mi>D</mi><mo>−</mo><mn>1</mn></mrow></msubsup><msubsup><mi>h</mi><mi>j</mi><mn>2</mn></msubsup></mrow><annotation encoding="application/x-tex">\frac{1}{D}\sum_{j=0}^{D-1} h_j^2</annotation></semantics></math>;
 Practice <a href="#ch10:p04" data-reference-type="ref"
-data-reference="ch10:p04">4</a>) and computing
+data-reference="ch10:p04">5</a>) and computing
 <code>1.0 / tl.sqrt(… + eps)</code> (where small <code>eps</code> guards
 near-zero means) produces <code>rstd</code>, after which
 <code>y = h * rstd * w</code> reuses register-resident
@@ -1715,7 +1745,7 @@ elements at <code>BLOCK = 8192</code> (for
 tail columns). Raising <code>num_warps</code> shrinks per-thread state
 but increases total CTA registers, reducing simultaneous CTAs per SM and
 altering occupancy
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>W</mi><mtext mathvariant="normal">active</mtext></msub><mi>/</mi><msub><mi>W</mi><mi>max</mi></msub></mrow><annotation encoding="application/x-tex">W_{\text{active}} / W_{\max}</annotation></semantics></math>,
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>W</mi><mtext mathvariant="normal">active</mtext></msub><mi>/</mi><msub><mi>W</mi><mi mathvariant="normal">max</mi></msub></mrow><annotation encoding="application/x-tex">W_{\text{active}} / W_{\max}</annotation></semantics></math>,
 Chapter 1); <strong>warp specialization</strong> assigns dedicated copy
 vs. compute warps, fed by the hardware <strong>Tensor Memory Accelerator
 (TMA)</strong> (Chapter 8).</p>
@@ -1726,7 +1756,7 @@ re-benchmarking recurs whenever a key value changes. Because autotune
 selects purely by runtime without checking numerical outputs, every
 candidate config must be mathematically equivalent—otherwise a
 truncated, wrong config wins on speed (Practice <a href="#ch10:p04"
-data-reference-type="ref" data-reference="ch10:p04">4</a>).</p>
+data-reference-type="ref" data-reference="ch10:p04">5</a>).</p>
 </div>
 <div class="code-block">
 <div class="code-title">
@@ -1954,7 +1984,7 @@ which Dynamo falls back to eager mode (<a
 href="https://docs.pytorch.org/docs/stable/torch.compiler_faq.html">torch.compiler
 FAQ</a>). Prefer <strong>shape bucketing</strong>—padding sequence
 lengths to a small set of fixed sizes (Practice <a href="#ch10:p05"
-data-reference-type="ref" data-reference="ch10:p05">5</a>)—over forcing
+data-reference-type="ref" data-reference="ch10:p05">6</a>)—over forcing
 <code>dynamic=True</code> (not recommended as a blanket speedup), and
 inspect <code>TORCH_LOGS=recompiles</code>.</p>
 <figure>
@@ -2293,7 +2323,7 @@ while shared weights accumulate across rows via
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mfrac><mrow><mi>∂</mi><mi>L</mi></mrow><mrow><mi>∂</mi><msub><mi>w</mi><mi>j</mi></msub></mrow></mfrac><mo>=</mo><msubsup><mo>∑</mo><mrow><mi>m</mi><mo>=</mo><mn>0</mn></mrow><mrow><mi>M</mi><mo>−</mo><mn>1</mn></mrow></msubsup><msub><mi>g</mi><mrow><mi>y</mi><mo>,</mo><mi>m</mi><mo>,</mo><mi>j</mi></mrow></msub><msub><mi>h</mi><mrow><mi>m</mi><mo>,</mo><mi>j</mi></mrow></msub><msub><mi>s</mi><mi>m</mi></msub></mrow><annotation encoding="application/x-tex">\frac{\partial L}{\partial w_j} = \sum_{m=0}^{M-1} g_{y,m,j} h_{m,j} s_m</annotation></semantics></math>
 (<code>sum(0)</code>; verified numerically in Practice <a
 href="#ch10:p06" data-reference-type="ref"
-data-reference="ch10:p06">6</a>).</p>
+data-reference="ch10:p06">7</a>).</p>
 <p><strong>Two upstream gradients (<code>gy</code>,
 <code>gh</code>):</strong> Because forward returns both
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>y</mi><annotation encoding="application/x-tex">y</annotation></semantics></math>
@@ -2349,7 +2379,7 @@ returning silent garbage. Verify every kernel against four checks:</p>
 masked columns at <code>BLOCK = 8192</code>), boundary
 <code>M = 1</code> (grid <code>(1,)</code>), multiple batch sizes, and
 non-contiguous strides (Practice <a href="#ch10:p04"
-data-reference-type="ref" data-reference="ch10:p04">4</a>).</p></li>
+data-reference-type="ref" data-reference="ch10:p04">5</a>).</p></li>
 <li><p><strong>Forward:</strong> Compare against a <code>float64</code>
 reference (eliminating reference rounding noise), checking
 <code>isfinite</code> plus separate absolute and relative
@@ -2389,7 +2419,7 @@ relative error (1 ULP = 0.0625 for
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">|</mo><mi>y</mi><mo stretchy="false" form="prefix">|</mo><mo>∈</mo><mo stretchy="false" form="prefix">[</mo><mn>8</mn><mo>,</mo><mn>16</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">|y| \in [8, 16]</annotation></semantics></math>),
 our tests use 5% (<code>5e-2</code>), while the B300 lab bounds forward
 error at 2% of
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">|</mo><mi>y</mi><mo stretchy="false" form="prefix">|</mo></mrow><annotation encoding="application/x-tex">\max|y|</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">|</mo><mi>y</mi><mo stretchy="false" form="prefix">|</mo></mrow><annotation encoding="application/x-tex">\max|y|</annotation></semantics></math>
 (<code>2.85e-01</code>, measured <code>6.85e-02</code>; compiled path
 limit <code>0.1</code>):</p>
 <div class="code-block">
@@ -3093,7 +3123,7 @@ fused, 3.72×) and <strong>18.59 [18.55, 18.62] µs</strong> (CuTe +
 <code>6.85e-02</code>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>≤</mo><annotation encoding="application/x-tex">\le</annotation></semantics></math>
 <code>2.85e-01</code> = 2% of
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">|</mo><mi>y</mi><mo stretchy="false" form="prefix">|</mo></mrow><annotation encoding="application/x-tex">\max|y|</annotation></semantics></math>;
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">|</mo><mi>y</mi><mo stretchy="false" form="prefix">|</mo></mrow><annotation encoding="application/x-tex">\max|y|</annotation></semantics></math>;
 backward relative errors <code>2.33e-03</code>, <code>2.33e-03</code>,
 <code>2.59e-03</code>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>≤</mo><annotation encoding="application/x-tex">\le</annotation></semantics></math>
@@ -3243,7 +3273,7 @@ class="sourceCode bash"><code class="sourceCode bash"><span id="cb203-1"><a href
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 4 · ★★★</strong> Bug hunt: the kernel autotune
+<p><strong>Practice 5 · ★★★</strong> Bug hunt: the kernel autotune
 called “fastest”</p>
 </div>
 <p><span id="ch10:p04" data-label="ch10:p04"></span> A teammate added
@@ -3319,17 +3349,17 @@ to see how much it moves rstd.</p>
 so the mean is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>204</mn><mi>/</mi><mn>8</mn><mo>=</mo><mn>25.5</mn></mrow><annotation encoding="application/x-tex">204 / 8 = 25.5</annotation></semantics></math>.
 Then
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">rstd</mtext><mo>=</mo><mn>1</mn><mi>/</mi><msqrt><mn>25.5</mn></msqrt><mo>=</mo><mn mathvariant="bold">0.19803</mn></mrow><annotation encoding="application/x-tex">\text{rstd} = 1 / \sqrt{25.5} = \mathbf{0.19803}</annotation></semantics></math>.</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">rstd</mtext><mo>=</mo><mn>1</mn><mi>/</mi><msqrt><mn>25.5</mn></msqrt><mo>=</mo><mn mathvariant="bold">𝟎.𝟏𝟗𝟖𝟎𝟑</mn></mrow><annotation encoding="application/x-tex">\text{rstd} = 1 / \sqrt{25.5} = \mathbf{0.19803}</annotation></semantics></math>.</p>
 <p>Bug 1 alone reads only the first 4 values, and it divides by D = 8.
 The sum is 1 + 4 + 9 + 16 = 30, and 30 ÷ 8 = 3.75. So
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">rstd</mtext><mo>=</mo><mn>1</mn><mi>/</mi><msqrt><mn>3.75</mn></msqrt><mo>=</mo><mn mathvariant="bold">0.51640</mn></mrow><annotation encoding="application/x-tex">\text{rstd} = 1 / \sqrt{3.75} = \mathbf{0.51640}</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">rstd</mtext><mo>=</mo><mn>1</mn><mi>/</mi><msqrt><mn>3.75</mn></msqrt><mo>=</mo><mn mathvariant="bold">𝟎.𝟓𝟏𝟔𝟒𝟎</mn></mrow><annotation encoding="application/x-tex">\text{rstd} = 1 / \sqrt{3.75} = \mathbf{0.51640}</annotation></semantics></math>,
 which is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.51640</mn><mi>/</mi><mn>0.19803</mn><mo>=</mo><mn mathvariant="bold">2.608</mn></mrow><annotation encoding="application/x-tex">0.51640 / 0.19803 = \mathbf{2.608}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.51640</mn><mi>/</mi><mn>0.19803</mn><mo>=</mo><mn mathvariant="bold">𝟐.𝟔𝟎𝟖</mn></mrow><annotation encoding="application/x-tex">0.51640 / 0.19803 = \mathbf{2.608}</annotation></semantics></math>
 times the correct value.</p>
 <p>The kernel as printed divides by BLOCK = 4. Then
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>30</mn><mi>/</mi><mn>4</mn><mo>=</mo><mn>7.5</mn></mrow><annotation encoding="application/x-tex">30 / 4 = 7.5</annotation></semantics></math>,
 so
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">rstd</mtext><mo>=</mo><mn>1</mn><mi>/</mi><msqrt><mn>7.5</mn></msqrt><mo>=</mo><mn mathvariant="bold">0.36515</mn></mrow><annotation encoding="application/x-tex">\text{rstd} = 1 / \sqrt{7.5} = \mathbf{0.36515}</annotation></semantics></math>.
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">rstd</mtext><mo>=</mo><mn>1</mn><mi>/</mi><msqrt><mn>7.5</mn></msqrt><mo>=</mo><mn mathvariant="bold">𝟎.𝟑𝟔𝟓𝟏𝟓</mn></mrow><annotation encoding="application/x-tex">\text{rstd} = 1 / \sqrt{7.5} = \mathbf{0.36515}</annotation></semantics></math>.
 That is 0.36515 ÷ 0.19803 = <strong>1.844</strong> times the correct
 value.</p>
 <p>In both cases, columns 4 to 7 are never read. The danger is that the
@@ -3398,7 +3428,7 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb205-1"><a 
 <p>If D is so large that a row no longer fits in one program instance
 (the register budget), the design must change. Practice <a
 href="#ch10:p07" data-reference-type="ref"
-data-reference="ch10:p07">7</a> shows the two-pass kernel for that
+data-reference="ch10:p07">8</a> shows the two-pass kernel for that
 case.</p>
 <p><strong>Check.</strong> The buggy kernel with BLOCK = 4 gives rstd
 0.51640 when only the divisor is fixed to D. It gives 0.36515 as
@@ -3419,7 +3449,7 @@ and the result is wrong in a quieter way.</p>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 5 · ★★★</strong> Designing shape buckets inside
+<p><strong>Practice 6 · ★★★</strong> Designing shape buckets inside
 recompile_limit = 8</p>
 </div>
 <p><span id="ch10:p05" data-label="ch10:p05"></span> You serve a model
@@ -3615,10 +3645,10 @@ lengths of v. <code>pw[j]</code>: the sum of count × length over the
 same lengths.</p></li>
 <li><p><code>cost(i, j)</code>: the waste of rounding all of v[i..j] up
 to v[j] = (sum of counts) × v[j] − (sum of count × length),
-i.e. <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>cost</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>i</mi><mo>,</mo><mi>j</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">pc</mtext><mrow><mi>j</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>−</mo><msub><mtext mathvariant="normal">pc</mtext><mi>i</mi></msub><mo stretchy="false" form="postfix">)</mo><msub><mi>v</mi><mi>j</mi></msub><mo>−</mo><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">pw</mtext><mrow><mi>j</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>−</mo><msub><mtext mathvariant="normal">pw</mtext><mi>i</mi></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{cost}(i, j) = (\text{pc}_{j+1} - \text{pc}_i) v_j - (\text{pw}_{j+1} - \text{pw}_i)</annotation></semantics></math>.</p></li>
+i.e. <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">cost</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>i</mi><mo>,</mo><mi>j</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">pc</mtext><mrow><mi>j</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>−</mo><msub><mtext mathvariant="normal">pc</mtext><mi>i</mi></msub><mo stretchy="false" form="postfix">)</mo><msub><mi>v</mi><mi>j</mi></msub><mo>−</mo><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">pw</mtext><mrow><mi>j</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>−</mo><msub><mtext mathvariant="normal">pw</mtext><mi>i</mi></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{cost}(i, j) = (\text{pc}_{j+1} - \text{pc}_i) v_j - (\text{pw}_{j+1} - \text{pw}_i)</annotation></semantics></math>.</p></li>
 <li><p><code>best[g][j]</code>: the least waste to cover the first j
 lengths with g buckets
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">best</mtext><mo stretchy="false" form="prefix">[</mo><mi>g</mi><mo stretchy="false" form="postfix">]</mo><mo stretchy="false" form="prefix">[</mo><mi>j</mi><mo stretchy="false" form="postfix">]</mo><mo>=</mo><msub><mrow><mi>min</mi><mo>&#8289;</mo></mrow><mrow><mi>g</mi><mo>−</mo><mn>1</mn><mo>≤</mo><mi>i</mi><mo>&lt;</mo><mi>j</mi></mrow></msub><mo minsize="120%" maxsize="120%" stretchy="true" form="prefix">(</mo><mtext mathvariant="normal">best</mtext><mo stretchy="false" form="prefix">[</mo><mi>g</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">]</mo><mo stretchy="false" form="prefix">[</mo><mi>i</mi><mo stretchy="false" form="postfix">]</mo><mo>+</mo><mrow><mi>cost</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>i</mi><mo>,</mo><mi>j</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mo minsize="120%" maxsize="120%" stretchy="true" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\text{best}[g][j] = \min_{g-1 \le i &lt; j} \bigl(\text{best}[g-1][i] + \operatorname{cost}(i, j-1)\bigr)</annotation></semantics></math>).
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">best</mtext><mo stretchy="false" form="prefix">[</mo><mi>g</mi><mo stretchy="false" form="postfix">]</mo><mo stretchy="false" form="prefix">[</mo><mi>j</mi><mo stretchy="false" form="postfix">]</mo><mo>=</mo><msub><mrow><mi mathvariant="normal">min</mi><mo>&#8289;</mo></mrow><mrow><mi>g</mi><mo>−</mo><mn>1</mn><mo>≤</mo><mi>i</mi><mo>&lt;</mo><mi>j</mi></mrow></msub><mo minsize="120%" maxsize="120%" stretchy="true" form="prefix">(</mo><mtext mathvariant="normal">best</mtext><mo stretchy="false" form="prefix">[</mo><mi>g</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">]</mo><mo stretchy="false" form="prefix">[</mo><mi>i</mi><mo stretchy="false" form="postfix">]</mo><mo>+</mo><mrow><mi mathvariant="normal">cost</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>i</mi><mo>,</mo><mi>j</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mo minsize="120%" maxsize="120%" stretchy="true" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\text{best}[g][j] = \min_{g-1 \le i &lt; j} \bigl(\text{best}[g-1][i] + \operatorname{cost}(i, j-1)\bigr)</annotation></semantics></math>).
 It starts at best[0][0] = 0. Every other entry starts at
 infinity.</p></li>
 <li><p><code>cut[g][j]</code>: the position where the last bucket starts
@@ -3662,9 +3692,9 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb207-1"><a 
 <span id="cb207-31"><a href="#cb207-31" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">sorted</span>(buckets)</span></code></pre></div>
 </div>
 <p>The time is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>𝒪</mi><mo stretchy="false" form="prefix">(</mo><mi>k</mi><msup><mi>n</mi><mn>2</mn></msup><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\mathcal{O}(k n^2)</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi mathvariant="script">𝒪</mi><mo stretchy="false" form="prefix">(</mo><mi>k</mi><msup><mi>n</mi><mn>2</mn></msup><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\mathcal{O}(k n^2)</annotation></semantics></math>,
 and the memory is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>𝒪</mi><mo stretchy="false" form="prefix">(</mo><mi>k</mi><mi>n</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\mathcal{O}(k n)</annotation></semantics></math>.
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi mathvariant="script">𝒪</mi><mo stretchy="false" form="prefix">(</mo><mi>k</mi><mi>n</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\mathcal{O}(k n)</annotation></semantics></math>.
 Here n is the number of distinct lengths.</p>
 <p>For the short-leaning distribution with k = 6, the buckets are [2,
 10, 40, 146, 512, 2048]. The waste is <strong>86.3 %</strong>, which is
@@ -3697,7 +3727,7 @@ padded lengths.</p>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 6 · ★★★★</strong> Training quietly gets worse: catch
+<p><strong>Practice 7 · ★★★★</strong> Training quietly gets worse: catch
 two backward bugs with gradcheck</p>
 </div>
 <p><span id="ch10:p06" data-label="ch10:p06"></span> A teammate took
@@ -3857,7 +3887,7 @@ drowns in rounding noise. Use float64 instead.</p>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 7 · ★★★★</strong> Coding: a two-pass kernel for when
+<p><strong>Practice 8 · ★★★★</strong> Coding: a two-pass kernel for when
 a row does not fit at D = 32768</p>
 </div>
 <p><span id="ch10:p07" data-label="ch10:p07"></span> You need RMSNorm
@@ -4070,16 +4100,18 @@ measured B300 profiling proves the lower rung falls short.</p>
 <div class="callout-title">
 <p><strong>Bridge to the next chapter</strong></p>
 </div>
-<p><strong>Chapter 11</strong> applies HBM-elision fusion to the hardest
-multi-operator chain in a Transformer: scaled dot-product attention
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>S</mi><mo>=</mo><mi>Q</mi><msup><mi>K</mi><mi>𝖳</mi></msup><mi>/</mi><msqrt><mi>d</mi></msqrt></mrow><annotation encoding="application/x-tex">S = Q K^{\mathsf{T}} / \sqrt{d}</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mo>=</mo><mrow><mi>softmax</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>S</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">P = \operatorname{softmax}(S)</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>O</mi><mo>=</mo><mi>P</mi><mi>V</mi></mrow><annotation encoding="application/x-tex">O = P V</annotation></semantics></math>),
-deriving online softmax so the
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>×</mo><mi>N</mi></mrow><annotation encoding="application/x-tex">N \times N</annotation></semantics></math>
-score matrix never touches HBM and tracing FlashAttention-1 through
-FlashAttention-4 onto Hopper TMA warpgroups and Blackwell
-<code>tcgen05</code>, TMEM, and 2-CTA clusters.</p>
+<p>In attention,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>S</mi><mo>=</mo><mi>Q</mi><msup><mi>K</mi><mi mathvariant="sans-serif">𝖳</mi></msup><mi>/</mi><msqrt><mi>d</mi></msqrt></mrow><annotation encoding="application/x-tex">S=QK^{\mathsf{T}}/\sqrt{d}</annotation></semantics></math>
+feeds
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mo>=</mo><mrow><mi mathvariant="normal">softmax</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>S</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">P=\operatorname{softmax}(S)</annotation></semantics></math>,
+which feeds
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>O</mi><mo>=</mo><mi>P</mi><mi>V</mi></mrow><annotation encoding="application/x-tex">O=PV</annotation></semantics></math>.
+Keeping an entire
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>×</mo><mi>N</mi></mrow><annotation encoding="application/x-tex">N\times N</annotation></semantics></math>
+intermediate on chip would quickly exhaust the available space. Chapter
+11 asks what information must survive when a tile of scores is
+discarded. The answer lets us compute the result without writing either
+full matrix to HBM.</p>
 </div>
 </section>
 <section id="ch10:further" class="level2">

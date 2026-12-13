@@ -14,18 +14,19 @@ class="chapter-title">Multi-GPU Scaling and LLM Serving</span></h1>
 <p><em>Overlapping NVLink collectives and serving requests with paged KV
 caches</em></p>
 <div class="chapterlead">
-<p>A fast kernel stalls if the interconnect between GPUs cannot feed it.
-Having built single-GPU kernels across CuTe Python (<a
-href="ch12.html#ch13">Chapter 12</a>) and the Python-native tile ecosystem (<a
-href="ch13.html#ch14">Chapter 13</a>), Part VII scales execution out across
-multiple GPUs. This chapter extends Chapter 1’s roofline to
-<strong>inter-GPU links</strong>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>t</mi><mo>=</mo><mtext mathvariant="normal">Bytes</mtext><mi>/</mi><mi>B</mi></mrow><annotation encoding="application/x-tex">t = \text{Bytes} / B</annotation></semantics></math>),
-contrasts stream-ordered collectives with in-kernel symmetric memory in
-CuTe Python, models communication-compute overlap and SM contention, and
-sizes LLM inference serving (KV cache, PagedAttention, continuous
-batching, multi-GPU CUDA Graphs) ahead of <a href="ch15.html#ch15">Chapter
-15</a>’s Mixture-of-Experts and grouped <code>NVFP4</code> kernels.</p>
+<p>A GPU finishes its part of a matrix multiplication. Can it start the
+next layer, or must it wait for a result from another GPU? Suppose two
+GPUs split the reduction dimension
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
+of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><mi>A</mi><mi>B</mi></mrow><annotation encoding="application/x-tex">C=AB</annotation></semantics></math>.
+Each computes a partial sum for every output element. Before either can
+normalize a complete row, the two partial results have to be added.
+Estimate the time for each GPU’s local slice using the methods of <a
+href="ch12.html#ch13">Chapter 12</a> and <a href="ch13.html#ch14">Chapter 13</a>. Then
+count the bytes sent over each link and identify the work that can
+proceed while they travel. The same accounting helps size a serving
+batch when the KV cache competes with model weights for memory.</p>
 </div>
 <div class="objectives">
 <p><strong>After this chapter you can</strong></p>
@@ -86,19 +87,26 @@ data-reference="ch12:drills">9</a>.</p>
 <div class="callout-title">
 <p><strong>Earlier concepts and key terms for this chapter</strong></p>
 </div>
-<p><strong>Prerequisites:</strong></p>
+<p><strong>From one GPU to several</strong></p>
 <ul>
-<li><p>Chapter 1: roofline time bound
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mi>min</mi></msub><mo>=</mo><mtext mathvariant="normal">Bytes</mtext><mi>/</mi><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub></mrow><annotation encoding="application/x-tex">t_{\min} = \text{Bytes} / B_{\text{peak}}</annotation></semantics></math>
-and ridge point
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">AI</mtext><mtext mathvariant="normal">ridge</mtext></msub><mo>=</mo><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mi>/</mi><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub></mrow><annotation encoding="application/x-tex">\text{AI}_{\text{ridge}} = P_{\text{peak}} / B_{\text{peak}}</annotation></semantics></math>.</p></li>
-<li><p>Chapter 4: asynchronous copies and memory proxies; Chapter 5:
-slowest-rank step timing and determinism.</p></li>
-<li><p>Chapter 10: kernel fusion and single-GPU
-<code>torch.cuda.CUDAGraph</code> launch amortization; Chapter 11:
-online softmax and KV (key/value) attention tensors; Chapters 12–13:
-CuTe Python (<code>cutlass.cute</code>) compilation and Python-native
-CUDA stacks.</p></li>
+<li><p>For
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>F</mi><annotation encoding="application/x-tex">F</annotation></semantics></math>
+operations and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>Q</mi><annotation encoding="application/x-tex">Q</annotation></semantics></math>
+bytes of local traffic, the Chapter 1 time bound is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mi mathvariant="normal">min</mi></msub><mo>=</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>F</mi><mi>/</mi><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mo>,</mo><mi>Q</mi><mi>/</mi><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">t_{\min}=\max(F/P_{\text{peak}},Q/B_{\text{peak}})</annotation></semantics></math>.
+The two terms match at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">AI</mtext><mtext mathvariant="normal">ridge</mtext></msub><mo>=</mo><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mi>/</mi><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub></mrow><annotation encoding="application/x-tex">\text{AI}_{\text{ridge}}=P_{\text{peak}}/B_{\text{peak}}</annotation></semantics></math>.
+Count bytes crossing a GPU link separately, at the link’s own
+rate.</p></li>
+<li><p>A rank is one participant in a distributed operation. A transfer
+can start before its consumer needs the result, just as in Chapter 4’s
+asynchronous copies. At a synchronization point, the last rank to arrive
+determines when the group can proceed.</p></li>
+<li><p>In Chapter 11 each query read keys and values to compute
+attention. During decoding, we keep earlier tokens’ keys and values in
+the KV cache. A larger batch can reuse weights across requests, but each
+request needs space for its own history.</p></li>
 </ul>
 <p><strong>Parallelism axes and libraries:</strong></p>
 <ul>
@@ -136,37 +144,44 @@ bandwidth</h2>
 <p><strong>For first-time readers: why the link becomes the
 bottleneck</strong></p>
 </div>
-<p>Across multiple GPUs, inter-GPU transfer time joins compute and HBM
-traffic on the critical path: sending 2 ×
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>10</mn><mn>9</mn></msup><annotation encoding="application/x-tex">10^{9}</annotation></semantics></math>
-B (1.86 GiB) takes
-<code>2 × </code><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>10</mn><mn>9</mn></msup><annotation encoding="application/x-tex">10^{9}</annotation></semantics></math><code> B ÷ (720 × </code><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>10</mn><mn>9</mn></msup><annotation encoding="application/x-tex">10^{9}</annotation></semantics></math><code> B/s/GPU) ≈ 2.8 ms</code>
-over 720 GB/s/GPU NVLink versus
-<code>2 × </code><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>10</mn><mn>9</mn></msup><annotation encoding="application/x-tex">10^{9}</annotation></semantics></math><code> B ÷ (40 × </code><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>10</mn><mn>9</mn></msup><annotation encoding="application/x-tex">10^{9}</annotation></semantics></math><code> B/s/GPU) = 50 ms</code>
-over 40 GB/s/GPU InfiniBand (18× slower). Dividing peak compute by link
-bandwidth gives <code>2250e12 FLOP/s / 900e9 B/s = 2500 FLOP/B</code>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">AI</mtext><mtext mathvariant="normal">ridge</mtext></msub><mo>=</mo><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mi>/</mi><msub><mi>B</mi><mtext mathvariant="normal">link</mtext></msub></mrow><annotation encoding="application/x-tex">\text{AI}_{\text{ridge}} = P_{\text{peak}} / B_{\text{link}}</annotation></semantics></math>)—Chapter
-1’s ridge point applied to the network, setting the minimum compute per
-communicated byte (the “tokens per GPU” threshold in DP/FSDP) before SMs
-stall.</p>
-<p><strong>Common mistake</strong>: Faster GPUs do not automatically
-speed up distributed training; if link bandwidth stays fixed,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mi>/</mi><msub><mi>B</mi><mtext mathvariant="normal">link</mtext></msub></mrow><annotation encoding="application/x-tex">P_{\text{peak}} / B_{\text{link}}</annotation></semantics></math>
-rises and demands proportionally more work per byte.</p>
+<p>Send
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>×</mo><msup><mn>10</mn><mn>9</mn></msup></mrow><annotation encoding="application/x-tex">2\times10^9</annotation></semantics></math>
+B (1.86 GiB) over one link. At an effective 720 GB/s per GPU on NVLink,
+the payload takes 2.78 ms. At 40 GB/s per GPU on InfiniBand it takes 50
+ms. This 18-fold difference excludes startup and protocol costs. Both
+rates assume 80% of the nominal bandwidths used below.</p>
 </div>
-<figure id="c14-link" class="visual">
-<img src="../figures/c14-link.png"
-alt="In the bandwidth-only model, moving two billion bytes takes 2.78 ms at 720 GB/s and 50 ms at 40 GB/s. Protocol and startup costs are omitted." />
-<figcaption aria-hidden="true">In the bandwidth-only model, moving two
-billion bytes takes 2.78 ms at 720 GB/s and 50 ms at 40 GB/s. Protocol
-and startup costs are omitted.</figcaption>
-</figure>
+<div class="practice quickdrill">
+<div class="practice-title">
+<p><strong>Quick Drill 1 · ★</strong> How much of the transfer is
+visible?</p>
+</div>
+<p>A GPU can start a 10 ms computation and send
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>×</mo><msup><mn>10</mn><mn>9</mn></msup></mrow><annotation encoding="application/x-tex">2\times10^9</annotation></semantics></math>
+B at the same time. The next operation needs both results. How much time
+does the transfer add at 720 GB/s and at 40 GB/s? Assume perfect overlap
+and ignore startup costs.</p>
+<details class="solution"><summary>Solution</summary>
+<p>Divide bytes by the effective one-way bandwidth. The transfers take
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mi>/</mi><mn>720</mn></mrow><annotation encoding="application/x-tex">2/720</annotation></semantics></math>
+s (2.78 ms) and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mi>/</mi><mn>40</mn></mrow><annotation encoding="application/x-tex">2/40</annotation></semantics></math>
+s (50 ms). The next operation can start at the later of the two finish
+times. On NVLink the computation finishes last, at 10 ms, so the
+transfer adds zero time. On InfiniBand it adds
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>50</mn><mo>−</mo><mn>10</mn><mo>=</mo><mn>40</mn></mrow><annotation encoding="application/x-tex">50-10=40</annotation></semantics></math>
+ms. If the data becomes available only after the computation, neither
+transfer can overlap it and the full 2.78 or 50 ms is exposed.</p>
+</details>
+</div>
 <p>Just as single-GPU kernel time obeys
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">comp</mtext></msub><mo>,</mo><msub><mi>t</mi><mtext mathvariant="normal">mem</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\max(t_{\text{comp}}, t_{\text{mem}})</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">comp</mtext></msub><mo>,</mo><msub><mi>t</mi><mtext mathvariant="normal">mem</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\max(t_{\text{comp}}, t_{\text{mem}})</annotation></semantics></math>,
 distributed step time obeys
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>≥</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>T</mi><mtext mathvariant="normal">math</mtext></msub><mo>,</mo><msub><mi>T</mi><mtext mathvariant="normal">comms</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">T \ge \max(T_{\text{math}}, T_{\text{comms}})</annotation></semantics></math>
-(Google DeepMind’s <em>How to Scale Your Model</em>). Inside one server
-node on B300, the intra-node ridge is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>≥</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>T</mi><mtext mathvariant="normal">math</mtext></msub><mo>,</mo><msub><mi>T</mi><mtext mathvariant="normal">comms</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">T \ge \max(T_{\text{math}}, T_{\text{comms}})</annotation></semantics></math>
+(Google DeepMind’s <em>How to Scale Your Model</em>). The ridge
+calculations below use nominal one-way rates, 900 and 50 GB/s. The time
+estimates above used 80% of those rates, 720 and 40 GB/s. Inside one
+server node on B300, the intra-node ridge is
 <code>2250 TFLOP/s/GPU ÷ 900 GB/s/GPU = 2500 FLOP/B</code>. Across nodes
 over InfiniBand, intra-node reduction finishes first so each GPU sends
 only its own shard over its dedicated 400 Gb/s = 50 GB/s (400 ÷ 8) port,
@@ -409,7 +424,7 @@ and
 crosses InfiniBand in
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mfrac><mrow><mn>117</mn><mo>,</mo><mn>440</mn><mo>,</mo><mn>512</mn></mrow><mrow><mn>40</mn><mo>×</mo><msup><mn>10</mn><mn>9</mn></msup></mrow></mfrac><mo>=</mo><mn>2.936</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">\frac{117{,}440{,}512}{40 \times 10^{9}} = 2.936\text{ ms}</annotation></semantics></math>,
 so
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>0.020</mn><mo>,</mo><mn>2.936</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>2.936</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">\max(0.020, 2.936) = 2.936\text{ ms}</annotation></semantics></math>—<strong><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16.0</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">16.0\times</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>0.020</mn><mo>,</mo><mn>2.936</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>2.936</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">\max(0.020, 2.936) = 2.936\text{ ms}</annotation></semantics></math>—<strong><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16.0</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">16.0\times</annotation></semantics></math>
 slower</strong> than NVL72.</p>
 </div>
 </section>
@@ -430,7 +445,7 @@ B, 7 peers send
 into GPU 0’s single RX link and GPU 0 broadcasts 14 ×
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>10</mn><mn>9</mn></msup><annotation encoding="application/x-tex">10^{9}</annotation></semantics></math>
 B back out, creating an
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>𝒪</mi><mo stretchy="false" form="prefix">(</mo><mi>N</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\mathcal{O}(N)</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi mathvariant="script">𝒪</mi><mo stretchy="false" form="prefix">(</mo><mi>N</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\mathcal{O}(N)</annotation></semantics></math>
 bottleneck on one link. Splitting the vector into
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>N</mi><annotation encoding="application/x-tex">N</annotation></semantics></math>
 chunks around a ring keeps <em>all
@@ -609,7 +624,7 @@ per step. Chunk
 starts on GPU
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>c</mi><annotation encoding="application/x-tex">c</annotation></semantics></math>
 and finishes reduce-scatter after 3 right-shifts at GPU
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>c</mi><mo>+</mo><mn>3</mn><mo stretchy="false" form="postfix">)</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow></mrow><annotation encoding="application/x-tex">(c + 3) \bmod 4</annotation></semantics></math>:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>c</mi><mo>+</mo><mn>3</mn><mo stretchy="false" form="postfix">)</mo><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow></mrow><annotation encoding="application/x-tex">(c + 3) \bmod 4</annotation></semantics></math>:
 chunk 0 on GPU 3 (1111), chunk 1 on GPU 0 (20 → 20 + 200 = 220 → 220 +
 2000 = 2220 → 2220 + 2 = <strong>2222</strong>), chunk 2 on GPU 1, and
 chunk 3 on GPU 2. At the end of reduce-scatter, each GPU holds one
@@ -722,7 +737,7 @@ GPU prints <code>busbw</code> 0.00 (“Avg bus bandwidth : 0”) because
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo stretchy="false" form="prefix">(</mo><mi>N</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mi>N</mi><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">2(N-1)/N = 0</annotation></semantics></math>
 (full <code>nccl-tests</code> logs also print count, root, and
 out-of-place/in-place columns omitted in Practice <a href="#ch12:p01"
-data-reference-type="ref" data-reference="ch12:p01">1</a>).</p>
+data-reference-type="ref" data-reference="ch12:p01">2</a>).</p>
 </div>
 <figure id="ch12-fig02">
 <img src="../web/ch12-fig02.gif"
@@ -765,7 +780,7 @@ intra-node NVLink all-gather.</p>
 </div>
 <div class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 1 · ★★</strong> Reading an nccl-tests log: is a
+<p><strong>Quick Drill 2 · ★★</strong> Reading an nccl-tests log: is a
 12.5× slowdown a fault?</p>
 </div>
 <p><span id="ch12:p01" data-label="ch12:p01"></span> You run
@@ -967,7 +982,7 @@ Hierarchical Collectives</h3>
 <p>Ring all-reduce pays linear hop latency
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo stretchy="false" form="prefix">(</mo><mi>N</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mi>α</mi></mrow><annotation encoding="application/x-tex">2(N-1)\alpha</annotation></semantics></math>,
 whereas double binary <strong>Tree</strong> all-reduce cuts latency to
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><msub><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mo stretchy="false" form="prefix">(</mo><mi>N</mi><mo stretchy="false" form="postfix">)</mo><mi>α</mi></mrow><annotation encoding="application/x-tex">2 \log_2(N)\alpha</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><msub><mrow><mi mathvariant="normal">log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mo stretchy="false" form="prefix">(</mo><mi>N</mi><mo stretchy="false" form="postfix">)</mo><mi>α</mi></mrow><annotation encoding="application/x-tex">2 \log_2(N)\alpha</annotation></semantics></math>
 while keeping links full for small messages (e.g., decode TP).
 <strong>NVLS (NVLink SHARP)</strong> uses Blackwell multicast
 instructions (<code>multimem.ld_reduce</code>, <code>multimem.st</code>)
@@ -1077,7 +1092,7 @@ DP gradient.</p>
 <p><strong>Solution.</strong> (a) Ring pays
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo stretchy="false" form="prefix">(</mo><mn>64</mn><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mo>×</mo><mn>5</mn><mspace width="0.167em"></mspace><mi>μ</mi><mtext mathvariant="normal">s</mtext><mo>+</mo><mfrac><mrow><mn>126</mn><mi>/</mi><mn>64</mn><mo>×</mo><mn>65</mn><mo>,</mo><mn>536</mn></mrow><mrow><mn>40</mn><mo>×</mo><msup><mn>10</mn><mn>9</mn></msup></mrow></mfrac><mo>=</mo><mn>630</mn><mo>+</mo><mn>3.23</mn><mo>=</mo><mn>633.23</mn><mspace width="0.167em"></mspace><mi>μ</mi><mtext mathvariant="normal">s</mtext></mrow><annotation encoding="application/x-tex">2(64-1) \times 5\,\mu\text{s} + \frac{126/64 \times 65{,}536}{40 \times 10^{9}} = 630 + 3.23 = 633.23\,\mu\text{s}</annotation></semantics></math>,
 whereas Tree pays
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><msub><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mo stretchy="false" form="prefix">(</mo><mn>64</mn><mo stretchy="false" form="postfix">)</mo><mo>×</mo><mn>5</mn><mspace width="0.167em"></mspace><mi>μ</mi><mtext mathvariant="normal">s</mtext><mo>+</mo><mfrac><mrow><mn>2</mn><mo>×</mo><mn>65</mn><mo>,</mo><mn>536</mn></mrow><mrow><mn>40</mn><mo>×</mo><msup><mn>10</mn><mn>9</mn></msup></mrow></mfrac><mo>=</mo><mn>60</mn><mo>+</mo><mn>3.28</mn><mo>=</mo><mn>63.28</mn><mspace width="0.167em"></mspace><mi>μ</mi><mtext mathvariant="normal">s</mtext></mrow><annotation encoding="application/x-tex">2\log_2(64) \times 5\,\mu\text{s} + \frac{2 \times 65{,}536}{40 \times 10^{9}} = 60 + 3.28 = 63.28\,\mu\text{s}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><msub><mrow><mi mathvariant="normal">log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mo stretchy="false" form="prefix">(</mo><mn>64</mn><mo stretchy="false" form="postfix">)</mo><mo>×</mo><mn>5</mn><mspace width="0.167em"></mspace><mi>μ</mi><mtext mathvariant="normal">s</mtext><mo>+</mo><mfrac><mrow><mn>2</mn><mo>×</mo><mn>65</mn><mo>,</mo><mn>536</mn></mrow><mrow><mn>40</mn><mo>×</mo><msup><mn>10</mn><mn>9</mn></msup></mrow></mfrac><mo>=</mo><mn>60</mn><mo>+</mo><mn>3.28</mn><mo>=</mo><mn>63.28</mn><mspace width="0.167em"></mspace><mi>μ</mi><mtext mathvariant="normal">s</mtext></mrow><annotation encoding="application/x-tex">2\log_2(64) \times 5\,\mu\text{s} + \frac{2 \times 65{,}536}{40 \times 10^{9}} = 60 + 3.28 = 63.28\,\mu\text{s}</annotation></semantics></math>
 (<strong><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>10.0</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">10.0\times</annotation></semantics></math>
 faster</strong>). (b) Flat 64-GPU ring sends
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mfrac><mn>126</mn><mn>64</mn></mfrac><mo>×</mo><mn>2</mn><mo>×</mo><msup><mn>10</mn><mn>9</mn></msup><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">\frac{126}{64} \times 2 \times 10^{9}\text{ B}</annotation></semantics></math>
@@ -1462,7 +1477,7 @@ via backward gradient reduce-scatter plus post-optimizer parameter
 all-gather (which runs after <code>opt.step()</code> and cannot overlap
 backward; section <a href="#ch12:lab" data-reference-type="ref"
 data-reference="ch12:lab">7</a>, Practice <a href="#ch12:p07"
-data-reference-type="ref" data-reference="ch12:p07">10</a>). ZeRO-3 /
+data-reference-type="ref" data-reference="ch12:p07">11</a>). ZeRO-3 /
 FSDP <code>FULL_SHARD</code> also shards the 2 B weights, executing a
 forward all-gather
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi mathvariant="normal">Ψ</mi><annotation encoding="application/x-tex">\Psi</annotation></semantics></math>),
@@ -1487,7 +1502,7 @@ href="#ch12:nccl-nvshmem" data-reference-type="ref"
 data-reference="ch12:nccl-nvshmem">3</a>) shards dim 0 of each parameter
 directly as a <code>DTensor</code> without <code>FlatParameter</code>,
 bounding peak parameter memory to
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>𝒪</mi><mo stretchy="false" form="prefix">(</mo><mi mathvariant="normal">Ψ</mi><mi>/</mi><mi>F</mi><mo>+</mo><msub><mi mathvariant="normal">Ψ</mi><mrow><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mtext mathvariant="normal">-unit</mtext></mrow></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\mathcal{O}(\Psi / F + \Psi_{\max\text{-unit}})</annotation></semantics></math>.
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi mathvariant="script">𝒪</mi><mo stretchy="false" form="prefix">(</mo><mi mathvariant="normal">Ψ</mi><mi>/</mi><mi>F</mi><mo>+</mo><msub><mi mathvariant="normal">Ψ</mi><mrow><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mtext mathvariant="normal">-unit</mtext></mrow></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\mathcal{O}(\Psi / F + \Psi_{\max\text{-unit}})</annotation></semantics></math>.
 Arranged on a 2D <code>DeviceMesh</code> (intra-node × inter-node),
 <code>HYBRID_SHARD</code> shards within a node
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>&lt;</mo><mi>F</mi><mo>&lt;</mo><mi>W</mi></mrow><annotation encoding="application/x-tex">1 &lt; F &lt; W</annotation></semantics></math>)
@@ -1495,7 +1510,7 @@ and replicates across nodes to keep parameter all-gathers off
 InfiniBand.</p>
 <div class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 2 · ★★</strong> Choosing a ZeRO stage before an
+<p><strong>Quick Drill 3 · ★★</strong> Choosing a ZeRO stage before an
 OOM: a 60B model on eight B300 GPUs</p>
 </div>
 <p><span id="ch12:p02" data-label="ch12:p02"></span> A team trains a 60B
@@ -1700,7 +1715,7 @@ B stays on each GPU in every stage.</p></li>
 <section id="ch12:tp-split-inside-each-layer-and-talk-" class="level3">
 <h3>4.2 TP: split inside each layer, and talk at every layer</h3>
 <p>Consider a two-layer MLP / FFN block
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>Y</mi><mo>=</mo><mrow><mi>ReLU</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>X</mi><mi>A</mi><mo stretchy="false" form="postfix">)</mo><mi>B</mi></mrow><annotation encoding="application/x-tex">Y = \operatorname{ReLU}(X A) B</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>Y</mi><mo>=</mo><mrow><mi mathvariant="normal">ReLU</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>X</mi><mi>A</mi><mo stretchy="false" form="postfix">)</mo><mi>B</mi></mrow><annotation encoding="application/x-tex">Y = \operatorname{ReLU}(X A) B</annotation></semantics></math>
 (Chapter 10):</p>
 <div class="callout callout-info">
 <div class="callout-title">
@@ -1731,7 +1746,7 @@ lets elementwise ReLU execute independently before communication
 (row-splitting
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>A</mi><annotation encoding="application/x-tex">A</annotation></semantics></math>
 would require communicating before ReLU since
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>ReLU</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>3</mn><mo>+</mo><mo stretchy="false" form="prefix">(</mo><mi>−</mi><mn>5</mn><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>0</mn><mo>≠</mo><mrow><mi>ReLU</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>3</mn><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mrow><mi>ReLU</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>−</mi><mn>5</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>3</mn></mrow><annotation encoding="application/x-tex">\operatorname{ReLU}(3 + (-5)) = 0 \neq \operatorname{ReLU}(3) + \operatorname{ReLU}(-5) = 3</annotation></semantics></math>).
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">ReLU</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>3</mn><mo>+</mo><mo stretchy="false" form="prefix">(</mo><mi>−</mi><mn>5</mn><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>0</mn><mo>≠</mo><mrow><mi mathvariant="normal">ReLU</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>3</mn><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mrow><mi mathvariant="normal">ReLU</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>−</mi><mn>5</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>3</mn></mrow><annotation encoding="application/x-tex">\operatorname{ReLU}(3 + (-5)) = 0 \neq \operatorname{ReLU}(3) + \operatorname{ReLU}(-5) = 3</annotation></semantics></math>).
 <strong>Common mistake:</strong> Thinking one all-reduce is cheap—TP
 executes 4 all-reduces per Transformer layer (2 forward, 2
 backward).</p>
@@ -1792,7 +1807,7 @@ activation footprints to
 at zero extra communication volume.</p>
 <div class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 3 · ★★★</strong> TP vs TP + SP: activation memory
+<p><strong>Quick Drill 4 · ★★★</strong> TP vs TP + SP: activation memory
 and communication volume on a 70B layer</p>
 </div>
 <p><span id="ch12:p08" data-label="ch12:p08"></span></p>
@@ -2260,7 +2275,7 @@ routing,
 stays local and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">ep</mtext><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mtext mathvariant="normal">ep</mtext><mo>=</mo><mn>7</mn><mi>/</mi><mn>8</mn></mrow><annotation encoding="application/x-tex">(\text{ep}-1)/\text{ep} = 7/8</annotation></semantics></math>
 crosses links, yielding 117,440,512 B (Practice <a href="#ch12:p04"
-data-reference-type="ref" data-reference="ch12:p04">7</a> extends this
+data-reference-type="ref" data-reference="ch12:p04">8</a> extends this
 across nodes).</p>
 <p><strong>CP:</strong> At 32,768 / 4 = 8,192 tokens/GPU, one K tensor
 is 8,192 × 1,024 × 2 B = 16,777,216 B (33,554,432 B for K+V), passed
@@ -2274,7 +2289,7 @@ bounds.</p>
 </div>
 <p>Long-context CP relies on <strong>Ring Attention</strong>
 (overlapping P2P K/V ring shifts with FlashAttention in
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>𝒪</mi><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\mathcal{O}(1)</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi mathvariant="script">𝒪</mi><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\mathcal{O}(1)</annotation></semantics></math>
 extra buffer for any head count) or <strong>DeepSpeed Ulysses</strong>
 (sequence-to-head AllToAll before local FlashAttention, moving less data
 at high CP but capped at
@@ -2326,7 +2341,7 @@ href="ch15.html#ch15">Chapter 15</a> unpacks MoE routing, NVFP4 quantization, an
 grouped GEMM on Blackwell).</p>
 <div class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 4 · ★★★</strong> Context Parallelism: Ring
+<p><strong>Quick Drill 5 · ★★★</strong> Context Parallelism: Ring
 Attention vs DeepSpeed Ulysses at 128K context</p>
 </div>
 <p><span id="ch12:p09" data-label="ch12:p09"></span></p>
@@ -2478,7 +2493,7 @@ parameters and consumes
 bytes (4 B BF16 weights+gradients, 12 B sharded FP32 optimizer, and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>M</mi><mtext mathvariant="normal">act</mtext></msub><mo>=</mo><mn>20</mn><mo>×</mo><msup><mn>10</mn><mn>9</mn></msup><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>=</mo><mn>18.6</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> GiB</mtext></mrow></mrow><annotation encoding="application/x-tex">M_{\text{act}} = 20 \times 10^{9}\text{ B} = 18.6\text{ GiB}</annotation></semantics></math>
 fixed activations; Practice <a href="#ch12:p07"
-data-reference-type="ref" data-reference="ch12:p07">10</a>). Choosing
+data-reference-type="ref" data-reference="ch12:p07">11</a>). Choosing
 <code>(tp, pp, dp) = (8, 1, 8)</code> gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">shard</mtext><mo>=</mo><mn>8.75</mn><mo>×</mo><msup><mn>10</mn><mn>9</mn></msup></mrow><annotation encoding="application/x-tex">\text{shard} = 8.75 \times 10^{9}</annotation></semantics></math>
 and
@@ -2598,14 +2613,14 @@ bucket’s 6 ms.</p></li>
 order, bucket
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>i</mi><annotation encoding="application/x-tex">i</annotation></semantics></math>
 starts at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">ready</mtext><mi>i</mi></msub><mo>,</mo><msub><mtext mathvariant="normal">finish</mtext><mrow><mi>i</mi><mo>−</mo><mn>1</mn></mrow></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\max(\text{ready}_i, \text{finish}_{i-1})</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">ready</mtext><mi>i</mi></msub><mo>,</mo><msub><mtext mathvariant="normal">finish</mtext><mrow><mi>i</mi><mo>−</mo><mn>1</mn></mrow></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\max(\text{ready}_i, \text{finish}_{i-1})</annotation></semantics></math>
 and finishes at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">finish</mtext><mi>i</mi></msub><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">ready</mtext><mi>i</mi></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mtext mathvariant="normal">finish</mtext><mrow><mi>i</mi><mo>−</mo><mn>1</mn></mrow></msub><mo stretchy="false" form="postfix">)</mo><mo>+</mo><msub><mtext mathvariant="normal">comm</mtext><mi>i</mi></msub></mrow><annotation encoding="application/x-tex">\text{finish}_i = \max(\text{ready}_i,\, \text{finish}_{i-1}) + \text{comm}_i</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">finish</mtext><mi>i</mi></msub><mo>=</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">ready</mtext><mi>i</mi></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mtext mathvariant="normal">finish</mtext><mrow><mi>i</mi><mo>−</mo><mn>1</mn></mrow></msub><mo stretchy="false" form="postfix">)</mo><mo>+</mo><msub><mtext mathvariant="normal">comm</mtext><mi>i</mi></msub></mrow><annotation encoding="application/x-tex">\text{finish}_i = \max(\text{ready}_i,\, \text{finish}_{i-1}) + \text{comm}_i</annotation></semantics></math>
 (Exercise ex12 problem 5):</p>
 <div class="formula">
-<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">finish</mtext><mi>i</mi></msub><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">ready</mtext><mi>i</mi></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mtext mathvariant="normal">finish</mtext><mrow><mi>i</mi><mo>−</mo><mn>1</mn></mrow></msub><mo stretchy="false" form="postfix">)</mo><mo>+</mo><msub><mtext mathvariant="normal">comm</mtext><mi>i</mi></msub></mrow><annotation encoding="application/x-tex">\text{finish}_{i} = \max(\text{ready}_{i},\, \text{finish}_{i-1}) + \text{comm}_{i}</annotation></semantics></math>
+<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">finish</mtext><mi>i</mi></msub><mo>=</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">ready</mtext><mi>i</mi></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mtext mathvariant="normal">finish</mtext><mrow><mi>i</mi><mo>−</mo><mn>1</mn></mrow></msub><mo stretchy="false" form="postfix">)</mo><mo>+</mo><msub><mtext mathvariant="normal">comm</mtext><mi>i</mi></msub></mrow><annotation encoding="application/x-tex">\text{finish}_{i} = \max(\text{ready}_{i},\, \text{finish}_{i-1}) + \text{comm}_{i}</annotation></semantics></math>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo stretchy="false" form="prefix">|</mo><annotation encoding="application/x-tex">|</annotation></semantics></math>
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">total time (overlapped)</mtext><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>T</mi><mtext mathvariant="normal">comp</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mtext mathvariant="normal">finish</mtext><mtext mathvariant="normal">last</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\text{total time (overlapped)} = \max(T_{\text{comp}},\, \text{finish}_{\text{last}})</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">total time (overlapped)</mtext><mo>=</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>T</mi><mtext mathvariant="normal">comp</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mtext mathvariant="normal">finish</mtext><mtext mathvariant="normal">last</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\text{total time (overlapped)} = \max(T_{\text{comp}},\, \text{finish}_{\text{last}})</annotation></semantics></math>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo stretchy="false" form="prefix">|</mo><annotation encoding="application/x-tex">|</annotation></semantics></math>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">serial</mtext><mo>=</mo><msub><mi>T</mi><mtext mathvariant="normal">comp</mtext></msub><mo>+</mo><msub><mi>T</mi><mtext mathvariant="normal">comm</mtext></msub></mrow><annotation encoding="application/x-tex">\text{serial} = T_{\text{comp}} + T_{\text{comm}}</annotation></semantics></math></p>
 </div>
@@ -3193,7 +3208,7 @@ require distinct pre-captured graphs. On B300
 <code>graph.replay()</code> cuts <code>decode_step()</code> from
 <strong>42.37 µs</strong> (eager async) to <strong>12.46 µs</strong>
 (<strong>3.40× faster</strong>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">|</mo><mi mathvariant="normal">Δ</mi><mo stretchy="false" form="prefix">|</mo><mo>=</mo><mn>0.0</mn></mrow><annotation encoding="application/x-tex">\max|\Delta| = 0.0</annotation></semantics></math>).
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">|</mo><mi mathvariant="normal">Δ</mi><mo stretchy="false" form="prefix">|</mo><mo>=</mo><mn>0.0</mn></mrow><annotation encoding="application/x-tex">\max|\Delta| = 0.0</annotation></semantics></math>).
 Against V100’s 3.8 µs async baseline, saving
 <code>(3.8 − 3.4) µs × 1000 = 0.4 ms</code>/step repays 0.4 ms + 1.1 ms
 (33 % of 3.4 ms) in <code>(0.4 + 1.1) ms ÷ 0.4 ms ≈ 4</code> steps; on
@@ -3262,19 +3277,38 @@ FP8/NVFP4 KV cache</h3>
 <p>At batch size 1, streaming 70B FP8 weights (70 GB = 65.2 GiB; decimal
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>70</mn><mo>×</mo><msup><mn>10</mn><mn>9</mn></msup><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">70 \times 10^{9}\text{ B}</annotation></semantics></math>)
 from B300 HBM3e (8 TB/s) takes 8.75 ms/token while Tensor Cores idle.
-<strong>Speculative decoding</strong> uses a small <strong>draft
-model</strong> (or multi-token head) to propose <code>k</code> tokens
-and verifies all <code>k + 1</code> positions in one target forward
-pass—reading target weights once—yielding exact target distributions via
-rejection sampling at 2× to 3× higher tokens/s:</p>
+<strong>Speculative decoding</strong> uses a small draft model or a
+multi-token head to propose
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math>
+tokens. One target pass evaluates
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">k+1</annotation></semantics></math>
+positions. Rejection sampling preserves the target distribution. The
+target supplies a correction at the first rejection or a bonus token if
+all proposals pass. Either way it contributes one token.</p>
+<p>Assume the next proposal is accepted with probability
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>α</mi><annotation encoding="application/x-tex">\alpha</annotation></semantics></math>
+conditional on accepting the prefix so far. The probability of keeping
+at least
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>j</mi><annotation encoding="application/x-tex">j</annotation></semantics></math>
+draft tokens is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>α</mi><mi>j</mi></msup><annotation encoding="application/x-tex">\alpha^j</annotation></semantics></math>.
+Summing those probabilities counts the expected accepted prefix.</p>
 <div class="formula">
-<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>E</mi><mo stretchy="false" form="prefix">[</mo><mtext mathvariant="normal">accepted tokens</mtext><mo stretchy="false" form="postfix">]</mo><mo>≈</mo><mstyle displaystyle="true"><mfrac><mrow><mn>1</mn><mo>−</mo><msup><mi>α</mi><mrow><mi>k</mi><mo>+</mo><mn>1</mn></mrow></msup></mrow><mrow><mn>1</mn><mo>−</mo><mi>α</mi></mrow></mfrac></mstyle></mrow><annotation encoding="application/x-tex">E[\text{accepted tokens}] \approx \dfrac{1 - \alpha^{k+1}}{1 - \alpha}</annotation></semantics></math>
-(for
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>α</mi><mo>=</mo><mtext mathvariant="normal">accept_rate</mtext><mo>&lt;</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">\alpha = \text{accept\_rate} &lt; 1</annotation></semantics></math>);
-for
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>α</mi><mo>=</mo><mn>0.8</mn><mo>,</mo><mspace width="0.278em"></mspace><mi>k</mi><mo>=</mo><mn>4</mn><mspace width="0.278em"></mspace><mo>→</mo><mspace width="0.278em"></mspace></mrow><annotation encoding="application/x-tex">\alpha = 0.8,\; k = 4 \;\rightarrow\;</annotation></semantics></math>
-<strong>3.36 tokens per pass</strong></p>
+<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>E</mi><mo stretchy="false" form="prefix">[</mo><mtext mathvariant="normal">tokens emitted</mtext><mo stretchy="false" form="postfix">]</mo><mo>=</mo><mn>1</mn><mo>+</mo><mi>α</mi><mo>+</mo><mi>⋯</mi><mo>+</mo><msup><mi>α</mi><mi>k</mi></msup><mo>=</mo><mstyle displaystyle="true"><mfrac><mrow><mn>1</mn><mo>−</mo><msup><mi>α</mi><mrow><mi>k</mi><mo>+</mo><mn>1</mn></mrow></msup></mrow><mrow><mn>1</mn><mo>−</mo><mi>α</mi></mrow></mfrac></mstyle><mspace width="1.0em"></mspace><mo stretchy="false" form="prefix">(</mo><mn>0</mn><mo>≤</mo><mi>α</mi><mo>&lt;</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">E[\text{tokens emitted}]=1+\alpha+\cdots+\alpha^k
+=\dfrac{1-\alpha^{k+1}}{1-\alpha}\quad(0\le\alpha&lt;1)</annotation></semantics></math></p>
 </div>
+<p>At
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>α</mi><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">\alpha=1</annotation></semantics></math>
+every pass emits
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">k+1</annotation></semantics></math>
+tokens. At
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>α</mi><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">\alpha=0</annotation></semantics></math>
+it emits one. A
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">2\times</annotation></semantics></math>
+to
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">3\times</annotation></semantics></math>
+speedup requires enough accepted tokens to pay for drafting and
+verification. The exercise below counts both costs.</p>
 <figure id="c14-draft-prefix" class="visual">
 <img src="../figures/c14-draft-prefix.png"
 alt="Four draft tokens at 80 percent conditional acceptance yield 3.36 emitted tokens on average. The target supplies one token even if the first proposal fails." />
@@ -3303,7 +3337,7 @@ Llama-3-70B GQA.</p></li>
 </ul>
 <div class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 5 · ★★★★</strong> Speculative decoding and FP8 KV
+<p><strong>Quick Drill 6 · ★★★★</strong> Speculative decoding and FP8 KV
 cache on B300</p>
 </div>
 <p><span id="ch12:p10" data-label="ch12:p10"></span></p>
@@ -3324,8 +3358,9 @@ decode time per token for the 70B FP8 target model (ignoring KV read for
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>α</mi><annotation encoding="application/x-tex">\alpha</annotation></semantics></math><code> = 0.8</code>.
 Assume drafting 4 tokens takes <code>4 × 0.45 ms = 1.80 ms</code> total
 and verifying all 5 tokens on the 70B target model takes
-<code>9.50 ms</code>. Compute the expected accepted tokens per step,
-effective ms/token, and speedup over standard decode.</p>
+<code>9.50 ms</code>. Compute the expected numbers of accepted proposals
+and emitted tokens per step, the effective ms/token and the speedup over
+standard decode.</p>
 <details class="solution"><summary>Solution</summary>
 <p><strong>(a)</strong> One token’s KV cache across 80 layers in BF16 is
 <code>80 × 2 (K, V) × 8 × 128 × 2 B = 327,680 B = 320 KiB</code>. For
@@ -3339,9 +3374,10 @@ size is <code>200 / 2.5 = 80 requests</code> in BF16 and
 <code>8 TB/s</code> takes
 <code>70 × </code><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>10</mn><mn>9</mn></msup><annotation encoding="application/x-tex">10^{9}</annotation></semantics></math><code> B ÷ (8 × </code><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>10</mn><mn>12</mn></msup><annotation encoding="application/x-tex">10^{12}</annotation></semantics></math><code> B/s) = </code><code>8.75 ms/token</code>
 (about 114 tokens/s).</p>
-<p><strong>(c)</strong> Expected accepted tokens per step (including the
-bonus token) =
-<code>(1 − 0.8</code><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi></mi><mn>5</mn></msup><annotation encoding="application/x-tex">^{5}</annotation></semantics></math><code>) / (1 − 0.8) = (1 − 0.32768) / 0.2 = 3.36 tokens</code>.</p>
+<p><strong>(c)</strong> The expected accepted prefix has length
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.8</mn><mo>+</mo><msup><mn>0.8</mn><mn>2</mn></msup><mo>+</mo><msup><mn>0.8</mn><mn>3</mn></msup><mo>+</mo><msup><mn>0.8</mn><mn>4</mn></msup><mo>=</mo><mn>2.3616</mn></mrow><annotation encoding="application/x-tex">0.8+0.8^2+0.8^3+0.8^4=2.3616</annotation></semantics></math>.
+The target adds one, giving 3.3616 emitted tokens per step (about
+3.36).</p>
 <p>Total step time = <code>1.80 ms + 9.50 ms = 11.30 ms</code>.
 Effective latency = <code>11.30 ms / 3.36 = 3.36 ms/token</code> (297
 tokens/s). Speedup over standard decode =
@@ -3402,7 +3438,7 @@ href="#ch12:dp-zero-and-fsdp-from-copies-to-shar"
 data-reference-type="ref"
 data-reference="ch12:dp-zero-and-fsdp-from-copies-to-shar">4.1</a>,
 Practice <a href="#ch12:p07" data-reference-type="ref"
-data-reference="ch12:p07">10</a>).</p></li>
+data-reference="ch12:p07">11</a>).</p></li>
 <li><p><strong>TP, PP, &amp; compute:</strong> TP sends
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mfrac><mi>L</mi><mtext mathvariant="normal">pp</mtext></mfrac><mo>⋅</mo><mi>m</mi><mo>⋅</mo><mn>4</mn><mo>⋅</mo><mfrac><mrow><mn>2</mn><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">tp</mtext><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo></mrow><mtext mathvariant="normal">tp</mtext></mfrac><mo>⋅</mo><mn>2</mn><mi>s</mi><mi>b</mi><mi>h</mi><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">\frac{L}{\text{pp}} \cdot m \cdot 4 \cdot \frac{2(\text{tp}-1)}{\text{tp}} \cdot 2 s b h\text{ B}</annotation></semantics></math>
 (over NVLink for
@@ -3840,7 +3876,7 @@ reference</td>
 <td style="text-align: left;">fixed and bug modes</td>
 <td style="text-align: left;">fixed PASS; bug stops on timeout
 (Practice <a href="#ch12:p06" data-reference-type="ref"
-data-reference="ch12:p06">9</a>, Exercise ex12 Practice 6)</td>
+data-reference="ch12:p06">10</a>, Exercise ex12 Practice 6)</td>
 </tr>
 </tbody>
 </table>
@@ -3974,7 +4010,7 @@ href="#ch12:algbw-and-busbw-making-the-numbers-c"
 data-reference-type="ref"
 data-reference="ch12:algbw-and-busbw-making-the-numbers-c">2.3</a>;
 Practice <a href="#ch12:p06" data-reference-type="ref"
-data-reference="ch12:p06">9</a> shows
+data-reference="ch12:p06">10</a> shows
 <code>ch12_desync_b300.py</code>.)</p>
 <section
 id="single-gpu-inference-and-overlap-ground-truth-b300-cuda-graphs-pagedattention-gqa-and-sm-contention"
@@ -4405,7 +4441,7 @@ Exercise ex12 for additional automated drills.</p>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 6 · ★★★</strong> DDP bucket size: why
+<p><strong>Practice 7 · ★★★</strong> DDP bucket size: why
 bucket_cap_mb=1 can be slower</p>
 </div>
 <p><span id="ch12:p03" data-label="ch12:p03"></span> A DDP job runs on 2
@@ -4799,7 +4835,7 @@ size on your cluster.</p></li>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 7 · ★★★</strong> EP all-to-all across a node
+<p><strong>Practice 8 · ★★★</strong> EP all-to-all across a node
 boundary: ep = 8 to 16</p>
 </div>
 <p><span id="ch12:p04" data-label="ch12:p04"></span> An MoE
@@ -4860,7 +4896,7 @@ href="#ch12:cp-and-ep-split-the-sequence-and-the"
 data-reference-type="ref"
 data-reference="ch12:cp-and-ep-split-the-sequence-and-the">4.4</a>.</p>
 <p>Let
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>=</mo><mrow><mi>min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">ep</mtext><mo>,</mo><mn>8</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">k = \min(\text{ep}, 8)</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>=</mo><mrow><mi mathvariant="normal">min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">ep</mtext><mo>,</mo><mn>8</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">k = \min(\text{ep}, 8)</annotation></semantics></math>
 be the number of GPUs in the same node, including the GPU itself. The
 share to itself is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mi>/</mi><mtext mathvariant="normal">ep</mtext></mrow><annotation encoding="application/x-tex">1/\text{ep}</annotation></semantics></math>,
@@ -4967,7 +5003,7 @@ model gives an ideal lower bound.</p></li>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 8 · ★★★</strong> 70B serving capacity: how much KV
+<p><strong>Practice 9 · ★★★</strong> 70B serving capacity: how much KV
 cache does GQA save?</p>
 </div>
 <p><span id="ch12:p05" data-label="ch12:p05"></span> A 70B model has 80
@@ -5172,7 +5208,7 @@ short, and resuming it later) is one way to handle the peaks.</p></li>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 9 · ★★★★</strong> A stuck training job: when one
+<p><strong>Practice 10 · ★★★★</strong> A stuck training job: when one
 rank skips a backward pass</p>
 </div>
 <p><span id="ch12:p06" data-label="ch12:p06"></span> A DDP smoke test (a
@@ -5292,7 +5328,7 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb388-1"><a 
 </div>
 <p>With three normal call lists (20 calls each) and the call list of
 rank 3 (16 calls), the function returns
-<code>(16, {0: (’allreduce’, 25000000), 1: ..., 2: ..., 3: ’MISSING’})</code>.
+<code>(16, {0: ('allreduce', 25000000), 1: ..., 2: ..., 3: 'MISSING'})</code>.
 That means only rank 3 is MISSING at position 16.</p>
 <p>The function also finds a different kind of call. Comparing
 <code>[("allreduce",100),("allgather",50)]</code> with
@@ -5359,7 +5395,7 @@ fires. The fixed run ends with PASS on every rank.</p>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 10 · ★★★★</strong> 70B on 64 GPUs: step time for
+<p><strong>Practice 11 · ★★★★</strong> 70B on 64 GPUs: step time for
 seven (tp, pp, dp) choices</p>
 </div>
 <p><span id="ch12:p07" data-label="ch12:p07"></span> Section <a
@@ -5751,33 +5787,16 @@ NVSHMEM on your target workload.</p>
 </section>
 <section id="ch12:bridge" class="level2">
 <h2>12. Bridge to the next chapter</h2>
-<p>Across Chapters 1 through 14, one roofline question has governed
-every layer of the stack—is execution limited by compute, bytes, or
-launch/network latency?</p>
-<ul>
-<li><p>Express layouts, swizzles, async TMA/<code>mbarrier</code>
-pipelines, and Blackwell <code>tcgen05</code>/TMEM kernels directly in
-CuTe Python and tile DSLs (Chapters 2–13).</p></li>
-<li><p>Diagnose hardware stalls, bank conflicts, and register pressure
-with PTX/SASS inspection (Chapter 4), Nsight Compute and
-<code>compute-sanitizer</code> (Chapter 5), and bank-conflict analysis
-(Chapter 6).</p></li>
-<li><p>Size multi-GPU training and inference
-serving—ZeRO/FSDP/TP/PP/CP/EP traffic, FIFO overlap, symmetric-memory
-kernels, PagedAttention, and <code>CUDAGraph</code> decode—from bytes
-and bandwidth.</p></li>
-</ul>
-<p>Next in Part VII, <a href="ch15.html#ch15">Chapter 15</a> combines this
-chapter’s expert parallelism, stream overlap, and CUDA Graph invariants
-with Chapter 9’s <code>tcgen05</code> Ultra instructions to build
-Mixture-of-Experts routing, ragged token permutation, dual-level
-<code>NVFP4</code>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>=</mo><mn>96</mn></mrow><annotation encoding="application/x-tex">K = 96</annotation></semantics></math>)
-quantization, and grouped GEMM on Blackwell B300—before Part VIII closes
-the book with persistent megakernels (<a href="ch16.html#ch16">Chapter 16</a>)
-and GPU compiler internals plus the full-book capstones (<a
-href="ch17.html#ch17">Chapter 17</a>; <a href="ch17.html#ch12:retro">section
-12.2</a>).</p>
+<p>With expert parallelism, a rank can receive a different number of
+tokens on every step. Two ranks may send the same number of bytes and
+still finish at different times if one receives many small expert
+batches. <a href="ch15.html#ch15">Chapter 15</a> follows a token from dispatch
+through padded groups to the weighted result, using Blackwell’s
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>=</mo><mn>96</mn></mrow><annotation encoding="application/x-tex">K=96</annotation></semantics></math>
+<code>NVFP4</code> instructions. <a href="ch16.html#ch16">Chapter 16</a> asks how
+to schedule the uneven work. The <a href="ch17.html#ch17">final chapter</a>
+returns to the compiler and the <a href="ch17.html#ch12:retro">review
+checklist</a>.</p>
 </section>
 <section id="ch12:further" class="level2">
 <h2>13. Further reading</h2>
@@ -5875,7 +5894,6 @@ data-reference="ch12:cuda-graphs-the-fix-when-many-small-">6.4</a>).</p>
 </main>
 <script src="../nav.js"></script>
 <script src="../web/visuals/draw.js"></script>
-<script src="../web/visuals/c14-link.js"></script>
 <script src="../web/visuals/c14-ring.js"></script>
 <script src="../web/visuals/c14-order.js"></script>
 <script src="../web/visuals/c14-sharding.js"></script>

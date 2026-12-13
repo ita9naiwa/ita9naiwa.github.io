@@ -14,15 +14,12 @@ class="chapter-title">Building Asynchronous Pipelines</span></h1>
 <p><em>Overlapping TMA transfers and compute with barriers and warp
 specialization</em></p>
 <div class="chapterlead">
-<p>Chapter 6 designed bank-conflict-free swizzled tiles in shared memory
-and Chapter 7 built the GEMM ladder up to Tensor Cores; the next
-question is whether the next tile has already arrived in shared memory
-when the current Tensor Core math finishes. Because B300 Tensor Cores
-retire tiles far faster than HBM delivers them, overlapping copies with
-math sets kernel throughput—built here in CuTe Python from TMA,
-<code>mbarrier</code> phase-flip synchronization, circular buffers, warp
-specialization, and persistent kernels so you can derive
-<code>PipelineTmaAsync</code> and diagnose parity deadlocks by hand.</p>
+<p>Suppose a GEMM finishes reading a tile just as the next copy arrives.
+A pipeline has to answer two questions. Has the copy finished writing
+the next tile? Has the last reader finished with the old one? We will
+track those events separately in a circular buffer. The same trace
+explains the two barriers in CuTe Python’s <code>PipelineTmaAsync</code>
+and what can go wrong when the stage index wraps.</p>
 </div>
 <div class="objectives">
 <p><strong>After this chapter you can</strong></p>
@@ -49,7 +46,7 @@ swizzle span), and compute per-stage <code>tx_count</code>
 <li><p>Construct the stage and parity schedule of an
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>S</mi><annotation encoding="application/x-tex">S</annotation></semantics></math>-stage
 full/empty circular buffer, derive
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi>min</mi></msub><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>,</mo><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">⌉</mo></mrow><annotation encoding="application/x-tex">S_{\min} = \lceil (t_{\text{load}} + t_{\text{mma}}) / \max(t_{\text{mma}}, t_{\text{xfer}}) \rceil</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi mathvariant="normal">min</mi></msub><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>,</mo><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">⌉</mo></mrow><annotation encoding="application/x-tex">S_{\min} = \lceil (t_{\text{load}} + t_{\text{mma}}) / \max(t_{\text{mma}}, t_{\text{xfer}}) \rceil</annotation></semantics></math>
 from Little’s law, and fit it inside the SMEM budget.</p></li>
 <li><p>Size warp-specialized producer/consumer roles,
 <code>arch.warpgroup_reg_dealloc</code>/<code>alloc</code>
@@ -80,17 +77,23 @@ persistent
 rings—was compiled and verified on NVIDIA B300 (<code>sm_103a</code>,
 <code>nvidia-cutlass-dsl 4.9.0</code>).</p>
 </div>
-<div class="callout callout-tip">
+<div class="callout callout-info">
 <div class="callout-title">
-<p><strong>Earlier chapters this one uses</strong></p>
+<p><strong>When can a buffer be reused?</strong></p>
 </div>
-<p>Prerequisites: Little’s law (<a href="ch01.html#ch01:latency-hiding">Chapter
-1, section 5</a>); CuTe layouts (<a href="ch02.html#ch05">Chapter 2</a>);
-<code>cp.async</code>, memory proxies, and <code>mbarrier</code> basics
-(<a href="ch04.html#ch03:cp-async">Chapter 4, sections 6–8</a>); TMA XOR swizzle
-modes (<a href="ch06.html#ch06:tma-modes">Chapter 6, section 8</a>); and double
-buffering plus <code>make_tiled_mma</code> Tensor Cores (<a
-href="ch07.html#ch04:step8">Chapter 7, sections 8–9</a>).</p>
+<p>In the <a href="ch07.html#ch04:step8">two-buffer GEMM</a> from Chapter 7, the
+matrix multiply reads tile 0 from one buffer while the next copy fills
+the other. Tile 2 will go back into the first buffer. Finishing the copy
+of tile 1 tells us nothing about whether the multiply has finished
+reading tile 0.</p>
+<p>Keep track of a buffer’s address and its owner separately. A <a
+href="ch02.html#ch05">layout</a> maps a tile coordinate to an offset. A <a
+href="ch06.html#ch06:tma-modes">swizzle</a> rearranges those offsets across
+shared-memory banks. The <a href="ch04.html#ch03:cp-async">copy and
+synchronization instructions</a> determine when another warp may use the
+data. More buffers let us keep more bytes in flight, as <a
+href="ch01.html#ch01:latency-hiding">Little’s law</a> suggests. Each one also
+takes shared memory away from other resident thread blocks.</p>
 </div>
 <section id="ch07:intuition" class="level2">
 <h2>1. Intuition: why do we need an asynchronous pipeline?</h2>
@@ -120,7 +123,7 @@ engines: while the <strong>consumer</strong> computes on tile
 the <strong>producer</strong> prefetches tile
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">k + 1</annotation></semantics></math>
 into another stage so each steady-state step takes
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>,</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\max(t_{\text{load}}, t_{\text{mma}})</annotation></semantics></math>.
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>,</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\max(t_{\text{load}}, t_{\text{mma}})</annotation></semantics></math>.
 Only tile 0’s 300-unit load remains exposed, cutting runtime to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>500</mn><mo>×</mo><mn>64</mn><mo>+</mo><mn>300</mn><mo>=</mo><mtext mathvariant="bold">𝟑𝟐,𝟑𝟎𝟎 𝐮𝐧𝐢𝐭𝐬</mtext></mrow><annotation encoding="application/x-tex">500 \times 64 + 300 = \textbf{32,300 units}</annotation></semantics></math>—<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.59</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">1.59\times</annotation></semantics></math>
 faster
@@ -168,14 +171,14 @@ clusters.</p></li>
 <p>A stage stays occupied from TMA issue until consumer release for
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub></mrow><annotation encoding="application/x-tex">t_{\text{load}} + t_{\text{mma}}</annotation></semantics></math>
 units, while steady-state execution retires one tile every
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>,</mo><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\max(t_{\text{mma}}, t_{\text{xfer}})</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>,</mo><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\max(t_{\text{mma}}, t_{\text{xfer}})</annotation></semantics></math>
 units (where
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><annotation encoding="application/x-tex">t_{\text{xfer}}</annotation></semantics></math>
 is minimum inter-tile transfer time). By Little’s law
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>L</mi><mo>=</mo><mi>λ</mi><mi>W</mi></mrow><annotation encoding="application/x-tex">L = \lambda W</annotation></semantics></math>:
 average items in flight equal throughput times residence time), hiding
 latency requires
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌈</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>,</mo><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">⌉</mo></mrow><annotation encoding="application/x-tex">\lceil (t_{\text{load}} + t_{\text{mma}}) / \max(t_{\text{mma}}, t_{\text{xfer}}) \rceil</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌈</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>,</mo><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">⌉</mo></mrow><annotation encoding="application/x-tex">\lceil (t_{\text{load}} + t_{\text{mma}}) / \max(t_{\text{mma}}, t_{\text{xfer}}) \rceil</annotation></semantics></math>
 stages—derived in section <a href="#ch07:stages"
 data-reference-type="ref" data-reference="ch07:stages">6</a> and
 verified in the interactive lab.</p>
@@ -188,17 +191,12 @@ limits</h2>
 <code>LDGSTS</code>) to copy 4, 8, or 16 B directly from GMEM to SMEM
 without staging through registers (fastest at 128 B alignment; 16 B
 supports L1-cached <code>.ca</code> or L1-bypassing <code>.cg</code>,
-whereas 4 B and 8 B support only <code>.ca</code>). Even so, moving one
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">128 \times 64</annotation></semantics></math>
-BF16 tile (16,384 B) in 16 B chunks requires 1,024 instructions—8
-address calculations per thread across 128 threads.</p>
-<figure id="c08-chunks" class="visual">
-<img src="../figures/c08-chunks.png"
-alt="A 16 KiB input split into 16-byte copies requires 1,024 per-thread transfers. With 128 participating threads, each thread handles eight chunks." />
-<figcaption aria-hidden="true">A 16 KiB input split into 16-byte copies
-requires 1,024 per-thread transfers. With 128 participating threads,
-each thread handles eight chunks.</figcaption>
-</figure>
+whereas 4 B and 8 B support only <code>.ca</code>). A
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">128\times64</annotation></semantics></math>
+BF16 tile contains 16,384 B. With 16 B per copy, 128 participating
+threads each compute eight addresses and issue eight copies. The 1,024
+copies count individual lane operations. A warp can issue 32 of them
+together.</p>
 <p>Below is a 2-stage double buffer in CuTe Python using
 <code>cpasync.CopyG2SOp()</code>,
 <code>arch.cp_async_commit_group()</code>, and
@@ -879,7 +877,7 @@ tx is -12,288. It never reaches 0, so the kernel hangs.</p>
 <p>A newly initialized barrier starts with phase bit 0 (even phases have
 parity 0; odd phases have parity 1), and <strong>try_wait.parity(P)
 returns true iff the barrier’s current phase bit differs from P</strong>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">phase</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow><mo stretchy="false" form="postfix">)</mo><mo>≠</mo><mi>P</mi></mrow><annotation encoding="application/x-tex">(\text{phase} \bmod 2) \neq P</annotation></semantics></math>):</p>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">phase</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow><mo stretchy="false" form="postfix">)</mo><mo>≠</mo><mi>P</mi></mrow><annotation encoding="application/x-tex">(\text{phase} \bmod 2) \neq P</annotation></semantics></math>):</p>
 <ul>
 <li><p>After <code>init</code> (phase bit 0): <code>parity(0)</code> is
 false (phase 0 still running), whereas <code>parity(1)</code> is
@@ -1063,17 +1061,18 @@ and tile box sizes into a 64 B constant-memory hardware <strong>tensor
 map</strong> descriptor (under the hood, the CUDA Driver ABI
 <code>cuTensorMapEncodeTiled</code> populates a 64 B
 <code>CUtensorMap</code> struct in fastest-dimension-first order so all
-threads share one read-only constant-memory descriptor). Hardware
-non-innermost byte strides must be multiples of 16 B (e.g., row-major
-FP32 requires width
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">N \bmod 4 = 0</annotation></semantics></math>):
-a BF16 tensor of width
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>=</mo><mn>4100</mn></mrow><annotation encoding="application/x-tex">K = 4100</annotation></semantics></math>
-has row stride
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4100</mn><mo>×</mo><mn>2</mn><mo>=</mo><mn>8</mn><mo>,</mo><mn>200</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">4100 \times 2 = 8,200\text{ B}</annotation></semantics></math>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mo>,</mo><mn>200</mn><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>16</mn></mrow><mo>≠</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">8,200 \bmod 16 \neq 0</annotation></semantics></math>)
-and fails descriptor encoding until its contiguous dimension is padded
-to a multiple of 8 elements (16 B).</p>
+threads share one read-only constant-memory descriptor). The descriptor
+records logical dimensions and physical byte strides separately. Each
+non-innermost stride must be a multiple of 16 B. A packed FP32 row
+therefore needs a width divisible by four.</p>
+<p>For BF16 with
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>=</mo><mn>4100</mn></mrow><annotation encoding="application/x-tex">K=4100</annotation></semantics></math>,
+a packed row takes 8,200 B, eight bytes short of the next 16 B boundary.
+Set the pitch to 8,208 B (4,104 BF16 slots) and keep the logical width
+at 4,100. The last 64-element box starts at column 4,096. Four elements
+are in bounds. TMA zero-fills the other 60, including the four positions
+that fall in the physical padding. If the descriptor instead advertised
+a width of 4,104, those four positions would be read as data.</p>
 <figure id="c08-tma-tail" class="visual">
 <img src="../figures/c08-tma-tail.png"
 alt="At K = 4100 the padded BF16 pitch is 8208 bytes. Each row of the last TMA box holds four data values and 60 zeros, including the padding positions." />
@@ -1282,9 +1281,15 @@ Check the batch stride: 4,096 x 8,208 B = 33,619,968 B.</p>
 <p>Store the data with a row width of 4,104 elements. The extra elements
 are padding. Keep <code>globalDim[0]</code> = 4,100, the real column
 count, because the edge handling uses it.</p>
-<p>If you cannot change the tensor width, fall back to the
-<code>cp.async</code> path from section <a href="#ch07:cp-async"
-data-reference-type="ref" data-reference="ch07:cp-async">2</a>.</p>
+<p>In <a href="ch07.html#ch04:p06">Chapter 7</a>, padding to 4,128 also filled a
+32-element K tile. Here the tensor map only needs a legal stride. The
+logical width stays 4,100, so the last 64-element box contains four
+valid columns and TMA zero-fills the rest. If the pitch must stay at
+8,200 B, the <a href="ch04.html#ch03:p05">smaller-copy option</a> applies. With
+an aligned base, every row starts on an 8 B boundary. Use
+<code>cp.async.ca</code> with 8 B pieces and guard the tail (section <a
+href="#ch07:cp-async" data-reference-type="ref"
+data-reference="ch07:cp-async">2</a>).</p>
 <p><strong>(c)</strong> Take <code>{128, 128}</code> first. Each value
 is 128, which is within the limit of 256, so the first rule passes.</p>
 <p>But the inner box is 128 x 2 B = <strong>256 B</strong>.</p>
@@ -1505,7 +1510,7 @@ maps tile
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>B</mi><annotation encoding="application/x-tex">B</annotation></semantics></math>
 blocks) to stage
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mi>S</mi></mrow></mrow><annotation encoding="application/x-tex">k \bmod S</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mi>S</mi></mrow></mrow><annotation encoding="application/x-tex">k \bmod S</annotation></semantics></math>,
 tile 4 reuses stage 0 and must not overwrite tile 0 before consumers
 finish reading it. <code>cutlass.pipeline.PipelineTmaAsync</code>
 manages an
@@ -1688,9 +1693,9 @@ In closed form at iteration
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math>:</p>
 <ul>
 <li><p><strong>stage:</strong>
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">stage</mtext><mi>k</mi></msub><mo>=</mo><mi>k</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mi>S</mi></mrow></mrow><annotation encoding="application/x-tex">\text{stage}_k = k \bmod S</annotation></semantics></math></p></li>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">stage</mtext><mi>k</mi></msub><mo>=</mo><mi>k</mi><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mi>S</mi></mrow></mrow><annotation encoding="application/x-tex">\text{stage}_k = k \bmod S</annotation></semantics></math></p></li>
 <li><p><strong>consumer parity:</strong>
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>p</mi><mtext mathvariant="normal">cons</mtext></msub><mo stretchy="false" form="prefix">(</mo><mi>k</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mi>k</mi><mi>/</mi><mi>S</mi><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow></mrow><annotation encoding="application/x-tex">p_{\text{cons}}(k) = \lfloor k / S \rfloor \bmod 2</annotation></semantics></math></p></li>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>p</mi><mtext mathvariant="normal">cons</mtext></msub><mo stretchy="false" form="prefix">(</mo><mi>k</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mi>k</mi><mi>/</mi><mi>S</mi><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow></mrow><annotation encoding="application/x-tex">p_{\text{cons}}(k) = \lfloor k / S \rfloor \bmod 2</annotation></semantics></math></p></li>
 <li><p><strong>producer parity:</strong>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>p</mi><mtext mathvariant="normal">prod</mtext></msub><mo stretchy="false" form="prefix">(</mo><mi>k</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><msub><mi>p</mi><mtext mathvariant="normal">cons</mtext></msub><mo stretchy="false" form="prefix">(</mo><mi>k</mi><mo stretchy="false" form="postfix">)</mo><mo>⊕</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">p_{\text{prod}}(k) = p_{\text{cons}}(k) \oplus 1</annotation></semantics></math>
 (opposite bit of consumer parity, where
@@ -1711,7 +1716,7 @@ vs. <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantic
 on lap 1).</p></li>
 <li><p><strong>Mid-lap 2
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>S</mi><mo>=</mo><mn>4</mn><mo>,</mo><mspace width="0.278em"></mspace><mi>k</mi><mo>=</mo><mn>11</mn></mrow><annotation encoding="application/x-tex">S = 4,\; k = 11</annotation></semantics></math>):</strong>
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>11</mn><mo>=</mo><mn>2</mn><mo>⋅</mo><mn>4</mn><mo>+</mo><mn>3</mn><mo>→</mo><msub><mtext mathvariant="normal">stage</mtext><mn>11</mn></msub><mo>=</mo><mn>3</mn><mo>,</mo><mspace width="0.278em"></mspace><msub><mi>p</mi><mtext mathvariant="normal">cons</mtext></msub><mo>=</mo><mn>2</mn><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow><mo>=</mo><mn>0</mn><mo>,</mo><mspace width="0.278em"></mspace><msub><mi>p</mi><mtext mathvariant="normal">prod</mtext></msub><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">11 = 2 \cdot 4 + 3 \to \text{stage}_{11} = 3,\; p_{\text{cons}} = 2 \bmod 2 = 0,\; p_{\text{prod}} = 1</annotation></semantics></math>.</p></li>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>11</mn><mo>=</mo><mn>2</mn><mo>⋅</mo><mn>4</mn><mo>+</mo><mn>3</mn><mo>→</mo><msub><mtext mathvariant="normal">stage</mtext><mn>11</mn></msub><mo>=</mo><mn>3</mn><mo>,</mo><mspace width="0.278em"></mspace><msub><mi>p</mi><mtext mathvariant="normal">cons</mtext></msub><mo>=</mo><mn>2</mn><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow><mo>=</mo><mn>0</mn><mo>,</mo><mspace width="0.278em"></mspace><msub><mi>p</mi><mtext mathvariant="normal">prod</mtext></msub><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">11 = 2 \cdot 4 + 3 \to \text{stage}_{11} = 3,\; p_{\text{cons}} = 2 \bmod 2 = 0,\; p_{\text{prod}} = 1</annotation></semantics></math>.</p></li>
 </ul>
 <p>For
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>S</mi><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">S = 4</annotation></semantics></math>
@@ -1777,24 +1782,27 @@ across
 </tbody>
 </table>
 </div>
-<p>At
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">k = 4</annotation></semantics></math>,
-stage 0 re-enters with producer parity 0 on <code>empty[0]</code> and
-consumer parity 1 on <code>full[0]</code>, separating
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">k = 4</annotation></semantics></math>
-from
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">k = 0</annotation></semantics></math>;
-although
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">k = 0</annotation></semantics></math>
-and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">k = 8</annotation></semantics></math>
-share identical table entries, <code>empty[0]</code> keeps the producer
-at most
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>S</mi><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">S = 4</annotation></semantics></math>
-tiles ahead so they are never live simultaneously (Figures <a
-href="#ch07-fig03" data-reference-type="ref"
-data-reference="ch07-fig03">3</a> and <a href="#ch07-fig04"
-data-reference-type="ref" data-reference="ch07-fig04">4</a>).</p>
+<p>Read columns 0, 4 and 8 together (Figures <a href="#ch07-fig03"
+data-reference-type="ref" data-reference="ch07-fig03">3</a> and <a
+href="#ch07-fig04" data-reference-type="ref"
+data-reference="ch07-fig04">4</a>). At tile 4 the producer waits with
+parity 0 on <code>empty[0]</code> and the consumer with parity 1 on
+<code>full[0]</code>. At tile 8 both bits return to their initial
+values.</p>
+<div class="practice quickdrill">
+<div class="practice-title">
+<p><strong>Quick Drill 4 · ★★</strong> Can tile 8 overtake tile 4?</p>
+</div>
+<p>Tile 4 has filled stage 0. Its consumer is still reading. The other
+three stages are free. Can the producer put tile 8 into stage 0 because
+its parity matches tile 0?</p>
+<details class="solution"><summary>Solution</summary>
+<p>No. Tile 8 must acquire <code>empty[0]</code> with parity 1. The
+release of tile 0 advanced that barrier to bit 1, where it stays until
+the consumer releases tile 4. Only then does the bit flip to 0 and the
+wait succeed. A free slot elsewhere cannot satisfy this wait.</p>
+</details>
+</div>
 <figure id="c08-wrap" class="visual">
 <img src="../figures/c08-wrap.png"
 alt="Tiles 0, 4 and 8 reuse stage 0. The consumer waits with alternating full-barrier parity and the producer uses the opposite empty-barrier parity." />
@@ -1944,14 +1952,14 @@ because
 exceeds two tiles in flight. Every row follows one three-line
 recurrence:</p>
 <div class="formula">
-<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">start</mtext><mi>k</mi></msub><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">start</mtext><mrow><mi>k</mi><mo>−</mo><mn>1</mn></mrow></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mtext mathvariant="normal">mmaDone</mtext><mrow><mi>k</mi><mo>−</mo><mi>S</mi></mrow></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\text{start}_{k} = \max(\text{start}_{k-1},\, \text{mmaDone}_{k-S})</annotation></semantics></math>(issue
+<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">start</mtext><mi>k</mi></msub><mo>=</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">start</mtext><mrow><mi>k</mi><mo>−</mo><mn>1</mn></mrow></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mtext mathvariant="normal">mmaDone</mtext><mrow><mi>k</mi><mo>−</mo><mi>S</mi></mrow></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\text{start}_{k} = \max(\text{start}_{k-1},\, \text{mmaDone}_{k-S})</annotation></semantics></math>(issue
 only when the slot is empty;
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">start</mtext><mi>k</mi></msub><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">\text{start}_{k} = 0</annotation></semantics></math>
 if
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>&lt;</mo><mi>S</mi></mrow><annotation encoding="application/x-tex">k &lt; S</annotation></semantics></math>)<br />
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">arrive</mtext><mi>k</mi></msub><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">start</mtext><mi>k</mi></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mtext mathvariant="normal">arrive</mtext><mrow><mi>k</mi><mo>−</mo><mn>1</mn></mrow></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\text{arrive}_{k} = \max(\text{start}_{k} + t_{\text{load}},\, \text{arrive}_{k-1} + t_{\text{xfer}})</annotation></semantics></math>(the
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">arrive</mtext><mi>k</mi></msub><mo>=</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">start</mtext><mi>k</mi></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mtext mathvariant="normal">arrive</mtext><mrow><mi>k</mi><mo>−</mo><mn>1</mn></mrow></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\text{arrive}_{k} = \max(\text{start}_{k} + t_{\text{load}},\, \text{arrive}_{k-1} + t_{\text{xfer}})</annotation></semantics></math>(the
 time when the phase of full ends)<br />
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">mmaStart</mtext><mi>k</mi></msub><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">arrive</mtext><mi>k</mi></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mtext mathvariant="normal">mmaDone</mtext><mrow><mi>k</mi><mo>−</mo><mn>1</mn></mrow></msub><mo stretchy="false" form="postfix">)</mo><mo>,</mo><mspace width="1.0em"></mspace><msub><mtext mathvariant="normal">mmaDone</mtext><mi>k</mi></msub><mo>=</mo><msub><mtext mathvariant="normal">mmaStart</mtext><mi>k</mi></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub></mrow><annotation encoding="application/x-tex">\text{mmaStart}_{k} = \max(\text{arrive}_{k},\, \text{mmaDone}_{k-1}),\quad \text{mmaDone}_{k} = \text{mmaStart}_{k} + t_{\text{mma}}</annotation></semantics></math>(release
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">mmaStart</mtext><mi>k</mi></msub><mo>=</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">arrive</mtext><mi>k</mi></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mtext mathvariant="normal">mmaDone</mtext><mrow><mi>k</mi><mo>−</mo><mn>1</mn></mrow></msub><mo stretchy="false" form="postfix">)</mo><mo>,</mo><mspace width="1.0em"></mspace><msub><mtext mathvariant="normal">mmaDone</mtext><mi>k</mi></msub><mo>=</mo><msub><mtext mathvariant="normal">mmaStart</mtext><mi>k</mi></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub></mrow><annotation encoding="application/x-tex">\text{mmaStart}_{k} = \max(\text{arrive}_{k},\, \text{mmaDone}_{k-1}),\quad \text{mmaDone}_{k} = \text{mmaStart}_{k} + t_{\text{mma}}</annotation></semantics></math>(release
 = the empty arrive)</p>
 </div>
 <p>Here
@@ -1969,9 +1977,9 @@ and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mtext mathvariant="normal">mmaStart</mtext><mi>k</mi></msub><annotation encoding="application/x-tex">\text{mmaStart}_k</annotation></semantics></math>
 waits for both data arrival and the preceding MMA (for
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">k = 2</annotation></semantics></math>:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">start</mtext><mn>2</mn></msub><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>0</mn><mo>,</mo><mn>10</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>10</mn></mrow><annotation encoding="application/x-tex">\text{start}_2 = \max(0, 10) = 10</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">arrive</mtext><mn>2</mn></msub><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>18</mn><mo>,</mo><mn>8</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>18</mn></mrow><annotation encoding="application/x-tex">\text{arrive}_2 = \max(18, 8) = 18</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">mmaStart</mtext><mn>2</mn></msub><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>18</mn><mo>,</mo><mn>12</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>18</mn></mrow><annotation encoding="application/x-tex">\text{mmaStart}_2 = \max(18, 12) = 18</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">start</mtext><mn>2</mn></msub><mo>=</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>0</mn><mo>,</mo><mn>10</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>10</mn></mrow><annotation encoding="application/x-tex">\text{start}_2 = \max(0, 10) = 10</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">arrive</mtext><mn>2</mn></msub><mo>=</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>18</mn><mo>,</mo><mn>8</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>18</mn></mrow><annotation encoding="application/x-tex">\text{arrive}_2 = \max(18, 8) = 18</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">mmaStart</mtext><mn>2</mn></msub><mo>=</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>18</mn><mo>,</mo><mn>12</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>18</mn></mrow><annotation encoding="application/x-tex">\text{mmaStart}_2 = \max(18, 12) = 18</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">mmaDone</mtext><mn>2</mn></msub><mo>=</mo><mn>20</mn></mrow><annotation encoding="application/x-tex">\text{mmaDone}_2 = 20</annotation></semantics></math>).</p>
 </section>
 <section id="ch07:derivation-of-the-minimum-stage-coun" class="level3">
@@ -1996,18 +2004,18 @@ and require
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>≤</mo><mi>S</mi><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub></mrow><annotation encoding="application/x-tex">t_{\text{load}} + t_{\text{mma}} \le S t_{\text{xfer}}</annotation></semantics></math>.
 Combining both regimes yields <strong>Little’s law</strong>:</p>
 <div class="formula">
-<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi>min</mi></msub><mo>=</mo><mrow><mo stretchy="true" form="prefix">⌈</mo><mstyle displaystyle="true"><mfrac><mrow><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub></mrow><mrow><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow></mfrac></mstyle><mo stretchy="true" form="postfix">⌉</mo></mrow><mspace width="1.0em"></mspace><mo minsize="180%" maxsize="180%" stretchy="true" form="prefix">|</mo><mspace width="1.0em"></mspace><msub><mi>T</mi><mi>min</mi></msub><mo>=</mo><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>+</mo><mo stretchy="false" form="prefix">(</mo><mi>N</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">S_{\min} = \left\lceil \dfrac{t_{\text{load}} + t_{\text{mma}}}{\max(t_{\text{mma}},\, t_{\text{xfer}})} \right\rceil \quad\Big|\quad T_{\min} = t_{\text{load}} + t_{\text{mma}} + (N - 1)\max(t_{\text{mma}},\, t_{\text{xfer}})</annotation></semantics></math></p>
+<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi mathvariant="normal">min</mi></msub><mo>=</mo><mrow><mo stretchy="true" form="prefix">⌈</mo><mstyle displaystyle="true"><mfrac><mrow><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub></mrow><mrow><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow></mfrac></mstyle><mo stretchy="true" form="postfix">⌉</mo></mrow><mspace width="1.0em"></mspace><mo minsize="180%" maxsize="180%" stretchy="true" form="prefix">|</mo><mspace width="1.0em"></mspace><msub><mi>T</mi><mi mathvariant="normal">min</mi></msub><mo>=</mo><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>+</mo><mo stretchy="false" form="prefix">(</mo><mi>N</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">S_{\min} = \left\lceil \dfrac{t_{\text{load}} + t_{\text{mma}}}{\max(t_{\text{mma}},\, t_{\text{xfer}})} \right\rceil \quad\Big|\quad T_{\min} = t_{\text{load}} + t_{\text{mma}} + (N - 1)\max(t_{\text{mma}},\, t_{\text{xfer}})</annotation></semantics></math></p>
 </div>
 <ul>
 <li><p><strong>Compute-paced
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>=</mo><mn>8</mn><mo>,</mo><mspace width="0.278em"></mspace><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>=</mo><mn>2</mn><mo>,</mo><mspace width="0.278em"></mspace><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo>=</mo><mn>0</mn><mo>,</mo><mspace width="0.278em"></mspace><mi>N</mi><mo>=</mo><mn>6</mn></mrow><annotation encoding="application/x-tex">t_{\text{load}} = 8,\; t_{\text{mma}} = 2,\; t_{\text{xfer}} = 0,\; N = 6</annotation></semantics></math>):</strong>
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi>min</mi></msub><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><mn>10</mn><mi>/</mi><mn>2</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mtext mathvariant="bold">𝟓 𝐬𝐭𝐚𝐠𝐞𝐬</mtext><mo>,</mo><mspace width="0.278em"></mspace><msub><mi>T</mi><mi>min</mi></msub><mo>=</mo><mn>8</mn><mo>+</mo><mn>2</mn><mo>+</mo><mn>5</mn><mo>⋅</mo><mn>2</mn><mo>=</mo><mtext mathvariant="bold">𝟐𝟎 𝐮𝐧𝐢𝐭𝐬</mtext></mrow><annotation encoding="application/x-tex">S_{\min} = \lceil 10 / 2 \rceil = \textbf{5 stages},\; T_{\min} = 8 + 2 + 5 \cdot 2 = \textbf{20 units}</annotation></semantics></math>.</p></li>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi mathvariant="normal">min</mi></msub><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><mn>10</mn><mi>/</mi><mn>2</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mtext mathvariant="bold">𝟓 𝐬𝐭𝐚𝐠𝐞𝐬</mtext><mo>,</mo><mspace width="0.278em"></mspace><msub><mi>T</mi><mi mathvariant="normal">min</mi></msub><mo>=</mo><mn>8</mn><mo>+</mo><mn>2</mn><mo>+</mo><mn>5</mn><mo>⋅</mo><mn>2</mn><mo>=</mo><mtext mathvariant="bold">𝟐𝟎 𝐮𝐧𝐢𝐭𝐬</mtext></mrow><annotation encoding="application/x-tex">S_{\min} = \lceil 10 / 2 \rceil = \textbf{5 stages},\; T_{\min} = 8 + 2 + 5 \cdot 2 = \textbf{20 units}</annotation></semantics></math>.</p></li>
 <li><p><strong>Bandwidth-paced
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>=</mo><mn>8</mn><mo>,</mo><mspace width="0.278em"></mspace><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>=</mo><mn>2</mn><mo>,</mo><mspace width="0.278em"></mspace><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo>=</mo><mn>4</mn><mo>,</mo><mspace width="0.278em"></mspace><mi>N</mi><mo>=</mo><mn>6</mn></mrow><annotation encoding="application/x-tex">t_{\text{load}} = 8,\; t_{\text{mma}} = 2,\; t_{\text{xfer}} = 4,\; N = 6</annotation></semantics></math>):</strong>
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi>min</mi></msub><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><mn>10</mn><mi>/</mi><mn>4</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mtext mathvariant="bold">𝟑 𝐬𝐭𝐚𝐠𝐞𝐬</mtext><mo>,</mo><mspace width="0.278em"></mspace><msub><mi>T</mi><mi>min</mi></msub><mo>=</mo><mn>8</mn><mo>+</mo><mn>2</mn><mo>+</mo><mn>5</mn><mo>⋅</mo><mn>4</mn><mo>=</mo><mtext mathvariant="bold">𝟑𝟎 𝐮𝐧𝐢𝐭𝐬</mtext></mrow><annotation encoding="application/x-tex">S_{\min} = \lceil 10 / 4 \rceil = \textbf{3 stages},\; T_{\min} = 8 + 2 + 5 \cdot 4 = \textbf{30 units}</annotation></semantics></math>.</p></li>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi mathvariant="normal">min</mi></msub><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><mn>10</mn><mi>/</mi><mn>4</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mtext mathvariant="bold">𝟑 𝐬𝐭𝐚𝐠𝐞𝐬</mtext><mo>,</mo><mspace width="0.278em"></mspace><msub><mi>T</mi><mi mathvariant="normal">min</mi></msub><mo>=</mo><mn>8</mn><mo>+</mo><mn>2</mn><mo>+</mo><mn>5</mn><mo>⋅</mo><mn>4</mn><mo>=</mo><mtext mathvariant="bold">𝟑𝟎 𝐮𝐧𝐢𝐭𝐬</mtext></mrow><annotation encoding="application/x-tex">S_{\min} = \lceil 10 / 4 \rceil = \textbf{3 stages},\; T_{\min} = 8 + 2 + 5 \cdot 4 = \textbf{30 units}</annotation></semantics></math>.</p></li>
 <li><p><strong>Off-by-one trap
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>=</mo><mn>12</mn><mo>,</mo><mspace width="0.278em"></mspace><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>=</mo><mn>3</mn><mo>,</mo><mspace width="0.278em"></mspace><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo>=</mo><mn>0</mn><mo>,</mo><mspace width="0.278em"></mspace><mi>N</mi><mo>=</mo><mn>50</mn></mrow><annotation encoding="application/x-tex">t_{\text{load}} = 12,\; t_{\text{mma}} = 3,\; t_{\text{xfer}} = 0,\; N = 50</annotation></semantics></math>):</strong>
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi>min</mi></msub><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><mn>15</mn><mi>/</mi><mn>3</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mtext mathvariant="bold">𝟓 𝐬𝐭𝐚𝐠𝐞𝐬</mtext><mo>,</mo><mspace width="0.278em"></mspace><msub><mi>T</mi><mi>min</mi></msub><mo>=</mo><mn>12</mn><mo>+</mo><mn>3</mn><mo>+</mo><mn>49</mn><mo>⋅</mo><mn>3</mn><mo>=</mo><mtext mathvariant="bold">𝟏𝟔𝟐 𝐮𝐧𝐢𝐭𝐬</mtext></mrow><annotation encoding="application/x-tex">S_{\min} = \lceil 15 / 3 \rceil = \textbf{5 stages},\; T_{\min} = 12 + 3 + 49 \cdot 3 = \textbf{162 units}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi mathvariant="normal">min</mi></msub><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><mn>15</mn><mi>/</mi><mn>3</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mtext mathvariant="bold">𝟓 𝐬𝐭𝐚𝐠𝐞𝐬</mtext><mo>,</mo><mspace width="0.278em"></mspace><msub><mi>T</mi><mi mathvariant="normal">min</mi></msub><mo>=</mo><mn>12</mn><mo>+</mo><mn>3</mn><mo>+</mo><mn>49</mn><mo>⋅</mo><mn>3</mn><mo>=</mo><mtext mathvariant="bold">𝟏𝟔𝟐 𝐮𝐧𝐢𝐭𝐬</mtext></mrow><annotation encoding="application/x-tex">S_{\min} = \lceil 15 / 3 \rceil = \textbf{5 stages},\; T_{\min} = 12 + 3 + 49 \cdot 3 = \textbf{162 units}</annotation></semantics></math>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌈</mo><mn>12</mn><mi>/</mi><mn>3</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">\lceil 12 / 3 \rceil = 4</annotation></semantics></math>
 forgets the
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>+</mi><mn>1</mn></mrow><annotation encoding="application/x-tex">+1</annotation></semantics></math>
@@ -2016,9 +2024,9 @@ active stage).</p></li>
 <p>Dividing stage residence time
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub></mrow><annotation encoding="application/x-tex">t_{\text{load}} + t_{\text{mma}}</annotation></semantics></math>
 by steady-state inter-tile interval
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>,</mo><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\max(t_{\text{mma}}, t_{\text{xfer}})</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>,</mo><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\max(t_{\text{mma}}, t_{\text{xfer}})</annotation></semantics></math>
 gives
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi>min</mi></msub><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><mo stretchy="false" form="prefix">(</mo><mn>8</mn><mo>+</mo><mn>2</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mn>2</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mtext mathvariant="bold">𝟓 𝐬𝐭𝐚𝐠𝐞𝐬</mtext></mrow><annotation encoding="application/x-tex">S_{\min} = \lceil (8 + 2) / 2 \rceil = \textbf{5 stages}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi mathvariant="normal">min</mi></msub><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><mo stretchy="false" form="prefix">(</mo><mn>8</mn><mo>+</mo><mn>2</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mn>2</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mtext mathvariant="bold">𝟓 𝐬𝐭𝐚𝐠𝐞𝐬</mtext></mrow><annotation encoding="application/x-tex">S_{\min} = \lceil (8 + 2) / 2 \rceil = \textbf{5 stages}</annotation></semantics></math>
 (reducing at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">t_{\text{xfer}} = 0</annotation></semantics></math>
 to
@@ -2029,7 +2037,7 @@ on 6 tiles, the recurrence yields <strong>60, 32, 24, 22, 20, and 20
 units</strong>, hitting the 20-unit bound first at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>S</mi><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">S = 5</annotation></semantics></math>
 (the steady-state formula is exact for
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>≥</mo><msub><mi>S</mi><mi>min</mi></msub><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">N \ge S_{\min} + 1</annotation></semantics></math>;
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>≥</mo><msub><mi>S</mi><mi mathvariant="normal">min</mi></msub><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">N \ge S_{\min} + 1</annotation></semantics></math>;
 at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>1</mn><mo>,</mo><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>=</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">N = 1, t_{\text{load}} = t_{\text{mma}} = 1</annotation></semantics></math>,
 1 stage suffices though the formula gives 2).</p>
@@ -2055,6 +2063,15 @@ prologue/drain tails, and can cut CTA/cluster occupancy.</p>
 </section>
 <section id="ch07:fitting-the-smem-budget" class="level3">
 <h3>6.3 Fitting the SMEM budget</h3>
+<p>Count allocations by lifetime. The CTA reserves one epilogue buffer
+for its final output. Each stage adds another pair of input tiles. With
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>S</mi><annotation encoding="application/x-tex">S</annotation></semantics></math>
+stages the total is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>B</mi><mrow><mi mathvariant="normal">f</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">x</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">d</mi></mrow></msub><mo>+</mo><mi>S</mi><msub><mi>B</mi><mrow><mi mathvariant="normal">s</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">g</mi><mi mathvariant="normal">e</mi></mrow></msub></mrow><annotation encoding="application/x-tex">B_{\mathrm{fixed}}+S B_{\mathrm{stage}}</annotation></semantics></math>,
+where the fixed term includes the epilogue. Add any per-stage barrier
+storage to the stage cost. A stage becomes readable when its
+<code>full</code> barrier completes. Only the readers’ release through
+<code>empty</code> lets the producer overwrite it.</p>
 <p>At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>b</mi><mi>M</mi></msub><mo>=</mo><mn>128</mn><mo>,</mo><msub><mi>b</mi><mi>N</mi></msub><mo>=</mo><mn>256</mn><mo>,</mo><msub><mi>b</mi><mi>K</mi></msub><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">b_M = 128, b_N = 256, b_K = 64</annotation></semantics></math>
 in BF16 (2 B/element), one
@@ -2074,16 +2091,19 @@ H100 (CC 9.0, Hopper Tuning Guide) provide 228 KiB/SM of SMEM;
 subtracting the 1 KiB runtime reservation leaves <strong>227 KiB =
 232,448 B/CTA</strong> opt-in (measured on B300), and reserving 32,768 B
 for the epilogue caps depth at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi>max</mi></msub><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>B</mi><mtext mathvariant="normal">SMEM,CTA</mtext></msub><mo>−</mo><msub><mi>B</mi><mtext mathvariant="normal">epilogue</mtext></msub><mo stretchy="false" form="postfix">)</mo><mi>/</mi><msub><mi>B</mi><mtext mathvariant="normal">stage</mtext></msub><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mo stretchy="false" form="prefix">(</mo><mn>232</mn><mo>,</mo><mn>448</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>−</mo><mn>32</mn><mo>,</mo><mn>768</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mn>49</mn><mo>,</mo><mn>152</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mn>4.06</mn><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mtext mathvariant="bold">𝟒 𝐬𝐭𝐚𝐠𝐞𝐬</mtext></mrow><annotation encoding="application/x-tex">S_{\max} = \lfloor (B_{\text{SMEM,CTA}} - B_{\text{epilogue}}) / B_{\text{stage}} \rfloor = \lfloor (232,448\text{ B} - 32,768\text{ B}) / 49,152\text{ B} \rfloor = \lfloor 4.06 \rfloor = \textbf{4 stages}</annotation></semantics></math>.
-When
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi>max</mi></msub><mo>=</mo><mn>4</mn><mo>&lt;</mo><msub><mi>S</mi><mi>min</mi></msub><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">S_{\max} = 4 &lt; S_{\min} = 5</annotation></semantics></math>,
-either shrink
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi mathvariant="normal">max</mi></msub><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>B</mi><mtext mathvariant="normal">SMEM,CTA</mtext></msub><mo>−</mo><msub><mi>B</mi><mtext mathvariant="normal">epilogue</mtext></msub><mo stretchy="false" form="postfix">)</mo><mi>/</mi><msub><mi>B</mi><mtext mathvariant="normal">stage</mtext></msub><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mo stretchy="false" form="prefix">(</mo><mn>232</mn><mo>,</mo><mn>448</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>−</mo><mn>32</mn><mo>,</mo><mn>768</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mn>49</mn><mo>,</mo><mn>152</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mn>4.06</mn><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mtext mathvariant="bold">𝟒 𝐬𝐭𝐚𝐠𝐞𝐬</mtext></mrow><annotation encoding="application/x-tex">S_{\max} = \lfloor (B_{\text{SMEM,CTA}} - B_{\text{epilogue}}) / B_{\text{stage}} \rfloor = \lfloor (232,448\text{ B} - 32,768\text{ B}) / 49,152\text{ B} \rfloor = \lfloor 4.06 \rfloor = \textbf{4 stages}</annotation></semantics></math>.
+Five input stages alone need
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mo>×</mo><mn>48</mn><mo>=</mo><mn>240</mn></mrow><annotation encoding="application/x-tex">5\times48=240</annotation></semantics></math>
+KiB. Even removing the entire epilogue would leave them too large for
+227 KiB. When
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi mathvariant="normal">max</mi></msub><mo>=</mo><mn>4</mn><mo>&lt;</mo><msub><mi>S</mi><mi mathvariant="normal">min</mi></msub><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">S_{\max}=4&lt;S_{\min}=5</annotation></semantics></math>,
+try shrinking
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>b</mi><mi>K</mi></msub><annotation encoding="application/x-tex">b_K</annotation></semantics></math>
-to 32 (24 KiB/stage), shrink epilogue SMEM, or widen
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>b</mi><mi>M</mi></msub><mo>,</mo><msub><mi>b</mi><mi>N</mi></msub></mrow><annotation encoding="application/x-tex">b_M, b_N</annotation></semantics></math>
-to raise arithmetic intensity (FLOP/B) and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><annotation encoding="application/x-tex">t_{\text{mma}}</annotation></semantics></math>
-while re-checking SMEM, registers, and occupancy.</p>
+to 32 (24 KiB/stage), then recompute the timing requirement. Widening
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>b</mi><mi>M</mi></msub><mo>,</mo><msub><mi>b</mi><mi>N</mi></msub></mrow><annotation encoding="application/x-tex">b_M,b_N</annotation></semantics></math>
+can increase arithmetic intensity and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><annotation encoding="application/x-tex">t_{\text{mma}}</annotation></semantics></math>,
+but changes the storage, register and occupancy limits too.</p>
 <figure id="c08-stage-budget" class="visual">
 <img src="../figures/c08-stage-budget.png"
 alt="Four 48 KiB stages, a 32 KiB epilogue and 64 bytes of barriers leave 3008 bytes free. The timing model needs a fifth stage to hide latency." />
@@ -2465,7 +2485,7 @@ each of WG1 and WG2 (64,512 total, 1,024 free).</figcaption>
 </figure>
 <div class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 4 · ★★★★</strong> Read a spill report: find a
+<p><strong>Quick Drill 5 · ★★★★</strong> Read a spill report: find a
 setmaxnreg value that fits the register file</p>
 </div>
 <p><span id="ch07:p06" data-label="ch07:p06"></span></p>
@@ -2636,18 +2656,18 @@ behind the other’s GEMM:</p>
 <li><p><strong>Even laps
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>S</mi><mo>=</mo><mn>4</mn><mo>,</mo><mspace width="0.278em"></mspace><mtext mathvariant="monospace">𝚔_𝚝𝚒𝚕𝚎𝚜</mtext><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">S = 4,\; \texttt{k\_tiles} = 64</annotation></semantics></math>):</strong>
 advancing 64 steps from <code>(index=0, phase=0)</code> lands on
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">stage</mtext><mo>=</mo><mn>64</mn><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo>=</mo><mtext mathvariant="bold">𝟎</mtext><mo>,</mo><mspace width="0.278em"></mspace><mtext mathvariant="normal">phase</mtext><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mn>64</mn><mi>/</mi><mn>4</mn><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow><mo>=</mo><mtext mathvariant="bold">𝟎</mtext></mrow><annotation encoding="application/x-tex">\text{stage} = 64 \bmod 4 = \textbf{0},\; \text{phase} = \lfloor 64 / 4 \rfloor \bmod 2 = \textbf{0}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">stage</mtext><mo>=</mo><mn>64</mn><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo>=</mo><mtext mathvariant="bold">𝟎</mtext><mo>,</mo><mspace width="0.278em"></mspace><mtext mathvariant="normal">phase</mtext><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mn>64</mn><mi>/</mi><mn>4</mn><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow><mo>=</mo><mtext mathvariant="bold">𝟎</mtext></mrow><annotation encoding="application/x-tex">\text{stage} = 64 \bmod 4 = \textbf{0},\; \text{phase} = \lfloor 64 / 4 \rfloor \bmod 2 = \textbf{0}</annotation></semantics></math>
 (16 full laps).</p></li>
 <li><p><strong>Odd laps
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>S</mi><mo>=</mo><mn>4</mn><mo>,</mo><mspace width="0.278em"></mspace><mtext mathvariant="monospace">𝚔_𝚝𝚒𝚕𝚎𝚜</mtext><mo>=</mo><mn>12</mn></mrow><annotation encoding="application/x-tex">S = 4,\; \texttt{k\_tiles} = 12</annotation></semantics></math>):</strong>
 advancing 12 steps from <code>(index=0, phase=0)</code> lands on
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">stage</mtext><mo>=</mo><mtext mathvariant="bold">𝟎</mtext><mo>,</mo><mspace width="0.278em"></mspace><mtext mathvariant="normal">phase</mtext><mo>=</mo><mn>3</mn><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow><mo>=</mo><mtext mathvariant="bold">𝟏</mtext></mrow><annotation encoding="application/x-tex">\text{stage} = \textbf{0},\; \text{phase} = 3 \bmod 2 = \textbf{1}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">stage</mtext><mo>=</mo><mtext mathvariant="bold">𝟎</mtext><mo>,</mo><mspace width="0.278em"></mspace><mtext mathvariant="normal">phase</mtext><mo>=</mo><mn>3</mn><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow><mo>=</mo><mtext mathvariant="bold">𝟏</mtext></mrow><annotation encoding="application/x-tex">\text{stage} = \textbf{0},\; \text{phase} = 3 \bmod 2 = \textbf{1}</annotation></semantics></math>
 (parity flips across 3 laps).</p></li>
 <li><p><strong>Partial lap
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>S</mi><mo>=</mo><mn>4</mn><mo>,</mo><mspace width="0.278em"></mspace><mtext mathvariant="monospace">𝚔_𝚝𝚒𝚕𝚎𝚜</mtext><mo>=</mo><mn>10</mn></mrow><annotation encoding="application/x-tex">S = 4,\; \texttt{k\_tiles} = 10</annotation></semantics></math>):</strong>
 advancing 10 steps from <code>(index=0, phase=0)</code> lands mid-ring
 at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">stage</mtext><mo>=</mo><mn>10</mn><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo>=</mo><mtext mathvariant="bold">𝟐</mtext><mo>,</mo><mspace width="0.278em"></mspace><mtext mathvariant="normal">phase</mtext><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mn>10</mn><mi>/</mi><mn>4</mn><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow><mo>=</mo><mtext mathvariant="bold">𝟎</mtext></mrow><annotation encoding="application/x-tex">\text{stage} = 10 \bmod 4 = \textbf{2},\; \text{phase} = \lfloor 10 / 4 \rfloor \bmod 2 = \textbf{0}</annotation></semantics></math>.</p></li>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">stage</mtext><mo>=</mo><mn>10</mn><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo>=</mo><mtext mathvariant="bold">𝟐</mtext><mo>,</mo><mspace width="0.278em"></mspace><mtext mathvariant="normal">phase</mtext><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mn>10</mn><mi>/</mi><mn>4</mn><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow><mo>=</mo><mtext mathvariant="bold">𝟎</mtext></mrow><annotation encoding="application/x-tex">\text{stage} = 10 \bmod 4 = \textbf{2},\; \text{phase} = \lfloor 10 / 4 \rfloor \bmod 2 = \textbf{0}</annotation></semantics></math>.</p></li>
 </ul>
 <div class="callout callout-info">
 <div class="callout-title">
@@ -2835,7 +2855,7 @@ identical SMEM offsets across row/column peers. Because grid size must
 be a multiple of cluster size
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><msub><mi>C</mi><mi>x</mi></msub><msub><mi>C</mi><mi>y</mi></msub></mrow><annotation encoding="application/x-tex">C = C_x C_y</annotation></semantics></math>,
 persistent launches round down to
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>N</mi><mtext mathvariant="normal">grid</mtext></msub><mo>=</mo><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><mo>−</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mi>C</mi></mrow><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">N_{\text{grid}} = N_{\text{SM}} - (N_{\text{SM}} \bmod C)</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>N</mi><mtext mathvariant="normal">grid</mtext></msub><mo>=</mo><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><mo>−</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mi>C</mi></mrow><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">N_{\text{grid}} = N_{\text{SM}} - (N_{\text{SM}} \bmod C)</annotation></semantics></math>
 and query
 <code>cutlass.utils.HardwareInfo().get_max_active_clusters(cluster_size)</code>
 (wrapping the CUDA occupancy query on the compiled kernel).</p>
@@ -2846,7 +2866,7 @@ with
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>×</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">2 \times 1</annotation></semantics></math>
 cluster
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">C = 2</annotation></semantics></math>):</strong>
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>148</mn><mo>−</mo><mo stretchy="false" form="prefix">(</mo><mn>148</mn><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mtext mathvariant="bold">𝟏𝟒𝟖 𝐂𝐓𝐀𝐬</mtext></mrow><annotation encoding="application/x-tex">148 - (148 \bmod 2) = \textbf{148 CTAs}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>148</mn><mo>−</mo><mo stretchy="false" form="prefix">(</mo><mn>148</mn><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mtext mathvariant="bold">𝟏𝟒𝟖 𝐂𝐓𝐀𝐬</mtext></mrow><annotation encoding="application/x-tex">148 - (148 \bmod 2) = \textbf{148 CTAs}</annotation></semantics></math>
 (74 clusters, 0 SMs idle).</p></li>
 <li><p><strong>B300
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><mo>=</mo><mn>148</mn></mrow><annotation encoding="application/x-tex">N_{\text{SM}} = 148</annotation></semantics></math>)
@@ -2854,7 +2874,7 @@ with
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>×</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">2 \times 2</annotation></semantics></math>
 cluster
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">C = 4</annotation></semantics></math>):</strong>
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>148</mn><mo>−</mo><mo stretchy="false" form="prefix">(</mo><mn>148</mn><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mtext mathvariant="bold">𝟏𝟒𝟖 𝐂𝐓𝐀𝐬</mtext></mrow><annotation encoding="application/x-tex">148 - (148 \bmod 4) = \textbf{148 CTAs}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>148</mn><mo>−</mo><mo stretchy="false" form="prefix">(</mo><mn>148</mn><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mtext mathvariant="bold">𝟏𝟒𝟖 𝐂𝐓𝐀𝐬</mtext></mrow><annotation encoding="application/x-tex">148 - (148 \bmod 4) = \textbf{148 CTAs}</annotation></semantics></math>
 (37 clusters, 0 SMs idle).</p></li>
 <li><p><strong>B300
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><mo>=</mo><mn>148</mn></mrow><annotation encoding="application/x-tex">N_{\text{SM}} = 148</annotation></semantics></math>)
@@ -2862,7 +2882,7 @@ with
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">4 \times 2</annotation></semantics></math>
 cluster
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">C = 8</annotation></semantics></math>):</strong>
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>148</mn><mo>−</mo><mo stretchy="false" form="prefix">(</mo><mn>148</mn><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>8</mn></mrow><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>148</mn><mo>−</mo><mn>4</mn><mo>=</mo><mtext mathvariant="bold">𝟏𝟒𝟒 𝐂𝐓𝐀𝐬</mtext></mrow><annotation encoding="application/x-tex">148 - (148 \bmod 8) = 148 - 4 = \textbf{144 CTAs}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>148</mn><mo>−</mo><mo stretchy="false" form="prefix">(</mo><mn>148</mn><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>8</mn></mrow><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>148</mn><mo>−</mo><mn>4</mn><mo>=</mo><mtext mathvariant="bold">𝟏𝟒𝟒 𝐂𝐓𝐀𝐬</mtext></mrow><annotation encoding="application/x-tex">148 - (148 \bmod 8) = 148 - 4 = \textbf{144 CTAs}</annotation></semantics></math>
 (18 clusters, 4 SMs left out; launching 148 fails).</p></li>
 </ul>
 <p>Under 2D multicast, a CTA’s SMEM stage receives
@@ -3056,7 +3076,7 @@ data-reference="ch07:timing-model">6.1</a> recurrence and section <a
 href="#ch07:derivation-of-the-minimum-stage-coun"
 data-reference-type="ref"
 data-reference="ch07:derivation-of-the-minimum-stage-coun">6.2</a>
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>S</mi><mi>min</mi></msub><annotation encoding="application/x-tex">S_{\min}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>S</mi><mi mathvariant="normal">min</mi></msub><annotation encoding="application/x-tex">S_{\min}</annotation></semantics></math>
 formula:</p>
 <figure id="ch07-fig06" class="lab">
 <iframe class="lab-frame" data-lab="ch07-fig06" src="../web/ch07-fig06.html" title="Figure 6. Multi-Stage Pipeline Gantt &amp; mbarrier Phase-Flip Simulator" scrolling="no"></iframe>
@@ -3065,7 +3085,7 @@ mbarrier Phase-Flip Simulator</figcaption>
 </figure>
 <ol>
 <li><p>Set <code>t_xfer = 4</code>: verify
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi>min</mi></msub><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><mn>10</mn><mi>/</mi><mn>4</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mn>3</mn></mrow><annotation encoding="application/x-tex">S_{\min} = \lceil 10 / 4 \rceil = 3</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi mathvariant="normal">min</mi></msub><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><mn>10</mn><mi>/</mi><mn>4</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mn>3</mn></mrow><annotation encoding="application/x-tex">S_{\min} = \lceil 10 / 4 \rceil = 3</annotation></semantics></math>
 while bandwidth caps steady-state Tensor Core utilization at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mi>/</mi><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo>=</mo><mn>50</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">t_{\text{mma}} / t_{\text{xfer}} = 50\%</annotation></semantics></math>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>24</mn><mi>/</mi><mn>54</mn><mo>=</mo><mn>44.4</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">24 / 54 = 44.4\%</annotation></semantics></math>
@@ -3075,7 +3095,7 @@ tiles including the 8-unit prologue).</p></li>
 <li><p>Sweep
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>S</mi><mo>=</mo><mn>3</mn><mo>,</mo><mn>4</mn><mo>,</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">S = 3, 4, 5</annotation></semantics></math>
 at <code>t_xfer = 0</code> to hit the 20-unit bound at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi>min</mi></msub><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">S_{\min} = 5</annotation></semantics></math>.</p></li>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi mathvariant="normal">min</mi></msub><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">S_{\min} = 5</annotation></semantics></math>.</p></li>
 <li><p>On “S=2 double buffer”, confirm total time 32
 (“<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>✓</mi><annotation encoding="application/x-tex">✓</annotation></semantics></math>
 match”) and inspect Tensor Core idle gaps against section <a
@@ -3608,7 +3628,7 @@ in <code>pytest</code>; and (5) run
 <code>labs/ch08_tmem_lifecycle_cute_b300.py</code>.</p>
 <div class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 5 · ★★★</strong> Copy speed on B300: bytes, time,
+<p><strong>Quick Drill 6 · ★★★</strong> Copy speed on B300: bytes, time,
 and bytes per SM</p>
 </div>
 <p><span id="ch07:p08" data-label="ch07:p08"></span></p>
@@ -3673,7 +3693,7 @@ class="sourceCode bash"><code class="sourceCode bash"><span id="cb165-1"><a href
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 6 · ★★★★</strong> Why one parity bug looks like a
+<p><strong>Practice 7 · ★★★★</strong> Why one parity bug looks like a
 hang and also like a wrong result: a PipelineState simulation</p>
 </div>
 <p><span id="ch07:p04" data-label="ch07:p04"></span></p>
@@ -3718,11 +3738,11 @@ S, which is the remainder after division by S. For k = 0 and S = 3, the
 stage is 0.</p>
 <p>The consumer parity flips once for each full lap of S iterations. So
 it equals
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mi>k</mi><mi>/</mi><mi>S</mi><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow></mrow><annotation encoding="application/x-tex">\lfloor k / S \rfloor \bmod 2</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mi>k</mi><mi>/</mi><mi>S</mi><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow></mrow><annotation encoding="application/x-tex">\lfloor k / S \rfloor \bmod 2</annotation></semantics></math>,
 where
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mi>⋅</mi><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">\lfloor \cdot \rfloor</annotation></semantics></math>
 means rounding down. The producer parity is the opposite bit,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mo stretchy="false" form="prefix">⌊</mo><mi>k</mi><mi>/</mi><mi>S</mi><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow><mo stretchy="false" form="postfix">)</mo><mo>⊕</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">(\lfloor k / S \rfloor \bmod 2) \oplus 1</annotation></semantics></math>.</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mo stretchy="false" form="prefix">⌊</mo><mi>k</mi><mi>/</mi><mi>S</mi><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow><mo stretchy="false" form="postfix">)</mo><mo>⊕</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">(\lfloor k / S \rfloor \bmod 2) \oplus 1</annotation></semantics></math>.</p>
 <p>Now check one row with S = 3. Take k = 5.</p>
 <p>The stage is 5 mod 3 = 2, and floor(5 / 3) = 1. Its parity is 1 mod 2
 = 1, so the consumer parity is 1 and the producer parity is 0.</p>
@@ -3940,7 +3960,7 @@ data-reference="ch07:failures">11</a>.</p>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 7 · ★★★★</strong> Four stages are not enough: choose
+<p><strong>Practice 8 · ★★★★</strong> Four stages are not enough: choose
 the tile with the SMEM budget and Little’s law</p>
 </div>
 <p><span id="ch07:p05" data-label="ch07:p05"></span></p>
@@ -4025,7 +4045,7 @@ release (when the consumer frees the stage).</p>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">t_{\text{xfer}} = 0</annotation></semantics></math>,
 the time between tiles is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><annotation encoding="application/x-tex">t_{\text{mma}}</annotation></semantics></math>.</p>
-<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi>min</mi></msub><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>,</mo><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">⌉</mo></mrow><annotation encoding="application/x-tex">S_{\min} = \lceil (t_{\text{load}} + t_{\text{mma}}) / \max(t_{\text{mma}}, t_{\text{xfer}}) \rceil</annotation></semantics></math>
+<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi mathvariant="normal">min</mi></msub><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>,</mo><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">⌉</mo></mrow><annotation encoding="application/x-tex">S_{\min} = \lceil (t_{\text{load}} + t_{\text{mma}}) / \max(t_{\text{mma}}, t_{\text{xfer}}) \rceil</annotation></semantics></math>
 = ceiling((1,800 + 500) units / max(500, 0) units per tile) =
 ceiling(2,300 / 500) = ceiling(4.6) = <strong>5 stages</strong>.</p>
 <p>Next, find the total time for each S, with N = 64 tiles. The result
@@ -4063,7 +4083,7 @@ units.</p>
 in the first lap is 63 mod S, and then it goes through floor(63 / S)
 more laps of 2,300 units each.</p>
 <p>The total time is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>,</mo><mn>300</mn><mo>+</mo><mn>500</mn><mo stretchy="false" form="prefix">(</mo><mn>63</mn><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mi>S</mi></mrow><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mn>2</mn><mo>,</mo><mn>300</mn><mo stretchy="false" form="prefix">⌊</mo><mn>63</mn><mi>/</mi><mi>S</mi><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">2,300 + 500 (63 \bmod S) + 2,300 \lfloor 63 / S \rfloor</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>,</mo><mn>300</mn><mo>+</mo><mn>500</mn><mo stretchy="false" form="prefix">(</mo><mn>63</mn><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mi>S</mi></mrow><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mn>2</mn><mo>,</mo><mn>300</mn><mo stretchy="false" form="prefix">⌊</mo><mn>63</mn><mi>/</mi><mi>S</mi><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">2,300 + 500 (63 \bmod S) + 2,300 \lfloor 63 / S \rfloor</annotation></semantics></math>
 units.</p>
 <div class="tablewrap">
 <table>
@@ -4223,7 +4243,7 @@ you must change the tile or accept the slower total from (b).</p>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 8 · ★★★★★</strong> Persistent kernel design review:
+<p><strong>Practice 9 · ★★★★★</strong> Persistent kernel design review:
 wave efficiency, grid size, and the cluster empty count</p>
 </div>
 <p><span id="ch07:p07" data-label="ch07:p07"></span></p>
@@ -4323,7 +4343,7 @@ data-reference="ch07:why-we-need-two-barriers">5.1</a>).</p>
 multiple of the cluster size.</p>
 <p>So find the largest multiple of the cluster size that does not exceed
 the SM count. The formula is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><mo>−</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mi>C</mi></mrow><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">N_{\text{SM}} - (N_{\text{SM}} \bmod C)</annotation></semantics></math>.</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><mo>−</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mi>C</mi></mrow><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">N_{\text{SM}} - (N_{\text{SM}} \bmod C)</annotation></semantics></math>.</p>
 <p>148 SMs with cluster 2: 148 mod 2 = 0, so the grid is
 <strong>148</strong> (74 clusters).</p>
 <p>148 SMs with cluster 4: 148 mod 4 = 0, so the grid is
@@ -4375,14 +4395,14 @@ and flips the 1-bit generation phase when
 <li><p><strong>Ring parity and depth:</strong> At step
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math>,
 stage
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mi>S</mi></mrow></mrow><annotation encoding="application/x-tex">k \bmod S</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mi>S</mi></mrow></mrow><annotation encoding="application/x-tex">k \bmod S</annotation></semantics></math>
 pairs consumer parity
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mi>k</mi><mi>/</mi><mi>S</mi><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow></mrow><annotation encoding="application/x-tex">\lfloor k / S \rfloor \bmod 2</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mi>k</mi><mi>/</mi><mi>S</mi><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow></mrow><annotation encoding="application/x-tex">\lfloor k / S \rfloor \bmod 2</annotation></semantics></math>
 on <code>full</code> with opposite producer parity on <code>empty</code>
 (keeping waiters
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>≤</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">\le 1</annotation></semantics></math>
 generation behind), sized to
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi>min</mi></msub><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>,</mo><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">⌉</mo></mrow><annotation encoding="application/x-tex">S_{\min} = \lceil (t_{\text{load}} + t_{\text{mma}}) / \max(t_{\text{mma}}, t_{\text{xfer}}) \rceil</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi mathvariant="normal">min</mi></msub><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>,</mo><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">⌉</mo></mrow><annotation encoding="application/x-tex">S_{\min} = \lceil (t_{\text{load}} + t_{\text{mma}}) / \max(t_{\text{mma}}, t_{\text{xfer}}) \rceil</annotation></semantics></math>
 within B300’s 227 KiB/CTA SMEM limit.</p></li>
 <li><p><strong>Specialization, persistence, and clusters:</strong>
 <code>arch.warpgroup_reg_dealloc(40)</code> and
@@ -4400,14 +4420,12 @@ cluster multicast scales <code>empty</code> arrivals to
 <div class="callout-title">
 <p><strong>Bridge to the next chapter</strong></p>
 </div>
-<p><strong><a href="ch09.html#ch08">Chapter 9</a></strong> moves to Blackwell
-(SM100/SM103): <code>tcgen05.mma</code> replaces register-heavy WGMMA
-with dedicated <strong>Tensor Memory (TMEM)</strong>, single-thread MMA
-issue, and 2-CTA collaborative MMA (<code>CtaGroup.TWO</code>)—adding a
-second <code>mbarrier</code> phase-flip ring
-(<code>PipelineTmaUmma</code>) between <code>tcgen05</code> and the
-epilogue before <strong><a href="ch11.html#ch09:memory-bound">Chapter
-11</a></strong> applies both to FlashAttention-3 and -4.</p>
+<p>The input stage can be free while the output is still accumulating.
+<a href="ch09.html#ch08">Chapter 9</a> follows this second lifetime through
+<code>tcgen05.mma</code> and the epilogue on Blackwell SM100/SM103. <a
+href="ch11.html#ch09:memory-bound">Chapter 11</a> shows how the overlap changes
+between FlashAttention-3 on Hopper and FlashAttention-4 on
+Blackwell.</p>
 </div>
 </section>
 <section id="ch07:further" class="level2">
@@ -4493,7 +4511,6 @@ mbarrier pipelines and warpgroup roles look in production code.</p>
 </main>
 <script src="../nav.js"></script>
 <script src="../web/visuals/draw.js"></script>
-<script src="../web/visuals/c08-chunks.js"></script>
 <script src="../web/visuals/c08-barrier.js"></script>
 <script src="../web/visuals/c08-tma-tail.js"></script>
 <script src="../web/visuals/c08-wrap.js"></script>

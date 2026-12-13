@@ -14,26 +14,17 @@ class="chapter-title">Integrating CuTe Kernels with PyTorch</span></h1>
 <p><em>Tracing CuTe DSL through MLIR and calling compiled kernels via
 TVM-FFI</em></p>
 <div class="chapterlead">
-<p>Chapters 1 through 11 authored GPU kernels directly in CuTe
-Python—from layout algebra (<a href="ch02.html#ch05">Chapter 2</a>), 128-bit
-<code>TiledCopy</code> (<a href="ch03.html#ch02">Chapter 3</a>), and XOR
-swizzling (<a href="ch06.html#ch06">Chapter 6</a>) to Blackwell
-<code>tcgen05</code>/TMEM pipelines (<a href="ch08.html#ch07">Chapters 8</a>–<a
-href="ch09.html#ch08">9</a>), custom PyTorch fusion (<a href="ch10.html#ch10">Chapter
-10</a>), and FlashAttention-4 (<a href="ch11.html#ch09">Chapter 11</a>). This
-chapter synthesizes those constructs across the 5-stage Python
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
-MLIR
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
-NVVM
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
-PTX
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
-SM103 SASS lowering pipeline, audits end-to-end Blackwell GEMM
-(K2a/K2b/K4/K5) and FMHA (K6) dumps, introduces
-<code>@cute.struct</code> shared-storage packing, and benchmarks
-zero-overhead PyTorch dispatch via <code>mark_layout_dynamic()</code>,
-<code>--enable-tvm-ffi</code>, and CUDA Graphs on B300.</p>
+<p>A PyTorch view can share its storage with another tensor while
+presenting a different shape or stride. Can the same compiled kernel
+safely read both? Start with the <a href="ch02.html#ch05">layout</a> and <a
+href="ch03.html#ch02">vector access</a> requirements of the kernel. Check which
+arguments the compiler fixed and which remain dynamic at launch.</p>
+<p>For the B300 GEMM examples (K2a, K2b, K4 and K5) and attention
+example (K6), we follow Python through MLIR, NVVM, PTX and SM103 SASS.
+The dumps connect <a href="ch06.html#ch06">swizzles</a> and the pipelines in <a
+href="ch08.html#ch07">Chapters 8</a> and <a href="ch09.html#ch08">9</a> to the <a
+href="ch10.html#ch10">PyTorch integration</a> and <a href="ch11.html#ch09">attention</a>
+examples.</p>
 </div>
 <div class="objectives">
 <p><strong>After this chapter you can</strong></p>
@@ -60,23 +51,31 @@ href="ch05.html#ch11">Chapter 5</a> order.</p></li>
 TVM-FFI, and choose among CuTe DSL, Triton, and C++ CUTLASS.</p></li>
 </ul>
 </div>
-<div class="callout callout-tip">
+<div class="callout callout-info">
 <div class="callout-title">
-<p><strong>Earlier chapters this chapter uses</strong></p>
+<p><strong>Following a view into a kernel</strong></p>
 </div>
-<p>This chapter expresses earlier hardware mechanisms in Python
-(defining each term at first use): Roofline (<a
-href="ch01.html#ch01:roofline">Chapter 1, section 6</a>), coalescing (<a
-href="ch03.html#ch02:transactions">Chapter 3, section 2</a>), PTX and proxies (<a
-href="ch04.html#ch03:proxy">Chapter 4, section 8</a>), GEMM tiling (<a
-href="ch07.html#ch04:step3">Chapter 7, section 4</a>), layout algebra (<a
-href="ch02.html#ch05:function">Chapter 2, section 4</a>), swizzle (<a
-href="ch06.html#ch06:xor-derivation">Chapter 6, section 6</a>), TMA and mbarrier
-(<a href="ch08.html#ch07:tma">Chapter 8, section 4</a>), tcgen05 and TMEM (<a
-href="ch09.html#ch08:tcgen05">Chapter 9, section 2</a>), online softmax (<a
-href="ch11.html#ch09:online-softmax">Chapter 11, section 2</a>), and
-<code>ncu</code> triage (<a href="ch05.html#ch11:ncu">Chapter 5, section
-3</a>).</p>
+<p>Consider a contiguous
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>×</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">2\times 8</annotation></semantics></math>
+BF16 tensor with a 16 B aligned base. Its first row occupies 16
+consecutive bytes. Transpose the view and move along the first row of
+the new
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mo>×</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">8\times 2</annotation></semantics></math>
+shape. Its two elements are now eight elements, or 16 B, apart. The base
+pointer is unchanged. A single 16 B load from that pointer would miss
+the second element.</p>
+<p>Read the <a href="ch02.html#ch05:function">strides</a> to find each address,
+then count <a href="ch03.html#ch02:transactions">sectors</a> across the warp. In
+a <a href="ch07.html#ch04:step3">tiled multiply</a>, follow the <a
+href="ch08.html#ch07:tma">transfer</a> into <a
+href="ch06.html#ch06:xor-derivation">swizzled shared memory</a>. The <a
+href="ch04.html#ch03:proxy">ordering rules</a> say when the consumer can read it.
+On Blackwell, the <a href="ch09.html#ch08:tcgen05">matrix instruction</a>
+accumulates in Tensor Memory. For attention, look for the row maximum
+and the two sums from <a href="ch11.html#ch09:online-softmax">online softmax</a>.
+Compare the <a href="ch01.html#ch01:roofline">traffic estimate</a> with <a
+href="ch05.html#ch11:ncu">profiler counters</a> to see which intermediates stayed
+on chip.</p>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
@@ -98,10 +97,9 @@ line plus 1 (e.g., stored line 207 = original line 206 in K1).</p>
 <section id="ch13:ledger" class="level2 unnumbered">
 <h2 class="unnumbered">0. Concept synthesis table: Chapters 1–11 CuTe
 Python constructs to MLIR, PTX, and SM103 SASS</h2>
-<p>Rather than re-teaching basic syntax introduced in Chapters 1 to 11,
-this chapter synthesizes every CuTe Python construct into its exact MLIR
-lowering, PTX instruction, and SM103 SASS opcode across our B300
-evidence kernels:</p>
+<p>Pick a Python operation in the Construct column and follow it across
+the table. These are the instructions generated for the B300 examples. A
+different layout or alignment can change the result.</p>
 <div class="tablewrap">
 <table style="width:66%;">
 <colgroup>
@@ -922,19 +920,19 @@ steps:</p>
 <li><p>Split
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>t</mi><annotation encoding="application/x-tex">t</annotation></semantics></math>
 into lane
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mn>0</mn></msub><mo>=</mo><mi>t</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow></mrow><annotation encoding="application/x-tex">t_0 = t \bmod 32</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mn>0</mn></msub><mo>=</mo><mi>t</mi><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow></mrow><annotation encoding="application/x-tex">t_0 = t \bmod 32</annotation></semantics></math>
 and warp
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mn>1</mn></msub><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mi>t</mi><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">t_1 = \lfloor t / 32 \rfloor</annotation></semantics></math>.</p></li>
 <li><p>Split
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>v</mi><annotation encoding="application/x-tex">v</annotation></semantics></math>
 into
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>v</mi><mn>0</mn></msub><mo>=</mo><mi>v</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow></mrow><annotation encoding="application/x-tex">v_0 = v \bmod 4</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>v</mi><mn>0</mn></msub><mo>=</mo><mi>v</mi><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow></mrow><annotation encoding="application/x-tex">v_0 = v \bmod 4</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>v</mi><mn>1</mn></msub><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mi>v</mi><mi>/</mi><mn>4</mn><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">v_1 = \lfloor v / 4 \rfloor</annotation></semantics></math>.</p></li>
 <li><p>Position inside the tile, colex order:
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>p</mi><mo>=</mo><mn>64</mn><msub><mi>t</mi><mn>0</mn></msub><mo>+</mo><mn>4</mn><msub><mi>t</mi><mn>1</mn></msub><mo>+</mo><mn>16</mn><msub><mi>v</mi><mn>0</mn></msub><mo>+</mo><msub><mi>v</mi><mn>1</mn></msub></mrow><annotation encoding="application/x-tex">p = 64 t_0 + 4 t_1 + 16 v_0 + v_1</annotation></semantics></math>.</p></li>
 <li><p>Row
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>m</mi><mo>=</mo><mi>p</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>16</mn></mrow></mrow><annotation encoding="application/x-tex">m = p \bmod 16</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>m</mi><mo>=</mo><mi>p</mi><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>16</mn></mrow></mrow><annotation encoding="application/x-tex">m = p \bmod 16</annotation></semantics></math>
 and column
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>n</mi><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mi>p</mi><mi>/</mi><mn>16</mn><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">n = \lfloor p / 16 \rfloor</annotation></semantics></math>
 inside the tile. Here
@@ -942,7 +940,7 @@ inside the tile. Here
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>n</mi><mo>=</mo><mn>4</mn><msub><mi>t</mi><mn>0</mn></msub><mo>+</mo><msub><mi>v</mi><mn>0</mn></msub></mrow><annotation encoding="application/x-tex">n = 4 t_0 + v_0</annotation></semantics></math>.</p></li>
 <li><p>Tile of the CTA:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mi>m</mi></msub><mo>=</mo><mtext mathvariant="monospace">𝚋𝚒𝚍𝚡</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>256</mn></mrow></mrow><annotation encoding="application/x-tex">t_m = \texttt{bidx} \bmod 256</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mi>m</mi></msub><mo>=</mo><mtext mathvariant="monospace">𝚋𝚒𝚍𝚡</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>256</mn></mrow></mrow><annotation encoding="application/x-tex">t_m = \texttt{bidx} \bmod 256</annotation></semantics></math>
 (row index),
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mi>n</mi></msub><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mtext mathvariant="monospace">𝚋𝚒𝚍𝚡</mtext><mi>/</mi><mn>256</mn><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">t_n = \lfloor \texttt{bidx} / 256 \rfloor</annotation></semantics></math>
 (column index). Global element at row
@@ -1146,7 +1144,7 @@ for an arithmetic intensity of
 at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub><mo>×</mo><mtext mathvariant="normal">AI</mtext><mo>=</mo><mn>6</mn><mo>,</mo><mn>720.7</mn><mo>×</mo><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mi>/</mi><mn>12</mn><mo stretchy="false" form="postfix">)</mo><mo>≈</mo><mn>560</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> GFLOP/s</mtext></mrow></mrow><annotation encoding="application/x-tex">B_{\text{peak}} \times \text{AI} = 6{,}720.7 \times (1/12) \approx 560\text{ GFLOP/s}</annotation></semantics></math>
 and sets a minimum time floor of
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mi>min</mi></msub><mo>=</mo><mtext mathvariant="normal">Bytes</mtext><mi>/</mi><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub><mo>=</mo><mn>201</mn><mo>,</mo><mn>326</mn><mo>,</mo><mn>592</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>÷</mo><mn>6</mn><mo>,</mo><mn>720.7</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> GB/s</mtext></mrow><mo>=</mo><mn>29.96</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs/call</mtext></mrow></mrow><annotation encoding="application/x-tex">t_{\min} = \text{Bytes} / B_{\text{peak}} = 201{,}326{,}592\text{ B} \div 6{,}720.7\text{ GB/s} = 29.96\text{ µs/call}</annotation></semantics></math>.
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mi mathvariant="normal">min</mi></msub><mo>=</mo><mtext mathvariant="normal">Bytes</mtext><mi>/</mi><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub><mo>=</mo><mn>201</mn><mo>,</mo><mn>326</mn><mo>,</mo><mn>592</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>÷</mo><mn>6</mn><mo>,</mo><mn>720.7</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> GB/s</mtext></mrow><mo>=</mo><mn>29.96</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs/call</mtext></mrow></mrow><annotation encoding="application/x-tex">t_{\min} = \text{Bytes} / B_{\text{peak}} = 201{,}326{,}592\text{ B} \div 6{,}720.7\text{ GB/s} = 29.96\text{ µs/call}</annotation></semantics></math>.
 Scalar K1’s 37.20 µs/call sustains
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>201</mn><mo>,</mo><mn>326</mn><mo>,</mo><mn>592</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>÷</mo><mn>37.20</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs</mtext></mrow><mo>=</mo><mn>5</mn><mo>,</mo><mn>412</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> GB/s</mtext></mrow></mrow><annotation encoding="application/x-tex">201{,}326{,}592\text{ B} \div 37.20\text{ µs} = 5{,}412\text{ GB/s}</annotation></semantics></math>—80.5%
 of measured HBM bandwidth despite issuing
@@ -1287,27 +1285,25 @@ software pipelining</td>
 </div>
 <p>In K7 (section <a href="#ch13:layout" data-reference-type="ref"
 data-reference="ch13:layout">4</a>),
-<code>for r in cutlass.range_constexpr(32)</code> unrolls completely
-into 32 branchless <code>ld.global.b32</code> instructions at constant
-offsets <code>[%rd4]</code>, <code>[%rd4+128]</code>,
-<code>[%rd4+256]</code>, etc., whereas experimental
-<code>prefetch_stages</code> (sm90+, e.g.,
-<code>cutlass.range(num_k_tiles, prefetch_stages=ab_stages - 2)</code>)
-software-pipelines loop loads and compute. Runtime loops forbid
-<code>break</code>/<code>continue</code>/exceptions, body-scoped values
-escaping past the loop, and type changes; Python
-<code>int</code>/<code>float</code> arguments default to
-<code>Int32</code>/<code>Float32</code> (with a truncation
-warning—<code>Int32(1 &lt;&lt; 34)</code> yields 0 and
-<code>Int32(2**31)</code> yields -2,147,483,648), so large byte offsets
-require explicit <code>Int64</code>.</p>
-<figure id="c12-unroll" class="visual">
-<img src="../figures/c12-unroll.png"
-alt="For four rows of K7, compile-time unrolling exposes byte offsets of 0, 128, 256 and 384 from the same per-lane address. A runtime loop carries the row index." />
-<figcaption aria-hidden="true">For four rows of K7, compile-time
-unrolling exposes byte offsets of 0, 128, 256 and 384 from the same
-per-lane address. A runtime loop carries the row index.</figcaption>
-</figure>
+<code>cutlass.range_constexpr(32)</code> exposes all 32 row indices at
+compile time. Each row occupies 128 B. The first four of the 32
+branchless <code>ld.global.b32</code> instructions therefore use offsets
+0, 128, 256 and 384 from the same per-lane address in <code>%rd4</code>.
+The later address diagram separates the constant row offset from the
+lane offset.</p>
+<p>A runtime loop can instead overlap loads with computation using the
+experimental <code>prefetch_stages</code> option on sm90+ (for example,
+<code>cutlass.range(num_k_tiles, prefetch_stages=ab_stages - 2)</code>).
+Keep loop-carried types fixed. Runtime loops disallow
+<code>break</code>, <code>continue</code>, exceptions and values defined
+only in the body escaping its scope.</p>
+<p>Choose the index width before computing a byte offset. Python
+<code>int</code> and <code>float</code> arguments default to
+<code>Int32</code> and <code>Float32</code>. With a truncation warning,
+<code>Int32(1 &lt;&lt; 34)</code> yields 0 and <code>Int32(2**31)</code>
+yields
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>−</mi><mn>2</mn><mo>,</mo><mn>147</mn><mo>,</mo><mn>483</mn><mo>,</mo><mn>648</mn></mrow><annotation encoding="application/x-tex">-2{,}147{,}483{,}648</annotation></semantics></math>.
+Promote to <code>Int64</code> before multiplying.</p>
 </section>
 <section id="ch13:compile-cache" class="level3">
 <h3>3.5 <code>cute.compile</code>, the cache, and JIT cost</h3>
@@ -1611,19 +1607,22 @@ alt="Index 37 expands in colexicographic order to (5, 1). The stride (32, 1) map
 to (5, 1). The stride (32, 1) maps that coordinate to word 161, or 644
 bytes from the FP32 base.</figcaption>
 </figure>
-<p>Under colex (column-major) 1-D indexing, linear index 37 unpacks to
-coordinate
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>5</mn><mo>,</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(5, 1)</annotation></semantics></math>
-and lands at word offset
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mo>×</mo><mn>32</mn><mo>+</mo><mn>1</mn><mo>=</mo><mn>161</mn></mrow><annotation encoding="application/x-tex">5 \times 32 + 1 = 161</annotation></semantics></math>
-rather than 37—illustrating <a href="ch02.html#ch05">Chapter 2</a>’s core
-distinction between logical index and physical offset. Next,
-<code>local_tile(mIn, (16, 16), (1, 0))</code> evaluates
-<code>zipped_divide(mIn, (16, 16))[(None, (1, 0))]</code> over tiled
-layout <code>((16,16),(2,2)):((32,1),(512,16))</code> (stepping 512
-words down one tile row and 16 words across one tile column), selecting
-rows 16 to 31 and columns 0 to 15 at base offset 512 words (2,048 B)
-with intra-tile layout <code>(16,16):(32,1)</code>.</p>
+<p>To check the diagram, reverse the calculation. Divide 644 B by four
+to get word 161. The physical row stride is 32 words, so
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>161</mn><mo>=</mo><mn>5</mn><mo>×</mo><mn>32</mn><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">161=5\times32+1</annotation></semantics></math>
+gives row 5 and column 1. Now reconstruct the logical index in colex
+order,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mo>+</mo><mn>32</mn><mo>×</mo><mn>1</mn><mo>=</mo><mn>37</mn></mrow><annotation encoding="application/x-tex">5+32\times1=37</annotation></semantics></math>
+(<a href="ch02.html#ch05">Chapter 2</a>). The two divisions use the same number
+only because this matrix is square and unpadded. For
+<code>local_tile(mIn, (16, 16), (1, 0))</code>, moving down one tile
+advances 16 rows, or
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><mo>×</mo><mn>32</mn><mo>=</mo><mn>512</mn></mrow><annotation encoding="application/x-tex">16\times32=512</annotation></semantics></math>
+words (2,048 B). Moving right one tile advances only 16 words. These are
+the outer strides of <code>((16,16),(2,2)):((32,1),(512,16))</code>. The
+selection <code>zipped_divide(mIn, (16, 16))[(None, (1, 0))]</code>
+covers rows 16 through 31 and columns 0 through 15. The view keeps the
+parent’s row stride, giving <code>(16,16):(32,1)</code>.</p>
 <p>Finally, composition
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>R</mi><mo stretchy="false" form="prefix">(</mo><mi>c</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mi>A</mi><mo stretchy="false" form="prefix">(</mo><mi>B</mi><mo stretchy="false" form="prefix">(</mo><mi>c</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">R(c) = A(B(c))</annotation></semantics></math>
 first evaluates
@@ -1695,7 +1694,7 @@ drill)</p>
 Index
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>i</mi><annotation encoding="application/x-tex">i</annotation></semantics></math>
 uses colex order, where the first coordinate changes fastest:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>c</mi><mn>0</mn></msub><mo>=</mo><mi>i</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow></mrow><annotation encoding="application/x-tex">c_0 = i \bmod 2</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>c</mi><mn>0</mn></msub><mo>=</mo><mi>i</mi><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow></mrow><annotation encoding="application/x-tex">c_0 = i \bmod 2</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>c</mi><mn>1</mn></msub><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mi>i</mi><mi>/</mi><mn>2</mn><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">c_1 = \lfloor i / 2 \rfloor</annotation></semantics></math>.</p>
 <p>(a) What is the offset of index 5?</p>
@@ -1930,7 +1929,7 @@ wavefronts</td>
 <code>ncu/k7_layout_swizzle_swz.txt</code>). In column read
 <code>sX[(lane, c)]</code> (line 19), adjacent lanes step by 128 B (32
 words), colliding in one bank under
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">bank</mtext><mo stretchy="false" form="prefix">(</mo><mi>w</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mi>w</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow></mrow><annotation encoding="application/x-tex">\text{bank}(w) = w \bmod 32</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">bank</mtext><mo stretchy="false" form="prefix">(</mo><mi>w</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mi>w</mi><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow></mrow><annotation encoding="application/x-tex">\text{bank}(w) = w \bmod 32</annotation></semantics></math>
 (32-way conflict, <a href="ch06.html#ch06">Chapter 6</a> section 1).
 <code>cute.make_swizzle(B, M, S)</code> (printed in MLIR as
 <code>S&lt;B,M,S&gt;</code>) XORs bits
@@ -2054,11 +2053,11 @@ show the real gain (in Nsight Compute, one wavefront is the unit of SMEM
 bank work retired per cycle). In <code>noswz</code>, each
 <code>LDS.128</code> strides lanes by 128 B across just 4 bank groups,
 serializing into 32 wavefronts per instruction
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>×</mi><mn>8</mn><mo>=</mo><mrow><mn>𝟐𝟓𝟔</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐰𝐚𝐯𝐞𝐟𝐫𝐨𝐧𝐭𝐬</mtext></mrow></mrow></mrow><annotation encoding="application/x-tex">\times 8 = \mathbf{256\text{ wavefronts}}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>×</mi><mn>8</mn><mo>=</mo><mrow><mn mathvariant="bold">𝟐𝟓𝟔</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐰𝐚𝐯𝐞𝐟𝐫𝐨𝐧𝐭𝐬</mtext></mrow></mrow></mrow><annotation encoding="application/x-tex">\times 8 = \mathbf{256\text{ wavefronts}}</annotation></semantics></math>
 against the conflict-free 512 B floor of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mo>×</mo><mn>4</mn><mo>=</mo><mn>32</mn></mrow><annotation encoding="application/x-tex">8 \times 4 = 32</annotation></semantics></math>
 wavefronts
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mo>−</mo><mn>32</mn><mo>=</mo><mn>𝟐𝟐𝟒</mn></mrow><annotation encoding="application/x-tex">256 - 32 = \mathbf{224}</annotation></semantics></math>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mo>−</mo><mn>32</mn><mo>=</mo><mn mathvariant="bold">𝟐𝟐𝟒</mn></mrow><annotation encoding="application/x-tex">256 - 32 = \mathbf{224}</annotation></semantics></math>
 bank conflicts); in <code>swz</code>, each of the 32 scalar
 <code>LDS</code> instructions resolves in a single conflict-free
 wavefront (<strong>32 wavefronts</strong>, <strong>0
@@ -2148,7 +2147,7 @@ href="ch06.html#ch06">Chapter 6</a> section 8</strong></th>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">4 \times 4</annotation></semantics></math>
 model
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>w</mi><mo>=</mo><mn>4</mn><mi>r</mi><mo>+</mo><mi>c</mi></mrow><annotation encoding="application/x-tex">w = 4r + c</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">bank</mtext><mo>=</mo><mi>w</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow></mrow><annotation encoding="application/x-tex">\text{bank} = w \bmod 4</annotation></semantics></math>):
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">bank</mtext><mo>=</mo><mi>w</mi><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow></mrow><annotation encoding="application/x-tex">\text{bank} = w \bmod 4</annotation></semantics></math>):
 <code>cute.make_swizzle(2, 0, 2)</code> (<code>S&lt;2,0,2&gt;</code>)
 XORs row bits
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>3</mn><mo>:</mo><mn>2</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[3:2]</annotation></semantics></math>
@@ -2301,7 +2300,7 @@ so
 produces swizzled word
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="monospace">𝟶𝟶𝟷𝟶𝟷𝟶𝟶𝟷𝟶𝟷</mtext><mn>2</mn></msub><mo>=</mo><mn>165</mn></mrow><annotation encoding="application/x-tex">\texttt{0010100101}_2 = 165</annotation></semantics></math>
 in bank
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>165</mn><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">165 \bmod 32 = 5</annotation></semantics></math>.
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>165</mn><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">165 \bmod 32 = 5</annotation></semantics></math>.
 Across all 32 lanes, column
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>c</mi><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">c = 0</annotation></semantics></math>
 drops from 32 serialized wavefronts in bank 0 to 1 wavefront across 32
@@ -2345,7 +2344,7 @@ is the row and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>c</mi><annotation encoding="application/x-tex">c</annotation></semantics></math>
 is the column. The swizzle XORs the row bits (bits 3 and 2) into the
 column bits (bits 1 and 0). The machine has 4 banks, so
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">bank</mtext><mo>=</mo><mi>w</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow></mrow><annotation encoding="application/x-tex">\text{bank} = w \bmod 4</annotation></semantics></math>.</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">bank</mtext><mo>=</mo><mi>w</mi><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow></mrow><annotation encoding="application/x-tex">\text{bank} = w \bmod 4</annotation></semantics></math>.</p>
 <p>(a) Find the word address and the bank of the element at row 2 and
 column 3, before the swizzle.</p>
 <p>(b) Find the word address and the bank of the same element after the
@@ -2545,7 +2544,7 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb242-1"><a 
 single-thread issue instructions, so one warp is enough.</p>
 <p>Line 714 sets how many stages to fill before the main loop:
 prefetch_k_tile_cnt = min(num_ab_stage - 2, k_tile_cnt)
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>N</mi><mtext mathvariant="normal">stages</mtext></msub><mo>−</mo><mn>2</mn><mo>,</mo><mspace width="0.167em"></mspace><msub><mi>N</mi><mi>K</mi></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\min(N_{\text{stages}} - 2,\, N_K)</annotation></semantics></math>).
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>N</mi><mtext mathvariant="normal">stages</mtext></msub><mo>−</mo><mn>2</mn><mo>,</mo><mspace width="0.167em"></mspace><msub><mi>N</mi><mi>K</mi></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\min(N_{\text{stages}} - 2,\, N_K)</annotation></semantics></math>).
 With 6 stages, that number is 4.</p>
 <p>B300 measured — <strong>Concept 7 · TMA + mbarrier (<a
 href="ch08.html#ch07">Chapter 8</a>)</strong> — K2a dense_gemm 1-CTA, FP16,
@@ -2619,26 +2618,26 @@ datapath (<code>U</code>-prefixed opcodes) to <code>UTMALDG.3D</code>
 <ul>
 <li><p><strong>K2a prefetch &amp; wrap
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>N</mi><mtext mathvariant="normal">stages</mtext></msub><mo>=</mo><mn>6</mn><mo>,</mo><msub><mi>N</mi><mi>K</mi></msub><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">N_{\text{stages}} = 6, N_K = 64</annotation></semantics></math>):</strong>
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">prefetch</mtext><mo>=</mo><mrow><mi>min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>6</mn><mo>−</mo><mn>2</mn><mo>,</mo><mn>64</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">\text{prefetch} = \min(6 - 2, 64) = 4</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">prefetch</mtext><mo>=</mo><mrow><mi mathvariant="normal">min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>6</mn><mo>−</mo><mn>2</mn><mo>,</mo><mn>64</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">\text{prefetch} = \min(6 - 2, 64) = 4</annotation></semantics></math>
 stages; step
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>=</mo><mn>6</mn></mrow><annotation encoding="application/x-tex">k = 6</annotation></semantics></math>
 wraps stage
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>6</mn><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>6</mn></mrow><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">6 \bmod 6 = 0</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>6</mn><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>6</mn></mrow><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">6 \bmod 6 = 0</annotation></semantics></math>
 and flips phase
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>6</mn><mi>/</mi><mn>6</mn><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">\lfloor 6 / 6 \rfloor \bmod 2 = 1</annotation></semantics></math>.</p></li>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>6</mn><mi>/</mi><mn>6</mn><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">\lfloor 6 / 6 \rfloor \bmod 2 = 1</annotation></semantics></math>.</p></li>
 <li><p><strong>K2b 2-CTA prefetch
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>N</mi><mtext mathvariant="normal">stages</mtext></msub><mo>=</mo><mn>8</mn><mo>,</mo><msub><mi>N</mi><mi>K</mi></msub><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">N_{\text{stages}} = 8, N_K = 64</annotation></semantics></math>):</strong>
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">prefetch</mtext><mo>=</mo><mrow><mi>min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>8</mn><mo>−</mo><mn>2</mn><mo>,</mo><mn>64</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>6</mn></mrow><annotation encoding="application/x-tex">\text{prefetch} = \min(8 - 2, 64) = 6</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">prefetch</mtext><mo>=</mo><mrow><mi mathvariant="normal">min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>8</mn><mo>−</mo><mn>2</mn><mo>,</mo><mn>64</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>6</mn></mrow><annotation encoding="application/x-tex">\text{prefetch} = \min(8 - 2, 64) = 6</annotation></semantics></math>
 stages; final step
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>=</mo><mn>63</mn></mrow><annotation encoding="application/x-tex">k = 63</annotation></semantics></math>
 uses stage
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>63</mn><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>8</mn></mrow><mo>=</mo><mn>7</mn></mrow><annotation encoding="application/x-tex">63 \bmod 8 = 7</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>63</mn><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>8</mn></mrow><mo>=</mo><mn>7</mn></mrow><annotation encoding="application/x-tex">63 \bmod 8 = 7</annotation></semantics></math>
 at phase
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>63</mn><mi>/</mi><mn>8</mn><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">\lfloor 63 / 8 \rfloor \bmod 2 = 1</annotation></semantics></math>.</p></li>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>63</mn><mi>/</mi><mn>8</mn><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">\lfloor 63 / 8 \rfloor \bmod 2 = 1</annotation></semantics></math>.</p></li>
 <li><p><strong>Short-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
 edge case
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>N</mi><mtext mathvariant="normal">stages</mtext></msub><mo>=</mo><mn>6</mn><mo>,</mo><msub><mi>N</mi><mi>K</mi></msub><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">N_{\text{stages}} = 6, N_K = 2</annotation></semantics></math>):</strong>
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">prefetch</mtext><mo>=</mo><mrow><mi>min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>6</mn><mo>−</mo><mn>2</mn><mo>,</mo><mn>2</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">\text{prefetch} = \min(6 - 2, 2) = 2</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">prefetch</mtext><mo>=</mo><mrow><mi mathvariant="normal">min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>6</mn><mo>−</mo><mn>2</mn><mo>,</mo><mn>2</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">\text{prefetch} = \min(6 - 2, 2) = 2</annotation></semantics></math>
 stages—clamped by
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>N</mi><mi>K</mi></msub><annotation encoding="application/x-tex">N_K</annotation></semantics></math>
 so the producer never prefetches nonexistent tiles.</p></li>
@@ -3532,14 +3531,14 @@ TMEM accumulators into registers via PTX 526
 <code>tcgen05.ld.sync.aligned.32x32b.x32.b32 {%r148,...}</code> / SASS
 497 <code>LDTM.x32 R4, tmem[UR9]</code>, where one warp reads 32 columns
 (32 registers/thread) across its restricted TMEM quadrant lanes
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo stretchy="false" form="prefix">(</mo><mi>w</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo stretchy="false" form="postfix">)</mo><mi>…</mi><mn>32</mn><mo stretchy="false" form="prefix">(</mo><mi>w</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mn>31</mn></mrow><annotation encoding="application/x-tex">32(w \bmod 4) \dots 32(w \bmod 4) + 31</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo stretchy="false" form="prefix">(</mo><mi>w</mi><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo stretchy="false" form="postfix">)</mo><mi>…</mi><mn>32</mn><mo stretchy="false" form="prefix">(</mo><mi>w</mi><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mn>31</mn></mrow><annotation encoding="application/x-tex">32(w \bmod 4) \dots 32(w \bmod 4) + 31</annotation></semantics></math>
 (section <a href="#ch13:tmem-numbers" data-reference-type="ref"
 data-reference="ch13:tmem-numbers">6.6</a>).</p>
 <ul>
 <li><p><strong>Warp
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>w</mi><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">w = 0</annotation></semantics></math>
 (<code>tcgen05.ld.32x32b.x32</code>):</strong> reads TMEM quadrant
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">0 \bmod 4 = 0</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">0 \bmod 4 = 0</annotation></semantics></math>,
 lanes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mi>…</mi><mn>31</mn></mrow><annotation encoding="application/x-tex">0\dots 31</annotation></semantics></math>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>32</mn><annotation encoding="application/x-tex">32</annotation></semantics></math>
@@ -3549,17 +3548,17 @@ across the warp).</p></li>
 <li><p><strong>Warp
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>w</mi><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">w = 2</annotation></semantics></math>:</strong>
 reads TMEM quadrant
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">2 \bmod 4 = 2</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">2 \bmod 4 = 2</annotation></semantics></math>,
 lanes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>64</mn><mi>…</mi><mn>95</mn></mrow><annotation encoding="application/x-tex">64\dots 95</annotation></semantics></math>.</p></li>
 <li><p><strong>Warp
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>w</mi><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">w = 5</annotation></semantics></math>
 (if assigned to epilogue, the trap):</strong> maps to quadrant
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">5 \bmod 4 = 1</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">5 \bmod 4 = 1</annotation></semantics></math>
 (lanes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mi>…</mi><mn>63</mn></mrow><annotation encoding="application/x-tex">32\dots 63</annotation></semantics></math>),
 duplicating warp 1’s rows unless epilogue warps cover all four residues
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">{</mo><mn>0</mn><mo>,</mo><mn>1</mn><mo>,</mo><mn>2</mn><mo>,</mo><mn>3</mn><mo stretchy="false" form="postfix">}</mo><mrow><mspace width="0.222em"></mspace><mo stretchy="false" form="prefix">(</mo><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn><mo stretchy="false" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">\{0,1,2,3\} \pmod 4</annotation></semantics></math>.</p></li>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">{</mo><mn>0</mn><mo>,</mo><mn>1</mn><mo>,</mo><mn>2</mn><mo>,</mo><mn>3</mn><mo stretchy="false" form="postfix">}</mo><mrow><mspace width="0.222em"></mspace><mo stretchy="false" form="prefix">(</mo><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn><mo stretchy="false" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">\{0,1,2,3\} \pmod 4</annotation></semantics></math>.</p></li>
 </ul>
 </section>
 <section id="ch13:cta2" class="level3">
@@ -3821,7 +3820,7 @@ per SM, so the real limit is 1.</td>
 FP32 tile uses 256 columns (128 KiB, 50.0% of TMEM), or 512 columns when
 double-buffered as in K4; <code>gemm_budget</code> in
 <code>labs/ch13_cute_dsl_python.py</code> tabulates
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mtext mathvariant="normal">alloc</mtext></msub><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>32</mn><mo>,</mo><mspace width="0.167em"></mspace><msup><mn>2</mn><mrow><mo stretchy="false" form="prefix">⌈</mo><msub><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>N</mi><mo stretchy="false" form="postfix">⌉</mo></mrow></msup><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">C_{\text{alloc}} = \max(32,\, 2^{\lceil \log_2 N \rceil})</annotation></semantics></math>:</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mtext mathvariant="normal">alloc</mtext></msub><mo>=</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>32</mn><mo>,</mo><mspace width="0.167em"></mspace><msup><mn>2</mn><mrow><mo stretchy="false" form="prefix">⌈</mo><msub><mrow><mi mathvariant="normal">log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>N</mi><mo stretchy="false" form="postfix">⌉</mo></mrow></msup><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">C_{\text{alloc}} = \max(32,\, 2^{\lceil \log_2 N \rceil})</annotation></semantics></math>:</p>
 <div class="tablewrap">
 <table>
 <thead>
@@ -3862,7 +3861,7 @@ double-buffered as in K4; <code>gemm_budget</code> in
 warp
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>w</mi><annotation encoding="application/x-tex">w</annotation></semantics></math>
 accesses only quadrant
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>w</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow></mrow><annotation encoding="application/x-tex">w \bmod 4</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>w</mi><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow></mrow><annotation encoding="application/x-tex">w \bmod 4</annotation></semantics></math>,
 and each K2b CTA allocates 128 columns (section <a href="#ch13:cta2"
 data-reference-type="ref" data-reference="ch13:cta2">6.4</a>).</p>
 <div class="practice quickdrill">
@@ -3889,7 +3888,7 @@ columns with
 stages need
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>⋅</mo><mi>S</mi></mrow><annotation encoding="application/x-tex">N \cdot S</annotation></semantics></math>
 columns in total. Round that up to the smallest allowed power of two
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>32</mn><mo>,</mo><mspace width="0.167em"></mspace><msup><mn>2</mn><mrow><mo stretchy="false" form="prefix">⌈</mo><msub><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mo stretchy="false" form="prefix">(</mo><mi>N</mi><mi>S</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">⌉</mo></mrow></msup><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\max(32,\, 2^{\lceil \log_2(N S) \rceil})</annotation></semantics></math>).</p>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>32</mn><mo>,</mo><mspace width="0.167em"></mspace><msup><mn>2</mn><mrow><mo stretchy="false" form="prefix">⌈</mo><msub><mrow><mi mathvariant="normal">log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mo stretchy="false" form="prefix">(</mo><mi>N</mi><mi>S</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">⌉</mo></mrow></msup><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\max(32,\, 2^{\lceil \log_2(N S) \rceil})</annotation></semantics></math>).</p>
 <p><strong>(a)</strong> The need is 192 columns, with N = 192 and one
 stage. The smallest power of two that is at least 192 is 256, so the
 allocation is 256 columns.</p>
@@ -3998,7 +3997,7 @@ slice exactly once (verified by the CPU oracle in
 block at offset
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>t</mi><mo>+</mo><mn>32</mn><mi>v</mi></mrow><annotation encoding="application/x-tex">t + 32v</annotation></semantics></math>,
 delivering offset 101
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>101</mn><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">101 \bmod 32 = 5</annotation></semantics></math>,
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>101</mn><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">101 \bmod 32 = 5</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>101</mn><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mn>3</mn></mrow><annotation encoding="application/x-tex">\lfloor 101 / 32 \rfloor = 3</annotation></semantics></math>)
 to lane 5, value 3.</p>
 <figure id="c12-tmem-owner" class="visual">
@@ -4706,7 +4705,7 @@ until <code>tcgen05.dealloc</code> runs.</p></li>
 model plots arithmetic intensity
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">AI</mtext><mo>=</mo><mtext mathvariant="normal">FLOP</mtext><mi>/</mi><mtext mathvariant="normal">Bytes</mtext></mrow><annotation encoding="application/x-tex">\text{AI} = \text{FLOP} / \text{Bytes}</annotation></semantics></math>
 against ceiling
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">AI</mtext><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mrow><mi>min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub><mo>×</mo><mtext mathvariant="normal">AI</mtext><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">P(\text{AI}) = \min(P_{\text{peak}},\, B_{\text{peak}} \times \text{AI})</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">AI</mtext><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mrow><mi mathvariant="normal">min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub><mo>×</mo><mtext mathvariant="normal">AI</mtext><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">P(\text{AI}) = \min(P_{\text{peak}},\, B_{\text{peak}} \times \text{AI})</annotation></semantics></math>,
 meeting at ridge point
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">AI</mtext><mtext mathvariant="normal">ridge</mtext></msub><mo>=</mo><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mi>/</mi><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub></mrow><annotation encoding="application/x-tex">\text{AI}_{\text{ridge}} = P_{\text{peak}} / B_{\text{peak}}</annotation></semantics></math>.
 On B300 we track both <a href="ch01.html#ch01">Chapter 1</a>’s measured
@@ -5006,9 +5005,9 @@ conflicts (repeated hits on one SMEM bank) from 224 to 0 (section
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>V</mi><annotation encoding="application/x-tex">V</annotation></semantics></math>
 without materializing
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>S</mi><mo>=</mo><mi>Q</mi><msup><mi>K</mi><mi>𝖳</mi></msup></mrow><annotation encoding="application/x-tex">S = QK^{\mathsf{T}}</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>S</mi><mo>=</mo><mi>Q</mi><msup><mi>K</mi><mi mathvariant="sans-serif">𝖳</mi></msup></mrow><annotation encoding="application/x-tex">S = QK^{\mathsf{T}}</annotation></semantics></math>,
 maintaining online softmax state
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>m</mi><mtext mathvariant="normal">new</mtext></msub><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>m</mi><mtext mathvariant="normal">old</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mi>j</mi></msub><msub><mi>S</mi><mi>j</mi></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">m_{\text{new}} = \max(m_{\text{old}},\, \max_j S_j)</annotation></semantics></math>,
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>m</mi><mtext mathvariant="normal">new</mtext></msub><mo>=</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>m</mi><mtext mathvariant="normal">old</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mi>j</mi></msub><msub><mi>S</mi><mi>j</mi></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">m_{\text{new}} = \max(m_{\text{old}},\, \max_j S_j)</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>α</mi><mo>=</mo><msup><mi>e</mi><mrow><msub><mi>m</mi><mtext mathvariant="normal">old</mtext></msub><mo>−</mo><msub><mi>m</mi><mtext mathvariant="normal">new</mtext></msub></mrow></msup></mrow><annotation encoding="application/x-tex">\alpha = e^{m_{\text{old}} - m_{\text{new}}}</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>ℓ</mi><mtext mathvariant="normal">new</mtext></msub><mo>=</mo><mi>α</mi><msub><mi>ℓ</mi><mtext mathvariant="normal">old</mtext></msub><mo>+</mo><msub><mo>∑</mo><mi>j</mi></msub><msup><mi>e</mi><mrow><msub><mi>S</mi><mi>j</mi></msub><mo>−</mo><msub><mi>m</mi><mtext mathvariant="normal">new</mtext></msub></mrow></msup></mrow><annotation encoding="application/x-tex">\ell_{\text{new}} = \alpha \ell_{\text{old}} + \sum_j e^{S_j - m_{\text{new}}}</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>O</mi><mtext mathvariant="normal">new</mtext></msub><mo>=</mo><mi>α</mi><msub><mi>O</mi><mtext mathvariant="normal">old</mtext></msub><mo>+</mo><mi>P</mi><mi>V</mi></mrow><annotation encoding="application/x-tex">O_{\text{new}} = \alpha O_{\text{old}} + P V</annotation></semantics></math>;
@@ -5092,7 +5091,7 @@ output
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>O</mi><annotation encoding="application/x-tex">O</annotation></semantics></math>
 tiles). For every streamed KV tile, K6 issues two Tensor Core GEMMs:
 first
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>S</mi><mo>=</mo><mi>Q</mi><msup><mi>K</mi><mi>𝖳</mi></msup></mrow><annotation encoding="application/x-tex">S = Q K^{\mathsf{T}}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>S</mi><mo>=</mo><mi>Q</mi><msup><mi>K</mi><mi mathvariant="sans-serif">𝖳</mi></msup></mrow><annotation encoding="application/x-tex">S = Q K^{\mathsf{T}}</annotation></semantics></math>
 via <code>cute.gemm</code> at line 3435 (PTX line 1031
 <code>tcgen05.mma</code>), and second
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>O</mi><mo>←</mo><mi>O</mi><mo>+</mo><mi>P</mi><mi>V</mi></mrow><annotation encoding="application/x-tex">O \leftarrow O + P V</annotation></semantics></math>
@@ -5336,7 +5335,7 @@ Counting tiles exposes the root cause: at 256 query rows per CTA,
 yields only
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>N</mi><mtext mathvariant="normal">tiles</mtext></msub><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mi>S</mi><mi>/</mi><msub><mi>B</mi><mi>Q</mi></msub><mo stretchy="false" form="postfix">)</mo><mi>H</mi><mi>B</mi><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mn>1024</mn><mi>/</mi><mn>256</mn><mo stretchy="false" form="postfix">)</mo><mo>×</mo><mn>8</mn><mo>×</mo><mn>4</mn><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">N_{\text{tiles}} = (S / B_Q) H B = (1024 / 256) \times 8 \times 4 = 128</annotation></semantics></math>
 work tiles, so the persistent grid launches
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mi>N</mi><mtext mathvariant="normal">tiles</mtext></msub><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">\min(N_{\text{SM}},\, N_{\text{tiles}}) = 128</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mi>N</mi><mtext mathvariant="normal">tiles</mtext></msub><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">\min(N_{\text{SM}},\, N_{\text{tiles}}) = 128</annotation></semantics></math>
 CTAs across 148 SMs—leaving 20 SMs completely idle from start to finish
 (86% active = 0.86 waves in <code>ncu</code>). Meanwhile, each
 512-thread CTA allocates
@@ -5496,11 +5495,11 @@ while moving its physical offset to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo>×</mo><mn>32</mn></mrow><annotation encoding="application/x-tex">32 \times 32</annotation></semantics></math>
 FP32 tile with layout <code>(32,32):(32,1)</code>, 1-D colex index 229
 unpacks to coordinate
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>229</mn><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow><mo>,</mo><mspace width="0.167em"></mspace><mo stretchy="false" form="prefix">⌊</mo><mn>229</mn><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">⌋</mo><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mn>5</mn><mo>,</mo><mn>7</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(229 \bmod 32,\, \lfloor 229 / 32 \rfloor) = (5,7)</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>229</mn><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow><mo>,</mo><mspace width="0.167em"></mspace><mo stretchy="false" form="prefix">⌊</mo><mn>229</mn><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">⌋</mo><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mn>5</mn><mo>,</mo><mn>7</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(229 \bmod 32,\, \lfloor 229 / 32 \rfloor) = (5,7)</annotation></semantics></math>
 at unswizzled word
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mo>×</mo><mn>32</mn><mo>+</mo><mn>7</mn><mo>=</mo><mn>167</mn></mrow><annotation encoding="application/x-tex">5 \times 32 + 7 = 167</annotation></semantics></math>
 (668 B, SMEM bank
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>167</mn><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow><mo>=</mo><mn>7</mn></mrow><annotation encoding="application/x-tex">167 \bmod 32 = 7</annotation></semantics></math>).
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>167</mn><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow><mo>=</mo><mn>7</mn></mrow><annotation encoding="application/x-tex">167 \bmod 32 = 7</annotation></semantics></math>).
 Applying <code>cute.make_swizzle(5, 0, 5)</code>
 (<code>S&lt;5,0,5&gt;</code>) XORs bits
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mi>…</mi><mn>9</mn></mrow><annotation encoding="application/x-tex">5\dots 9</annotation></semantics></math>
@@ -5688,7 +5687,7 @@ vendor Roofline.</p></li>
 <p>Compare CuTe DSL against Triton and C++ CUTLASS (full selection guide
 in <a href="ch13.html#ch14">Chapter 13</a>):</p>
 <div class="tablewrap">
-<table style="width:66%;">
+<table style="width:65%;">
 <colgroup>
 <col />
 <col style="width: 22%" />
@@ -6292,9 +6291,10 @@ check the 25 % occupancy as a count of warps.</p>
 256. Find the smallest S that gives work to every SM. Then find its tile
 count and the average number of rounds.</p>
 <details class="solution"><summary>Solution</summary>
-<p>The grid of a persistent kernel is the smaller of the SM count and
-the tile count. Count the tiles first, then check how many CTAs fit on
-one SM.</p>
+<p>In this persistent kernel, each resident CTA can take another tile
+after it finishes one. The launcher uses at most one CTA per SM and
+never launches more CTAs than there are work tiles. Count the tiles
+first, then check how many CTAs fit on one SM.</p>
 <p><strong>(a)</strong> Each CTA tile covers 2 × 128 = 256 rows of Q, so
 1024 ÷ 256 = 4 Q tiles per head and batch. The tile count is 4 × 8 heads
 × 4 batches = 128.</p>
@@ -6304,12 +6304,22 @@ CTAs. That gives 128 ÷ 148 = 0.86 waves.</p>
 65,536 registers. An SM has 65,536 32-bit registers (256 KiB), so one SM
 holds only one CTA.</p>
 <p>The 512 threads are 512 ÷ 32 = 16 warps, and an SM holds up to 64
-warps. So occupancy is 16 ÷ 64 = 25 %.</p>
+warps. So occupancy is 16 ÷ 64 = 25 %. The two percentages have
+different denominators. The 25 % is the fraction of warp slots occupied
+on an SM running a CTA. The ratio
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mi>/</mi><mn>148</mn></mrow><annotation encoding="application/x-tex">128/148</annotation></semantics></math>
+tells us what fraction of SMs can get a CTA in the first place. Even
+with perfect distribution, 20 SMs have no tile.</p>
 <p><strong>(c)</strong> Start with the tile count. It is (S ÷ 256) × 8
 heads × 4 batches = (S ÷ 256) × 32. The grid needs at least 148 tiles,
 so S ÷ 256 must be at least 148 ÷ 32 = 4.625.</p>
-<p>The smallest whole number is 5, so S = 1,280. Then the tile count is
-5 × 32 = 160, and the average number of rounds is 160 ÷ 148 = 1.08.</p>
+<p>The smallest whole number is 5, so S = 1,280. Then
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mo>×</mo><mn>32</mn><mo>=</mo><mn>160</mn></mrow><annotation encoding="application/x-tex">5\times32=160</annotation></semantics></math>
+tiles give an average of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>160</mn><mi>/</mi><mn>148</mn><mo>≈</mo><mn>1.08</mn></mrow><annotation encoding="application/x-tex">160/148\approx1.08</annotation></semantics></math>
+tiles per CTA. In the equal-time wave model of <a
+href="ch01.html#ch01:waves-and-the-tail-effect">Chapter 1</a>, the last tile
+finishes in round two.</p>
 <p>In the second round, only 160 − 148 = 12 CTAs work. Filling every SM
 once and keeping every SM busy in every round are not the same goal.</p>
 <p>Check: 1,280 ÷ 256 = 5, and 5 × 32 = 160 tiles, which is more than
@@ -6360,12 +6370,12 @@ filter, and SASS-only <code>UTMACMDFLUSH</code>.</p></li>
 <div class="callout-title">
 <p><strong>Bridge to the next chapter</strong></p>
 </div>
-<p><a href="ch13.html#ch14">Chapter 13</a> compares thread-level CuTe Python
-against the broader Python-native GPU ecosystem—<code>cuTile</code>,
-<code>Helion</code>, <code>TileLang</code>, <code>Triton</code>, and
-<code>cuda.core</code>—running matched kernels across all six tools on
-B300 and inspecting their lowered Tile IR, TTGIR, PTX, and SM103
-SASS.</p>
+<p>The same row reduction can be described by assigning values to
+threads or by naming a tile and letting the compiler distribute it. <a
+href="ch13.html#ch14">Chapter 13</a> compares CuTe Python, Triton, cuTile,
+Helion, TileLang and <code>cuda.core</code> on B300. The generated
+instructions help explain when two descriptions lead to the same memory
+accesses.</p>
 </div>
 </section>
 <section id="ch13:further" class="level2">
@@ -6487,7 +6497,6 @@ chapter to see two spellings of one idea.</p>
 <script src="../web/visuals/draw.js"></script>
 <script src="../web/visuals/c12-launch.js"></script>
 <script src="../web/visuals/c12-k1-fragment.js"></script>
-<script src="../web/visuals/c12-unroll.js"></script>
 <script src="../web/visuals/c12-index.js"></script>
 <script src="../web/visuals/c12-k7-address.js"></script>
 <script src="../web/visuals/c12-warp-roles.js"></script>

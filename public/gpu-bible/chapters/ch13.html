@@ -13,17 +13,14 @@
 class="chapter-title">GPU Programming Models in Python</span></h1>
 <p><em>Comparing cuTile, cuda.core, Helion, and TileLang</em></p>
 <div class="chapterlead">
-<p>Chapters 1 through 12 authored GPU kernels in CuTe Python
-(<code>cutlass.cute</code>) alongside Triton and
-<code>torch.compile</code> (<a href="ch10.html#ch10">Chapter 10</a>) and
-FlashAttention (<a href="ch11.html#ch09">Chapter 11</a>). Beyond CuTe DSL and
-Triton, four additional Python-native packages—<code>cuTile</code>
-(<code>cuda.tile</code>), <code>Helion</code>, <code>TileLang</code>,
-and <code>cuda.core</code>—compile or launch GPU kernels directly from
-Python. This chapter runs matched kernels across all six paths on one
-NVIDIA B300, inspects their emitted Tile IR, TTGIR, MLIR, PTX, and SM103
-SASS, translates thread-level CuTe Python into each tool, and ties every
-measurement to its kept log.</p>
+<p>In CuTe Python you can name the thread that owns each value. A tile
+program can leave that assignment to the compiler. Does the difference
+survive in machine code? We compare matched kernels on one NVIDIA B300
+using CuTe Python, Triton, cuTile (<code>cuda.tile</code>), Helion,
+TileLang and <code>cuda.core</code>. The examples revisit <a
+href="ch10.html#ch10">fusion</a> and <a href="ch11.html#ch09">attention</a>. Use the saved
+timings to find a difference, then follow the relevant load or reduction
+through the compiler dumps.</p>
 </div>
 <div class="objectives">
 <p><strong>After this chapter you can</strong></p>
@@ -47,15 +44,24 @@ and select the right tool for a new workload.</p></li>
 <div class="callout-title">
 <p><strong>How the chapter reads</strong></p>
 </div>
-<p>Kernel IDs K1 to K5 (and K2P for the flagship pair) refer to the same
-source files across sections 1 through 12. Rates use GB/s and TFLOP/s,
-capacities use KiB and MiB, and evidence paths are relative to
+<p>Kernel names start over here. In <a href="ch12.html#ch13">Chapter 12</a>, K2a
+and K2b were matrix multiplies and K6 was attention. Here K2 is residual
+add plus RMSNorm, K3 is matrix multiplication and K4 is attention. K2P
+compares Triton and cuTile on the same normalization problem. RMSNorm
+scales each row by the reciprocal of its root mean square, then applies
+a weight to each feature. The names K1 through K5 and K2P stay fixed
+across sections 1 through 12. Rates use GB/s and TFLOP/s, capacities use
+KiB and MiB, and evidence paths are relative to
 <code>labs/ch14_evidence/</code>.</p>
 </div>
 <section id="ch14:ledger" class="level3 unnumbered">
 <h3 class="unnumbered">Concept ledger</h3>
-<p>Ten concepts from Chapters 1 to 11 reappear in this chapter’s B300
-runs:</p>
+<p>Take one row of 4,096 values in K2. With 256 threads, each thread can
+handle 16 values. An explicit implementation assigns those values to
+lanes. A tile implementation can ask for the whole row and let the
+compiler choose the assignment. Either way, all 4,096 values must
+contribute to the same sum of squares. The table links ten concepts from
+Chapters 1 through 11 to the B300 examples that use them.</p>
 <div class="tablewrap">
 <table style="width:50%;">
 <colgroup>
@@ -624,7 +630,7 @@ so a 32-thread warp accesses one contiguous 128-byte segment. In
 <code>copy_strided</code>, thread
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>i</mi><annotation encoding="application/x-tex">i</annotation></semantics></math>
 accesses index
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>j</mi><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mi>i</mi><mo>⋅</mo><mn>33</mn><mo stretchy="false" form="postfix">)</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mi>n</mi></mrow></mrow><annotation encoding="application/x-tex">j = (i \cdot 33) \bmod n</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>j</mi><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mi>i</mi><mo>⋅</mo><mn>33</mn><mo stretchy="false" form="postfix">)</mo><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mi>n</mi></mrow></mrow><annotation encoding="application/x-tex">j = (i \cdot 33) \bmod n</annotation></semantics></math>,
 scattering one warp across 32 separate segments for the same 128 useful
 bytes.</p>
 <div class="tablewrap">
@@ -686,7 +692,7 @@ global address (<a href="ch03.html#ch02">Chapter 3</a>; unprofiled in
 <section id="hardware-model" class="level4 unnumbered">
 <h4 class="unnumbered">Hardware model</h4>
 <p>Register-to-register warp shuffles sum 32 lanes into lane 0 in
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mn>32</mn><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">\log_{2} 32 = 5</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mrow><mi mathvariant="normal">log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mn>32</mn><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">\log_{2} 32 = 5</annotation></semantics></math>
 steps (offsets 16, 8, 4, 2, 1) without SMEM.</p>
 </section>
 <section id="python-line" class="level4 unnumbered">
@@ -782,7 +788,7 @@ Python). How many <code>atomicAdd</code> calls does one CTA make?</p>
 that sits off positions higher, so the offsets must halve until they
 reach 1.</p>
 <p>(a) The offsets are 16, 8, 4, 2 and 1. That is 5 steps, which is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mo stretchy="false" form="prefix">(</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\log_{2}(32)</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mrow><mi mathvariant="normal">log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mo stretchy="false" form="prefix">(</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\log_{2}(32)</annotation></semantics></math>
 = 5.</p>
 <p>(b) The PTX file has five <code>shfl.sync.down.b32</code> lines, at
 lines 138, 140, 142, 144 and 146 of the dump. They are copied below from
@@ -928,7 +934,7 @@ class="sourceCode c++"><code class="sourceCode cpp"><span id="cb291-1"><a href="
 <span id="cb291-10"><a href="#cb291-10" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
 </div>
 <p>Because <code>Program</code> is immutable
-(<code>cannot set ’compile’ attribute of immutable type</code>,
+(<code>cannot set 'compile' attribute of immutable type</code>,
 <code>raw/j/k5_cudacore_vectoradd.log</code> line 2), the
 <code>float</code> PTX and SASS below come from an offline NVRTC compile
 of the same source:</p>
@@ -1603,7 +1609,7 @@ logs verify execution time only, not numerical accuracy.</p>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>×</mi><annotation encoding="application/x-tex">\times</annotation></semantics></math>
 20 calls after 10 warm-ups (FMHA uses the sample’s timer):</p>
 <div class="tablewrap">
-<table style="width:66%;">
+<table style="width:65%;">
 <colgroup>
 <col />
 <col />
@@ -1878,7 +1884,7 @@ tile (2048 elements; line 14 splits 1024 rows into 128 row blocks
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>×</mi><annotation encoding="application/x-tex">\times</annotation></semantics></math>
 4 column blocks = 512 programs), and lines 22–25 load <code>x</code> and
 <code>y</code> (with autotuned
-<code>eviction_policy=’evict_first’</code> on line 23 asking the cache
+<code>eviction_policy='evict_first'</code> on line 23 asking the cache
 to evict <code>y</code> first), add them, and store
 <code>out</code>.</p>
 <section id="hardware-model-3" class="level4 unnumbered">
@@ -1941,7 +1947,7 @@ tests on GEMM.</p>
 class="sourceCode python"><code class="sourceCode python"><span id="cb313-1"><a href="#cb313-1" aria-hidden="true" tabindex="-1"></a><span class="at">@helion.kernel</span>(config<span class="op">=</span>helion.Config(atomic_indexing<span class="op">=</span>[], block_sizes<span class="op">=</span>[<span class="dv">8</span>, <span class="dv">256</span>], flatten_loops<span class="op">=</span>[<span class="va">False</span>], host_tensor_descriptors<span class="op">=</span><span class="va">False</span>, indexing<span class="op">=</span>[<span class="st">&#39;pointer&#39;</span>, <span class="st">&#39;pointer&#39;</span>, <span class="st">&#39;pointer&#39;</span>], l2_groupings<span class="op">=</span>[<span class="dv">1</span>], load_eviction_policies<span class="op">=</span>[<span class="st">&#39;&#39;</span>, <span class="st">&#39;first&#39;</span>], loop_orders<span class="op">=</span>[[<span class="dv">0</span>, <span class="dv">1</span>]], num_stages<span class="op">=</span><span class="dv">1</span>, num_warps<span class="op">=</span><span class="dv">4</span>, pid_type<span class="op">=</span><span class="st">&#39;flat&#39;</span>, range_flattens<span class="op">=</span>[<span class="va">None</span>], range_multi_buffers<span class="op">=</span>[<span class="va">None</span>], range_num_stages<span class="op">=</span>[<span class="dv">0</span>], range_unroll_factors<span class="op">=</span>[<span class="dv">0</span>], range_warp_specializes<span class="op">=</span>[<span class="va">None</span>]), static_shapes<span class="op">=</span><span class="va">True</span>)</span></code></pre></div>
 </div>
 <p>Here <code>block_sizes=[8, 256]</code> and <code>num_warps=4</code>
-(128 threads) use plain <code>’pointer’</code> arithmetic with
+(128 threads) use plain <code>'pointer'</code> arithmetic with
 <code>static_shapes=True</code>; although Helion noted that its
 <code>cute</code> backend is faster on B200/B300, all measurements here
 use the default Triton backend.</p>
@@ -1992,21 +1998,17 @@ instructions—pure <a href="ch09.html#ch08">Chapter 9</a> Blackwell UMMA with z
 <p>Under locked clocks, <code>ncu/k3_gemm_helion_tuned.txt</code>
 records 149.86 µs, 72.12% SM throughput, and 58.14% memory throughput
 across 256 CTAs of 256 threads at 170 registers/thread (12.50%
-theoretical occupancy). Each stage buffers
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>B</mi><mi>M</mi></msub><msub><mi>B</mi><mi>K</mi></msub><mo>+</mo><msub><mi>B</mi><mi>K</mi></msub><msub><mi>B</mi><mi>N</mi></msub><mo stretchy="false" form="postfix">)</mo><mo>×</mo><mn>2</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">(B_M B_K + B_K B_N) \times 2\text{ B}</annotation></semantics></math>—<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mo>×</mo><mn>32</mn><mo>×</mo><mn>2</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">256 \times 32 \times 2\text{ B}</annotation></semantics></math>
-(16,384 B) for
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>A</mi><annotation encoding="application/x-tex">A</annotation></semantics></math>
-plus
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo>×</mo><mn>256</mn><mo>×</mo><mn>2</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">32 \times 256 \times 2\text{ B}</annotation></semantics></math>
-(16,384 B) for
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>B</mi><annotation encoding="application/x-tex">B</annotation></semantics></math>,
-totaling 32,768 B (32.0 KiB);
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>S</mi><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">S = 5</annotation></semantics></math>
-stages require
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mo>×</mo><mn>32</mn><mo>,</mo><mn>768</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">5 \times 32{,}768\text{ B}</annotation></semantics></math>
-= 163,840 B (160.0 KiB). <code>ncu</code> reports 163.90 kB (163,900 B =
-160.1 KiB/CTA at 1,000 B/kB, +60 B for alignment/barriers) out of 233.47
-kB (228 KiB/SM), capping residency at 1 CTA/SM.</p>
+theoretical occupancy). The two operands have different shapes but the
+same footprint. A is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mo>×</mo><mn>32</mn></mrow><annotation encoding="application/x-tex">256\times32</annotation></semantics></math>
+and B is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo>×</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">32\times256</annotation></semantics></math>.
+At two bytes per element each takes 16,384 B. Five stages reserve
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mo>×</mo><mn>32</mn><mo>,</mo><mn>768</mn><mo>=</mo><mn>163</mn><mo>,</mo><mn>840</mn></mrow><annotation encoding="application/x-tex">5\times32{,}768=163{,}840</annotation></semantics></math>
+B (160 KiB). The profiler reports 163.90 kB per CTA, about 163,900 B
+(160.1 KiB). The roughly 60 B difference is consistent with alignment
+and barrier storage. Even the operands alone rule out two CTAs on a
+233.47 kB (228 KiB) SM.</p>
 <figure id="c13-helion-smem" class="visual">
 <img src="../figures/c13-helion-smem.png"
 alt="For a 256 by 256 BF16 output tile and K chunks of 32, each A and B pair uses 32 KiB. Five stages reserve 160 KiB before barriers and alignment." />
@@ -2250,7 +2252,7 @@ zero TMA (<code>cp.async.bulk.tensor</code>) or <code>wgmma</code>.</p>
 href="https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html">tutorial
 06</a>; <code>raw/h/k4_triton_attention.log</code> lines 2, 7–8), two
 matrix products
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>S</mi><mo>=</mo><mi>Q</mi><msup><mi>K</mi><mi>𝖳</mi></msup></mrow><annotation encoding="application/x-tex">S = Q K^{\mathsf{T}}</annotation></semantics></math>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>S</mi><mo>=</mo><mi>Q</mi><msup><mi>K</mi><mi mathvariant="sans-serif">𝖳</mi></msup></mrow><annotation encoding="application/x-tex">S = Q K^{\mathsf{T}}</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>O</mi><mo>=</mo><mi>P</mi><mi>V</mi></mrow><annotation encoding="application/x-tex">O = P V</annotation></semantics></math>)
 execute
@@ -2463,18 +2465,18 @@ registers or SMEM, and write <code>y</code> and <code>h</code> once
 <section id="ch14:the-math" class="level3">
 <h3>6.2 The math</h3>
 <p>Each row computes
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>h</mi><mi>j</mi></msub><mo>=</mo><mrow><mi>BF16</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>x</mi><mi>j</mi></msub><mo>+</mo><msub><mi>r</mi><mi>j</mi></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">h_j = \operatorname{BF16}(x_j + r_j)</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>h</mi><mi>j</mi></msub><mo>=</mo><mrow><mi mathvariant="normal">BF16</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>x</mi><mi>j</mi></msub><mo>+</mo><msub><mi>r</mi><mi>j</mi></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">h_j = \operatorname{BF16}(x_j + r_j)</annotation></semantics></math>,
 averages
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msubsup><mi>h</mi><mi>j</mi><mn>2</mn></msubsup><annotation encoding="application/x-tex">h_j^2</annotation></semantics></math>
 across
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>D</mi><annotation encoding="application/x-tex">D</annotation></semantics></math>
 columns, forms
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>rstd</mi><mo>&#8289;</mo></mrow><mo>=</mo><mn>1</mn><mi>/</mi><msqrt><mrow><mi>μ</mi><mo>+</mo><mi>ε</mi></mrow></msqrt></mrow><annotation encoding="application/x-tex">\operatorname{rstd} = 1 / \sqrt{\mu + \varepsilon}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">rstd</mi><mo>&#8289;</mo></mrow><mo>=</mo><mn>1</mn><mi>/</mi><msqrt><mrow><mi>μ</mi><mo>+</mo><mi>ε</mi></mrow></msqrt></mrow><annotation encoding="application/x-tex">\operatorname{rstd} = 1 / \sqrt{\mu + \varepsilon}</annotation></semantics></math>
 with
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>ε</mi><mo>=</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>6</mn></mrow></msup></mrow><annotation encoding="application/x-tex">\varepsilon = 10^{-6}</annotation></semantics></math>,
 and writes
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>y</mi><mi>j</mi></msub><mo>=</mo><msub><mi>h</mi><mi>j</mi></msub><mo>⋅</mo><mrow><mi>rstd</mi><mo>&#8289;</mo></mrow><mo>⋅</mo><msub><mi>w</mi><mi>j</mi></msub></mrow><annotation encoding="application/x-tex">y_j = h_j \cdot \operatorname{rstd} \cdot w_j</annotation></semantics></math>:
-<math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>μ</mi><mo>=</mo><mfrac><mn>1</mn><mi>D</mi></mfrac><munderover><mo>∑</mo><mrow><mi>j</mi><mo>=</mo><mn>0</mn></mrow><mrow><mi>D</mi><mo>−</mo><mn>1</mn></mrow></munderover><msubsup><mi>h</mi><mi>j</mi><mn>2</mn></msubsup><mo>,</mo><mspace width="2.0em"></mspace><mrow><mi>rstd</mi><mo>&#8289;</mo></mrow><mo>=</mo><mfrac><mn>1</mn><msqrt><mrow><mi>μ</mi><mo>+</mo><mi>ε</mi></mrow></msqrt></mfrac><mo>,</mo><mspace width="2.0em"></mspace><msub><mi>y</mi><mi>j</mi></msub><mo>=</mo><msub><mi>h</mi><mi>j</mi></msub><mo>⋅</mo><mrow><mi>rstd</mi><mo>&#8289;</mo></mrow><mo>⋅</mo><msub><mi>w</mi><mi>j</mi></msub><mi>.</mi></mrow><annotation encoding="application/x-tex">\mu = \frac{1}{D}\sum_{j=0}^{D-1} h_j^{2}, \qquad \operatorname{rstd} = \frac{1}{\sqrt{\mu + \varepsilon}}, \qquad y_j = h_j \cdot \operatorname{rstd} \cdot w_j.</annotation></semantics></math></p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>y</mi><mi>j</mi></msub><mo>=</mo><msub><mi>h</mi><mi>j</mi></msub><mo>⋅</mo><mrow><mi mathvariant="normal">rstd</mi><mo>&#8289;</mo></mrow><mo>⋅</mo><msub><mi>w</mi><mi>j</mi></msub></mrow><annotation encoding="application/x-tex">y_j = h_j \cdot \operatorname{rstd} \cdot w_j</annotation></semantics></math>:
+<math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>μ</mi><mo>=</mo><mfrac><mn>1</mn><mi>D</mi></mfrac><munderover><mo>∑</mo><mrow><mi>j</mi><mo>=</mo><mn>0</mn></mrow><mrow><mi>D</mi><mo>−</mo><mn>1</mn></mrow></munderover><msubsup><mi>h</mi><mi>j</mi><mn>2</mn></msubsup><mo>,</mo><mspace width="2.0em"></mspace><mrow><mi mathvariant="normal">rstd</mi><mo>&#8289;</mo></mrow><mo>=</mo><mfrac><mn>1</mn><msqrt><mrow><mi>μ</mi><mo>+</mo><mi>ε</mi></mrow></msqrt></mfrac><mo>,</mo><mspace width="2.0em"></mspace><msub><mi>y</mi><mi>j</mi></msub><mo>=</mo><msub><mi>h</mi><mi>j</mi></msub><mo>⋅</mo><mrow><mi mathvariant="normal">rstd</mi><mo>&#8289;</mo></mrow><mo>⋅</mo><msub><mi>w</mi><mi>j</mi></msub><mi>.</mi></mrow><annotation encoding="application/x-tex">\mu = \frac{1}{D}\sum_{j=0}^{D-1} h_j^{2}, \qquad \operatorname{rstd} = \frac{1}{\sqrt{\mu + \varepsilon}}, \qquad y_j = h_j \cdot \operatorname{rstd} \cdot w_j.</annotation></semantics></math></p>
 <p>Both BF16 outputs
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>y</mi><annotation encoding="application/x-tex">y</annotation></semantics></math>
 and
@@ -2491,17 +2493,17 @@ CTAs.</p>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>x</mi><mo>=</mo><mo stretchy="false" form="prefix">[</mo><mn>1.5</mn><msup><mo stretchy="false" form="postfix">]</mo><mn>4</mn></msup><mo>,</mo><mi>r</mi><mo>=</mo><mo stretchy="false" form="prefix">[</mo><mn>0.5</mn><msup><mo stretchy="false" form="postfix">]</mo><mn>4</mn></msup><mo>,</mo><mi>w</mi><mo>=</mo><mo stretchy="false" form="prefix">[</mo><mn>1</mn><msup><mo stretchy="false" form="postfix">]</mo><mn>4</mn></msup><mo>,</mo><mi>ε</mi><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">x = [1.5]^4, r = [0.5]^4, w = [1]^4, \varepsilon = 0</annotation></semantics></math>):</strong>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>h</mi><mo>=</mo><mo stretchy="false" form="prefix">[</mo><mn>2</mn><msup><mo stretchy="false" form="postfix">]</mo><mn>4</mn></msup></mrow><annotation encoding="application/x-tex">h = [2]^4</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>μ</mi><mo>=</mo><mn>4.0</mn></mrow><annotation encoding="application/x-tex">\mu = 4.0</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>rstd</mi><mo>&#8289;</mo></mrow><mo>=</mo><mn>1</mn><mi>/</mi><msqrt><mn>4</mn></msqrt><mo>=</mo><mn>0.5</mn><mo>→</mo><mi>y</mi><mo>=</mo><mo stretchy="false" form="prefix">[</mo><mn>1</mn><mo>,</mo><mn>1</mn><mo>,</mo><mn>1</mn><mo>,</mo><mn>1</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">\operatorname{rstd} = 1/\sqrt{4} = 0.5 \to y = [1, 1, 1, 1]</annotation></semantics></math>.</p></li>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">rstd</mi><mo>&#8289;</mo></mrow><mo>=</mo><mn>1</mn><mi>/</mi><msqrt><mn>4</mn></msqrt><mo>=</mo><mn>0.5</mn><mo>→</mo><mi>y</mi><mo>=</mo><mo stretchy="false" form="prefix">[</mo><mn>1</mn><mo>,</mo><mn>1</mn><mo>,</mo><mn>1</mn><mo>,</mo><mn>1</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">\operatorname{rstd} = 1/\sqrt{4} = 0.5 \to y = [1, 1, 1, 1]</annotation></semantics></math>.</p></li>
 <li><p><strong>Mixed signs &amp; weights
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">D = 4</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>h</mi><mo>=</mo><mo stretchy="false" form="prefix">[</mo><mn>3</mn><mo>,</mo><mi>−</mi><mn>4</mn><mo>,</mo><mn>0</mn><mo>,</mo><mn>0</mn><mo stretchy="false" form="postfix">]</mo><mo>,</mo><mi>w</mi><mo>=</mo><mo stretchy="false" form="prefix">[</mo><mn>2</mn><mo>,</mo><mn>0.5</mn><mo>,</mo><mn>1</mn><mo>,</mo><mn>1</mn><mo stretchy="false" form="postfix">]</mo><mo>,</mo><mi>ε</mi><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">h = [3, -4, 0, 0], w = [2, 0.5, 1, 1], \varepsilon = 0</annotation></semantics></math>):</strong>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>∑</mo><msubsup><mi>h</mi><mi>j</mi><mn>2</mn></msubsup><mo>=</mo><mn>25</mn></mrow><annotation encoding="application/x-tex">\sum h_j^2 = 25</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>μ</mi><mo>=</mo><mn>6.25</mn></mrow><annotation encoding="application/x-tex">\mu = 6.25</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>rstd</mi><mo>&#8289;</mo></mrow><mo>=</mo><mn>0.4</mn><mo>→</mo><mi>y</mi><mo>=</mo><mo stretchy="false" form="prefix">[</mo><mn>2.4</mn><mo>,</mo><mi>−</mi><mn>0.8</mn><mo>,</mo><mn>0</mn><mo>,</mo><mn>0</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">\operatorname{rstd} = 0.4 \to y = [2.4, -0.8, 0, 0]</annotation></semantics></math>.</p></li>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">rstd</mi><mo>&#8289;</mo></mrow><mo>=</mo><mn>0.4</mn><mo>→</mo><mi>y</mi><mo>=</mo><mo stretchy="false" form="prefix">[</mo><mn>2.4</mn><mo>,</mo><mi>−</mi><mn>0.8</mn><mo>,</mo><mn>0</mn><mo>,</mo><mn>0</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">\operatorname{rstd} = 0.4 \to y = [2.4, -0.8, 0, 0]</annotation></semantics></math>.</p></li>
 <li><p><strong>All-zero row
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>h</mi><mo>=</mo><mo stretchy="false" form="prefix">[</mo><mn>0</mn><msup><mo stretchy="false" form="postfix">]</mo><mi>D</mi></msup><mo>,</mo><mi>ε</mi><mo>=</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>6</mn></mrow></msup></mrow><annotation encoding="application/x-tex">h = [0]^D, \varepsilon = 10^{-6}</annotation></semantics></math>):</strong>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>μ</mi><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">\mu = 0</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>rstd</mi><mo>&#8289;</mo></mrow><mo>=</mo><mn>1</mn><mi>/</mi><msqrt><msup><mn>10</mn><mrow><mi>−</mi><mn>6</mn></mrow></msup></msqrt><mo>=</mo><mn>1</mn><mo>,</mo><mn>000.0</mn><mo>→</mo><mi>y</mi><mo>=</mo><mo stretchy="false" form="prefix">[</mo><mn>0</mn><msup><mo stretchy="false" form="postfix">]</mo><mi>D</mi></msup></mrow><annotation encoding="application/x-tex">\operatorname{rstd} = 1/\sqrt{10^{-6}} = 1{,}000.0 \to y = [0]^D</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">rstd</mi><mo>&#8289;</mo></mrow><mo>=</mo><mn>1</mn><mi>/</mi><msqrt><msup><mn>10</mn><mrow><mi>−</mi><mn>6</mn></mrow></msup></msqrt><mo>=</mo><mn>1</mn><mo>,</mo><mn>000.0</mn><mo>→</mo><mi>y</mi><mo>=</mo><mo stretchy="false" form="prefix">[</mo><mn>0</mn><msup><mo stretchy="false" form="postfix">]</mo><mi>D</mi></msup></mrow><annotation encoding="application/x-tex">\operatorname{rstd} = 1/\sqrt{10^{-6}} = 1{,}000.0 \to y = [0]^D</annotation></semantics></math>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>ε</mi><annotation encoding="application/x-tex">\varepsilon</annotation></semantics></math>
 prevents
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mi>/</mi><mn>0</mn></mrow><annotation encoding="application/x-tex">0 / 0</annotation></semantics></math>
@@ -2797,7 +2799,7 @@ shared-memory step with a barrier. Triton uses
 <code>/*1870*/ MUFU.RSQ R55, R58;</code>
 (sass/k2p_add_rmsnorm_cutile_D4000_0.sass:572) and a call to a sqrt
 routine,
-<code>/*18b0*/ CALL.REL.NOINC ‘($__internal_0_$__cuda_sm20_sqrt_rn_f32_slowpath);</code>
+<code>/*18b0*/ CALL.REL.NOINC `($__internal_0_$__cuda_sm20_sqrt_rn_f32_slowpath);</code>
 (sass/k2p_add_rmsnorm_cutile_D4000_0.sass:576).</td>
 </tr>
 <tr>
@@ -2884,29 +2886,45 @@ retains the mask compare) versus 1400 in cuTile from TMA,
 predicate mask <code>cols &lt; D</code> on every load, cuTile takes the
 array, row index, and tile shape directly, lowering them into a
 <code>partition_view</code> with <code>padding_value = zero</code> (Tile
-IR line 66). Trace a small hand example with one
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mn>6</mn></mrow><annotation encoding="application/x-tex">D = 6</annotation></semantics></math>
-row
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>1</mn><mo>,</mo><mn>2</mn><mo>,</mo><mn>3</mn><mo>,</mo><mn>4</mn><mo>,</mo><mn>5</mn><mo>,</mo><mn>6</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[1, 2, 3, 4, 5, 6]</annotation></semantics></math>
-inside an 8-element tile: the sum of squares is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msubsup><mo>∑</mo><mrow><mi>j</mi><mo>=</mo><mn>1</mn></mrow><mn>6</mn></msubsup><msup><mi>j</mi><mn>2</mn></msup><mo>=</mo><mn>91</mn></mrow><annotation encoding="application/x-tex">\sum_{j=1}^{6} j^{2} = 91</annotation></semantics></math>,
-giving true mean
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>91</mn><mi>/</mi><mn>6</mn><mo>≈</mo><mn>15.167</mn></mrow><annotation encoding="application/x-tex">91 / 6 \approx 15.167</annotation></semantics></math>
-and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>rstd</mi><mo>&#8289;</mo></mrow><mo>=</mo><mn>1</mn><mi>/</mi><msqrt><mn>15.167</mn></msqrt><mo>≈</mo><mn>0.2568</mn></mrow><annotation encoding="application/x-tex">\operatorname{rstd} = 1 / \sqrt{15.167} \approx 0.2568</annotation></semantics></math>.
-Dividing by tile width 8 instead gives
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>91</mn><mi>/</mi><mn>8</mn><mo>=</mo><mn>11.375</mn></mrow><annotation encoding="application/x-tex">91 / 8 = 11.375</annotation></semantics></math>
-and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mrow><mi>rstd</mi><mo>&#8289;</mo></mrow><mtext mathvariant="normal">bug</mtext></msub><mo>=</mo><mn>1</mn><mi>/</mi><msqrt><mn>11.375</mn></msqrt><mo>≈</mo><mn>0.2965</mn></mrow><annotation encoding="application/x-tex">\operatorname{rstd}_{\text{bug}} = 1 / \sqrt{11.375} \approx 0.2965</annotation></semantics></math>,
-making <code>rstd</code>—and every output element
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>y</mi><annotation encoding="application/x-tex">y</annotation></semantics></math>
-in the row—too large by
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msqrt><mrow><msub><mi>T</mi><mi>N</mi></msub><mi>/</mi><mi>D</mi></mrow></msqrt><mo>=</mo><msqrt><mrow><mn>8</mn><mi>/</mi><mn>6</mn></mrow></msqrt><mo>≈</mo><mn>1.1547</mn></mrow><annotation encoding="application/x-tex">\sqrt{T_N / D} = \sqrt{8/6} \approx 1.1547</annotation></semantics></math>.
-Nonzero padding corrupts the reduction just as badly: if the two pad
-slots hold 10 instead of 0, the sum jumps by 200 to 291 and the mean
-jumps to 291 / 6 = 48.5, which is why all three loads set
-<code>padding_mode=ZERO</code> rather than leaving cuTile’s
-<code>UNDETERMINED</code> default.</p>
+IR line 66).</p>
+<div class="practice quickdrill">
+<div class="practice-title">
+<p><strong>Quick Drill 6 · ★</strong> Two ways to get the same padded
+row wrong</p>
+</div>
+<p>Place
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>1</mn><mo>,</mo><mn>2</mn><mo>,</mo><mn>3</mn><mo>,</mo><mn>4</mn><mo>,</mo><mn>5</mn><mo>,</mo><mn>6</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[1,2,3,4,5,6]</annotation></semantics></math>
+in a tile of width eight. For this RMSNorm row, divide each value by the
+square root of the mean of the six squares. Use unit weights and zero
+epsilon. If the first normalized value is too large, which mistake could
+explain it: dividing by eight after zero padding, or including two extra
+values of 10 while dividing by six?</p>
+<details class="solution"><summary>Solution</summary>
+<p>The six squares sum to 91. The correct mean is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>91</mn><mi>/</mi><mn>6</mn><mo>≈</mo><mn>15.167</mn></mrow><annotation encoding="application/x-tex">91/6 \approx 15.167</annotation></semantics></math>
+and the first output is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msqrt><mrow><mn>6</mn><mi>/</mi><mn>91</mn></mrow></msqrt><mo>≈</mo><mn>0.2568</mn></mrow><annotation encoding="application/x-tex">\sqrt{6/91}\approx0.2568</annotation></semantics></math>.
+Dividing by eight makes the mean 11.375 and raises the output to 0.2965.
+To see the direction, write the output as
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>x</mi><mi>i</mi></msub><msqrt><mrow><mi>D</mi><mi>/</mi><mi>S</mi></mrow></msqrt></mrow><annotation encoding="application/x-tex">x_i\sqrt{D/S}</annotation></semantics></math>,
+where
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>S</mi><annotation encoding="application/x-tex">S</annotation></semantics></math>
+is the sum of squares and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>D</mi><annotation encoding="application/x-tex">D</annotation></semantics></math>
+is the divisor in the mean. Zero padding leaves
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>S</mi><annotation encoding="application/x-tex">S</annotation></semantics></math>
+unchanged. Increasing
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>D</mi><annotation encoding="application/x-tex">D</annotation></semantics></math>
+makes each nonzero output larger in magnitude by
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msqrt><mrow><mn>8</mn><mi>/</mi><mn>6</mn></mrow></msqrt><mo>≈</mo><mn>1.1547</mn></mrow><annotation encoding="application/x-tex">\sqrt{8/6}\approx1.1547</annotation></semantics></math>.
+The two extra tens have the opposite effect. They add 200 to the sum and
+raise the mean to
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>291</mn><mi>/</mi><mn>6</mn><mo>=</mo><mn>48.5</mn></mrow><annotation encoding="application/x-tex">291/6=48.5</annotation></semantics></math>,
+so the reciprocal square root falls. Zero the padding and keep the
+divisor at six. All three loads here use <code>padding_mode=ZERO</code>
+instead of cuTile’s <code>UNDETERMINED</code> default.</p>
+</details>
+</div>
 <figure id="c13-rms-padding" class="visual">
 <img src="../figures/c13-rms-padding.png"
 alt="Six valid values have squared sum 91. Dividing by the padded width of eight inflates the first output from 0.2568 to 0.2965 with unit weights and zero epsilon." />
@@ -2926,7 +2944,7 @@ rounds up to an 8192-element tile that pads 3192 positions (39.0% wasted
 lanes).</p>
 <div class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 6 · ★★★</strong> A bug that a test at D = 4096
+<p><strong>Quick Drill 7 · ★★★</strong> A bug that a test at D = 4096
 cannot catch</p>
 </div>
 <p><span id="ch14:p06" data-label="ch14:p06"></span> A cuTile port of
@@ -2946,7 +2964,7 @@ divides the same sum by TILE_N = 4096, which is a larger number.</p>
 equals the correct mean times 4000 ÷ 4096 = 0.9766. So the mean is 2.3 %
 too small.</p>
 <p>(b) The reciprocal standard deviation is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>rstd</mi><mo>&#8289;</mo></mrow><mo>=</mo><mn>1</mn><mi>/</mi><msqrt><mi>μ</mi></msqrt></mrow><annotation encoding="application/x-tex">\operatorname{rstd} = 1/\sqrt{\mu}</annotation></semantics></math>.
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">rstd</mi><mo>&#8289;</mo></mrow><mo>=</mo><mn>1</mn><mi>/</mi><msqrt><mi>μ</mi></msqrt></mrow><annotation encoding="application/x-tex">\operatorname{rstd} = 1/\sqrt{\mu}</annotation></semantics></math>.
 A smaller mean makes rstd larger by the factor
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msqrt><mrow><msub><mi>T</mi><mi>N</mi></msub><mi>/</mi><mi>D</mi></mrow></msqrt><mo>=</mo><msqrt><mrow><mn>4096</mn><mi>/</mi><mn>4000</mn></mrow></msqrt><mo>=</mo><msqrt><mn>1.024</mn></msqrt><mo>≈</mo><mn>1.0119</mn></mrow><annotation encoding="application/x-tex">\sqrt{T_N / D} = \sqrt{4096 / 4000} = \sqrt{1.024} \approx 1.0119</annotation></semantics></math>.
 So rstd is 1.19 % too large.</p>
@@ -3040,7 +3058,7 @@ relative to section <a href="#ch14:timing" data-reference-type="ref"
 data-reference="ch14:timing">6.9</a>.</p>
 <div class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 7 · ★</strong> How many bytes does one row of the
+<p><strong>Quick Drill 8 · ★</strong> How many bytes does one row of the
 fused kernel move?</p>
 </div>
 <p><span id="ch14:p01" data-label="ch14:p01"></span> The fused add +
@@ -3048,10 +3066,17 @@ RMSNorm kernel reads x and r, and it writes h and y. Each of the four
 arrays holds one row of 4096 BF16 values, and each value takes 2 B.
 Count the bytes that one row moves across HBM.</p>
 <details class="solution"><summary>Solution</summary>
-<p>Step 1: one value takes 2 B. Step 2: one row has 4096 values, so one
-array takes 4096 × 2 = 8,192 B, which is 8 KiB.</p>
-<p>Step 3: the kernel moves four arrays, x, r, h and y. So one row moves
-4 × 8,192 = 32,768 B, which is 32 KiB.</p>
+<p>One BF16 row takes
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4096</mn><mo>×</mo><mn>2</mn><mo>=</mo><mn>8</mn><mo>,</mo><mn>192</mn></mrow><annotation encoding="application/x-tex">4096\times2=8{,}192</annotation></semantics></math>
+B, or 8 KiB.</p>
+<p>The residual
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>h</mi><mo>=</mo><mi>x</mi><mo>+</mo><mi>r</mi></mrow><annotation encoding="application/x-tex">h=x+r</annotation></semantics></math>
+serves two purposes. It feeds the normalization and is also an output.
+As in <a href="ch10.html#ch10:p01">Chapter 10</a>, count two reads
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>x</mi><mo>,</mo><mi>r</mi></mrow><annotation encoding="application/x-tex">x,r</annotation></semantics></math>)
+and two writes
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>h</mi><mo>,</mo><mi>y</mi></mrow><annotation encoding="application/x-tex">h,y</annotation></semantics></math>).
+So one row moves 4 × 8,192 = 32,768 B, which is 32 KiB.</p>
 <p>This is the same count as the code model, which uses 4 × 2 B = 8 B
 for each element.</p>
 </details>
@@ -3249,7 +3274,7 @@ with Tile IR and SASS showing where that time goes.</p></li>
 </ol>
 <div class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 8 · ★★★</strong> A register change that does not
+<p><strong>Quick Drill 9 · ★★★</strong> A register change that does not
 double the occupancy</p>
 </div>
 <p><span id="ch14:p04" data-label="ch14:p04"></span> A teammate says
@@ -3340,7 +3365,7 @@ steps.</figcaption>
 </figure>
 <div class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 9 · ★★★</strong> Map a cuTile load to the SASS
+<p><strong>Quick Drill 10 · ★★★</strong> Map a cuTile load to the SASS
 wait and read</p>
 </div>
 <p><span id="ch14:p12" data-label="ch14:p12"></span> The cuTile load
@@ -3676,7 +3701,7 @@ sass/k1_cudacore.sass:144
 <p>Contiguous line 7 (<code>out[i] = in[i]</code>) lowers to PTX lines
 43 and 45 and SASS lines 278 and 280 (<code>LDG.E.CONSTANT</code>,
 <code>STG.E</code>), whereas strided line 11
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>j</mi><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mi>i</mi><mo>⋅</mo><mn>33</mn><mo stretchy="false" form="postfix">)</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mi>n</mi></mrow></mrow><annotation encoding="application/x-tex">j = (i \cdot 33) \bmod n</annotation></semantics></math>,
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>j</mi><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mi>i</mi><mo>⋅</mo><mn>33</mn><mo stretchy="false" form="postfix">)</mo><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mi>n</mi></mrow></mrow><annotation encoding="application/x-tex">j = (i \cdot 33) \bmod n</annotation></semantics></math>,
 computed by PTX remainders at lines 84 and 88) loads 33 words apart at
 PTX line 95 / SASS line 144. The PTX line table tags kernel-string lines
 4 and 8 (<code>kernels/k1_cudacore.py</code> lines 7 and 11), plus lines
@@ -4408,7 +4433,7 @@ minimum HBM traffic) gives arithmetic intensity 1365 FLOP/B
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">AI</mtext><mo>=</mo><mtext mathvariant="normal">FLOP</mtext><mi>/</mi><mtext mathvariant="normal">Bytes</mtext></mrow><annotation encoding="application/x-tex">\text{AI} = \text{FLOP} / \text{Bytes}</annotation></semantics></math>).</p>
 <div class="formula">
 <p>attainable FLOP/s:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">AI</mtext><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mrow><mi>min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub><mo>×</mo><mtext mathvariant="normal">AI</mtext><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">P(\text{AI}) = \min(P_{\text{peak}},\, B_{\text{peak}} \times \text{AI})</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">AI</mtext><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mrow><mi mathvariant="normal">min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub><mo>×</mo><mtext mathvariant="normal">AI</mtext><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">P(\text{AI}) = \min(P_{\text{peak}},\, B_{\text{peak}} \times \text{AI})</annotation></semantics></math>
 (peak FLOP/s, peak bytes/s
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>×</mi><annotation encoding="application/x-tex">\times</annotation></semantics></math>
 arithmetic intensity)</p>
@@ -5007,10 +5032,10 @@ shifting who controls thread indexing, SMEM/register staging, and
 barriers. Below, Table 9.1 maps each thread-level CuTe Python
 (<code>cutlass.cute</code>) construct across all six tools, followed by
 side-by-side implementations of Fused Residual Add + RMSNorm
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>h</mi><mi>j</mi></msub><mo>=</mo><mrow><mi>BF16</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>x</mi><mi>j</mi></msub><mo>+</mo><msub><mi>r</mi><mi>j</mi></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">h_j = \operatorname{BF16}(x_j + r_j)</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>rstd</mi><mo>&#8289;</mo></mrow><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mfrac><mn>1</mn><mi>D</mi></mfrac><msubsup><mo>∑</mo><mrow><mi>j</mi><mo>=</mo><mn>0</mn></mrow><mrow><mi>D</mi><mo>−</mo><mn>1</mn></mrow></msubsup><msubsup><mi>h</mi><mi>j</mi><mn>2</mn></msubsup><mo>+</mo><mi>ε</mi><msup><mo stretchy="false" form="postfix">)</mo><mrow><mi>−</mi><mn>1</mn><mi>/</mi><mn>2</mn></mrow></msup></mrow><annotation encoding="application/x-tex">\operatorname{rstd} = (\frac{1}{D}\sum_{j=0}^{D-1} h_j^{2} + \varepsilon)^{-1/2}</annotation></semantics></math>,
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>h</mi><mi>j</mi></msub><mo>=</mo><mrow><mi mathvariant="normal">BF16</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>x</mi><mi>j</mi></msub><mo>+</mo><msub><mi>r</mi><mi>j</mi></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">h_j = \operatorname{BF16}(x_j + r_j)</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">rstd</mi><mo>&#8289;</mo></mrow><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mfrac><mn>1</mn><mi>D</mi></mfrac><msubsup><mo>∑</mo><mrow><mi>j</mi><mo>=</mo><mn>0</mn></mrow><mrow><mi>D</mi><mo>−</mo><mn>1</mn></mrow></msubsup><msubsup><mi>h</mi><mi>j</mi><mn>2</mn></msubsup><mo>+</mo><mi>ε</mi><msup><mo stretchy="false" form="postfix">)</mo><mrow><mi>−</mi><mn>1</mn><mi>/</mi><mn>2</mn></mrow></msup></mrow><annotation encoding="application/x-tex">\operatorname{rstd} = (\frac{1}{D}\sum_{j=0}^{D-1} h_j^{2} + \varepsilon)^{-1/2}</annotation></semantics></math>,
 and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>y</mi><mi>j</mi></msub><mo>=</mo><msub><mi>h</mi><mi>j</mi></msub><mo>⋅</mo><mrow><mi>rstd</mi><mo>&#8289;</mo></mrow><mo>⋅</mo><msub><mi>w</mi><mi>j</mi></msub></mrow><annotation encoding="application/x-tex">y_j = h_j \cdot \operatorname{rstd} \cdot w_j</annotation></semantics></math>).</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>y</mi><mi>j</mi></msub><mo>=</mo><msub><mi>h</mi><mi>j</mi></msub><mo>⋅</mo><mrow><mi mathvariant="normal">rstd</mi><mo>&#8289;</mo></mrow><mo>⋅</mo><msub><mi>w</mi><mi>j</mi></msub></mrow><annotation encoding="application/x-tex">y_j = h_j \cdot \operatorname{rstd} \cdot w_j</annotation></semantics></math>).</p>
 <section id="ch14:the-concept-table" class="level3">
 <h3>9.1 The concept table</h3>
 <p>Cells marked <em>Not in K2</em> indicate constructs unused by K2
@@ -5099,7 +5124,7 @@ SASS)</td>
 <td style="text-align: left;"><code>LDG</code> in K2;
 <code>make_tensor_descriptor</code> in GEMM/FMHA</td>
 <td style="text-align: left;">Not in K2;
-<code>indexing=’tensor_descriptor’</code> in GEMM</td>
+<code>indexing='tensor_descriptor'</code> in GEMM</td>
 <td style="text-align: left;">Not in K2; <code>T.copy</code>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
 <code>UTMA</code> in GEMM</td>
@@ -5266,8 +5291,8 @@ runs
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>M</mi><mo>=</mo><mi>D</mi><mo>=</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">M = D = 4096</annotation></semantics></math>
 BF16 in a 7-trial median of <strong>51.164 µs</strong> (<strong>2,623.5
 GB/s</strong>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">|</mo><mi>h</mi><mo>−</mo><msub><mi>h</mi><mtext mathvariant="normal">ref</mtext></msub><mo stretchy="false" form="prefix">|</mo><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">\max|h - h_{\text{ref}}| = 0</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">|</mo><mi>y</mi><mo>−</mo><msub><mi>y</mi><mtext mathvariant="normal">ref</mtext></msub><mo stretchy="false" form="prefix">|</mo><mo>=</mo><mn>1.562</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>2</mn></mrow></msup></mrow><annotation encoding="application/x-tex">\max|y - y_{\text{ref}}| = 1.562 \times 10^{-2}</annotation></semantics></math>;
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">|</mo><mi>h</mi><mo>−</mo><msub><mi>h</mi><mtext mathvariant="normal">ref</mtext></msub><mo stretchy="false" form="prefix">|</mo><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">\max|h - h_{\text{ref}}| = 0</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">|</mo><mi>y</mi><mo>−</mo><msub><mi>y</mi><mtext mathvariant="normal">ref</mtext></msub><mo stretchy="false" form="prefix">|</mo><mo>=</mo><mn>1.562</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>2</mn></mrow></msup></mrow><annotation encoding="application/x-tex">\max|y - y_{\text{ref}}| = 1.562 \times 10^{-2}</annotation></semantics></math>;
 vectorizing to 128-bit <code>CopyUniversalOp</code> in <a
 href="ch10.html#ch10:cute-fusion">Chapter 10</a> cuts this to <strong>27.44
 µs</strong>). For legacy C++ codebases, <code>cuda.core</code> compiles
@@ -5871,15 +5896,33 @@ href="ch10.html#ch10:cute-fusion">Ch 10</a>)</td>
 </tbody>
 </table>
 </div>
-<p>Vectorizing 16 B loads brings CuTe Python (27.44 µs) right alongside
-Triton (23.75 µs) and Helion (25.67 µs), whereas scalar 2 B loads in the
-1-to-1 thread twin (51.164 µs) and register-heavy TMA staging in cuTile
-(70.603 µs) illustrate how memory-instruction width and occupancy govern
-HBM-bound kernels—all still
+<p>Compare the two CuTe Python kernels first. The scalar 2 B version
+takes 51.164 µs and the 16 B version takes 27.440 µs. Triton takes
+23.749 µs, Helion 25.672 µs and cuTile with register-heavy TMA staging
+70.603 µs. These times are roughly
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">3\times</annotation></semantics></math>
 to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>9</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">9\times</annotation></semantics></math>
-faster than unfused PyTorch eager (215.077 µs).</p>
+faster than the unfused eager path at 215.077 µs.</p>
+<div class="practice quickdrill">
+<div class="practice-title">
+<p><strong>Quick Drill 11 · ★</strong> Which baseline repays
+compilation?</p>
+</div>
+<p>Suppose the application already uses Torch add plus
+<code>F.rms_norm</code>. Triton adds 500 ms of setup once per process.
+Would 40,000 calls at this shape recover that cost? How many calls
+would?</p>
+<details class="solution"><summary>Solution</summary>
+<p>The relevant Torch time is 34.077 µs. Each call saves
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>34.077</mn><mo>−</mo><mn>23.749</mn><mo>=</mo><mn>10.328</mn></mrow><annotation encoding="application/x-tex">34.077-23.749=10.328</annotation></semantics></math>
+µs, so 40,000 calls save 413.12 ms. The first whole call count that
+covers setup is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌈</mo><mn>500</mn><mo>,</mo><mn>000</mn><mi>/</mi><mn>10.328</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mn>48</mn><mo>,</mo><mn>413</mn></mrow><annotation encoding="application/x-tex">\lceil500{,}000/10.328\rceil=48{,}413</annotation></semantics></math>.
+This assumes the same compiled kernel serves every call. The 500 ms is
+an assumption, separate from the measured medians.</p>
+</details>
+</div>
 <figure id="c13-jit-crossover" class="visual">
 <img src="../figures/c13-jit-crossover.png"
 alt="For K2 at M = D = 4096 on B300, Triton saves 10.328 microseconds per call over Torch add plus RMSNorm. An assumed 500 ms setup cost pays off after 48,413 calls." />
@@ -6110,7 +6153,7 @@ for a yes answer,
 for a no answer, and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>w</mi><mtext mathvariant="normal">GPU</mtext></msub><mo>=</mo><mn>3</mn></mrow><annotation encoding="application/x-tex">w_{\text{GPU}} = 3</annotation></semantics></math>
 always, giving maximum score
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi>max</mi></msub><mo>=</mo><mn>3</mn><mo minsize="120%" maxsize="120%" stretchy="true" form="prefix">(</mo><mn>3</mn><mo>+</mo><msub><mo>∑</mo><mrow><mi>i</mi><mo>≠</mo><mtext mathvariant="normal">GPU</mtext></mrow></msub><msub><mi>w</mi><mi>i</mi></msub><mo minsize="120%" maxsize="120%" stretchy="true" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">S_{\max} = 3\big(3 + \sum_{i \ne \text{GPU}} w_i\big)</annotation></semantics></math>;
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi mathvariant="normal">max</mi></msub><mo>=</mo><mn>3</mn><mo minsize="120%" maxsize="120%" stretchy="true" form="prefix">(</mo><mn>3</mn><mo>+</mo><msub><mo>∑</mo><mrow><mi>i</mi><mo>≠</mo><mtext mathvariant="normal">GPU</mtext></mrow></msub><msub><mi>w</mi><mi>i</mi></msub><mo minsize="120%" maxsize="120%" stretchy="true" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">S_{\max} = 3\big(3 + \sum_{i \ne \text{GPU}} w_i\big)</annotation></semantics></math>;
 start from the defaults, then switch the GPU to Hopper and clear PyTorch
 to see how the rankings shift:</p>
 <figure id="ch14-fig08" class="lab">
@@ -6381,7 +6424,7 @@ benchmark.</p>
 benchmarks whenever any package version changes:
 <code>cuda.core</code>’s immutable <code>Program</code> forbids wrapping
 <code>Program.compile</code> to intercept dumps
-(<code>TypeError: cannot set ’compile’ attribute of immutable type</code>,
+(<code>TypeError: cannot set 'compile' attribute of immutable type</code>,
 so K2 calls <code>prog.compile("cubin")</code> and
 <code>prog.compile("ptx")</code> directly at
 <code>kernels/k2_rmsnorm_cudacore.py:49</code> and <code>:62</code>);
@@ -6808,7 +6851,7 @@ timing, rate, and <code>ncu</code> figure below is B300 measured and
 cites its evidence file.</p>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 10 · ★★</strong> Two ncu reports of the same kernel:
+<p><strong>Practice 12 · ★★</strong> Two ncu reports of the same kernel:
 which version moves bytes faster, and what limits the slower one?</p>
 </div>
 <p><span id="ch14:p02" data-label="ch14:p02"></span> Two Nsight Compute
@@ -6883,7 +6926,7 @@ bottleneck to test.</p>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 11 · ★★</strong> The byte model: 4 B or 8 B per
+<p><strong>Practice 13 · ★★</strong> The byte model: 4 B or 8 B per
 element?</p>
 </div>
 <p><span id="ch14:p05" data-label="ch14:p05"></span> A review comment
@@ -6923,7 +6966,7 @@ so the code model stays the reference for the roofline.</p>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 12 · ★★★</strong> A product uses D = 5000: which
+<p><strong>Practice 14 · ★★★</strong> A product uses D = 5000: which
 tool and how much padding?</p>
 </div>
 <p><span id="ch14:p07" data-label="ch14:p07"></span> A product
@@ -6938,20 +6981,23 @@ and give the measured reason for your choice.</p>
 columns. The time ratio tells you what the choice costs. Both numbers
 come from the K2P runs in the B300 evidence.</p>
 <p>(a) The tile has 8192 columns and the row has 5000, so the padding is
-8192 − 5000 = 3192 columns. The share is 3192 ÷ 8192 = 38.96 %. Both
-tools pay this padding, but Triton masks the unused lanes and cuTile
-zero-fills them.</p>
+8192 − 5000 = 3192 columns. The share is 3192 ÷ 8192 = 38.96 %. This
+fraction counts tile positions. Triton masks the unused lanes and cuTile
+zero-fills them, so the 3192 extra positions need no input values from
+DRAM.</p>
 <p>(b) The ratio is 96.926 ÷ 70.547 = 1.37. cuTile takes 37 % longer
 than Triton at this row length.</p>
-<p>(c) For this product, choose the Triton version. Its measured time is
-1.37 times lower, and its ncu report shows 203 registers per thread,
-while the cuTile kernel uses 255. A team that needs cuTile can keep it,
-but it must accept the 1.37 times cost.</p>
+<p>(c) For this product, choose the Triton version. At
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>M</mi><mo>=</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">M=4096</annotation></semantics></math>,
+Triton took 70.547 µs per call and cuTile took 96.926 µs. The ncu
+reports show 203 registers per thread for Triton and 255 for cuTile. The
+timing supports this choice for the measured shape. The register counts
+alone cannot explain the gap.</p>
 </details>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 13 · ★★★</strong> Design: which tool should a Hopper
+<p><strong>Practice 15 · ★★★</strong> Design: which tool should a Hopper
 team pick?</p>
 </div>
 <p><span id="ch14:p13" data-label="ch14:p13"></span> A team writes a TMA
@@ -7015,25 +7061,18 @@ BF16 GEMM, Triton reached 1104.7 TFLOP/s per GPU (autotuned Helion
 </ul>
 <p>Use the chapter exercises and companion lab to apply the same
 dump-and-profile workflow to your own kernels.</p>
-<div class="callout callout-deep">
+<div class="callout callout-tip">
 <div class="callout-title">
-<p><strong>Bridge to Part VII and Part VIII: multi-GPU serving, MoE,
-megakernels, and compiler internals</strong></p>
+<p><strong>Bridge to the next chapter</strong></p>
 </div>
-<p>Single-GPU Python kernels now scale out across NVLink 5 and frontier
-LLM workloads: in Part VII, <a href="ch14.html#ch12">Chapter 14</a> builds
-multi-GPU collectives, <code>TP/PP/CP/FSDP/EP</code> overlap,
-PagedAttention, continuous batching, and CUDA Graph serving, preparing
-every systems prerequisite for <a href="ch15.html#ch15">Chapter 15</a>’s
-Mixture-of-Experts routing, dual-level NVFP4 quantization, and SM103
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>=</mo><mn>96</mn></mrow><annotation encoding="application/x-tex">K = 96</annotation></semantics></math>
-grouped GEMMs; in Part VIII, <a href="ch16.html#ch16">Chapter 16</a> fuses
-persistent multi-stage megakernels with Blackwell Cluster Launch Control
-(CLC) and Stream-K, and <a href="ch17.html#ch17">Chapter 17</a> opens the
-compiler internals across CuTe-MLIR, Triton
-TTGIR/<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">G</mi><mi mathvariant="normal">F</mi></mrow><mo stretchy="false" form="prefix">(</mo><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\mathrm{GF}(2)</annotation></semantics></math>
-linear layouts, cuTile Tile IR, and 128-bit SM103 SASS scoreboards
-before closing with full-book capstones.</p>
+<p>For a kernel running on one GPU we count the bytes that cross a
+memory boundary. For a sharded operator we must also count the bytes
+that cross a link and ask when the next kernel needs them. <a
+href="ch14.html#ch12">Chapter 14</a> follows that dependency across GPUs. <a
+href="ch15.html#ch15">Chapter 15</a> considers what happens when routing changes
+the work on each GPU. Part VIII returns to the division of work between
+the <a href="ch16.html#ch16">scheduler</a> and the <a
+href="ch17.html#ch17">compiler</a>.</p>
 </div>
 </section>
 <section id="ch14:further" class="level2">
@@ -7068,7 +7107,7 @@ Compute Profiling Guide</strong></a> (NVIDIA)<span class="ref-sep">&middot;</spa
 <p>Explains the metrics of an ncu report, such as DRAM throughput,
 occupancy and registers per thread. Use it for the ncu reading in
 Practice <a href="#ch14:p02" data-reference-type="ref"
-data-reference="ch14:p02">10</a>.</p>
+data-reference="ch14:p02">12</a>.</p>
 </div>
 <div class="refentry">
 <p><a

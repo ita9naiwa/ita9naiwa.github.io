@@ -14,16 +14,12 @@ class="chapter-title">From CuTe Python to Machine Code</span></h1>
 <p><em>Lowering through MLIR to PTX and SASS, and how memory ordering
 survives</em></p>
 <div class="chapterlead">
-<p>Chapter 3 showed how coalesced layouts, 128-bit
-<code>TiledCopy</code>, warp shuffles, and <code>cute.arch</code>
-synchronization control memory traffic in CuTe Python; every
-<code>@cute.kernel</code> lowers through MLIR and NVVM IR into virtual
-PTX and native Blackwell SM103 SASS instructions. Inspecting that
-lowered PTX and SASS—and understanding <code>cp.async</code> commit
-groups, <code>mbarrier</code> byte counters, inline PTX, and
-generic-vs-async proxy fences—turns bandwidth cliffs and intermittent
-stale-data bugs (such as the Tensor Memory Accelerator, TMA, reading old
-shared-memory values after a store) into verifiable hardware facts.</p>
+<p>Chapter 3 counted the sectors a warp requests. Now compare two ways
+of fetching the same words. Did the compiler emit four scalar loads per
+lane or one vector load? Follow a CuTe Python kernel through MLIR and
+NVVM IR to PTX and Blackwell SM103 SASS. For an asynchronous transfer,
+the instruction that starts the copy tells only part of the story. We
+also need to find the operation that makes the data safe to read.</p>
 </div>
 <div class="objectives">
 <p><strong>After this chapter you can</strong></p>
@@ -83,16 +79,20 @@ listings annotate correspondence with <code>[CUTLASS]</code>,
 href="#ch03:labs-drills" data-reference-type="ref"
 data-reference="ch03:labs-drills">12</a>.</p>
 </div>
-<div class="callout callout-tip">
+<div class="callout callout-info">
 <div class="callout-title">
-<p><strong>What this chapter builds on</strong></p>
+<p><strong>What to look for in a load</strong></p>
 </div>
-<p>Prerequisites: <a href="ch01.html#ch01:memory-hierarchy">Chapter 1, section
-3</a> (SM, warp, registers, SMEM, HBM), <a href="ch02.html#ch05">Chapter 2</a>
-(<code>cute.Layout</code> and <code>cute.Tensor</code>), and <a
-href="ch03.html#ch02:vector">Chapter 3, section 3</a> (128-bit
-<code>CopyUniversalOp</code> with <code>assumed_align=16</code>, warp
-shuffles, and <code>cute.arch.sync_threads()</code>). Sections 1–5 trace
+<p>A warp issues one instruction across its active lanes. The width of a
+load tells you how much each lane reads into its <a
+href="ch01.html#ch01:memory-hierarchy">registers</a>. For example, a 128-bit load
+fetches 16 B per lane, enough for four FP32 values. The <a
+href="ch02.html#ch05">tensor layout</a> determines whether the four values
+assigned to a lane are adjacent. For a 128-bit <a
+href="ch03.html#ch02:vector"><code>CopyUniversalOp</code></a>, the first address
+must also be a multiple of 16 B. The promise
+<code>assumed_align=16</code> tells the compiler it may rely on that
+alignment. It cannot move a misaligned pointer. Sections 1–5 trace
 MLIR/PTX/SASS lowering and inline PTX; sections 6–8 introduce the
 asynchronous copy, <code>mbarrier</code>, and cross-proxy ordering
 primitives used immediately by <a href="ch05.html#ch11">Chapter 5</a>’s profiler
@@ -531,23 +531,23 @@ source operands on the right:</p>
 <div class="formula">
 <p><code>[@%p] opcode[.modifier…].type dst, src1[, src2[, src3]];</code></p>
 </div>
-<p>A 1-bit predicate guard <code>@%p</code> (or negated
-<code>@!%p</code>) executes the instruction only on active lanes,
-replacing short <code>if</code> branches (<code>bra</code>). Opcodes
-span scalar/memory ops (<code>add</code>, <code>mad</code>,
-<code>ld</code>, <code>st</code>) through TMA
-(<code>cp.async.bulk.tensor</code>, <a href="ch08.html#ch07:tma">Chapter 8,
-section 4</a>) and Blackwell Tensor Cores (<code>tcgen05.mma</code>, <a
-href="ch09.html#ch08:tcgen05">Chapter 9, section 2</a>); modifiers select state
-space (<code>.global</code>, <code>.shared::cta</code>), cache policy
-(<code>.ca</code>, <code>.cg</code>), ordering (<code>.release</code>
-flushes prior writes first; <code>.acquire</code> orders subsequent
-reads after), or rounding (<code>.rn</code>); and <code>.type</code>
-sets operand width (<code>.b32</code>, <code>.u32</code>,
-<code>.s32</code>, <code>.f32</code>, <code>.f16</code>,
-<code>.bf16</code>) so <code>ld.global.f32</code> moves 4 B and
-<code>ld.global.v4.f32</code> moves
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">Bytes</mtext><mo>=</mo><mtext mathvariant="normal">width</mtext><mo>×</mo><mi>v</mi><mo>=</mo><mn>4</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>×</mo><mn>4</mn><mo>=</mo><mn>16</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">\text{Bytes} = \text{width} \times v = 4\text{ B} \times 4 = 16\text{ B}</annotation></semantics></math>.
+<p>Read a guarded load one lane at a time. An active lane executes it
+when <code>@%p</code> is true, or when <code>@!%p</code> is used and the
+predicate is false. A lane that skips the load keeps its previous
+destination values.</p>
+<p>The opcode names the operation, from <code>add</code>,
+<code>mad</code>, <code>ld</code> and <code>st</code> to
+<code>cp.async.bulk.tensor</code> (<a href="ch08.html#ch07:tma">Chapter 8,
+section 4</a>) and <code>tcgen05.mma</code> (<a
+href="ch09.html#ch08:tcgen05">Chapter 9, section 2</a>). Read the modifiers
+separately. State space (<code>.global</code>,
+<code>.shared::cta</code>) specifies where the address points. Cache
+operators such as <code>.ca</code> and <code>.cg</code> affect caching.
+A release orders earlier accesses and an acquire orders later ones.
+Rounding modes such as <code>.rn</code> apply to arithmetic. The type
+gives the width of one component. For example, <code>.b32</code>,
+<code>.u32</code>, <code>.s32</code> and <code>.f32</code> all occupy
+four bytes, while <code>.f16</code> and <code>.bf16</code> occupy two.
 By convention <code>%r</code>, <code>%rd</code>, <code>%f</code>, and
 <code>%p</code> name 32-bit integers, 64-bit pointers, FP32 values, and
 predicates (<code>.reg.b32 %r&lt;6&gt;;</code> declares 6 virtual
@@ -558,38 +558,33 @@ while read-only special registers <code>%tid.x</code>,
 and <code>cute.arch.block_idx()</code> (CUDA C++
 <code>threadIdx.x</code>, <code>blockDim.x</code>,
 <code>blockIdx.x</code>):</p>
-<figure id="c04-ptx" class="visual">
-<img src="../figures/c04-ptx.png"
-alt="For a lane with a true predicate, ld.global.nc.v4.f32 loads four 32-bit values into four destination registers from the address in %rd1." />
-<figcaption aria-hidden="true">For a lane with a true predicate,
-ld.global.nc.v4.f32 loads four 32-bit values into four destination
-registers from the address in %rd1.</figcaption>
-</figure>
 <figure id="ch03-fig02">
 <img src="../web/color/ch03-fig02.svg" class="colorfig"
-alt="Figure 2. The anatomy of a PTX instruction. Multiply the type width by the vector count to get the bytes moved: 4 B × 4 = 16 B." />
-<figcaption aria-hidden="true"><strong>Figure 2.</strong> The anatomy of
-a PTX instruction. Multiply the type width by the vector count to get
-the bytes moved: 4 B × 4 = 16 B.</figcaption>
+alt="Figure 2. Read the guard first. For a lane that executes ld.global.nc.v4.f32, the address in %rd1 supplies four consecutive 4 B words, one per destination register. The 16 B width applies to one lane." />
+<figcaption aria-hidden="true"><strong>Figure 2.</strong> Read the guard
+first. For a lane that executes <code>ld.global.nc.v4.f32</code>, the
+address in <code>%rd1</code> supplies four consecutive 4 B words, one
+per destination register. The 16 B width applies to one
+lane.</figcaption>
 </figure>
 <ul>
 <li><p><strong>Scalar load
 <code>ld.global.f32 %f1, [%rd1]</code></strong>:
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">width</mtext><mo>=</mo><mn>4</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">\text{width} = 4\text{ B}</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>v</mi><mo>=</mo><mn>1</mn><mo>→</mo><mrow><mn>𝟒</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐁</mtext></mrow></mrow></mrow><annotation encoding="application/x-tex">v = 1 \to \mathbf{4\text{ B}}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>v</mi><mo>=</mo><mn>1</mn><mo>→</mo><mrow><mn mathvariant="bold">𝟒</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐁</mtext></mrow></mrow></mrow><annotation encoding="application/x-tex">v = 1 \to \mathbf{4\text{ B}}</annotation></semantics></math>
 moved.</p></li>
 <li><p><strong>Packed load
 <code>ld.shared.v4.b16 {%h0..}, [%r2]</code></strong> (four 16-bit BF16
 elements):
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">width</mtext><mo>=</mo><mn>2</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">\text{width} = 2\text{ B}</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>v</mi><mo>=</mo><mn>4</mn><mo>→</mo><mrow><mn>𝟖</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐁</mtext></mrow></mrow></mrow><annotation encoding="application/x-tex">v = 4 \to \mathbf{8\text{ B}}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>v</mi><mo>=</mo><mn>4</mn><mo>→</mo><mrow><mn mathvariant="bold">𝟖</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐁</mtext></mrow></mrow></mrow><annotation encoding="application/x-tex">v = 4 \to \mathbf{8\text{ B}}</annotation></semantics></math>
 moved; <strong><code>ld.global.nc.v4.f32</code></strong>:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>×</mo><mn>4</mn><mo>→</mo><mrow><mn>𝟏𝟔</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐁</mtext></mrow></mrow></mrow><annotation encoding="application/x-tex">4\text{ B} \times 4 \to \mathbf{16\text{ B}}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>×</mo><mn>4</mn><mo>→</mo><mrow><mn mathvariant="bold">𝟏𝟔</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐁</mtext></mrow></mrow></mrow><annotation encoding="application/x-tex">4\text{ B} \times 4 \to \mathbf{16\text{ B}}</annotation></semantics></math>
 moved.</p></li>
 <li><p><strong>Unused virtual slots
 <code>.reg.b64 %rd&lt;6&gt;;</code></strong> (using only
 <code>%rd1..%rd2</code>):
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mtext mathvariant="normal">virt</mtext></msub><mo>=</mo><mn>6</mn><mo>×</mo><mo stretchy="false" form="prefix">(</mo><mn>64</mn><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">)</mo><mo>→</mo><mrow><mn>𝟏𝟐</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝟑𝟐-𝐛𝐢𝐭 𝐯𝐢𝐫𝐭𝐮𝐚𝐥 𝐬𝐥𝐨𝐭𝐬</mtext></mrow></mrow></mrow><annotation encoding="application/x-tex">S_{\text{virt}} = 6 \times (64 / 32) \to \mathbf{12\text{ 32-bit virtual slots}}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mtext mathvariant="normal">virt</mtext></msub><mo>=</mo><mn>6</mn><mo>×</mo><mo stretchy="false" form="prefix">(</mo><mn>64</mn><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">)</mo><mo>→</mo><mrow><mn mathvariant="bold">𝟏𝟐</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝟑𝟐-𝐛𝐢𝐭 𝐯𝐢𝐫𝐭𝐮𝐚𝐥 𝐬𝐥𝐨𝐭𝐬</mtext></mrow></mrow></mrow><annotation encoding="application/x-tex">S_{\text{virt}} = 6 \times (64 / 32) \to \mathbf{12\text{ 32-bit virtual slots}}</annotation></semantics></math>
 declared (physical SASS registers depend only on live ranges).</p></li>
 </ul>
 <section id="ch03:state-space-memory-is-not-one-thing" class="level3">
@@ -1345,18 +1340,18 @@ per-warp, granularity):
 capped by the
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>,</mo><mn>048</mn></mrow><annotation encoding="application/x-tex">2,048</annotation></semantics></math>-thread
 limit at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>𝟖</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐂𝐓𝐀𝐬/𝐒𝐌</mtext></mrow></mrow><annotation encoding="application/x-tex">\mathbf{8\text{ CTAs/SM}}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn mathvariant="bold">𝟖</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐂𝐓𝐀𝐬/𝐒𝐌</mtext></mrow></mrow><annotation encoding="application/x-tex">\mathbf{8\text{ CTAs/SM}}</annotation></semantics></math>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>,</mo><mn>048</mn></mrow><annotation encoding="application/x-tex">2,048</annotation></semantics></math>
 threads,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>𝟏𝟎𝟎</mn><mi mathvariant="bold">%</mi></mrow><annotation encoding="application/x-tex">\mathbf{100\%}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn mathvariant="bold">𝟏𝟎𝟎</mn><mi mathvariant="bold-italic">%</mi></mrow><annotation encoding="application/x-tex">\mathbf{100\%}</annotation></semantics></math>
 occupancy).</p></li>
 <li><p><strong>Tiled GEMM at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>64</mn><annotation encoding="application/x-tex">64</annotation></semantics></math>
 regs/thread</strong>:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mo>×</mo><mn>64</mn><mo>=</mo><mn>16</mn><mo>,</mo><mn>384</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> regs/CTA</mtext></mrow><mo>→</mo><mo stretchy="false" form="prefix">⌊</mo><mn>65</mn><mo>,</mo><mn>536</mn><mi>/</mi><mn>16</mn><mo>,</mo><mn>384</mn><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mrow><mn>𝟒</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐂𝐓𝐀𝐬/𝐒𝐌</mtext></mrow></mrow></mrow><annotation encoding="application/x-tex">256 \times 64 = 16,384\text{ regs/CTA} \to \lfloor 65,536 / 16,384 \rfloor = \mathbf{4\text{ CTAs/SM}}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mo>×</mo><mn>64</mn><mo>=</mo><mn>16</mn><mo>,</mo><mn>384</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> regs/CTA</mtext></mrow><mo>→</mo><mo stretchy="false" form="prefix">⌊</mo><mn>65</mn><mo>,</mo><mn>536</mn><mi>/</mi><mn>16</mn><mo>,</mo><mn>384</mn><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mrow><mn mathvariant="bold">𝟒</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐂𝐓𝐀𝐬/𝐒𝐌</mtext></mrow></mrow></mrow><annotation encoding="application/x-tex">256 \times 64 = 16,384\text{ regs/CTA} \to \lfloor 65,536 / 16,384 \rfloor = \mathbf{4\text{ CTAs/SM}}</annotation></semantics></math>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>,</mo><mn>024</mn></mrow><annotation encoding="application/x-tex">1,024</annotation></semantics></math>
 threads,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn mathvariant="bold">50.0</mn><mi mathvariant="bold">%</mi></mrow><annotation encoding="application/x-tex">\mathbf{50.0\%}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn mathvariant="bold">𝟓𝟎.𝟎</mn><mi mathvariant="bold-italic">%</mi></mrow><annotation encoding="application/x-tex">\mathbf{50.0\%}</annotation></semantics></math>
 occupancy).</p></li>
 <li><p><strong>One-register cliff at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>65</mn><annotation encoding="application/x-tex">65</annotation></semantics></math>
@@ -1365,10 +1360,10 @@ regs/thread</strong> (rounded to
 at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>8</mn><annotation encoding="application/x-tex">8</annotation></semantics></math>-register
 per-thread granularity):
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mo>×</mo><mn>72</mn><mo>=</mo><mn>18</mn><mo>,</mo><mn>432</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> regs/CTA</mtext></mrow><mo>→</mo><mo stretchy="false" form="prefix">⌊</mo><mn>65</mn><mo>,</mo><mn>536</mn><mi>/</mi><mn>18</mn><mo>,</mo><mn>432</mn><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mrow><mn>𝟑</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐂𝐓𝐀𝐬/𝐒𝐌</mtext></mrow></mrow></mrow><annotation encoding="application/x-tex">256 \times 72 = 18,432\text{ regs/CTA} \to \lfloor 65,536 / 18,432 \rfloor = \mathbf{3\text{ CTAs/SM}}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mo>×</mo><mn>72</mn><mo>=</mo><mn>18</mn><mo>,</mo><mn>432</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> regs/CTA</mtext></mrow><mo>→</mo><mo stretchy="false" form="prefix">⌊</mo><mn>65</mn><mo>,</mo><mn>536</mn><mi>/</mi><mn>18</mn><mo>,</mo><mn>432</mn><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mrow><mn mathvariant="bold">𝟑</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐂𝐓𝐀𝐬/𝐒𝐌</mtext></mrow></mrow></mrow><annotation encoding="application/x-tex">256 \times 72 = 18,432\text{ regs/CTA} \to \lfloor 65,536 / 18,432 \rfloor = \mathbf{3\text{ CTAs/SM}}</annotation></semantics></math>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>768</mn><annotation encoding="application/x-tex">768</annotation></semantics></math>
 threads,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn mathvariant="bold">37.5</mn><mi mathvariant="bold">%</mi></mrow><annotation encoding="application/x-tex">\mathbf{37.5\%}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn mathvariant="bold">𝟑𝟕.𝟓</mn><mi mathvariant="bold-italic">%</mi></mrow><annotation encoding="application/x-tex">\mathbf{37.5\%}</annotation></semantics></math>
 occupancy).</p></li>
 </ul>
 </div>
@@ -1596,9 +1591,9 @@ valid BF16 elements,
 aligned): <code>src_size = 16</code>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
 copies
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>𝟏𝟔</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐁</mtext></mrow></mrow><annotation encoding="application/x-tex">\mathbf{16\text{ B}}</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn mathvariant="bold">𝟏𝟔</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐁</mtext></mrow></mrow><annotation encoding="application/x-tex">\mathbf{16\text{ B}}</annotation></semantics></math>,
 zero-fills
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>𝟎</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐁</mtext></mrow></mrow><annotation encoding="application/x-tex">\mathbf{0\text{ B}}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn mathvariant="bold">𝟎</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐁</mtext></mrow></mrow><annotation encoding="application/x-tex">\mathbf{0\text{ B}}</annotation></semantics></math>
 in SMEM.</p></li>
 <li><p><strong>Boundary tail chunk</strong>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>3</mn><annotation encoding="application/x-tex">3</annotation></semantics></math>
@@ -1607,28 +1602,28 @@ valid BF16 elements
 remaining): <code>src_size = 6</code>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
 copies
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>𝟔</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐁</mtext></mrow></mrow><annotation encoding="application/x-tex">\mathbf{6\text{ B}}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn mathvariant="bold">𝟔</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐁</mtext></mrow></mrow><annotation encoding="application/x-tex">\mathbf{6\text{ B}}</annotation></semantics></math>
 from GMEM, zero-fills
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>𝟏𝟎</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐁</mtext></mrow></mrow><annotation encoding="application/x-tex">\mathbf{10\text{ B}}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn mathvariant="bold">𝟏𝟎</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐁</mtext></mrow></mrow><annotation encoding="application/x-tex">\mathbf{10\text{ B}}</annotation></semantics></math>
 in SMEM.</p></li>
 <li><p><strong>Fully out-of-bounds chunk</strong>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>0</mn><annotation encoding="application/x-tex">0</annotation></semantics></math>
 valid elements past row end): <code>src_size = 0</code>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
 reads
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>𝟎</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐁</mtext></mrow></mrow><annotation encoding="application/x-tex">\mathbf{0\text{ B}}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn mathvariant="bold">𝟎</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐁</mtext></mrow></mrow><annotation encoding="application/x-tex">\mathbf{0\text{ B}}</annotation></semantics></math>
 from GMEM and zero-fills
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>𝟏𝟔</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐁</mtext></mrow></mrow><annotation encoding="application/x-tex">\mathbf{16\text{ B}}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn mathvariant="bold">𝟏𝟔</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐁</mtext></mrow></mrow><annotation encoding="application/x-tex">\mathbf{16\text{ B}}</annotation></semantics></math>
 in SMEM, <em>provided</em> <code>gmem_src</code> is still
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">16\text{ B}</annotation></semantics></math>-aligned
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">addr</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>16</mn></mrow><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">\text{addr} \bmod 16 = 0</annotation></semantics></math>).</p></li>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">addr</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>16</mn></mrow><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">\text{addr} \bmod 16 = 0</annotation></semantics></math>).</p></li>
 </ul>
 <section id="ch03:do-the-group-arithmetic-by-hand" class="level3">
 <h3>6.1 Do the group arithmetic by hand</h3>
 <p>After <code>wait_group N</code> following
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>C</mi><annotation encoding="application/x-tex">C</annotation></semantics></math>
 cumulative commits, the number of oldest groups guaranteed complete is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>G</mi><mtext mathvariant="normal">done</mtext></msub><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>0</mn><mo>,</mo><mspace width="0.167em"></mspace><mi>C</mi><mo>−</mo><mi>N</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">G_{\text{done}} = \max(0,\, C - N)</annotation></semantics></math>.
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>G</mi><mtext mathvariant="normal">done</mtext></msub><mo>=</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>0</mn><mo>,</mo><mspace width="0.167em"></mspace><mi>C</mi><mo>−</mo><mi>N</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">G_{\text{done}} = \max(0,\, C - N)</annotation></semantics></math>.
 In a 3-stage ring buffer where the prologue commits stages 0 and 1
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">C = 2</annotation></semantics></math>)
 and iteration
@@ -1731,19 +1726,17 @@ can be consumed.</figcaption>
 <div class="callout-title">
 <p><strong>The empty group and the last iteration</strong></p>
 </div>
-<p>In drain iterations with no tile left to prefetch, skipping
-<code>cp_async_commit_group()</code> freezes
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>C</mi><annotation encoding="application/x-tex">C</annotation></semantics></math>
-and lets <code>cp_async_wait_group(N)</code> read an unarrived tile
-(Quick Drill <a href="#ch03:p04" data-reference-type="ref"
-data-reference="ch03:p04">3</a>(c)); always commit an empty group
-(zero-cost, verified on B300 in
-<code>labs/ch03_vec_add_cute_b300.py</code> and
-<code>labs/ch03_ptx_inline_fence.cu</code>) so
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo stretchy="false" form="prefix">(</mo><mi>k</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">C(k)</annotation></semantics></math>
-advances uniformly, and follow <code>cp_async_wait_group(N)</code> with
-<code>cute.arch.sync_threads()</code> (<code>bar.sync</code>) before
-reading SMEM written by other threads.</p>
+<p>With a fixed wait distance, the last real copy still needs younger
+groups behind it. Suppose eight groups have been committed. A
+<code>wait_group 2</code> guarantees completion through group 5
+(numbering from zero). Waiting again with the same count gives the same
+guarantee. Commit two empty groups to move that boundary through groups
+6 and 7 (Quick Drill <a href="#ch03:p04" data-reference-type="ref"
+data-reference="ch03:p04">3</a>(c)). The empty commits carry no data.
+See the B300 examples in <code>labs/ch03_vec_add_cute_b300.py</code> and
+<code>labs/ch03_ptx_inline_fence.cu</code>. Each thread waits for its
+own copies. Follow the wait with <code>cute.arch.sync_threads()</code>
+(<code>bar.sync</code>) before reading another thread’s data.</p>
 </div>
 <figure id="c04-copy-drain" class="visual">
 <img src="../figures/c04-copy-drain.png"
@@ -2112,7 +2105,7 @@ B.</figcaption>
 <p>Across multi-round reuse of a single mbarrier, round
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>r</mi><annotation encoding="application/x-tex">r</annotation></semantics></math>
 waits on
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">parity</mtext><mo stretchy="false" form="prefix">(</mo><mi>r</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mi>r</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow></mrow><annotation encoding="application/x-tex">\text{parity}(r) = r \bmod 2</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">parity</mtext><mo stretchy="false" form="prefix">(</mo><mi>r</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mi>r</mi><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow></mrow><annotation encoding="application/x-tex">\text{parity}(r) = r \bmod 2</annotation></semantics></math>
 (0, 1, 0, 1 for rounds 0..3); an off-by-one parity either falls straight
 through on the prior phase’s stale data or deadlocks waiting for the
 wrong phase: This unabstracted 1D <code>cp.async.bulk</code> +
@@ -2244,49 +2237,33 @@ code.</p></li>
 <li><p>(e) Give the fix, and name ways to find this bug faster.</p></li>
 </ul>
 <details class="solution"><summary>Solution</summary>
-<p>The main idea is about two counters. An mbarrier phase completes only
-when the remaining arrivals are 0 and the tx-count is exactly 0. The
-tx-count is the bytes still expected, which equals the registered bytes
-minus the arrived bytes.</p>
-<p>This solution treats each tile as one arrival. Real hardware delivers
-bytes in pieces, so the intermediate states depend on the
-implementation.</p>
-<p>(a) What we want: the byte count that the correct
-<code>expect_tx</code> registers at M = 1000. TMA writes the whole box
-of 128 × 64 into shared memory. Rows outside the matrix are filled with
-zero, so the arriving bytes always equal the box size.</p>
-<ul>
-<li><p>Tiles =
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌈</mo><mn>1000</mn><mi>/</mi><mn>128</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">\lceil 1000 / 128 \rceil = 8</annotation></semantics></math>,
-because 1000 ÷ 128 = 7.8125 rounds up. The last tile is tile 7.</p></li>
-<li><p>Valid rows = 1000 − 7 × 128 = 1000 − 896 = <strong>104
-rows</strong>.</p></li>
-<li><p>An A box (the rectangle that one TMA copy moves) holds 128 rows ×
-64 columns × 2 B/element = 16,384 B.</p></li>
-<li><p>A B tile = 128 × 64 elements × 2 B/element = 16,384 B per
-tile.</p></li>
-<li><p>Sum = 16,384 B + 16,384 B = <strong>32,768 B</strong>.</p></li>
-</ul>
-<p><strong>Result: the last tile has 104 valid rows, and the correct
-<code>expect_tx</code> is 32,768 B per stage.</strong></p>
+<p>A phase completes when both the pending arrival count and the
+expected byte balance reach zero. Here the producer makes one arrival.
+For the trace, group the transaction completions by box. Hardware can
+report smaller pieces, so intermediate balances may differ.</p>
+<p><strong>(a)</strong> Seven full tiles cover rows 0 through 895. Tile
+7 starts at row 896, leaving
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1000</mn><mo>−</mo><mn>896</mn><mo>=</mo><mn>104</mn></mrow><annotation encoding="application/x-tex">1000-896=104</annotation></semantics></math>
+valid rows. TMA fills the other 24 rows with zeros. The destination
+still spans
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>64</mn><mo>×</mo><mn>2</mn><mo>=</mo><mn>16</mn><mo>,</mo><mn>384</mn></mrow><annotation encoding="application/x-tex">128\times64\times2=16{,}384</annotation></semantics></math>
+B. The B box has the same size, so register <strong>32,768 B</strong>
+for the stage.</p>
 <p>CuTe Python’s <code>PipelineTmaAsync</code> (<a
 href="ch08.html#ch07:ring">Chapter 8, section 5</a>) computes
 <code>tx_count</code> at compile time from the shared memory tile layout
 (<code>cute.size_in_bytes</code>), so the byte count never shrinks on
 boundary tiles.</p>
-<p>(b) What we want: the bytes that the PR registers. The formula is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">tx</mtext><mi>a</mi></msub><mo>=</mo><msub><mi>m</mi><mtext mathvariant="normal">valid</mtext></msub><mo>×</mo><msub><mi>B</mi><mi>K</mi></msub><mo>×</mo><mn>2</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>=</mo><mn>104</mn><mo>×</mo><mn>64</mn><mo>×</mo><mn>2</mn><mo>=</mo><mtext mathvariant="bold">𝟏𝟑,𝟑𝟏𝟐 𝐁</mtext></mrow><annotation encoding="application/x-tex">\text{tx}_{a} = m_{\text{valid}} \times B_{K} \times 2\text{ B} = 104 \times 64 \times 2 = \textbf{13,312 B}</annotation></semantics></math>.</p>
-<p>The PR leaves the B tile unchanged, so tx_b = 16,384 B. The
-registered total is 13,312 + 16,384 = <strong>29,696 B</strong>.</p>
-<p>TMA delivers 32,768 B. The difference is 32,768 − 29,696 = 3,072 B.
-That is 24 rows outside the boundary, because 24 × 64 × 2 B = 3,072
+<p><strong>(b)</strong> The change counts
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>104</mn><mo>×</mo><mn>64</mn><mo>×</mo><mn>2</mn><mo>=</mo><mn>13</mn><mo>,</mo><mn>312</mn></mrow><annotation encoding="application/x-tex">104\times64\times2=13{,}312</annotation></semantics></math>
+B for A and 16,384 B for B. That registers 29,696 B. The shortfall is
+exactly the size of the zero-filled rows,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>24</mn><mo>×</mo><mn>64</mn><mo>×</mo><mn>2</mn><mo>=</mo><mn>3</mn><mo>,</mo><mn>072</mn></mrow><annotation encoding="application/x-tex">24\times64\times2=3{,}072</annotation></semantics></math>
 B.</p>
-<p><strong>Result: the PR registers 29,696 B, but 32,768 B
-arrive.</strong></p>
-<p>(c) What we want: the mbarrier state after each event. Each event
-shows three values: the remaining arrivals (count), the tx-count (B) and
-the completed phases (count). The barrier starts with
-<code>init(1)</code>, so the remaining arrivals start at 1.</p>
+<p><strong>(c)</strong> Subtract the completed bytes from each initial
+balance. Each event shows three values: the remaining arrivals (count),
+the tx-count (B) and the completed phases (count). The barrier starts
+with <code>init(1)</code>, so the remaining arrivals start at 1.</p>
 <div class="tablewrap">
 <table>
 <tbody>
@@ -3364,7 +3341,7 @@ without warning.</p></li>
 <li><p>Bugs 5 and 6, <code>"r"(smem_tile)</code> and
 <code>"r"(bar)</code>: a 64-bit pointer goes into a 32-bit
 <code>"r"</code> input. nvcc stops the build with
-<code>asm operand type size(8) does not match type/size implied by constraint ’r’</code>.
+<code>asm operand type size(8) does not match type/size implied by constraint 'r'</code>.
 The fix is <code>smem_u32(...)</code> on both.</p></li>
 <li><p>Bug 8, label <code>LAB_WAIT:</code> outside <code>{ }</code>: If
 the function is inlined twice, the same label appears twice. ptxas then
@@ -3509,7 +3486,9 @@ row (B/row).</p></li>
 decides where each row starts.</p></li>
 <li><p><code>cp.async.cg</code> accepts a 16 B piece only at a 16 B
 aligned address. This is a rule of the PTX ISA.</p></li>
-<li><p>The allowed cp.async piece sizes are 4 B, 8 B and 16 B.</p></li>
+<li><p>The <code>.cg</code> form requires 16 B pieces. The
+<code>.ca</code> form accepts 4 B, 8 B or 16 B pieces. In part (d) you
+may change the form.</p></li>
 </ul>
 <p>(a) What we want: proof that the row pitch at K = 1000 is a multiple
 of 16 B. The row pitch is 1000 elements × 2 B/element = 2,000 B/row.</p>
@@ -3580,8 +3559,9 @@ the row pitch becomes 1,008 elements/row × 2 B/element = 2,016 B/row
 supply a tensor with that row pitch.</p></li>
 </ul>
 <p>Way 2 falls back to <code>cp.async.ca</code> with 8 B pieces. The
-host side does not change. But it needs twice as many instructions, so
-it is slower.</p>
+host side does not change. A full 64 B tile row now takes eight copy
+instructions instead of four. Whether the extra instructions affect
+elapsed time depends on how much of the copy overlaps computation.</p>
 <p>When the same model runs with many K values, Way 1 is the standard
 fix. When K is misaligned only now and then, keep Way 2 as a fallback.
 This is the practical choice.</p>
@@ -3944,17 +3924,13 @@ on an mbarrier.</p>
 <div class="callout-title">
 <p><strong>Bridge to the next chapter</strong></p>
 </div>
-<p><a href="ch05.html#ch11">Chapter 5</a> puts these compilation and ISA tools
-directly to work in measurement and debugging—pairing
-<code>torch.cuda.Event</code> timing with <code>nsys</code>,
-<code>ncu</code> Speed-of-Light and SASS stall triage
-(<code>CUTE_DSL_LINEINFO=1</code>), <code>compute-sanitizer</code>, and
-bitwise-deterministic reductions—before Part III climbs the CuTe Python
-GEMM ladder (<a href="ch07.html#ch04:step4-5">Chapter 7, section 5</a>) and Part
-IV assembles <code>mbarrier</code> rings (<a href="ch08.html#ch07:ring">Chapter
-8, section 5</a>) and <code>fence.proxy.async</code> into
-warp-specialized Blackwell TMA pipelines (<a
-href="ch08.html#ch07:warp-spec">Chapter 8, section 7</a>).</p>
+<p>Seeing a wide load in SASS answers the instruction-width question. It
+leaves open how much time the change saved. <a href="ch05.html#ch11">Chapter
+5</a> combines event timing with timeline and counter evidence. We use
+those measurements for <a href="ch07.html#ch04:step4-5">register tiling in
+Chapter 7</a> and return to completion and visibility when building <a
+href="ch08.html#ch07:ring">barrier rings</a> and <a
+href="ch08.html#ch07:warp-spec">warp-specialized pipelines</a> in Chapter 8.</p>
 </div>
 </section>
 <section id="ch03:further" class="level2">
@@ -4047,7 +4023,6 @@ the terms in this chapter against it.</p>
 </main>
 <script src="../nav.js"></script>
 <script src="../web/visuals/draw.js"></script>
-<script src="../web/visuals/c04-ptx.js"></script>
 <script src="../web/visuals/c04-sass-tail.js"></script>
 <script src="../web/visuals/c04-alias.js"></script>
 <script src="../web/visuals/c04-copy-drain.js"></script>

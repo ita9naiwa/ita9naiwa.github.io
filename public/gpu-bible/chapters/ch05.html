@@ -14,14 +14,12 @@ class="chapter-title">Profiling and Debugging Kernels</span></h1>
 <p><em>Timing kernels with Nsight, tracing memory errors, and testing
 determinism</em></p>
 <div class="chapterlead">
-<p>Part I derived Roofline, occupancy, and sector-coalescing bounds
-analytically, and Chapter 4 inspected lowered MLIR, PTX, and SM103 SASS;
-this chapter closes Part II by verifying CuTe Python kernels on B300
-through trustworthy stream-event timing, timeline traces, single-kernel
-<code>ncu</code> counter diagnosis, <code>compute-sanitizer</code> fault
-checks, and bitwise reproducibility. The core discipline is fixed: state
-one hypothesis, collect the minimum counters, change one variable, and
-re-measure without the profiler attached.</p>
+<p>Suppose the SASS shows the load you expected, but the application
+still runs slowly. First locate the time on a stream timeline. Then
+choose a counter that can distinguish two explanations for the delay.
+The B300 examples change one variable at a time and measure again with
+the profiler detached. They also check for memory errors and changes in
+numerical results.</p>
 </div>
 <div class="objectives">
 <p><strong>After this chapter you can</strong></p>
@@ -43,7 +41,7 @@ dominant warp stalls (long/short scoreboard, barrier,
 fixes.</p></li>
 <li><p>Hand-compute 32 B sectors per request and shared-memory bank
 conflicts via
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>gcd</mi><annotation encoding="application/x-tex">\gcd</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi mathvariant="normal">gcd</mi><annotation encoding="application/x-tex">\gcd</annotation></semantics></math>,
 and distinguish <code>memcheck</code>, <code>racecheck</code>,
 <code>initcheck</code>, <code>synccheck</code>, and
 <code>--error-exitcode</code> in
@@ -70,23 +68,27 @@ strided AoS-vs.-SoA, and tree-reduction kernels
 (<code>labs/ch11_cute_python_b300.py</code>) on B300 alongside
 <code>ncu</code> and <code>compute-sanitizer</code> captures.</p>
 </div>
-<div class="callout callout-tip">
+<div class="callout callout-info">
 <div class="callout-title">
-<p><strong>Earlier chapters this chapter uses</strong></p>
+<p><strong>From an instruction to a measurement</strong></p>
 </div>
-<p>Prerequisites come strictly from Chapters 1–4: Roofline, occupancy
-(<a href="ch01.html#ch01:occupancy">Chapter 1, section 4</a>), and warp stalls
-(<a href="ch01.html#ch01:pitfalls">Chapter 1, section 8</a>);
-<code>cute.Layout</code> strides (<a href="ch02.html#ch05">Chapter 2</a>); 32 B
-sectors, coalescing (<a href="ch03.html#ch02:transactions">Chapter 3, section
-2</a>), <code>cute.arch.sync_threads()</code>, and
-<code>cute.arch.atomic_add</code>; and MLIR/PTX/SASS inspection with
-<code>CUTE_DSL_LINEINFO=1</code> (<a href="ch04.html#ch03:sass">Chapter 4,
-section 3</a>). Later chapters apply this triage loop directly to
-shared-memory swizzling (<a href="ch06.html#ch06">Chapter 6</a>), the GEMM ladder
-(<a href="ch07.html#ch04">Chapter 7</a>), kernel fusion and CUDA Graphs (<a
-href="ch10.html#ch10">Chapter 10</a>), and multi-GPU collectives (<a
-href="ch14.html#ch12">Chapter 14</a>).</p>
+<p>Suppose 32 lanes each load one FP32 value from consecutive locations.
+The <a href="ch02.html#ch05">layout</a> gives a stride of one element. If the
+first address is a multiple of 32 B, the warp covers
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo>×</mo><mn>4</mn><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">32\times4=128</annotation></semantics></math>
+B in <a href="ch03.html#ch02:transactions">four sectors</a>. Starting one float
+later shifts the last word into a fifth sector. Use
+<code>CUTE_DSL_LINEINFO=1</code> to find the <a href="ch04.html#ch03:sass">SASS
+instruction</a> for that line. If its sector count agrees with your
+prediction, check how many warps are <a
+href="ch01.html#ch01:occupancy">resident</a> and how many can issue their next
+instruction. A warp waiting for data still counts toward occupancy. That
+distinction matters when interpreting <a
+href="ch01.html#ch01:pitfalls">utilization</a>. Later chapters apply this triage
+loop directly to shared-memory swizzling (<a href="ch06.html#ch06">Chapter
+6</a>), the GEMM ladder (<a href="ch07.html#ch04">Chapter 7</a>), kernel fusion
+and CUDA Graphs (<a href="ch10.html#ch10">Chapter 10</a>), and multi-GPU
+collectives (<a href="ch14.html#ch12">Chapter 14</a>).</p>
 </div>
 <section id="ch11:measure" class="level2">
 <h2>1. Make the timing trustworthy first</h2>
@@ -215,12 +217,15 @@ reads an unstamped event.</p></li>
 A–B–A to expose thermal clock drift or background load, and report
 median, p90, p95 (90% and 95% quantiles), and trial count. If A has
 median 1.00 ms (p90 1.04 ms, 4% spread) and B has median 0.99 ms (p90
-1.05 ms), the 1% median delta sits inside A’s 4% spread. Likewise, if
-re-running A after B shifts from 1.00 ms to 1.02 ms (2% baseline drift,
-or a throughput drift from 70.0 to 71.0 TFLOP/s within a 1.0 TFLOP/s
-thermal swing), a 2% shift sits at the noise floor—report “no detectable
-difference” unless more interleaved runs and a resampled bootstrap
-confidence interval separate the medians (Quick Drill <a
+1.05 ms), the 1% median delta sits inside A’s 4% spread. The p90
+describes slow individual runs. It gives no confidence interval for the
+median difference. Even a small difference can be reproducible across
+many paired trials. The two summaries alone establish neither a speedup
+nor equal performance. If repeating A after B shifts its median from
+1.00 to 1.02 ms, the baseline itself drifted by 2%. A change from 70.0
+to 71.0 TFLOP/s could likewise reflect a 1.0 TFLOP/s thermal swing.
+Repeat interleaved blocks and estimate uncertainty in the difference,
+for example by bootstrapping independent pairs of runs (Quick Drill <a
 href="#ch11:p01" data-reference-type="ref"
 data-reference="ch11:p01">1</a>).</p>
 <figure id="c05-timing-spread" class="visual">
@@ -316,14 +321,15 @@ is 1.02 ms and its p90 is 1.06 ms.</p>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi mathvariant="normal">Δ</mi><mtext mathvariant="normal">med</mtext></msub><mo>=</mo><mfrac><mrow><msub><mi>t</mi><mrow><mtext mathvariant="normal">med</mtext><mo>,</mo><mi>A</mi></mrow></msub><mo>−</mo><msub><mi>t</mi><mrow><mtext mathvariant="normal">med</mtext><mo>,</mo><mi>B</mi></mrow></msub></mrow><msub><mi>t</mi><mrow><mtext mathvariant="normal">med</mtext><mo>,</mo><mi>A</mi></mrow></msub></mfrac></mrow><annotation encoding="application/x-tex">\Delta_{\text{med}} = \frac{t_{\text{med},A} - t_{\text{med},B}}{t_{\text{med},A}}</annotation></semantics></math>)
 is how much lower the median of B is than the median of A: (1.00 − 0.98)
 ÷ 1.00 = 2.0%. The noise floor
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">noise</mtext><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">drift</mtext><mi>A</mi></msub><mo>,</mo><msub><mtext mathvariant="normal">spread</mtext><mi>A</mi></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\text{noise} = \max(\text{drift}_A, \text{spread}_A)</annotation></semantics></math>)
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">noise</mtext><mo>=</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">drift</mtext><mi>A</mi></msub><mo>,</mo><msub><mtext mathvariant="normal">spread</mtext><mi>A</mi></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\text{noise} = \max(\text{drift}_A, \text{spread}_A)</annotation></semantics></math>)
 is the larger of two values.</p>
 <p>The first value is the drift between the two A rows: |1.02 − 1.00| ÷
 1.00 = 2.0%. The second value is the spread of row A, which is 4.0%, so
 the noise floor is 4.0%.</p>
 <p>The effect of 2.0% is below the noise floor of 4.0%. The two ranges
-also overlap, since B reaches 1.03 ms and A falls to 0.99 ms. The
-verdict is not distinguishable, so do not write that B is faster.</p>
+also overlap, since B reaches 1.03 ms and A falls to 0.99 ms. The change
+fails this conservative screening rule. Overlapping individual timings
+do not establish that the medians are equal.</p>
 <p><strong>(d)</strong> As a conservative review rule, the effect must
 be larger than the noise floor of 4.0% before it counts as an
 improvement.</p>
@@ -334,10 +340,12 @@ gives
 so the B median must be below
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.00</mn><mo>×</mo><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mo>−</mo><mn>0.04</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>0.96</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">1.00 \times (1 - 0.04) = 0.96\text{ ms}</annotation></semantics></math>.</p>
 <p>As a test, scale B to 0.9 times its median: 0.98 ms × 0.9 = 0.882 ms.
-Then the effect is (1.00 − 0.882) ÷ 1.00 = 11.8%, and the verdict is an
-improvement.</p>
-<p>Result: the B median must be under 0.96 ms before this log can
-support an improvement claim.</p>
+Then the effect is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>1.00</mn><mo>−</mo><mn>0.882</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mn>1.00</mn><mo>=</mo><mn>11.8</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">(1.00-0.882)/1.00=11.8\%</annotation></semantics></math>,
+large enough to pass this screen. Confirm it on fresh interleaved
+runs.</p>
+<p>The 0.96 ms cutoff belongs to this review rule. It is not a
+statistical significance threshold.</p>
 <p><strong>(e)</strong> The comment must tell the author what to do
 next. Each action below fixes one problem found above.</p>
 <ol>
@@ -488,7 +496,7 @@ reduces step time to
 and even
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>s</mi><mo>→</mo><mi>∞</mi></mrow><annotation encoding="application/x-tex">s \to \infty</annotation></semantics></math>
 leaves 0.6 of the step
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi>max</mi></msub><mo>=</mo><mfrac><mn>1</mn><mrow><mn>1</mn><mo>−</mo><mi>p</mi></mrow></mfrac><mo>=</mo><mn>1</mn><mi>/</mi><mn>0.6</mn><mo>=</mo><mn>1.67</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">S_{\max} = \frac{1}{1 - p} = 1 / 0.6 = 1.67\times</annotation></semantics></math>);
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi mathvariant="normal">max</mi></msub><mo>=</mo><mfrac><mn>1</mn><mrow><mn>1</mn><mo>−</mo><mi>p</mi></mrow></mfrac><mo>=</mo><mn>1</mn><mi>/</mi><mn>0.6</mn><mo>=</mo><mn>1.67</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">S_{\max} = \frac{1}{1 - p} = 1 / 0.6 = 1.67\times</annotation></semantics></math>);
 after landing a fix, return to step 2 to locate the new top
 bottleneck.</p>
 <div class="workedexample callout-tip">
@@ -503,21 +511,21 @@ across three kernel-share regimes</strong></p>
 <code>sum_block_tree_kernel</code>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>p</mi><mo>=</mo><mn>0.9930</mn></mrow><annotation encoding="application/x-tex">p = 0.9930</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>s</mi><mo>=</mo><mn>25</mn><mo>,</mo><mn>522</mn><mi>/</mi><mn>71.336</mn><mo>=</mo><mn>357.8</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">s = 25{,}522 / 71.336 = 357.8\times</annotation></semantics></math>)</strong>:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mo>−</mo><mn>0.9930</mn><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mn>0.9930</mn><mi>/</mi><mn>357.8</mn><mo>=</mo><mn>0.0070</mn><mo>+</mo><mn>0.00278</mn><mo>=</mo><mn>0.00978</mn><mo>→</mo><mi>S</mi><mo>=</mo><mrow><mn mathvariant="bold">102.3</mn><mo mathvariant="bold">×</mo></mrow></mrow><annotation encoding="application/x-tex">(1 - 0.9930) + 0.9930 / 357.8 = 0.0070 + 0.00278 = 0.00978 \to S = \mathbf{102.3\times}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mo>−</mo><mn>0.9930</mn><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mn>0.9930</mn><mi>/</mi><mn>357.8</mn><mo>=</mo><mn>0.0070</mn><mo>+</mo><mn>0.00278</mn><mo>=</mo><mn>0.00978</mn><mo>→</mo><mi>S</mi><mo>=</mo><mrow><mn mathvariant="bold">𝟏𝟎𝟐.𝟑</mn><mo mathvariant="bold">×</mo></mrow></mrow><annotation encoding="application/x-tex">(1 - 0.9930) + 0.9930 / 357.8 = 0.0070 + 0.00278 = 0.00978 \to S = \mathbf{102.3\times}</annotation></semantics></math>
 (near
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi>max</mi></msub><mo>=</mo><mn>1</mn><mi>/</mi><mn>0.0070</mn><mo>=</mo><mn>142.9</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">S_{\max} = 1 / 0.0070 = 142.9\times</annotation></semantics></math>).</p></li>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi mathvariant="normal">max</mi></msub><mo>=</mo><mn>1</mn><mi>/</mi><mn>0.0070</mn><mo>=</mo><mn>142.9</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">S_{\max} = 1 / 0.0070 = 142.9\times</annotation></semantics></math>).</p></li>
 <li><p><strong>Majority kernel
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>p</mi><mo>=</mo><mn>0.649</mn></mrow><annotation encoding="application/x-tex">p = 0.649</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>s</mi><mo>=</mo><mn>12.03</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">s = 12.03\times</annotation></semantics></math>)</strong>:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mo>−</mo><mn>0.649</mn><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mn>0.649</mn><mi>/</mi><mn>12.03</mn><mo>=</mo><mn>0.351</mn><mo>+</mo><mn>0.054</mn><mo>=</mo><mn>0.405</mn><mo>→</mo><mi>S</mi><mo>=</mo><mrow><mn mathvariant="bold">2.47</mn><mo mathvariant="bold">×</mo></mrow></mrow><annotation encoding="application/x-tex">(1 - 0.649) + 0.649 / 12.03 = 0.351 + 0.054 = 0.405 \to S = \mathbf{2.47\times}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mo>−</mo><mn>0.649</mn><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mn>0.649</mn><mi>/</mi><mn>12.03</mn><mo>=</mo><mn>0.351</mn><mo>+</mo><mn>0.054</mn><mo>=</mo><mn>0.405</mn><mo>→</mo><mi>S</mi><mo>=</mo><mrow><mn mathvariant="bold">𝟐.𝟒𝟕</mn><mo mathvariant="bold">×</mo></mrow></mrow><annotation encoding="application/x-tex">(1 - 0.649) + 0.649 / 12.03 = 0.351 + 0.054 = 0.405 \to S = \mathbf{2.47\times}</annotation></semantics></math>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>86.7</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">86.7\%</annotation></semantics></math>
 of the
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi>max</mi></msub><mo>=</mo><mn>1</mn><mi>/</mi><mn>0.351</mn><mo>=</mo><mrow><mn mathvariant="bold">2.85</mn><mo mathvariant="bold">×</mo></mrow></mrow><annotation encoding="application/x-tex">S_{\max} = 1 / 0.351 = \mathbf{2.85\times}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi mathvariant="normal">max</mi></msub><mo>=</mo><mn>1</mn><mi>/</mi><mn>0.351</mn><mo>=</mo><mrow><mn mathvariant="bold">𝟐.𝟖𝟓</mn><mo mathvariant="bold">×</mo></mrow></mrow><annotation encoding="application/x-tex">S_{\max} = 1 / 0.351 = \mathbf{2.85\times}</annotation></semantics></math>
 ceiling).</p></li>
 <li><p><strong>Cold-kernel trap
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>p</mi><mo>=</mo><mn>0.05</mn></mrow><annotation encoding="application/x-tex">p = 0.05</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>s</mi><mo>=</mo><mn>10</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">s = 10\times</annotation></semantics></math>)</strong>:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>0.95</mn><mo>+</mo><mn>0.05</mn><mi>/</mi><mn>10</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>1</mn><mi>/</mi><mn>0.955</mn><mo>=</mo><mrow><mn mathvariant="bold">1.05</mn><mo mathvariant="bold">×</mo></mrow></mrow><annotation encoding="application/x-tex">1 / (0.95 + 0.05 / 10) = 1 / 0.955 = \mathbf{1.05\times}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>0.95</mn><mo>+</mo><mn>0.05</mn><mi>/</mi><mn>10</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>1</mn><mi>/</mi><mn>0.955</mn><mo>=</mo><mrow><mn mathvariant="bold">𝟏.𝟎𝟓</mn><mo mathvariant="bold">×</mo></mrow></mrow><annotation encoding="application/x-tex">1 / (0.95 + 0.05 / 10) = 1 / 0.955 = \mathbf{1.05\times}</annotation></semantics></math>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4.5</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">4.5\%</annotation></semantics></math>
 step reduction despite a
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>10</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">10\times</annotation></semantics></math>
@@ -678,18 +686,18 @@ on 148 B300 SMs
 <ul>
 <li><p><strong>Full wave
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>148</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> CTAs</mtext></mrow><mo>=</mo><mn>1.00</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> wave</mtext></mrow></mrow><annotation encoding="application/x-tex">148\text{ CTAs} = 1.00\text{ wave}</annotation></semantics></math>)</strong>:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mtext mathvariant="normal">active</mtext></msub><mo>=</mo><mn>1</mn><mo>,</mo><mn>000</mn><mo>,</mo><mspace width="0.278em"></mspace><msub><mi>C</mi><mtext mathvariant="normal">elapsed</mtext></msub><mo>=</mo><mn>1</mn><mo>,</mo><mn>000</mn><mo>→</mo><msub><mi>u</mi><mtext mathvariant="normal">elapsed</mtext></msub><mo>=</mo><mrow><mn mathvariant="bold">80.0</mn><mi mathvariant="bold">%</mi></mrow></mrow><annotation encoding="application/x-tex">C_{\text{active}} = 1{,}000,\; C_{\text{elapsed}} = 1{,}000 \to u_{\text{elapsed}} = \mathbf{80.0\%}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mtext mathvariant="normal">active</mtext></msub><mo>=</mo><mn>1</mn><mo>,</mo><mn>000</mn><mo>,</mo><mspace width="0.278em"></mspace><msub><mi>C</mi><mtext mathvariant="normal">elapsed</mtext></msub><mo>=</mo><mn>1</mn><mo>,</mo><mn>000</mn><mo>→</mo><msub><mi>u</mi><mtext mathvariant="normal">elapsed</mtext></msub><mo>=</mo><mrow><mn mathvariant="bold">𝟖𝟎.𝟎</mn><mi mathvariant="bold-italic">%</mi></mrow></mrow><annotation encoding="application/x-tex">C_{\text{active}} = 1{,}000,\; C_{\text{elapsed}} = 1{,}000 \to u_{\text{elapsed}} = \mathbf{80.0\%}</annotation></semantics></math>
 (matches
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>u</mi><mtext mathvariant="normal">active</mtext></msub><annotation encoding="application/x-tex">u_{\text{active}}</annotation></semantics></math>).</p></li>
 <li><p><strong>Partial wave
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>111</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> CTAs</mtext></mrow><mo>=</mo><mn>0.75</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> waves</mtext></mrow></mrow><annotation encoding="application/x-tex">111\text{ CTAs} = 0.75\text{ waves}</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>37</mn><annotation encoding="application/x-tex">37</annotation></semantics></math>
 idle SMs)</strong>:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mtext mathvariant="normal">active</mtext></msub><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mn>111</mn><mo>×</mo><mn>1</mn><mo>,</mo><mn>000</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mn>148</mn><mo>=</mo><mn>750</mn><mo>→</mo><msub><mi>u</mi><mtext mathvariant="normal">elapsed</mtext></msub><mo>=</mo><mn>80</mn><mi>%</mi><mo>×</mo><mn>750</mn><mi>/</mi><mn>1</mn><mo>,</mo><mn>000</mn><mo>=</mo><mrow><mn mathvariant="bold">60.0</mn><mi mathvariant="bold">%</mi></mrow></mrow><annotation encoding="application/x-tex">C_{\text{active}} = (111 \times 1{,}000) / 148 = 750 \to u_{\text{elapsed}} = 80\% \times 750 / 1{,}000 = \mathbf{60.0\%}</annotation></semantics></math>.</p></li>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mtext mathvariant="normal">active</mtext></msub><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mn>111</mn><mo>×</mo><mn>1</mn><mo>,</mo><mn>000</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mn>148</mn><mo>=</mo><mn>750</mn><mo>→</mo><msub><mi>u</mi><mtext mathvariant="normal">elapsed</mtext></msub><mo>=</mo><mn>80</mn><mi>%</mi><mo>×</mo><mn>750</mn><mi>/</mi><mn>1</mn><mo>,</mo><mn>000</mn><mo>=</mo><mrow><mn mathvariant="bold">𝟔𝟎.𝟎</mn><mi mathvariant="bold-italic">%</mi></mrow></mrow><annotation encoding="application/x-tex">C_{\text{active}} = (111 \times 1{,}000) / 148 = 750 \to u_{\text{elapsed}} = 80\% \times 750 / 1{,}000 = \mathbf{60.0\%}</annotation></semantics></math>.</p></li>
 <li><p><strong>Single-CTA tail spill
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>149</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> CTAs</mtext></mrow><mo>=</mo><mn>2</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> waves</mtext></mrow></mrow><annotation encoding="application/x-tex">149\text{ CTAs} = 2\text{ waves}</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mtext mathvariant="normal">elapsed</mtext></msub><mo>=</mo><mn>2</mn><mo>,</mo><mn>000</mn></mrow><annotation encoding="application/x-tex">C_{\text{elapsed}} = 2{,}000</annotation></semantics></math>)</strong>:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mtext mathvariant="normal">active</mtext></msub><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mn>149</mn><mo>×</mo><mn>1</mn><mo>,</mo><mn>000</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mn>148</mn><mo>=</mo><mn>1</mn><mo>,</mo><mn>006.8</mn><mo>→</mo><msub><mi>u</mi><mtext mathvariant="normal">elapsed</mtext></msub><mo>=</mo><mn>80</mn><mi>%</mi><mo>×</mo><mfrac><mn>149</mn><mn>296</mn></mfrac><mo>=</mo><mrow><mn mathvariant="bold">40.3</mn><mi mathvariant="bold">%</mi></mrow></mrow><annotation encoding="application/x-tex">C_{\text{active}} = (149 \times 1{,}000) / 148 = 1{,}006.8 \to u_{\text{elapsed}} = 80\% \times \frac{149}{296} = \mathbf{40.3\%}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mtext mathvariant="normal">active</mtext></msub><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mn>149</mn><mo>×</mo><mn>1</mn><mo>,</mo><mn>000</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mn>148</mn><mo>=</mo><mn>1</mn><mo>,</mo><mn>006.8</mn><mo>→</mo><msub><mi>u</mi><mtext mathvariant="normal">elapsed</mtext></msub><mo>=</mo><mn>80</mn><mi>%</mi><mo>×</mo><mfrac><mn>149</mn><mn>296</mn></mfrac><mo>=</mo><mrow><mn mathvariant="bold">𝟒𝟎.𝟑</mn><mi mathvariant="bold-italic">%</mi></mrow></mrow><annotation encoding="application/x-tex">C_{\text{active}} = (149 \times 1{,}000) / 148 = 1{,}006.8 \to u_{\text{elapsed}} = 80\% \times \frac{149}{296} = \mathbf{40.3\%}</annotation></semantics></math>
 (<code>active</code> still reads
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>80</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">80\%</annotation></semantics></math>).</p></li>
 </ul>
@@ -734,15 +742,14 @@ is compute-bound,
 is latency-bound, and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>50</mn><mi>%</mi><mo>,</mo><mn>50</mn><mi>%</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(50\%, 50\%)</annotation></semantics></math>
 is balanced.</p>
-<p>Always interpret both numbers together: high DRAM with low SM—such as
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>8</mn><mi>%</mi><mo>,</mo><mn>91</mn><mi>%</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(8\%, 91\%)</annotation></semantics></math>—means
-HBM bandwidth is saturated and SMs legitimately wait on data, not that
-math units are misconfigured; high SM means execution pipes are
-saturated; and low DRAM alongside low SM means neither data delivery nor
-execution is saturated because launch gaps, barrier/dependency stalls,
-or low occupancy starve instruction issue. For kernel B at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>35</mn><mi>%</mi><mo>,</mo><mn>30</mn><mi>%</mi><mo>,</mo><mn>900</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs</mtext></mrow><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(35\%, 30\%, 900\text{ µs})</annotation></semantics></math>,
-inspect warp stall reasons and occupancy next.</p>
+<p>Use the pair to choose the next question. At
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>8</mn><mi>%</mi><mo>,</mo><mn>91</mn><mi>%</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(8\%,91\%)</annotation></semantics></math>,
+how much of the requested data does the kernel use? At
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>35</mn><mi>%</mi><mo>,</mo><mn>30</mn><mi>%</mi><mo>,</mo><mn>900</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs</mtext></mrow><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(35\%,30\%,900\text{ µs})</annotation></semantics></math>,
+kernel B runs long enough to look for dependencies, barriers and too few
+eligible warps. For a 3.2 µs kernel like C, first look for gaps between
+launches on the timeline. The two percentages alone cannot distinguish
+those causes.</p>
 <figure id="c05-triage" class="visual">
 <img src="../figures/c05-triage.png"
 alt="Both A and D have high DRAM throughput. For 32 lanes loading 4 B each, A requests four sectors. D requests sixteen sectors for the same useful bytes." />
@@ -763,9 +770,32 @@ compute-bound.</figcaption>
 </section>
 <section id="ch11:for-memory-check-coalescing-first" class="level3">
 <h3>3.2 For memory: check coalescing first</h3>
-<p>For a memory-bound kernel, check whether HBM traffic carries useful
-bytes via <em>sectors per request</em>—the count of 32 B memory sectors
-touched by one warp load instruction. Contiguous 4 B floats span
+<div class="practice quickdrill">
+<div class="practice-title">
+<p><strong>Quick Drill 2 · ★</strong> Which load would you change
+first?</p>
+</div>
+<p>A and D each load one distinct FP32 value per lane of a full warp. A
+requests four sectors and D requests sixteen. If each kernel issues
+1,024 such loads, how many sector bytes could perfect packing save? Can
+you predict the change in HBM traffic from these counts?</p>
+<details class="solution"><summary>Solution</summary>
+<p>Each warp uses
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo>×</mo><mn>4</mn><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">32\times4=128</annotation></semantics></math>
+B. One sector is 32 B, so A requests
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><mn>32</mn><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">4\times32=128</annotation></semantics></math>
+B and D requests
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><mo>×</mo><mn>32</mn><mo>=</mo><mn>512</mn></mrow><annotation encoding="application/x-tex">16\times32=512</annotation></semantics></math>
+B. Packing D’s values saves
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>512</mn><mo>−</mo><mn>128</mn><mo stretchy="false" form="postfix">)</mo><mo>×</mo><mn>1</mn><mo>,</mo><mn>024</mn><mo>=</mo><mn>393</mn><mo>,</mo><mn>216</mn></mrow><annotation encoding="application/x-tex">(512-128)\times 1{,}024 = 393{,}216</annotation></semantics></math>
+sector bytes (384 KiB). If adjacent warps reuse sectors in cache, the
+reduction in HBM traffic can be smaller. Check DRAM bytes
+separately.</p>
+</details>
+</div>
+<p>To interpret <em>sectors per request</em>, first establish the access
+width, the number of active lanes and the starting alignment. Assume a
+sector-aligned base below. Contiguous 4 B floats span
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo>×</mo><mn>4</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>=</mo><mn>128</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">32 \times 4\text{ B} = 128\text{ B}</annotation></semantics></math>
 across 4 ideal 32 B sectors; for <code>gA[tidx * stride]</code>
 (<code>tidx = cute.arch.thread_idx()[0]</code>), lane
@@ -775,7 +805,7 @@ accesses byte
 in sector
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">sector</mtext><mo stretchy="false" form="prefix">(</mo><mi>t</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mtext mathvariant="normal">addr</mtext><mo stretchy="false" form="prefix">(</mo><mi>t</mi><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">\text{sector}(t) = \lfloor \text{addr}(t) / 32 \rfloor</annotation></semantics></math>
 (efficiency
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>η</mi><mtext mathvariant="normal">sector</mtext></msub><mo>=</mo><msub><mi>S</mi><mi>min</mi></msub><mi>/</mi><msub><mi>S</mi><mtext mathvariant="normal">touched</mtext></msub></mrow><annotation encoding="application/x-tex">\eta_{\text{sector}} = S_{\min} / S_{\text{touched}}</annotation></semantics></math>),
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>η</mi><mtext mathvariant="normal">sector</mtext></msub><mo>=</mo><msub><mi>S</mi><mi mathvariant="normal">min</mi></msub><mi>/</mi><msub><mi>S</mi><mtext mathvariant="normal">touched</mtext></msub></mrow><annotation encoding="application/x-tex">\eta_{\text{sector}} = S_{\min} / S_{\text{touched}}</annotation></semantics></math>),
 touching 4, 8, 12, 16, and 32 sectors at strides 1, 2, 3, 4, and 32:</p>
 <figure id="ch11-fig03">
 <img src="../web/ch11-fig03.gif"
@@ -788,10 +818,11 @@ AoS stride 3 (<code>gP[i, 0]</code>) touches 12 sectors (384 B moved,
 33.3%), and column stride 32 (<code>gA[tidx, c]</code>) touches 32
 sectors (1,024 B moved, 12.5%).</figcaption>
 </figure>
-<p>High sectors per request means each warp instruction pulls excess 32
-B sectors rather than issuing extra instructions, saturating HBM early
-(Practice <a href="#ch11:p03" data-reference-type="ref"
-data-reference="ch11:p03">5</a>):</p>
+<p>A high sector count means that a single warp instruction touches many
+32 B regions. A wider load can do that even with perfect packing. For
+the scalar loads below, compare the count with four and check how much
+traffic reaches HBM (Practice <a href="#ch11:p03"
+data-reference-type="ref" data-reference="ch11:p03">6</a>).</p>
 <ul>
 <li><p><strong>Stride 1:</strong> bytes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mo>,</mo><mn>4</mn><mo>,</mo><mi>…</mi><mo>,</mo><mn>124</mn></mrow><annotation encoding="application/x-tex">0, 4, \dots, 124</annotation></semantics></math>
@@ -824,17 +855,17 @@ vectorized <code>CopyUniversalOp</code> loads (as in lab panel A).</p>
 <p>Shared memory maps 4 B word
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>w</mi><annotation encoding="application/x-tex">w</annotation></semantics></math>
 to bank
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>w</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow></mrow><annotation encoding="application/x-tex">w \bmod 32</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>w</mi><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow></mrow><annotation encoding="application/x-tex">w \bmod 32</annotation></semantics></math>,
 so <code>s[tidx * stride]</code> maps lane
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>t</mi><annotation encoding="application/x-tex">t</annotation></semantics></math>
 to
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>t</mi><mo>⋅</mo><mtext mathvariant="normal">stride</mtext><mo stretchy="false" form="postfix">)</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow></mrow><annotation encoding="application/x-tex">(t \cdot \text{stride}) \bmod 32</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>t</mi><mo>⋅</mo><mtext mathvariant="normal">stride</mtext><mo stretchy="false" form="postfix">)</mo><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow></mrow><annotation encoding="application/x-tex">(t \cdot \text{stride}) \bmod 32</annotation></semantics></math>
 and collides whenever
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mn>1</mn></msub><mo>−</mo><msub><mi>t</mi><mn>2</mn></msub><mo stretchy="false" form="postfix">)</mo><mo>⋅</mo><mtext mathvariant="normal">stride</mtext><mo>≡</mo><mn>0</mn><mrow><mspace width="0.222em"></mspace><mo stretchy="false" form="prefix">(</mo><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn><mo stretchy="false" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">(t_1 - t_2) \cdot \text{stride} \equiv 0 \pmod{32}</annotation></semantics></math>—first
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mn>1</mn></msub><mo>−</mo><msub><mi>t</mi><mn>2</mn></msub><mo stretchy="false" form="postfix">)</mo><mo>⋅</mo><mtext mathvariant="normal">stride</mtext><mo>≡</mo><mn>0</mn><mrow><mspace width="0.222em"></mspace><mo stretchy="false" form="prefix">(</mo><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn><mo stretchy="false" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">(t_1 - t_2) \cdot \text{stride} \equiv 0 \pmod{32}</annotation></semantics></math>—first
 repeating every
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mi>/</mi><mrow><mi>gcd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">stride</mtext><mo>,</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">32 / \gcd(\text{stride}, 32)</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mi>/</mi><mrow><mi mathvariant="normal">gcd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">stride</mtext><mo>,</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">32 / \gcd(\text{stride}, 32)</annotation></semantics></math>
 lanes for an
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>n</mi><mo>=</mo><mrow><mi>gcd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">stride</mtext><mo>,</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">n = \gcd(\text{stride}, 32)</annotation></semantics></math>-way
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>n</mi><mo>=</mo><mrow><mi mathvariant="normal">gcd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">stride</mtext><mo>,</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">n = \gcd(\text{stride}, 32)</annotation></semantics></math>-way
 conflict serialized into
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>n</mi><annotation encoding="application/x-tex">n</annotation></semantics></math>
 wavefronts (<a href="ch06.html#ch06">Chapter 6</a> covers
@@ -843,7 +874,7 @@ wavefronts (<a href="ch06.html#ch06">Chapter 6</a> covers
 through 8 banks
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mo>,</mo><mn>4</mn><mo>,</mo><mn>8</mn><mo>,</mo><mi>…</mi><mo>,</mo><mn>28</mn></mrow><annotation encoding="application/x-tex">0, 4, 8, \dots, 28</annotation></semantics></math>,
 wrapping at lane 8 for
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mi>/</mi><mn>8</mn><mo>=</mo><mrow><mi>gcd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>4</mn><mo>,</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">32 / 8 = \gcd(4, 32) = 4</annotation></semantics></math>-way),
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mi>/</mi><mn>8</mn><mo>=</mo><mrow><mi mathvariant="normal">gcd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>4</mn><mo>,</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">32 / 8 = \gcd(4, 32) = 4</annotation></semantics></math>-way),
 whereas odd strides like 3 are coprime to 32 (conflict-free 1-way).
 Wider elements split each warp request into smaller phases—16 lanes for
 8 B and 8 lanes for 16 B—so stride 32 produces 16-way and 8-way
@@ -996,8 +1027,8 @@ Cores or lower precision.</p>
 <h3>3.4 Occupancy: compare the theoretical value with the achieved
 value</h3>
 <p><code>ncu</code> contrasts <em>theoretical occupancy</em>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mtext mathvariant="normal">SM</mtext></msub><mo>=</mo><mrow><mi>min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>C</mi><mtext mathvariant="normal">reg</mtext></msub><mo>,</mo><msub><mi>C</mi><mtext mathvariant="normal">smem</mtext></msub><mo>,</mo><msub><mi>C</mi><mtext mathvariant="normal">thr</mtext></msub><mo>,</mo><msub><mi>C</mi><mi>max</mi></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">C_{\text{SM}} = \min(C_{\text{reg}}, C_{\text{smem}}, C_{\text{thr}}, C_{\max})</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>O</mi><mtext mathvariant="normal">theo</mtext></msub><mo>=</mo><mfrac><mrow><msub><mi>C</mi><mtext mathvariant="normal">SM</mtext></msub><mo>⋅</mo><msub><mi>W</mi><mtext mathvariant="normal">CTA</mtext></msub></mrow><msub><mi>W</mi><mi>max</mi></msub></mfrac></mrow><annotation encoding="application/x-tex">O_{\text{theo}} = \frac{C_{\text{SM}} \cdot W_{\text{CTA}}}{W_{\max}}</annotation></semantics></math>,
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mtext mathvariant="normal">SM</mtext></msub><mo>=</mo><mrow><mi mathvariant="normal">min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>C</mi><mtext mathvariant="normal">reg</mtext></msub><mo>,</mo><msub><mi>C</mi><mtext mathvariant="normal">smem</mtext></msub><mo>,</mo><msub><mi>C</mi><mtext mathvariant="normal">thr</mtext></msub><mo>,</mo><msub><mi>C</mi><mi mathvariant="normal">max</mi></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">C_{\text{SM}} = \min(C_{\text{reg}}, C_{\text{smem}}, C_{\text{thr}}, C_{\max})</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>O</mi><mtext mathvariant="normal">theo</mtext></msub><mo>=</mo><mfrac><mrow><msub><mi>C</mi><mtext mathvariant="normal">SM</mtext></msub><mo>⋅</mo><msub><mi>W</mi><mtext mathvariant="normal">CTA</mtext></msub></mrow><msub><mi>W</mi><mi mathvariant="normal">max</mi></msub></mfrac></mrow><annotation encoding="application/x-tex">O_{\text{theo}} = \frac{C_{\text{SM}} \cdot W_{\text{CTA}}}{W_{\max}}</annotation></semantics></math>,
 <a href="ch01.html#ch01:occupancy">Chapter 1, section 4</a>) with <em>achieved
 occupancy</em> (average resident warps during execution). Low
 theoretical occupancy points to per-CTA register or SMEM limits, whereas
@@ -1033,7 +1064,7 @@ wave 5 (2.0% of 296 slots,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1190</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>5</mn><mo>×</mo><mn>296</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>80.4</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">1190 / (5 \times 296) = 80.4\%</annotation></semantics></math>),
 whereas 1332 CTAs span 4.5 waves (148 tail CTAs = 50% full, assuming
 uniform CTA runtime; Quick Drill <a href="#ch11:p04"
-data-reference-type="ref" data-reference="ch11:p04">2</a>). In CuTe
+data-reference-type="ref" data-reference="ch11:p04">3</a>). In CuTe
 Python, register pressure is shaped primarily by per-thread fragment
 sizes (or warp-specialized
 <code>warpgroup_reg_alloc</code>/<code>dealloc</code> in <a
@@ -1048,7 +1079,7 @@ reports <code>ptxas</code> physical register limits),
 registers/thread, verified spill-free via <code>-Xptxas -v</code>.</p>
 <div class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 2 · ★★★</strong> “Raise occupancy from 25% to
+<p><strong>Quick Drill 3 · ★★★</strong> “Raise occupancy from 25% to
 100%”: do we need to?</p>
 </div>
 <p><span id="ch11:p04" data-label="ch11:p04"></span> A streaming CuTe
@@ -1244,7 +1275,7 @@ after each 3.2 µs kernel) versus 1.5 µs per-node overhead inside a CUDA
 Graph,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>N</mi><annotation encoding="application/x-tex">N</annotation></semantics></math>
 identical kernels launch at period
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mi>k</mi></msub><mo>,</mo><msub><mi>t</mi><mtext mathvariant="normal">launch</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">P = \max(t_k, t_{\text{launch}})</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mo>=</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mi>k</mi></msub><mo>,</mo><msub><mi>t</mi><mtext mathvariant="normal">launch</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">P = \max(t_k, t_{\text{launch}})</annotation></semantics></math>
 for total time
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>T</mi><mtext mathvariant="normal">step</mtext></msub><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mi>N</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mi>P</mi><mo>+</mo><msub><mi>t</mi><mi>k</mi></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">graph</mtext></msub></mrow><annotation encoding="application/x-tex">T_{\text{step}} = (N - 1) P + t_k + t_{\text{graph}}</annotation></semantics></math>
 and GPU idle fraction
@@ -1252,7 +1283,7 @@ and GPU idle fraction
 while fusion cuts
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>N</mi><annotation encoding="application/x-tex">N</annotation></semantics></math>
 directly (Practice <a href="#ch11:p02" data-reference-type="ref"
-data-reference="ch11:p02">4</a>). For kernel F (SM 9%, DRAM 74%, 250 µs,
+data-reference="ch11:p02">5</a>). For kernel F (SM 9%, DRAM 74%, 250 µs,
 4.0 sectors/req, top stall <code>long_scoreboard</code>), duration
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>&gt;</mo><mn>10</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs</mtext></mrow></mrow><annotation encoding="application/x-tex">&gt; 10\text{ µs}</annotation></semantics></math>
 skips step 1,
@@ -1543,20 +1574,25 @@ log GPU-less CI runs as <em>skipped</em>, never
 </section>
 <section id="ch11:numerics" class="level2">
 <h2>6. Numerical Verification: Define What “Correct” Means</h2>
-<p>Because FP32 evaluates <code>(1e8 + 1) - 1e8</code> to 0 rather than
-1, lock down the numerical contract before tuning: compare against a
-trusted <code>float64</code> reference across every supported shape,
-dtype, layout, option, in-place input mutation, side output (such as
-logsumexp, LSE), and gradient, backed by hand-derived edge cases so the
-reference cannot mirror an indexing bug. Check maximum absolute error,
-relative L2 error
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="postfix">∥</mo><mi>y</mi><mo>−</mo><msub><mi>y</mi><mtext mathvariant="normal">ref</mtext></msub><msub><mo stretchy="false" form="postfix">∥</mo><mn>2</mn></msub><mi>/</mi><mo stretchy="false" form="postfix">∥</mo><msub><mi>y</mi><mtext mathvariant="normal">ref</mtext></msub><msub><mo stretchy="false" form="postfix">∥</mo><mn>2</mn></msub></mrow><annotation encoding="application/x-tex">\|y - y_{\text{ref}}\|_2 / \|y_{\text{ref}}\|_2</annotation></semantics></math>,
-and exact NaN/Inf locations. Pair relative tolerance (<code>rtol</code>)
-with absolute tolerance (<code>atol</code>) for near-zero references via
-<code>torch.testing.assert_close(out, ref, rtol=…, atol=…)</code>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">|</mo><mi>y</mi><mo>−</mo><msub><mi>y</mi><mtext mathvariant="normal">ref</mtext></msub><mo stretchy="false" form="prefix">|</mo><mo>≤</mo><mtext mathvariant="normal">atol</mtext><mo>+</mo><mtext mathvariant="normal">rtol</mtext><mo>⋅</mo><mo stretchy="false" form="prefix">|</mo><msub><mi>y</mi><mtext mathvariant="normal">ref</mtext></msub><mo stretchy="false" form="prefix">|</mo></mrow><annotation encoding="application/x-tex">|y - y_{\text{ref}}| \le \text{atol} + \text{rtol} \cdot |y_{\text{ref}}|</annotation></semantics></math>),
-and test tail tiles, sizes 0 and 1, ragged batches, large offsets,
-extreme magnitudes, and empty masks.</p>
+<p>In FP32, <code>(1e8 + 1) - 1e8</code> gives 0. Decide how much error
+the operation permits before tuning it. Use a trusted
+<code>float64</code> reference and check a small case by hand to catch
+shared indexing errors. Include every supported shape, dtype, layout and
+option, along with input mutations, side outputs such as logsumexp
+(LSE), and gradients.</p>
+<p>Record maximum absolute error and compare the locations of NaNs and
+signed infinities. Report
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="postfix">∥</mo><mi>y</mi><mo>−</mo><msub><mi>y</mi><mtext mathvariant="normal">ref</mtext></msub><msub><mo stretchy="false" form="postfix">∥</mo><mn>2</mn></msub><mi>/</mi><mo stretchy="false" form="postfix">∥</mo><msub><mi>y</mi><mtext mathvariant="normal">ref</mtext></msub><msub><mo stretchy="false" form="postfix">∥</mo><mn>2</mn></msub></mrow><annotation encoding="application/x-tex">\|y-y_{\text{ref}}\|_2/\|y_{\text{ref}}\|_2</annotation></semantics></math>
+only for a nonzero reference norm. At zero, use absolute error. For
+finite elements, <code>torch.testing.assert_close</code> allows an error
+of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">atol</mtext><mo>+</mo><mtext mathvariant="normal">rtol</mtext><mo>⋅</mo><mo stretchy="false" form="prefix">|</mo><msub><mi>y</mi><mtext mathvariant="normal">ref</mtext></msub><mo stretchy="false" form="prefix">|</mo></mrow><annotation encoding="application/x-tex">\text{atol}+\text{rtol}\cdot |y_{\text{ref}}|</annotation></semantics></math>.
+For example, an error of 0.012 with <code>atol = 0.002</code> leaves
+0.010 to cover. At <code>rtol = 0.02</code>, the reference magnitude
+must reach
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.010</mn><mi>/</mi><mn>0.02</mn><mo>=</mo><mn>0.5</mn></mrow><annotation encoding="application/x-tex">0.010/0.02=0.5</annotation></semantics></math>.
+Include tail tiles, sizes 0 and 1, ragged batches, large offsets,
+extreme magnitudes and empty masks.</p>
 <figure id="c05-tolerance" class="visual">
 <img src="../figures/c05-tolerance.png"
 alt="With atol = 0.002 and rtol = 0.02, an absolute error of 0.012 passes at a reference magnitude of 0.5 or higher. At zero only atol contributes." />
@@ -1668,7 +1704,7 @@ terms, error scales as
 worst-case,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msqrt><mi>n</mi></msqrt><mspace width="0.167em"></mspace><mi>u</mi></mrow><annotation encoding="application/x-tex">\sqrt{n}\, u</annotation></semantics></math>
 typical (zero-mean random rounding), and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌈</mo><msub><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>n</mi><mo stretchy="false" form="postfix">⌉</mo><mi>u</mi></mrow><annotation encoding="application/x-tex">\lceil \log_2 n \rceil u</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌈</mo><msub><mrow><mi mathvariant="normal">log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>n</mi><mo stretchy="false" form="postfix">⌉</mo><mi>u</mi></mrow><annotation encoding="application/x-tex">\lceil \log_2 n \rceil u</annotation></semantics></math>
 for a pairwise tree: in FP32
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>u</mi><mo>=</mo><msup><mn>2</mn><mrow><mi>−</mi><mn>24</mn></mrow></msup><mo>≈</mo><mn>5.96</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>8</mn></mrow></msup></mrow><annotation encoding="application/x-tex">u = 2^{-24} \approx 5.96 \times 10^{-8}</annotation></semantics></math>)
 at
@@ -1732,7 +1768,7 @@ determinism issue (section <a href="#ch11:determinism"
 data-reference-type="ref" data-reference="ch11:determinism">7</a>).</p>
 <div class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 3 · ★★★</strong> The passing test hid a bug:
+<p><strong>Quick Drill 4 · ★★★</strong> The passing test hid a bug:
 tolerance for a BF16 GEMM</p>
 </div>
 <p><span id="ch11:p05" data-label="ch11:p05"></span> The unit test for
@@ -1779,7 +1815,7 @@ error: worst case
 typical
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msqrt><mi>n</mi></msqrt><annotation encoding="application/x-tex">\sqrt{n}</annotation></semantics></math>,
 and pairwise
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌈</mo><msub><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>n</mi><mo stretchy="false" form="postfix">⌉</mo></mrow><annotation encoding="application/x-tex">\lceil \log_2 n \rceil</annotation></semantics></math>.
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌈</mo><msub><mrow><mi mathvariant="normal">log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>n</mi><mo stretchy="false" form="postfix">⌉</mo></mrow><annotation encoding="application/x-tex">\lceil \log_2 n \rceil</annotation></semantics></math>.
 For
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>n</mi><mo>=</mo><mn>4</mn><mo>,</mo><mn>096</mn></mrow><annotation encoding="application/x-tex">n = 4,096</annotation></semantics></math>
 these coefficients are 4,095, 64, and 12, and each one is multiplied by
@@ -1900,7 +1936,7 @@ read-modify-write atomics such as <code>cute.arch.atomic_add</code> (PTX
 increments—exact for integers) without fixing thread arrival order
 across warps and CTAs, producing run-to-run LSB variation by design
 rather than by a race bug (Practice <a href="#ch11:practice-p6"
-data-reference-type="ref" data-reference="ch11:practice-p6">6</a> scales
+data-reference-type="ref" data-reference="ch11:practice-p6">7</a> scales
 this to 17 inputs yielding 5 distinct sums).</p>
 <figure>
 <img src="../web/ch11-fp-order.gif"
@@ -1942,7 +1978,7 @@ relative error. Fixed-order CTA tree reductions guarantee bitwise
 reproducibility and tighten the error bound from
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msqrt><mi>n</mi></msqrt><mspace width="0.167em"></mspace><mi>u</mi></mrow><annotation encoding="application/x-tex">\sqrt{n}\, u</annotation></semantics></math>
 to
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌈</mo><msub><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>n</mi><mo stretchy="false" form="postfix">⌉</mo><mi>u</mi></mrow><annotation encoding="application/x-tex">\lceil \log_2 n \rceil u</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌈</mo><msub><mrow><mi mathvariant="normal">log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>n</mi><mo stretchy="false" form="postfix">⌉</mo><mi>u</mi></mrow><annotation encoding="application/x-tex">\lceil \log_2 n \rceil u</annotation></semantics></math>,
 trading single-pass atomic simplicity for structured two-stage
 staging:</p>
 <div class="code-block">
@@ -2576,7 +2612,7 @@ kernel_cutlass_get_x_soa_kernel_... (65536, 1, 1)x(256, 1, 1), CC 10.3
 <p>Switching from AoS (<code>gP[i, 0]</code>) to SoA
 (<code>gPx[i]</code>) cuts measured global load sectors/request from
 <strong>12 to 4</strong> (exactly matching Practice <a href="#ch11:p03"
-data-reference-type="ref" data-reference="ch11:p03">5</a>’s hand
+data-reference-type="ref" data-reference="ch11:p03">6</a>’s hand
 arithmetic) and reduces DRAM bandwidth pressure from
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3.54</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> TB/s</mtext></mrow></mrow><annotation encoding="application/x-tex">3.54\text{ TB/s}</annotation></semantics></math>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>46.25</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">46.25\%</annotation></semantics></math>)
@@ -2673,7 +2709,7 @@ Nsight Compute 2025.3.1 omit variance, and the host’s 101.567 ms
 replay-inflated printout is likewise invalid). Finally,
 <code>labs/ch11_aos_soa_b300.cu</code> benchmarks AoS versus SoA
 (Practice <a href="#ch11:p03" data-reference-type="ref"
-data-reference="ch11:p03">5</a>, Exercise <code>ex11</code> Practice 3)
+data-reference="ch11:p03">6</a>, Exercise <code>ex11</code> Practice 3)
 across
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>26</mn></msup><annotation encoding="application/x-tex">2^{26}</annotation></semantics></math>
 particles with 0 CPU-oracle mismatches:</p>
@@ -2782,8 +2818,8 @@ href="#ch11:practice">practice problems</a>.</p></li>
 <p>Three single-concept drills (Quick Drills <a href="#ch11:p01"
 data-reference-type="ref" data-reference="ch11:p01">1</a>, <a
 href="#ch11:p04" data-reference-type="ref"
-data-reference="ch11:p04">2</a>, and <a href="#ch11:p05"
-data-reference-type="ref" data-reference="ch11:p05">3</a>) appear right
+data-reference="ch11:p04">3</a>, and <a href="#ch11:p05"
+data-reference-type="ref" data-reference="ch11:p05">4</a>) appear right
 under sections <a href="#ch11:check-the-spread-first-the-minimum-e"
 data-reference-type="ref"
 data-reference="ch11:check-the-spread-first-the-minimum-e">1.1</a>, <a
@@ -2801,7 +2837,7 @@ figures appear in section <a href="#ch11:b300" data-reference-type="ref"
 data-reference="ch11:b300">11.1</a>).</p>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 4 · ★★</strong> 300 kernels of 3.2 µs: choose the
+<p><strong>Practice 5 · ★★</strong> 300 kernels of 3.2 µs: choose the
 fix for a launch-bound step</p>
 </div>
 <p><span id="ch11:p02" data-label="ch11:p02"></span> One training step
@@ -2902,7 +2938,7 @@ most clearly in Nsight Systems.</p>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 5 · ★★★</strong> Reading one ncu report: DRAM at
+<p><strong>Practice 6 · ★★★</strong> Reading one ncu report: DRAM at
 83%, can this kernel run 2x faster?</p>
 </div>
 <p><span id="ch11:p03" data-label="ch11:p03"></span> In a particle
@@ -3035,7 +3071,7 @@ saturated, so occupancy cannot help.</p>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 6 · ★★★★</strong> “Same seed, different loss”: a
+<p><strong>Practice 7 · ★★★★</strong> “Same seed, different loss”: a
 nondeterminism audit and a reproduction experiment</p>
 </div>
 <p><span id="ch11:practice-p6" data-label="ch11:practice-p6"></span> Two
@@ -3213,11 +3249,11 @@ and the last 1.0 moves up unchanged. Level result:
 values. A fixed order is repeatable, but repeatable does not mean
 accurate.</p>
 <p>The error bound of a pairwise tree is about
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌈</mo><msub><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>n</mi><mo stretchy="false" form="postfix">⌉</mo><mi>u</mi></mrow><annotation encoding="application/x-tex">\lceil \log_2 n \rceil u</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌈</mo><msub><mrow><mi mathvariant="normal">log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>n</mi><mo stretchy="false" form="postfix">⌉</mo><mi>u</mi></mrow><annotation encoding="application/x-tex">\lceil \log_2 n \rceil u</annotation></semantics></math>,
 which is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mo>×</mo><msup><mn>2</mn><mrow><mi>−</mi><mn>24</mn></mrow></msup><mo>≈</mo><mn>2.98</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>7</mn></mrow></msup></mrow><annotation encoding="application/x-tex">5 \times 2^{-24} \approx 2.98 \times 10^{-7}</annotation></semantics></math>
 for 17 values, since
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌈</mo><msub><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mn>17</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">\lceil \log_2 17 \rceil = 5</annotation></semantics></math>.</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌈</mo><msub><mrow><mi mathvariant="normal">log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mn>17</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">\lceil \log_2 17 \rceil = 5</annotation></semantics></math>.</p>
 <p>Result: 16,777,232 on every call.</p>
 <p><strong>(e)</strong> Each of the five causes has one fix in the
 script below. The CUBLAS_WORKSPACE_CONFIG variable must be set before
@@ -3261,7 +3297,7 @@ dependence stays.</p>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 7 · ★★★★</strong> A green CI hides the bug:
+<p><strong>Practice 8 · ★★★★</strong> A green CI hides the bug:
 sanitizer logs and NaN</p>
 </div>
 <p><span id="ch11:p07" data-label="ch11:p07"></span> A green CI job
@@ -3427,7 +3463,7 @@ Keep three numerical baselines at hand:</p>
 and 32 sectors (50%, 25%, and 12.5%).</p></li>
 <li><p><strong>SMEM bank conflicts (4 B words):</strong> Conflict degree
 is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>gcd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">stride</mtext><mo>,</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\gcd(\text{stride}, 32)</annotation></semantics></math>—giving
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">gcd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">stride</mtext><mo>,</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\gcd(\text{stride}, 32)</annotation></semantics></math>—giving
 1, 2, 1, 4, and 32-way serialization at strides 1, 2, 3, 4, and
 32.</p></li>
 <li><p><strong>FP32 accumulation
@@ -3453,16 +3489,14 @@ occupancy limiter comes directly from register arithmetic).</p></li>
 <div class="callout-title">
 <p><strong>Bridge to the next chapter</strong></p>
 </div>
-<p>With <code>Event</code> timing, <code>ncu</code> sector/stall triage,
-<code>compute-sanitizer</code>, and deterministic reductions in place,
-Part III moves on-chip: <a href="ch06.html#ch06">Chapter 6</a> eliminates
-shared-memory bank conflicts with
-<code>cute.make_swizzle(B, M, S)</code>, and <a href="ch07.html#ch04">Chapter
-7</a> climbs the full CuTe Python GEMM optimization ladder from naive
-SIMT to B300 <code>tcgen05</code> Tensor Cores—measuring every rung with
-this chapter’s discipline, which later scales to multi-GPU collectives
-in <a href="ch14.html#ch12">Chapter 14</a> and the full-book capstones in <a
-href="ch17.html#ch12:capstone">Chapter 17, section 12</a>.</p>
+<p>A warp can load a row of 32 FP32 values from global memory in four
+sectors. Suppose it writes that row into a shared tile. Why might a
+later read down a column take 32 passes? <a href="ch06.html#ch06">Chapter 6</a>
+traces the second access through the banks. <a href="ch07.html#ch04">Chapter
+7</a> measures the effect of changing that layout in GEMM. The same
+distinction between a local counter and elapsed time matters for <a
+href="ch14.html#ch12">collectives in Chapter 14</a> and the <a
+href="ch17.html#ch12:capstone">capstone problems in Chapter 17</a>.</p>
 </div>
 </section>
 <section id="ch11:further" class="level2">

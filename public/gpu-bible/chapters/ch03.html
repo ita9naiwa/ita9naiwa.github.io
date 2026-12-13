@@ -14,14 +14,12 @@ class="chapter-title">Memory Coalescing and Warp Collectives</span></h1>
 <p><em>From 128-bit tile copies to warp shuffles, scans, and
 atomics</em></p>
 <div class="chapterlead">
-<p>Chapters 1 and 2 established the Roofline bandwidth ceiling and CuTe
-Python’s layout algebra; this chapter puts both to work on SIMT
-hardware—deriving 32 B sector coalescing, 128-bit vectorized
-<code>TiledCopy</code> transfers, warp shuffles, reductions, prefix
-scans, and warp-aggregated atomics, and showing by hand-counting memory
-transactions why two kernels reading identical data can differ in
-effective bandwidth by
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">8\times</annotation></semantics></math>.</p>
+<p>Two warps can each read 32 floats and request very different amounts
+of data. One fills four sectors. The other touches 32, an
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">8\times</annotation></semantics></math>
+difference in requested bytes. We will predict that difference from the
+layouts in Chapter 2, then follow the values into registers to see how
+lanes cooperate on a sum, a scan and a shared counter.</p>
 </div>
 <div class="objectives">
 <p><strong>After this chapter you can</strong></p>
@@ -131,7 +129,7 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb36-1"><a h
 indexed by <strong>lane</strong>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mi>…</mi><mn>31</mn></mrow><annotation encoding="application/x-tex">0\dots 31</annotation></semantics></math>:
 in 1D CTAs,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">lane</mtext><mo>=</mo><mtext mathvariant="monospace">𝚝𝚒𝚍𝚡</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow></mrow><annotation encoding="application/x-tex">\text{lane} = \texttt{tidx} \bmod 32</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">lane</mtext><mo>=</mo><mtext mathvariant="monospace">𝚝𝚒𝚍𝚡</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow></mrow><annotation encoding="application/x-tex">\text{lane} = \texttt{tidx} \bmod 32</annotation></semantics></math>
 (<code>arch.lane_idx()</code>) and warp index
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>w</mi><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mtext mathvariant="monospace">𝚝𝚒𝚍𝚡</mtext><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">w = \lfloor \texttt{tidx} / 32 \rfloor</annotation></semantics></math>
 (<code>arch.warp_idx()</code>, so
@@ -192,7 +190,7 @@ at 3 billion elements <code>i</code> wraps negative, so large arrays
 require widening to 64-bit
 <code>cutlass.Int64(bidx) * bdim + tidx</code> before multiplying
 (Practice <a href="#ch02:p04" data-reference-type="ref"
-data-reference="ch02:p04">6</a>).</p>
+data-reference="ch02:p04">7</a>).</p>
 <ul>
 <li><p><strong>1D multiple of 32 (<code>bdim = 256</code>,
 <code>bidx = 4</code>, <code>tidx = 70</code>):</strong>
@@ -200,7 +198,7 @@ data-reference="ch02:p04">6</a>).</p>
 warp
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>70</mn><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">\lfloor 70 / 32 \rfloor = 2</annotation></semantics></math>,
 lane
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>70</mn><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow><mo>=</mo><mn>6</mn></mrow><annotation encoding="application/x-tex">70 \bmod 32 = 6</annotation></semantics></math>.</p></li>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>70</mn><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow><mo>=</mo><mn>6</mn></mrow><annotation encoding="application/x-tex">70 \bmod 32 = 6</annotation></semantics></math>.</p></li>
 <li><p><strong>2D non-multiple width (<code>block = (16, 16)</code>,
 <code>(tx, ty) = (3, 1)</code>):</strong>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="monospace">𝚝𝚒𝚍</mtext><mo>=</mo><mn>3</mn><mo>+</mo><mn>1</mn><mo>⋅</mo><mn>16</mn><mo>=</mo><mn>19</mn><mo>→</mo></mrow><annotation encoding="application/x-tex">\texttt{tid} = 3 + 1 \cdot 16 = 19 \to</annotation></semantics></math>
@@ -225,73 +223,84 @@ widen <code>cutlass.Int64(bidx)</code> before multiplying.</p></li>
 <h2>2. Memory transactions: 128 B, 32 B, and wasted bytes</h2>
 <section id="ch02:a-model-of-the-memory-path-the-secto" class="level3">
 <h3>2.1 A model of the memory path: the sector and the line</h3>
-<p>Device global memory (off-chip HBM DRAM, Chapter 1 <a
-href="ch01.html#ch01:memory-hierarchy">Section 3</a>) never transfers isolated 4
-B words: the smallest DRAM-to-cache transfer unit is a <strong>32 B
-sector</strong>, and four consecutive sectors form one <strong>128 B
-cache line</strong>. When a warp issues a load, the L1/TEX coalescer
-gathers all 32 lane addresses and fetches every distinct 32 B sector
-they touch—even a single 4 B read transfers a full 32 B sector and
-discards the unused 28 B.</p>
+<p>Start with one load instruction. Which bytes does each active lane
+ask for? Group those bytes into aligned 32 B <strong>sectors</strong>,
+then count each sector once for this instruction. Four consecutive
+sectors starting at a multiple of 128 B form one <strong>cache
+line</strong>.</p>
+<p>Use the <a href="ch02.html#ch05:tv">thread-value layout</a> to read off one
+element offset per lane. A stride is measured in elements. For a 4 B
+float and stride
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>s</mi><annotation encoding="application/x-tex">s</annotation></semantics></math>,
+lane
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>t</mi><annotation encoding="application/x-tex">t</annotation></semantics></math>
+reads at byte address
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>a</mi><mn>0</mn></msub><mo>+</mo><mn>4</mn><mi>s</mi><mi>t</mi></mrow><annotation encoding="application/x-tex">a_0+4st</annotation></semantics></math>.
+Assume
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>a</mi><mn>0</mn></msub><annotation encoding="application/x-tex">a_0</annotation></semantics></math>
+starts a cache line. With
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>s</mi><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">s=8</annotation></semantics></math>,
+every step advances exactly 32 B, so each lane starts a new sector. With
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>s</mi><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">s=1</annotation></semantics></math>,
+eight lanes share a sector.</p>
+<p>For the sector model, see the <a
+href="https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html">CUDA
+Programming Guide</a>. Let lane
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>t</mi><annotation encoding="application/x-tex">t</annotation></semantics></math>
+read a 4 B float at byte
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mi>t</mi></mrow><annotation encoding="application/x-tex">4t</annotation></semantics></math>.
+Lane 7 reads bytes 28 through 31, the last word of sector 0. Lane 8
+starts at byte 32, the first word of sector 1. Repeat this boundary
+every eight lanes and the full warp fills sectors 0 through 3 (Figure <a
+href="#ch02-fig02" data-reference-type="ref"
+data-reference="ch02-fig02">1</a>).</p>
 <div class="callout callout-info">
 <div class="callout-title">
-<p><strong>Memory units at a glance</strong></p>
+<p><strong>What the sector count measures</strong></p>
 </div>
-<p>Global memory transfers 32 B sectors (4 sectors per 128 B cache
-line): a contiguous 32-lane 4 B load touches exactly 4 sectors (128 B,
-100% efficiency), whereas scattered reads fetch up to 32 sectors (1,024
-B, 12.5% efficiency; <a
-href="https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html">CUDA
-Programming Guide</a>).</p>
+<p>A single lane reading one float uses 4 B of a 32 B sector. The other
+28 B may serve a later request. Count the sector again if a second
+instruction touches it, even on a cache hit. To estimate off-chip
+traffic, you also need to know which requests miss in the caches (<a
+href="ch01.html#ch01:memory-hierarchy">Chapter 1</a>).</p>
 </div>
-<p>Let <em>stride</em> be the element gap between adjacent lanes: at
-unit stride (stride 1), lane 5 reads
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><mn>5</mn><mo>=</mo><mn>20</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">4 \times 5 = 20\text{ B}</annotation></semantics></math>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>20</mn><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">\lfloor 20 / 32 \rfloor = 0</annotation></semantics></math>),
-lane 8 reads
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><mn>8</mn><mo>=</mo><mn>32</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">4 \times 8 = 32\text{ B}</annotation></semantics></math>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>32</mn><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">\lfloor 32 / 32 \rfloor = 1</annotation></semantics></math>),
-and lane 31 reads
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>124</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">124\text{ B}</annotation></semantics></math>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>124</mn><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mn>3</mn></mrow><annotation encoding="application/x-tex">\lfloor 124 / 32 \rfloor = 3</annotation></semantics></math>).
-Lanes
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mi>…</mi><mn>7</mn></mrow><annotation encoding="application/x-tex">0\dots 7</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mi>…</mi><mn>15</mn></mrow><annotation encoding="application/x-tex">8\dots 15</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><mi>…</mi><mn>23</mn></mrow><annotation encoding="application/x-tex">16\dots 23</annotation></semantics></math>,
-and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>24</mn><mi>…</mi><mn>31</mn></mrow><annotation encoding="application/x-tex">24\dots 31</annotation></semantics></math>
-pack cleanly into sectors 0, 1, 2, and 3, delivering
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo>×</mo><mn>4</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>=</mo><mn>128</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">32 \times 4\text{ B} = 128\text{ B}</annotation></semantics></math>
-useful bytes across
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><mn>32</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>=</mo><mn>128</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">4 \times 32\text{ B} = 128\text{ B}</annotation></semantics></math>
-moved (100% efficiency; Figure <a href="#ch02-fig02"
-data-reference-type="ref" data-reference="ch02-fig02">1</a>):</p>
+<p>In the formula below,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>a</mi><annotation encoding="application/x-tex">a</annotation></semantics></math>
+is a byte address. Count distinct useful bytes so that two lanes reading
+the same word contribute only 4 B.</p>
 <div class="formula">
 <p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">sector</mtext><mo stretchy="false" form="prefix">(</mo><mi>a</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mi>a</mi><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">⌋</mo><mspace width="2.0em"></mspace><mtext mathvariant="normal">line</mtext><mo stretchy="false" form="prefix">(</mo><mi>a</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mi>a</mi><mi>/</mi><mn>128</mn><mo stretchy="false" form="postfix">⌋</mo><mspace width="2.0em"></mspace><msub><mi>η</mi><mtext mathvariant="normal">sector</mtext></msub><mo>=</mo><mstyle displaystyle="true"><mfrac><mtext mathvariant="normal">useful bytes</mtext><mrow><msub><mi>N</mi><mtext mathvariant="normal">sectors</mtext></msub><mo>×</mo><mn>32</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow></mfrac></mstyle></mrow><annotation encoding="application/x-tex">\text{sector}(a) = \lfloor a / 32 \rfloor \qquad \text{line}(a) = \lfloor a / 128 \rfloor \qquad \eta_{\text{sector}} = \dfrac{\text{useful bytes}}{N_{\text{sectors}} \times 32\text{ B}}</annotation></semantics></math></p>
 </div>
 <figure id="c03-sector" class="visual">
 <img src="../figures/c03-sector.png"
-alt="Eight adjacent FP32 loads fill one aligned 32-byte sector. A full warp consumes four such sectors, exactly one 128-byte line." />
-<figcaption aria-hidden="true">Eight adjacent FP32 loads fill one
-aligned 32-byte sector. A full warp consumes four such sectors, exactly
-one 128-byte line.</figcaption>
+alt="The orange word belongs to lane 11. It occupies bytes 44 through 47 in sector 1. Trace the other seven words in that sector back to lanes 8 through 10 and 12 through 15." />
+<figcaption aria-hidden="true">The orange word belongs to lane 11. It
+occupies bytes 44 through 47 in sector 1. Trace the other seven words in
+that sector back to lanes 8 through 10 and 12 through 15.</figcaption>
 </figure>
 <figure id="ch02-fig02">
 <img src="../web/color/ch02-fig02.svg" class="colorfig"
-alt="Figure 1. Anatomy of one 128 B L1/L2 cache line split into four 32 B sectors (top), contrasted across two warp access patterns: (a) unit-stride gX[tidx] packs 32 Float32 lanes into 4 sectors (128 B moved, 100% sector efficiency), whereas (b) stride-8 gX[8 * tidx] places every lane in a distinct 32 B sector (32 sectors = 1,024 B moved for 128 B useful, 12.5% efficiency)." />
-<figcaption aria-hidden="true"><strong>Figure 1.</strong> Anatomy of one
-128 B L1/L2 cache line split into four 32 B sectors (top), contrasted
-across two warp access patterns: (a) unit-stride <code>gX[tidx]</code>
-packs 32 <code>Float32</code> lanes into 4 sectors (128 B moved, 100%
-sector efficiency), whereas (b) stride-8 <code>gX[8 * tidx]</code>
-places every lane in a distinct 32 B sector (32 sectors = 1,024 B moved
-for 128 B useful, 12.5% efficiency).</figcaption>
+alt="Figure 1. Read the top row as a ruler. In (a) each group of eight lanes fills one sector. In (b) the blue strip marks the one word used in each sector. The omitted lanes follow the same pattern through lane 31. Both warps use 128 B, but their requests cover 4 and 32 sectors respectively." />
+<figcaption aria-hidden="true"><strong>Figure 1.</strong> Read the top
+row as a ruler. In (a) each group of eight lanes fills one sector. In
+(b) the blue strip marks the one word used in each sector. The omitted
+lanes follow the same pattern through lane 31. Both warps use 128 B, but
+their requests cover 4 and 32 sectors respectively.</figcaption>
 </figure>
-<p>When a wider access straddles a boundary (e.g., a 16 B read at byte
-24 spanning bytes 24 to 39 across sectors 0 and 1), both the interactive
-simulator and <code>sectors_touched</code> in <code>ex02</code> take the
-union over all lanes,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mtext mathvariant="normal">warp</mtext></msub><mo>=</mo><msubsup><mo>∪</mo><mrow><mi>ℓ</mi><mo>=</mo><mn>0</mn></mrow><mn>31</mn></msubsup><mo stretchy="false" form="prefix">{</mo><mo stretchy="false" form="prefix">⌊</mo><msub><mi>a</mi><mi>ℓ</mi></msub><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">⌋</mo><mo>,</mo><mi>…</mi><mo>,</mo><mo stretchy="false" form="prefix">⌊</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>a</mi><mi>ℓ</mi></msub><mo>+</mo><mtext mathvariant="normal">size</mtext><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">⌋</mo><mo stretchy="false" form="postfix">}</mo></mrow><annotation encoding="application/x-tex">S_{\text{warp}} = \mathop{\cup}_{\ell=0}^{31} \{ \lfloor a_\ell / 32 \rfloor, \dots, \lfloor (a_\ell + \text{size} - 1) / 32 \rfloor \}</annotation></semantics></math>.
+<p>For a byte range of length
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>w</mi><annotation encoding="application/x-tex">w</annotation></semantics></math>
+starting at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>a</mi><annotation encoding="application/x-tex">a</annotation></semantics></math>,
+count sectors from
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mi>a</mi><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">\lfloor a/32 \rfloor</annotation></semantics></math>
+through
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mo stretchy="false" form="prefix">(</mo><mi>a</mi><mo>+</mo><mi>w</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">\lfloor(a+w-1)/32\rfloor</annotation></semantics></math>
+inclusive. Take the union across active lanes. The subtraction matters.
+A 16 B range starting at byte 16 ends at byte 31 and stays in sector 0.
+A range of the same length starting at byte 24 crosses into sector 1.
+This second example describes a byte range only. A single 16 B vector
+load requires a 16 B aligned address (section <a href="#ch02:vector"
+data-reference-type="ref" data-reference="ch02:vector">3</a>).
 Contiguous aligned warp loads set the ideal sector floor for Nsight
 Compute’s <code>sectors/request</code> metric (<a
 href="ch05.html#ch11:ncu">Chapter 5</a>):</p>
@@ -349,16 +358,14 @@ sector
 only (1 sector, 1 line, 4 distinct useful B
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>÷</mi><mn>32</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>=</mo><mn>12.5</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">\div 32\text{ B} = 12.5\%</annotation></semantics></math>,
 served in 1 wavefront).</p></li>
-<li><p><strong>Misaligned 8 B <code>Float64</code>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>a</mi><mi>ℓ</mi></msub><mo>=</mo><mn>4</mn><mo>+</mo><mn>8</mn><mi>ℓ</mi></mrow><annotation encoding="application/x-tex">a_\ell = 4 + 8\ell</annotation></semantics></math>,
-8 B):</strong> bytes
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mi>…</mi><mn>259</mn><mo>→</mo></mrow><annotation encoding="application/x-tex">4\dots 259 \to</annotation></semantics></math>
-sectors
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>4</mn><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">\lfloor 4/32 \rfloor = 0</annotation></semantics></math>
-through
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>259</mn><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">\lfloor 259/32 \rfloor = 8</annotation></semantics></math>
-(9 sectors, 3 lines),
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>η</mi><mtext mathvariant="normal">sector</mtext></msub><mo>=</mo><mn>256</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>9</mn><mo>×</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>88.9</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">\eta_{\text{sector}} = 256 / (9 \times 32) = 88.9\%</annotation></semantics></math>.</p></li>
+<li><p><strong>Naturally aligned <code>Float64</code> at an 8 B offset
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>a</mi><mi>ℓ</mi></msub><mo>=</mo><mn>8</mn><mo>+</mo><mn>8</mn><mi>ℓ</mi></mrow><annotation encoding="application/x-tex">a_\ell = 8 + 8\ell</annotation></semantics></math>):</strong>
+bytes
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mi>…</mi><mn>263</mn></mrow><annotation encoding="application/x-tex">8\dots 263</annotation></semantics></math>
+touch sectors 0 through 8 (9 sectors, 3 lines). Each lane meets the 8 B
+alignment requirement, yet the warp uses only
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>9</mn><mo>×</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>88.9</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">256 / (9 \times 32) = 88.9\%</annotation></semantics></math>
+of the requested sector bytes.</p></li>
 </ul>
 </section>
 <section id="ch02:counting-the-stride-effect-by-hand" class="level3">
@@ -377,7 +384,7 @@ and
 lines. For power-of-two strides
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>s</mi><annotation encoding="application/x-tex">s</annotation></semantics></math>,
 sector efficiency follows
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>η</mi><mtext mathvariant="normal">sector</mtext></msub><mo stretchy="false" form="prefix">(</mo><mi>s</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mi>/</mi><mi>s</mi><mo>,</mo><mspace width="0.167em"></mspace><mn>1</mn><mi>/</mi><mn>8</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\eta_{\text{sector}}(s) = \max(1/s,\, 1/8)</annotation></semantics></math>:</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>η</mi><mtext mathvariant="normal">sector</mtext></msub><mo stretchy="false" form="prefix">(</mo><mi>s</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mi>/</mi><mi>s</mi><mo>,</mo><mspace width="0.167em"></mspace><mn>1</mn><mi>/</mi><mn>8</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\eta_{\text{sector}}(s) = \max(1/s,\, 1/8)</annotation></semantics></math>:</p>
 <div class="tablewrap">
 <table>
 <thead>
@@ -446,27 +453,12 @@ request)</strong></th>
 </tbody>
 </table>
 </div>
-<p>At stride 4 (16 B spacing:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mo>,</mo><mn>16</mn><mo>,</mo><mn>32</mn><mo>,</mo><mn>48</mn><mo>,</mo><mi>…</mi><mo>,</mo><mn>496</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">0, 16, 32, 48, \dots, 496\text{ B}</annotation></semantics></math>,
-last byte 499), pairs of lanes share sectors
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>0</mn><mo>,</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mo>→</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">(0,1) \to 0</annotation></semantics></math>
-through
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>30</mn><mo>,</mo><mn>31</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(30,31)</annotation></semantics></math>
-at 480 and 496 B in sector 15, opening
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo>÷</mo><mn>2</mn><mo>=</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">32 \div 2 = 16</annotation></semantics></math>
-sectors
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>512</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">512\text{ B}</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>η</mi><mtext mathvariant="normal">sector</mtext></msub><mo>=</mo><mn>128</mn><mi>/</mi><mn>512</mn><mo>=</mo><mn>25</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">\eta_{\text{sector}} = 128 / 512 = 25\%</annotation></semantics></math>)
-across
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>496</mn><mi>/</mi><mn>128</mn><mo stretchy="false" form="postfix">⌋</mo><mo>+</mo><mn>1</mn><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">\lfloor 496 / 128 \rfloor + 1 = 4</annotation></semantics></math>
-cache lines. Doubling stride does not halve efficiency indefinitely:
-once stride reaches 8 (32 B spacing), every lane already occupies its
-own sector, clamping the warp at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo>×</mo><mn>32</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>=</mo><mn>1</mn><mo>,</mo><mn>024</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">32 \times 32\text{ B} = 1{,}024\text{ B}</annotation></semantics></math>
-moved for 128 B used—a <strong>12.5% floor</strong> (8x waste) for all
-strides
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>≥</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">\ge 8</annotation></semantics></math>
-(Figure <a href="#ch02-fig01" data-reference-type="ref"
+<p>At stride 4, lanes 0 and 1 read bytes 0 and 16. Lane 2 starts the
+next sector at byte 32. Sixteen such pairs fill the warp, so the request
+covers 16 sectors. At stride 8 each lane gets its own sector. Increasing
+the stride again spreads those 32 sectors over more lines, but the
+sector count has reached its limit for one naturally aligned FP32 load
+per lane (Figure <a href="#ch02-fig01" data-reference-type="ref"
 data-reference="ch02-fig01">2</a>).</p>
 <figure id="ch02-fig01">
 <img src="../web/ch02-fig01.gif"
@@ -513,15 +505,15 @@ L1/TEX Global Store: requests 524,288   sectors  2,097,152   sectors/request  4.
 DRAM Throughput    : 77.8 % of peak (8 TB/s)</code></pre>
 </div>
 <p>Questions. (a) Explain, using addresses, why the load shows
-<code>sectors/request = 32</code>. (b) How many bytes does the kernel
-move, and how many bytes does it need?</p>
-<p>(c) If the read ran at 100 % efficiency, what is the ideal time and
-the speedup? (d) What do you do if you cannot change the layout?</p>
+<code>sectors/request = 32</code>. (b) How many sector bytes do the
+loads and stores request? How many bytes does the operation use?</p>
+<p>(c) Assume every requested sector reaches HBM once and bandwidth
+stays fixed at 8 TB/s. How much time would perfectly packed reads save?
+Ignore the cost of changing the layout.</p>
+<p>(d) What can you do if the input must remain in NHWC layout?</p>
 <details class="solution"><summary>Solution</summary>
-<p><strong>(a)</strong> First fix the units. A sector is the smallest
-piece of memory that the GPU moves, and it is 32 B. A warp is a group of
-32 threads, and a lane is one thread position inside a warp (0 to
-31).</p>
+<p><strong>(a)</strong> Compare the distance between adjacent pixels
+with the 32 B sector size.</p>
 <p>To count the sectors that one load touches, find the address that
 each lane reads. One pixel has 64 channels, and each float is 4 B. So
 one pixel takes 64 channels/pixel × 4 B/channel = 256 B/pixel.</p>
@@ -541,134 +533,178 @@ matches the log.</p>
 requests and 262,144 load sectors, which is 32.0 sectors/request. It
 also reports 8,192 store requests and 32,768 store sectors, which is 4.0
 sectors/request.</p>
-<p>Efficiency follows from the same numbers. One request moves 32
-sectors/request × 32 B/sector = 1,024 B/request. It uses only 32
-lanes/request × 4 B/lane = 128 B/request, so efficiency is 128 B ÷ 1,024
-B = 12.5 %.</p>
-<p><strong>Result: one load touches 32 sectors because each lane needs
-its own sector. Efficiency is 12.5 %.</strong></p>
-<p><strong>(b)</strong> Multiply requests, sectors, and 32 B to get the
-bytes moved. Count reads and writes separately, and then add them.</p>
-<p>Reads: 524,288 requests × 32 sectors/request × 32 B/sector =
-536,870,912 B (512 MiB).</p>
-<p>Writes: a store writes consecutive elements. So one warp writes 32
-lanes × 4 B = 128 B, which is 4 sectors. That gives 524,288 requests × 4
-sectors/request × 32 B/sector = 67,108,864 B (64 MiB).</p>
-<p>Total moved: 536,870,912 B + 67,108,864 B = 603,979,776 B.</p>
-<p>Now count the bytes the kernel needs. Each pixel needs one float of
-channel 0, which is 4 B. Reads need 16,777,216 pixels × 4 B/pixel =
-67,108,864 B (64 MiB), and writes are the same 64 MiB.</p>
-<p>Needed total: 67,108,864 B + 67,108,864 B = 134,217,728 B.</p>
-<p>Of the 536,870,912 B read, only 67,108,864 B are used. Each 32 B
-sector gives 1 useful float (4 B) and wastes 28 B. So 7/8 of the read
-bytes are waste, which is 1 − 4 B/32 B.</p>
-<p>Time is bytes divided by bandwidth. DRAM is the off-chip memory of
-the GPU, which is HBM here.</p>
-<p>The vendor peak of the B300 is 8 TB/s = 8 ×
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>10</mn><mn>12</mn></msup><annotation encoding="application/x-tex">10^{12}</annotation></semantics></math>
-B/s. So the time at peak is 603,979,776 B ÷ (8 ×
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>10</mn><mn>12</mn></msup><annotation encoding="application/x-tex">10^{12}</annotation></semantics></math>
-B/s) = 75.5 µs.</p>
-<p>This assumes that every L1/TEX sector reaches DRAM with no reuse. To
-see the real DRAM bytes, read the DRAM metrics in ncu.</p>
-<p>The log shows Duration 97 µs. The ratio is 75.5 µs ÷ 97 µs = 0.778,
-which is 77.8 %, and this matches the DRAM line of the log.</p>
-<p>The same 77.8 % is the share of the peak that the measured copy
-kernel reached: 6221.7 GB/s ÷ 8000 GB/s (8 TB/s). So the kernel does not
-lack bandwidth. It moves many bytes that nobody uses.</p>
-<p><strong>Result: the kernel moves 603,979,776 B and needs 134,217,728
-B. The time at peak bandwidth is 75.5 µs. The logged 97 µs runs at 77.8
-% of that peak rate.</strong></p>
-<p><strong>(c)</strong> At 100 % read efficiency the kernel moves only
-the needed 134,217,728 B. At the same peak bandwidth, the time is
-134,217,728 B ÷ (8 ×
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>10</mn><mn>12</mn></msup><annotation encoding="application/x-tex">10^{12}</annotation></semantics></math>
-B/s) = 16.78 µs.</p>
-<p>For a memory-bound kernel at fixed bandwidth, time is proportional to
-the bytes moved. So the speedup is the old bytes divided by the ideal
-bytes: 603,979,776 B ÷ 134,217,728 B = 4.5.</p>
-<p>The same ratio comes from 75.5 µs ÷ 16.78 µs. Reads alone give
-536,870,912 B ÷ 67,108,864 B = 8. The writes are already contiguous, so
-the total gain falls to 4.5.</p>
-<p>At the measured copy rate of 6221.7 GB/s, the two times are 97.1 µs
-and 21.6 µs. Their ratio stays 4.5.</p>
-<p><strong>Result: the ideal time is 16.78 µs at peak bandwidth (21.6 µs
-at the measured copy rate). The speedup is 4.5.</strong></p>
-<p><strong>(d)</strong> Even with a fixed layout, you can cut the waste.
-First see why a different thread arrangement does not help. The
-operation uses one channel per pixel, so the sectors of the other 63
-channels are useless to it.</p>
-<p>All values in one sector belong to the same pixel and differ only in
-channel. Values of neighbor pixels are not in that sector. So loading a
-tile into SMEM (on-chip memory that one CTA shares) adds no useful
-values.</p>
-<p>The fix lies in the data. You have three options.</p>
-<p>(1) If the mask is used many times, convert the tensor once to NCHW.
-In NCHW (channel-major layout), the pixels of one channel sit next to
-each other.</p>
-<p>(2) Fuse the extraction into the kernel that creates the channels
-(fusion, <a href="ch10.html#ch10">Chapter 10</a>). Fusion means one kernel does
-the work of 2 kernels. That kernel can also write channel 0 into its own
-contiguous array.</p>
-<p>(3) If another kernel needs all channels, share one read between
-them. One read then serves all 64 channels, and nothing is wasted.</p>
-<p><strong>Result: change the layout, or fuse the extraction with
-another kernel.</strong></p>
-<p><strong>Common wrong turn.</strong> Some readers say, “Issue a 16 B
-128-bit vector load and the problem goes away.” A 16 B load at
-<code>p * 64</code> reads channels 0 to 3 of pixel <code>p</code>, while
-the lane gap stays 256 B, so the sector count does not drop. The 16 B
-load simply pulls 12 B of unused channels 1..3 into registers while DRAM
-still transfers 32 sectors per warp; vectorizing (per-thread wide loads)
-and coalescing (packing a warp’s addresses into few sectors) are
-independent checks (section <a href="#ch02:vector"
-data-reference-type="ref" data-reference="ch02:vector">3</a>).</p>
-<p>Another wrong idea is that L2 will merge the requests. Channel 0 of
-neighbor pixels is 256 B apart, so no sector holds two of them, and the
-cache has nothing to reuse.</p>
+<p><strong>(b)</strong> Picture the first sector of a pixel as eight
+FP32 words. Only the first word contributes to the mask. By contrast,
+the output packs eight consecutive pixels into each sector.</p>
+<div class="tablewrap">
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Operation</th>
+<th style="text-align: right;">Sectors per warp</th>
+<th style="text-align: right;">Requested</th>
+<th style="text-align: right;">Useful</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">Read channel 0</td>
+<td style="text-align: right;">32</td>
+<td style="text-align: right;">512 MiB</td>
+<td style="text-align: right;">64 MiB</td>
+</tr>
+<tr>
+<td style="text-align: left;">Write mask</td>
+<td style="text-align: right;">4</td>
+<td style="text-align: right;">64 MiB</td>
+<td style="text-align: right;">64 MiB</td>
+</tr>
+<tr>
+<td style="text-align: left;">Total</td>
+<td style="text-align: right;">36</td>
+<td style="text-align: right;">576 MiB</td>
+<td style="text-align: right;">128 MiB</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>For example, the reads request
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>524</mn><mo>,</mo><mn>288</mn><mo>×</mo><mn>32</mn><mo>×</mo><mn>32</mn><mo>=</mo><mn>536</mn><mo>,</mo><mn>870</mn><mo>,</mo><mn>912</mn></mrow><annotation encoding="application/x-tex">524{,}288 \times 32 \times 32 = 536{,}870{,}912</annotation></semantics></math>
+B. They use one eighth of those bytes. The stores use every requested
+byte.</p>
+<p><strong>(c)</strong> At 8 TB/s the original 576 MiB would take
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>75.50</mn><annotation encoding="application/x-tex">75.50</annotation></semantics></math>
+µs. Packing channel 0 contiguously reduces reads to 64 MiB and leaves
+writes at 64 MiB. Together they take
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>16.78</mn><annotation encoding="application/x-tex">16.78</annotation></semantics></math>
+µs, saving
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>58.72</mn><annotation encoding="application/x-tex">58.72</annotation></semantics></math>
+µs in this model. The read traffic falls by a factor of eight. The whole
+operation speeds up by only
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>576</mn><mi>/</mi><mn>128</mn><mo>=</mo><mn>4.5</mn></mrow><annotation encoding="application/x-tex">576/128 = 4.5</annotation></semantics></math>
+because the writes remain.</p>
+<p>The logged 97 µs is longer than the peak-rate estimate. Dividing 576
+MiB by 97 µs gives about 6.23 TB/s, close to the reported 77.8% of peak.
+This agreement depends on the traffic assumption in the question. For a
+workload with reuse, check the profiler’s DRAM byte counts
+separately.</p>
+<p><strong>(d)</strong> Each sector belongs to one pixel. Reassigning
+pixels to lanes cannot put two channel-0 values in the same sector. If
+you control the producer, have it write the mask while it still holds
+channel 0 in a register. If another pass already reads all 64 channels,
+extract the mask in that pass. Both approaches preserve the NHWC tensor
+and remove a separate read of channel 0.</p>
+<p><strong>Common wrong turn.</strong> A 16 B vector load reads channels
+0 through 3 of one pixel. The next lane still starts 256 B away. The
+warp requests the same 32 sectors and now holds three unused values per
+lane.</p>
 </details>
 </div>
 </section>
 <section id="ch02:a-misaligned-start-even-a-contiguous" class="level3">
 <h3>2.3 A misaligned start: even a contiguous read wastes bandwidth</h3>
-<p>Even a unit-stride warp read loses efficiency when its <strong>base
-address is misaligned</strong>: shifting start address 0 by 4 B (bytes 4
-to 131) spans sectors
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mi>…</mi><mn>4</mn></mrow><annotation encoding="application/x-tex">0\dots 4</annotation></semantics></math>
-(5 sectors, 2 cache lines,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>5</mn><mo>×</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>80</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">128 / (5 \times 32) = 80\%</annotation></semantics></math>
-efficiency), whereas <code>base = 32 B</code> hits 4 sectors (100%
-sector efficiency) split across 2 cache lines. In a 2D array of 33
-floats/row, <code>cudaMalloc</code>’s 256 B alignment applies only to
-row 0: row
+<p>Slide a 128 B window along an array of floats. Starting at byte 4
+costs one extra sector. Starting at byte 32 crosses the same cache-line
+boundary, yet costs no extra sector. The numbers in the diagram count
+FP32 words used in each sector. The second cache line begins at S4 (byte
+128).</p>
+<div class="tablewrap">
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Start</th>
+<th style="text-align: right;">S0</th>
+<th style="text-align: right;">S1</th>
+<th style="text-align: right;">S2</th>
+<th style="text-align: right;">S3</th>
+<th style="text-align: right;">S4</th>
+<th style="text-align: right;">Sectors touched</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">0 B</td>
+<td style="text-align: right;">8</td>
+<td style="text-align: right;">8</td>
+<td style="text-align: right;">8</td>
+<td style="text-align: right;">8</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">4</td>
+</tr>
+<tr>
+<td style="text-align: left;">4 B</td>
+<td style="text-align: right;">7</td>
+<td style="text-align: right;">8</td>
+<td style="text-align: right;">8</td>
+<td style="text-align: right;">8</td>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;">5</td>
+</tr>
+<tr>
+<td style="text-align: left;">32 B</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">8</td>
+<td style="text-align: right;">8</td>
+<td style="text-align: right;">8</td>
+<td style="text-align: right;">8</td>
+<td style="text-align: right;">4</td>
+</tr>
+</tbody>
+</table>
+</div>
+<div class="practice quickdrill">
+<div class="practice-title">
+<p><strong>Quick Drill 2 · ★</strong> Two warps share an edge</p>
+</div>
+<p>Two consecutive warps each load 32 consecutive FP32 values, one per
+lane. Count aligned 32 B sectors from byte 0. The first warp starts at
+byte 4 and the second at byte 132. How many sectors does each request
+touch? How many distinct sectors contain the 64 floats?</p>
+<details class="solution"><summary>Solution</summary>
+<p>The first warp reads bytes 4 through 131 (sectors 0 through 4). The
+second reads bytes 132 through 259 (sectors 4 through 8). Each request
+touches five sectors. Together they touch nine distinct sectors. In
+sector 4 the first warp uses one word and the second uses the remaining
+seven. If a profiler reports sectors per request, the total for the two
+instructions is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mo>+</mo><mn>5</mn><mo>=</mo><mn>10</mn></mrow><annotation encoding="application/x-tex">5+5=10</annotation></semantics></math>
+and the average is five. Counting the union of their addresses gives
+nine. A cache hit on that shared sector can save a fetch even though
+both requests count it.</p>
+</details>
+</div>
+<p>Now put 33 floats in each row. The first 32 floats of row
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>r</mi><annotation encoding="application/x-tex">r</annotation></semantics></math>
-starts at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>a</mi><mi>r</mi></msub><mo>=</mo><mn>33</mn><mo>×</mo><mn>4</mn><mi>r</mi><mo>=</mo><mn>132</mn><mi>r</mi><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">a_r = 33 \times 4 r = 132 r\text{ B}</annotation></semantics></math>
-with
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>132</mn><mi>r</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mn>4</mn><mi>r</mi><mo stretchy="false" form="postfix">)</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow></mrow><annotation encoding="application/x-tex">132 r \bmod 32 = (4 r) \bmod 32</annotation></semantics></math>,
-so only
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>r</mi><mo>≡</mo><mn>0</mn><mrow><mspace width="0.222em"></mspace><mo stretchy="false" form="prefix">(</mo><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>8</mn><mo stretchy="false" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">r \equiv 0 \pmod 8</annotation></semantics></math>
-(e.g., row 8 at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1056</mn><mo>=</mo><mn>33</mn><mo>⋅</mo><mn>32</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">1056 = 33 \cdot 32\text{ B}</annotation></semantics></math>)
-lands on a sector boundary. Row 1 spans
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>132</mn><mo>,</mo><mn>259</mn><mo stretchy="false" form="postfix">]</mo><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">[132, 259]\text{ B}</annotation></semantics></math>
-(sectors
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>132</mn><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">\lfloor 132/32 \rfloor = 4</annotation></semantics></math>
-to
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>259</mn><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">\lfloor 259/32 \rfloor = 8</annotation></semantics></math>,
-5 sectors) and row 2 spans
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>264</mn><mo>,</mo><mn>391</mn><mo stretchy="false" form="postfix">]</mo><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">[264, 391]\text{ B}</annotation></semantics></math>
-(sectors 8 to 12, 5 sectors), yielding sector counts
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>,</mo><mn>5</mn><mo>,</mo><mn>5</mn><mo>,</mo><mn>5</mn><mo>,</mo><mn>5</mn><mo>,</mo><mn>5</mn><mo>,</mo><mn>5</mn><mo>,</mo><mn>5</mn><mo>,</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">4, 5, 5, 5, 5, 5, 5, 5, 4</annotation></semantics></math>
-across rows
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mi>…</mi><mn>8</mn></mrow><annotation encoding="application/x-tex">0\dots 8</annotation></semantics></math>—dropping
-<strong>7 of 8 rows</strong> to 80% efficiency.</p>
+start at byte
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>132</mn><mi>r</mi></mrow><annotation encoding="application/x-tex">132r</annotation></semantics></math>,
+so their offset within a sector is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mi>r</mi><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow></mrow><annotation encoding="application/x-tex">4r \bmod 32</annotation></semantics></math>.
+Row 1 starts 4 B into a sector, just like the middle row of the diagram.
+Row 8 starts at byte 1056, exactly on a sector boundary. The pattern
+repeats every eight rows. More generally, with an aligned base and a
+pitch of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>p</mi><annotation encoding="application/x-tex">p</annotation></semantics></math>
+bytes, row
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>r</mi><annotation encoding="application/x-tex">r</annotation></semantics></math>
+starts at offset
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>r</mi><mi>p</mi><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mi>a</mi></mrow></mrow><annotation encoding="application/x-tex">rp\bmod a</annotation></semantics></math>
+within an
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>a</mi><annotation encoding="application/x-tex">a</annotation></semantics></math>-byte
+boundary. Alignment recurs every
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mi>/</mi><mrow><mi mathvariant="normal">gcd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>p</mi><mo>,</mo><mi>a</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">a/\gcd(p,a)</annotation></semantics></math>
+rows. Use
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mo>=</mo><mn>32</mn></mrow><annotation encoding="application/x-tex">a=32</annotation></semantics></math>
+for sectors and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mo>=</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">a=16</annotation></semantics></math>
+for 128-bit loads. A single load width must work even on the rows
+between aligned starts.</p>
 <figure id="c03-pitch-drift" class="visual">
 <img src="../figures/c03-pitch-drift.png"
-alt="A tightly packed row of 1,001 FP32 pixels shifts the next row by 4 B within a sector. The first warp touches five sectors in seven of every eight rows." />
-<figcaption aria-hidden="true">A tightly packed row of 1,001 FP32 pixels
-shifts the next row by 4 B within a sector. The first warp touches five
-sectors in seven of every eight rows.</figcaption>
+alt="For 1,001 tightly packed FP32 pixels per row, follow the orange strips from row 1 to row 7. The first warp uses one more word of the fifth sector at each step. The nine-pixel tail still touches two sectors in every row." />
+<figcaption aria-hidden="true">For 1,001 tightly packed FP32 pixels per
+row, follow the orange strips from row 1 to row 7. The first warp uses
+one more word of the fifth sector at each step. The nine-pixel tail
+still touches two sectors in every row.</figcaption>
 </figure>
 <div class="callout callout-warn">
 <div class="callout-title">
@@ -679,17 +715,15 @@ underlying CUDA Runtime <code>cudaMalloc</code>) align base addresses to
 at least 256 B (<a
 href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html">CUDA
 Best Practices Guide</a>), but slicing at <code>x[1:]</code> shifts the
-base by +4 B and inflates a 4-sector warp read to 5 sectors. For 2D
-arrays whose row width is not a multiple of 32 B, pad the row stride
-onto a 128 B boundary via <code>torch.empty((H, pitch_elems))</code> +
-<code>as_strided</code> (or via the CUDA Runtime C API
-<code>cudaMallocPitch</code>, which has no direct PyTorch/CuTe
-wrapper).</p>
+base by +4 B and inflates a 4-sector warp read to 5 sectors. For the
+full FP32 warp reads here, a pitch divisible by 32 B preserves sector
+alignment from row to row. A pitch divisible by 128 B also preserves the
+starting position within a cache line.</p>
 </div>
 <div class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 2 · ★★</strong> Why 7 of 8 rows are slow on a
-1001-pixel-wide image, and how much padding fixes it</p>
+<p><strong>Quick Drill 3 · ★★</strong> How much padding does a
+1,001-pixel row need?</p>
 </div>
 <p><span id="ch02:p02" data-label="ch02:p02"></span> An image service
 runs a filter on a grayscale float image of width <code>W = 1001</code>
@@ -703,109 +737,105 @@ reports the values below.</p>
 </div>
 <pre><code>L1/TEX Global Load: sectors/request  avg 4.78   (W = 1001, tail requests included; the same filter on a W = 1000 image measured 3.906 on B300, 97,125 sectors / 24,864 requests)</code></pre>
 </div>
-<p>Questions. (a) Show, row by row, how the average of 4.78
-sectors/request comes out. (b) What is the efficiency?</p>
-<p>(c) If you round the row pitch up to a multiple of 128 B, what is the
-pitch in B? By how many % does memory grow? (d) Write the indexing code
-that does the same with <code>cudaMallocPitch</code>.</p>
+<p>Questions. (a) Recover the reported average of 4.78 sectors per
+request. Count full warps and the last partial warp separately.</p>
+<p>(b) What fraction of all requested sector bytes holds image data?</p>
+<p>(c) Find the smallest pitch that aligns every row to a sector. How
+much more storage would you need to align every row to a 128 B line
+instead? Would that save any sectors?</p>
+<p>(d) Write the indexing code that does the same with
+<code>cudaMallocPitch</code>.</p>
 <details class="solution"><summary>Solution</summary>
-<p><strong>(a)</strong> One warp reads 32 pixels from one row. That is
-32 pixels/request × 4 B/pixel = 128 B. How many 32 B sectors these 128 B
-cover depends on where the row starts, so we start from the row start
-address.</p>
-<p>The pitch is the distance in B from the start of one row to the start
-of the next. Here it is 1,001 pixels/row × 4 B/pixel = 4,004 B/row. So
-row r starts at 4,004 B/row × r, and chunk k of that row starts at 4004
-r + 128 k B.</p>
-<p>128 k is a multiple of 32, so only the row start decides whether a
-chunk fits the sector grid. We have
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4004</mn><mo>=</mo><mn>125</mn><mo>×</mo><mn>32</mn><mo>+</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">4004 = 125 \times 32 + 4</annotation></semantics></math>,
-so the remainder of
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4004</mn><mi>r</mi></mrow><annotation encoding="application/x-tex">4004 r</annotation></semantics></math>
-divided by 32 is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4004</mn><mi>r</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mn>4</mn><mi>r</mi><mo stretchy="false" form="postfix">)</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">4004 r \bmod 32 = (4 r) \bmod 32\text{ B}</annotation></semantics></math>.</p>
-<p>Now go row by row. The offset inside the sector decides how many
-sectors the 128 B span touches.</p>
-<p>r = 0: the offset is 0 B. The 128 B fill exactly 4 sectors, so the
-count is 4 sectors.</p>
-<p>r = 1: the offset is 4 B, and the span is [4004, 4131] B. The first
-sector is ⌊4,004 B ÷ 32 B/sector⌋ = 125, and the last is ⌊4131 ÷ 32⌋ =
-129. So 129 − 125 + 1 = 5 sectors.</p>
-<p>r = 2 to 7: the offsets are 8, 12, …, 28 B. The 128 B span is as long
-as 4 sectors, so any shift off the sector grid touches the end of one
-extra sector. Each of these rows needs 4 + 1 = 5 sectors, so any
-non-zero offset gives 5.</p>
-<p>r = 8: the offset is 4 × 8 = 32 B, which is 0 B on the grid. So this
-row needs 4 sectors again. The pattern 4, 5, 5, 5, 5, 5, 5, 5 repeats
-every 8 rows.</p>
-<p>The average over one period is (4 + 7 × 5) / 8 = 4.875
-sectors/request. This average counts only the full 32-pixel requests,
-and the tail request comes next.</p>
-<p>The tail request at the end of a row has 9 lanes and 2 sectors. With
-it, the period average is (31 × 4.875 + 2) sectors ÷ 32 requests ≈ 4.785
-sectors/request. Over all 1001 rows the exact total is 31 × 4,879 + 2 ×
-1001 = 153,251 sectors for 32 × 1001 = 32,032 requests, which is 4.784
-sectors/request. The log uses 4.78.</p>
-<p>Check the tail. A row of 1001 pixels splits into 31 full requests (31
-× 32 = 992 pixels) and one tail request of 9 pixels. The tail starts 31
-× 128 B = 3,968 B after the row start, which is on the same sector
-grid.</p>
-<p>The 9 pixels are 9 × 4 B = 36 B. With the smallest row offset (0 B)
-the span is [0, 35] B, which touches sectors 0 and 1.</p>
-<p>With the largest offset (28 B) the span is [28, 63] B, which still
-ends before the 64 B mark. So the 9-pixel tail request always takes 2
-sectors.</p>
-<p>The W = 1000 image has rows of 1000 × 4 B = 4000 B = 125 × 32 B. So
-every row starts on a 32 B boundary. Its tail has 8 pixels (1000 − 992),
-which is 32 B and 1 sector.</p>
-<p>So one row costs (31 × 4 + 1) sectors ÷ 32 requests = 125 sectors ÷
-32 requests ≈ 3.906 sectors/request.</p>
-<p><strong>Result: in each group of 8 rows, row 0 uses 4 sectors and the
-other 7 rows use 5 sectors. The average is 4.875 sectors/request.
-Including the tail requests, the average is 4.78
-sectors/request.</strong></p>
-<p><strong>(b)</strong> Efficiency is the used bytes divided by the
-moved bytes. One request uses 32 pixels/request × 4 B/pixel = 128
-B/request.</p>
-<p>On average, a request moves 4.784 sectors/request × 32 B/sector =
-153.1 B/request. So efficiency = 128 B ÷ 153.1 B = 0.836, which is 83.6
-%.</p>
-<p>Per row, row 0 has 100 % (128 B ÷ 128 B), and the other 7 rows have
-80 % (128 B ÷ 160 B). Each group of 8 rows therefore has 2 efficiency
-values.</p>
-<p><strong>Result: efficiency is 83.6 %.</strong></p>
-<p><strong>(c)</strong> A cache line is a 128 B unit that caches move,
-and it holds four 32 B sectors. To start every row on a line boundary,
-round the pitch up to a multiple of 128 B.</p>
-<p>We have 4004 B ÷ 128 B = 31.28, and rounding up gives 32. So the
-pitch is 32 × 128 B = 4096 B.</p>
-<p>After padding, every row starts on a 128 B boundary. Each chunk then
-covers exactly 4 sectors, and efficiency is 128 B ÷ (4 × 32 B) = 100
-%.</p>
-<p>Memory grows by 4096 B ÷ 4004 B − 1 = 0.02298, which is 2.30 %. Each
-row gets 4096 − 4004 = 92 extra B, so 1001 rows need 92 B/row × 1001
-rows = 92,092 B, about 89.9 KiB.</p>
-<p>The same method gives 3.906 for W = 1000. A row is 4000 B = 125 × 32
-B, so every row starts on a 32 B boundary. Each of the 31 full requests
-covers 4 sectors, and the 8-pixel tail covers 1 sector, so the average
-is (31 × 4 + 1) ÷ 32 = 3.906. The B300 measurement gives 97,125 sectors
-÷ 24,864 requests = 3.906.</p>
-<p><strong>Result: the pitch is 4096 B, memory grows 2.30 %, and
-efficiency after padding is 100 %.</strong></p>
+<p><strong>(a)</strong> Each row contains
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>31</mn><mo>×</mo><mn>32</mn><mo>+</mo><mn>9</mn><mo>=</mo><mn>1</mn><mo>,</mo><mn>001</mn></mrow><annotation encoding="application/x-tex">31 \times 32 + 9 = 1{,}001</annotation></semantics></math>
+pixels. The 31 full requests start 128 B apart, so they all have the
+same offset within a sector. The row pitch is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>,</mo><mn>004</mn><mo>=</mo><mn>125</mn><mo>×</mo><mn>32</mn><mo>+</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">4{,}004 = 125 \times 32 + 4</annotation></semantics></math>
+B. Thus row
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>r</mi><annotation encoding="application/x-tex">r</annotation></semantics></math>
+starts at offset
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mi>r</mi><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow></mrow><annotation encoding="application/x-tex">4r \bmod 32</annotation></semantics></math>.</p>
+<p>The tail starts
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>31</mn><mo>×</mo><mn>128</mn><mo>=</mo><mn>3</mn><mo>,</mo><mn>968</mn></mrow><annotation encoding="application/x-tex">31 \times 128 = 3{,}968</annotation></semantics></math>
+B into the row, at that same offset. Its nine floats occupy 36 B. Even
+at offset 0 they spill into a second sector. At the largest offset, 28
+B, they end at byte
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>28</mn><mo>+</mo><mn>36</mn><mo>−</mo><mn>1</mn><mo>=</mo><mn>63</mn></mrow><annotation encoding="application/x-tex">28+36-1=63</annotation></semantics></math>,
+the last byte of the second sector.</p>
+<div class="tablewrap">
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Row offset</th>
+<th style="text-align: right;">31 full requests</th>
+<th style="text-align: right;">Tail</th>
+<th style="text-align: right;">Sectors per row</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">0 B</td>
+<td
+style="text-align: right;"><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>31</mn><mo>×</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">31 \times 4</annotation></semantics></math></td>
+<td style="text-align: right;">2</td>
+<td style="text-align: right;">126</td>
+</tr>
+<tr>
+<td style="text-align: left;">4, 8, …, 28 B</td>
+<td
+style="text-align: right;"><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>31</mn><mo>×</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">31 \times 5</annotation></semantics></math></td>
+<td style="text-align: right;">2</td>
+<td style="text-align: right;">157</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>There are 125 complete groups of eight rows and one extra row. That
+last row, number 1,000, starts at offset 0. This gives 126 aligned rows
+and 875 shifted rows.</p>
+<div class="formula">
+<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mstyle displaystyle="true"><mfrac><mrow><mn>126</mn><mo>×</mo><mn>126</mn><mo>+</mo><mn>875</mn><mo>×</mo><mn>157</mn></mrow><mrow><mn>1</mn><mo>,</mo><mn>001</mn><mo>×</mo><mn>32</mn></mrow></mfrac></mstyle><mo>=</mo><mstyle displaystyle="true"><mfrac><mrow><mn>153</mn><mo>,</mo><mn>251</mn></mrow><mrow><mn>32</mn><mo>,</mo><mn>032</mn></mrow></mfrac></mstyle><mo>≈</mo><mn>4.784</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> sectors/request</mtext></mrow></mrow><annotation encoding="application/x-tex">\dfrac{126 \times 126 + 875 \times 157}{1{,}001 \times 32}
+= \dfrac{153{,}251}{32{,}032} \approx 4.784 \text{ sectors/request}</annotation></semantics></math></p>
+</div>
+<p><strong>(b)</strong> Count the pixels once. The image contains
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>,</mo><msup><mn>001</mn><mn>2</mn></msup><mo>×</mo><mn>4</mn><mo>=</mo><mn>4</mn><mo>,</mo><mn>008</mn><mo>,</mo><mn>004</mn></mrow><annotation encoding="application/x-tex">1{,}001^2 \times 4 = 4{,}008{,}004</annotation></semantics></math>
+useful bytes. The requests cover
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>153</mn><mo>,</mo><mn>251</mn><mo>×</mo><mn>32</mn><mo>=</mo><mn>4</mn><mo>,</mo><mn>904</mn><mo>,</mo><mn>032</mn></mrow><annotation encoding="application/x-tex">153{,}251 \times 32 = 4{,}904{,}032</annotation></semantics></math>
+sector bytes. The ratio is <strong>81.73%</strong>. Using 128 useful
+bytes for every request would credit the tail with 23 pixels that it
+never reads.</p>
+<p><strong>(c)</strong> The next sector boundary is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>126</mn><mo>×</mo><mn>32</mn><mo>=</mo><mn>4</mn><mo>,</mo><mn>032</mn></mrow><annotation encoding="application/x-tex">126 \times 32 = 4{,}032</annotation></semantics></math>
+B, just 28 B of padding per row. The next line boundary is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo>×</mo><mn>128</mn><mo>=</mo><mn>4</mn><mo>,</mo><mn>096</mn></mrow><annotation encoding="application/x-tex">32 \times 128 = 4{,}096</annotation></semantics></math>
+B, or 92 B of padding per row. That is 2.30% more storage than the
+packed image and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>64</mn><mo>×</mo><mn>1</mn><mo>,</mo><mn>001</mn><mo>=</mo><mn>64</mn><mo>,</mo><mn>064</mn></mrow><annotation encoding="application/x-tex">64 \times 1{,}001 = 64{,}064</annotation></semantics></math>
+B more than sector alignment alone.</p>
+<p>Both pitches give 126 sectors per row. Full requests use every word,
+but the tail still uses only 36 of its 64 B. The resulting efficiency is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>,</mo><mn>004</mn><mi>/</mi><mn>4</mn><mo>,</mo><mn>032</mn></mrow><annotation encoding="application/x-tex">4{,}004 / 4{,}032</annotation></semantics></math>,
+or <strong>99.31%</strong>, for either pitch. The extra 64 B of line
+padding never enter the requests.</p>
+<p><strong>Cross-check.</strong> Remove one pixel from the original
+packed row. At width 1,000 the pitch is exactly 125 sectors and the
+eight remaining pixels fill one sector. The average drops to
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>125</mn><mi>/</mi><mn>32</mn><mo>=</mo><mn>3.90625</mn></mrow><annotation encoding="application/x-tex">125/32 = 3.90625</annotation></semantics></math>
+sectors per request, matching the B300 count of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>97</mn><mo>,</mo><mn>125</mn><mi>/</mi><mn>24</mn><mo>,</mo><mn>864</mn></mrow><annotation encoding="application/x-tex">97{,}125/24{,}864</annotation></semantics></math>.
+An average below four is possible because the last request has only
+eight active lanes.</p>
 <p><strong>(d)</strong> <code>cudaMallocPitch</code> rounds the pitch up
 to the alignment unit of the device, so you do not compute the pitch
 yourself. On the host,
 <code>cudaMallocPitch(&amp;d_img, &amp;pitch, W * 4, H)</code> returns
-<code>pitch</code> in <em>bytes</em>, so row
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>r</mi><annotation encoding="application/x-tex">r</annotation></semantics></math>,
-column
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>c</mi><annotation encoding="application/x-tex">c</annotation></semantics></math>
-starts
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>r</mi><mo>×</mo><mtext mathvariant="normal">pitch</mtext></mrow><annotation encoding="application/x-tex">r \times \text{pitch}</annotation></semantics></math>
-bytes after the base—which equals
-<code>pitch_elems = pitch_bytes // 4</code> FP32 elements per row when
-wrapped as a 2D strided tensor for CuTe Python (verified on B300 in
-<code>labs/ch02_cute_dsl_b300.py</code>):</p>
+the pitch in bytes. Pixel
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>r</mi><mo>,</mo><mi>c</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(r,c)</annotation></semantics></math>
+lies at byte offset
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>r</mi><mo>×</mo><mtext mathvariant="normal">pitch</mtext><mo>+</mo><mn>4</mn><mi>c</mi></mrow><annotation encoding="application/x-tex">r \times \text{pitch} + 4c</annotation></semantics></math>.
+For an FP32 tensor, divide the returned pitch by four to get the row
+stride in elements. The following example uses a returned pitch of 4,096
+B.</p>
 <div class="code-block">
 <div class="code-title">
 <p>filt_pitched.py · CuTe Python on a pitched 2D buffer
@@ -837,11 +867,9 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb40-1"><a h
 <span id="cb40-23"><a href="#cb40-23" aria-hidden="true" tabindex="-1"></a>pitch_elems <span class="op">=</span> pitch_bytes <span class="op">//</span> <span class="dv">4</span></span>
 <span id="cb40-24"><a href="#cb40-24" aria-hidden="true" tabindex="-1"></a>img_pitched <span class="op">=</span> torch.as_strided(backing, size<span class="op">=</span>(H, W), stride<span class="op">=</span>(pitch_elems, <span class="dv">1</span>))</span></code></pre></div>
 </div>
-<p><strong>Result: convert <code>pitch_bytes</code> to element stride
-<code>pitch_bytes // sizeof(dtype)</code> (or skip <code>pitch</code>
-bytes via <code>char*</code> in C++) so row
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>r</mi><annotation encoding="application/x-tex">r</annotation></semantics></math>
-lands on its aligned 4,096 B boundary.</strong></p>
+<p><strong>Result.</strong> Use the pitch returned by the allocator. For
+a pitch of 4,096 B, the first pixel of row 1 is element 1,024 and the
+last is element 2,024.</p>
 <p><strong>Common wrong turn.</strong> Passing <code>pitch_bytes</code>
 directly as an FP32 element stride (or writing
 <code>(float*)img + r * pitch</code> in C++) moves
@@ -907,7 +935,7 @@ and emitted SASS separately.</p>
 </div>
 <div class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 3 · ★★★★</strong> A 28 B particle struct: decide
+<p><strong>Quick Drill 4 · ★★★★</strong> A 28 B particle struct: decide
 between AoS and SoA with data</p>
 </div>
 <p><span id="ch02:p05" data-label="ch02:p05"></span> A particle
@@ -1212,7 +1240,7 @@ floats (268,435,456 B = 256 MiB,
 moves
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>512</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> MiB</mtext></mrow><mo>=</mo><mn>536</mn><mo>,</mo><mn>870</mn><mo>,</mo><mn>912</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">512\text{ MiB} = 536{,}870{,}912\text{ B}</annotation></semantics></math>
 total (read + write), setting a B300 8 TB/s time floor
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mi>min</mi></msub><mo>=</mo><mtext mathvariant="normal">Bytes</mtext><mi>/</mi><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub></mrow><annotation encoding="application/x-tex">t_{\min} = \text{Bytes} / B_{\text{peak}}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mi mathvariant="normal">min</mi></msub><mo>=</mo><mtext mathvariant="normal">Bytes</mtext><mi>/</mi><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub></mrow><annotation encoding="application/x-tex">t_{\min} = \text{Bytes} / B_{\text{peak}}</annotation></semantics></math>
 of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>536</mn><mo>,</mo><mn>870</mn><mo>,</mo><mn>912</mn><mo>÷</mo><mo stretchy="false" form="prefix">(</mo><mn>8</mn><mo>×</mo><msup><mn>10</mn><mn>12</mn></msup><mo stretchy="false" form="postfix">)</mo><mo>≈</mo><mn>67.1</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs</mtext></mrow></mrow><annotation encoding="application/x-tex">536{,}870{,}912 \div (8 \times 10^{12}) \approx 67.1\text{ µs}</annotation></semantics></math>
 (83.9 µs at 80% = 6.4 TB/s, 86.3 µs at Chapter 1’s 6,221.7 GB/s BF16
@@ -1263,7 +1291,7 @@ measured 1.00x, 0.98x, and 1.00x.</p>
 <h3>3.2 The alignment contract and the tail</h3>
 <p>A 128-bit (<code>LDG.E.128</code> / <code>STG.E.128</code>) access
 requires a <strong>16 B-aligned</strong> address
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">addr</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>16</mn></mrow><mo>=</mo><mtext mathvariant="normal">addr</mtext><mo>&amp;</mo><mn>15</mn><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">\text{addr} \bmod 16 = \text{addr} \mathbin{\&amp;} 15 = 0</annotation></semantics></math>,
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">addr</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>16</mn></mrow><mo>=</mo><mtext mathvariant="normal">addr</mtext><mo>&amp;</mo><mn>15</mn><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">\text{addr} \bmod 16 = \text{addr} \mathbin{\&amp;} 15 = 0</annotation></semantics></math>,
 low 4 bits <code>0000</code>); certifying <code>assumed_align=16</code>
 on an unaligned slice such as <code>x[1:]</code> (<code>0x1000</code>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
@@ -1478,35 +1506,17 @@ else
 </tbody>
 </table>
 </div>
-<p>At <code>off = 4</code>, lanes
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mi>…</mi><mn>3</mn></mrow><annotation encoding="application/x-tex">0\dots 3</annotation></semantics></math>
-add lanes
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mi>…</mi><mn>7</mn></mrow><annotation encoding="application/x-tex">4\dots 7</annotation></semantics></math>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mo>+</mo><mn>5</mn><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">3+5=8</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>+</mo><mn>9</mn><mo>=</mo><mn>10</mn></mrow><annotation encoding="application/x-tex">1+9=10</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>+</mo><mn>2</mn><mo>=</mo><mn>6</mn></mrow><annotation encoding="application/x-tex">4+2=6</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>+</mo><mn>6</mn><mo>=</mo><mn>7</mn></mrow><annotation encoding="application/x-tex">1+6=7</annotation></semantics></math>)
-while out-of-range lanes
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mi>…</mi><mn>7</mn></mrow><annotation encoding="application/x-tex">4\dots 7</annotation></semantics></math>
-double
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>10</mn><mo>,</mo><mn>18</mn><mo>,</mo><mn>4</mn><mo>,</mo><mn>12</mn></mrow><annotation encoding="application/x-tex">10, 18, 4, 12</annotation></semantics></math>);
-at <code>off = 2</code>, lane 0 adds lane 2’s
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>+</mo><mn>2</mn><mo>=</mo><mn>6</mn></mrow><annotation encoding="application/x-tex">4+2=6</annotation></semantics></math>
-to its
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mo>+</mo><mn>5</mn><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">3+5=8</annotation></semantics></math>
-for 14 (while lanes 6–7 double to 8 and 24); and at
-<code>off = 1</code>, lane 0 adds lane 1’s 17 to reach
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>14</mn><mo>+</mo><mn>17</mn><mo>=</mo><mn>31</mn></mrow><annotation encoding="application/x-tex">14 + 17 = 31</annotation></semantics></math>
-in
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mo stretchy="false" form="prefix">(</mo><mn>8</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>3</mn></mrow><annotation encoding="application/x-tex">\log_2(8) = 3</annotation></semantics></math>
-steps
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mo>→</mo><mn>8</mn><mo>→</mo><mn>14</mn><mo>→</mo><mn>31</mn></mrow><annotation encoding="application/x-tex">3 \to 8 \to 14 \to 31</annotation></semantics></math>).
-Only <strong>lane 0</strong> holds the exact sum: higher lanes double
-out-of-range partial sums (e.g., 33 and 41 above; on inputs
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mi>…</mi><mn>32</mn></mrow><annotation encoding="application/x-tex">1\dots 32</annotation></semantics></math>,
-lane 31 reaches
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo>×</mo><msup><mn>2</mn><mn>5</mn></msup><mo>=</mo><mn>1024</mn></mrow><annotation encoding="application/x-tex">32 \times 2^{5} = 1024</annotation></semantics></math>
-instead of 528).</p>
+<p>Trace the last addition backward. Lane 0 receives 17 from lane 1 and
+adds it to 14. The 14 came from lanes 0, 2, 4 and 6, and the 17 from
+lanes 1, 3, 5 and 7. The two sets are disjoint and cover all eight
+inputs.</p>
+<p>Only lane 0 is guaranteed to hold the reduction. With shuffle width
+eight, lane 7 has no higher partner at any step. It reads itself three
+times, so its 6 becomes 48. The same effect takes lane 31 from 32 to
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo>×</mo><msup><mn>2</mn><mn>5</mn></msup><mo>=</mo><mn>1024</mn></mrow><annotation encoding="application/x-tex">32\times2^5=1024</annotation></semantics></math>
+on input
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>,</mo><mi>…</mi><mo>,</mo><mn>32</mn></mrow><annotation encoding="application/x-tex">1,\ldots,32</annotation></semantics></math>,
+while lane 0 holds 528.</p>
 <figure>
 <img src="../web/ch02-shfl-reduce.gif"
 alt="Register-to-register arch.shuffle_sync_down(v, off) reduction of 8 lanes [3, 1, 4, 1, 5, 9, 2, 6] across offsets 4, 2, and 1: diagonal arrows show partner reads at each step as lane 0 accumulates 3 -&gt; 8 -&gt; 14 -&gt; 31, while lanes 1..7 hold overlapping partial sums." />
@@ -1574,7 +1584,7 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb44-1"><a h
 covers every warp without truncation) and the CTA block dimension to
 equal <code>BLOCK</code>. In hardware, <code>arch.lane_idx()</code> and
 <code>arch.warp_idx()</code> compute
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="monospace">𝚝𝚒𝚍𝚡</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow><mo>=</mo><mtext mathvariant="monospace">𝚝𝚒𝚍𝚡 &amp;𝟹𝟷</mtext></mrow><annotation encoding="application/x-tex">\texttt{tidx} \bmod 32 = \texttt{tidx \&amp; 31}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="monospace">𝚝𝚒𝚍𝚡</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow><mo>=</mo><mtext mathvariant="monospace">𝚝𝚒𝚍𝚡 &amp;𝟹𝟷</mtext></mrow><annotation encoding="application/x-tex">\texttt{tidx} \bmod 32 = \texttt{tidx \&amp; 31}</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mtext mathvariant="monospace">𝚝𝚒𝚍𝚡</mtext><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mtext mathvariant="monospace">𝚝𝚒𝚍𝚡 &gt;&gt; 𝟻</mtext></mrow><annotation encoding="application/x-tex">\lfloor \texttt{tidx} / 32 \rfloor = \texttt{tidx &gt;&gt; 5}</annotation></semantics></math>
 (since
@@ -1685,7 +1695,7 @@ prefix ranges in parallel.</p>
 <h3>5.2 Inside a warp: Hillis-Steele (short and fast, but it does more
 work)</h3>
 <p>Inside one warp, the
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mo stretchy="false" form="prefix">(</mo><mi>W</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\log_2(W)</annotation></semantics></math>-step
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mrow><mi mathvariant="normal">log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mo stretchy="false" form="prefix">(</mo><mi>W</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\log_2(W)</annotation></semantics></math>-step
 <strong>Hillis-Steele</strong> scan calls
 <code>prev = arch.shuffle_sync_up(v, off)</code> across all 32 lanes
 unconditionally and adds <code>v = v + prev</code> only when
@@ -1736,9 +1746,9 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb45-1"><a h
 additions), and 32 lanes finish in 5 steps (offsets
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>,</mo><mn>2</mn><mo>,</mo><mn>4</mn><mo>,</mo><mn>8</mn><mo>,</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">1, 2, 4, 8, 16</annotation></semantics></math>)
 using
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msubsup><mo>∑</mo><mrow><mi>k</mi><mo>=</mo><mn>0</mn></mrow><mrow><msub><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>W</mi><mo>−</mo><mn>1</mn></mrow></msubsup><mo stretchy="false" form="prefix">(</mo><mi>W</mi><mo>−</mo><msup><mn>2</mn><mi>k</mi></msup><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>31</mn><mo>+</mo><mn>30</mn><mo>+</mo><mn>28</mn><mo>+</mo><mn>24</mn><mo>+</mo><mn>16</mn><mo>=</mo><mn>129</mn></mrow><annotation encoding="application/x-tex">\sum_{k=0}^{\log_2 W - 1} (W - 2^{k}) = 31 + 30 + 28 + 24 + 16 = 129</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msubsup><mo>∑</mo><mrow><mi>k</mi><mo>=</mo><mn>0</mn></mrow><mrow><msub><mrow><mi mathvariant="normal">log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>W</mi><mo>−</mo><mn>1</mn></mrow></msubsup><mo stretchy="false" form="prefix">(</mo><mi>W</mi><mo>−</mo><msup><mn>2</mn><mi>k</mi></msup><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>31</mn><mo>+</mo><mn>30</mn><mo>+</mo><mn>28</mn><mo>+</mo><mn>24</mn><mo>+</mo><mn>16</mn><mo>=</mo><mn>129</mn></mrow><annotation encoding="application/x-tex">\sum_{k=0}^{\log_2 W - 1} (W - 2^{k}) = 31 + 30 + 28 + 24 + 16 = 129</annotation></semantics></math>
 additions
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>W</mi><msub><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>W</mi><mo>−</mo><mo stretchy="false" form="prefix">(</mo><mi>W</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">W \log_2 W - (W - 1)</annotation></semantics></math>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>W</mi><msub><mrow><mi mathvariant="normal">log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>W</mi><mo>−</mo><mo stretchy="false" form="prefix">(</mo><mi>W</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">W \log_2 W - (W - 1)</annotation></semantics></math>
 vs. 31 sequential adds)—work-inefficient asymptotically, yet fastest
 inside a single 32-lane warp because all 5 steps stay in registers
 without SMEM or barriers.</p>
@@ -1770,7 +1780,7 @@ work-efficient, so its additions grow in proportion to
 as in the sequential scan.</p>
 </div>
 <p>At block scale, Hillis-Steele’s
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>O</mi><mo stretchy="false" form="prefix">(</mo><mi>N</mi><msub><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>N</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">O(N \log_2 N)</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>O</mi><mo stretchy="false" form="prefix">(</mo><mi>N</mi><msub><mrow><mi mathvariant="normal">log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>N</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">O(N \log_2 N)</annotation></semantics></math>
 work becomes costly, whereas Blelloch executes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo stretchy="false" form="prefix">(</mo><mi>N</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">2(N - 1)</annotation></semantics></math>
 additions: 14 vs. 17 at
@@ -1982,7 +1992,7 @@ write
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>b</mi><mi>i</mi></msub><mo>=</mo><mn>16</mn><mo stretchy="false" form="prefix">(</mo><mn>2</mn><mo>⋅</mo><mtext mathvariant="monospace">𝚝𝚒𝚍</mtext><mo>+</mo><mn>2</mn><mo stretchy="false" form="postfix">)</mo><mo>−</mo><mn>1</mn><mo>=</mo><mn>32</mn><mo>⋅</mo><mtext mathvariant="monospace">𝚝𝚒𝚍</mtext><mo>+</mo><mn>31</mn></mrow><annotation encoding="application/x-tex">b_i = 16(2 \cdot \texttt{tid} + 2) - 1 = 32 \cdot \texttt{tid} + 31</annotation></semantics></math>
 (<code>s[31]</code>, <code>s[63]</code>, <code>s[95]</code>,
 <code>s[127]</code>), all landing in bank
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>b</mi><mi>i</mi></msub><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow><mo>=</mo><mn>31</mn></mrow><annotation encoding="application/x-tex">b_i \bmod 32 = 31</annotation></semantics></math>—a
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>b</mi><mi>i</mi></msub><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow><mo>=</mo><mn>31</mn></mrow><annotation encoding="application/x-tex">b_i \bmod 32 = 31</annotation></semantics></math>—a
 serialized 16-way bank conflict removed via SMEM padding or XOR
 swizzling in <a href="ch06.html#ch06:intuition">Chapter 6</a>. Scanning multi-CTA
 arrays chains three passes (or single-pass decoupled look-back in NVIDIA
@@ -2105,12 +2115,12 @@ for global order), a <strong>warp-aggregated atomic</strong> calls
 masks strictly lower lanes via <code>arch.lanemask_lt()</code>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mn>2</mn><mi>ℓ</mi></msup><mo>−</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">2^{\ell} - 1</annotation></semantics></math>)
 to count each lane’s intra-warp rank
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">rank</mtext><mo stretchy="false" form="prefix">(</mo><mi>ℓ</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mrow><mi>popc</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>m</mi><mo>&amp;</mo><mo stretchy="false" form="prefix">(</mo><msup><mn>2</mn><mi>ℓ</mi></msup><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\text{rank}(\ell) = \operatorname{popc}(m \mathbin{\&amp;} (2^{\ell} - 1))</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">rank</mtext><mo stretchy="false" form="prefix">(</mo><mi>ℓ</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mrow><mi mathvariant="normal">popc</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>m</mi><mo>&amp;</mo><mo stretchy="false" form="prefix">(</mo><msup><mn>2</mn><mi>ℓ</mi></msup><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\text{rank}(\ell) = \operatorname{popc}(m \mathbin{\&amp;} (2^{\ell} - 1))</annotation></semantics></math>
 via <code>arch.popc</code>, isolates the lowest set bit via
 <code>lowest_bit = um &amp; (Uint32(0) - um)</code> so
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">leader</mtext><mo>=</mo><mrow><mi>popc</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">lowest_bit</mtext><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\text{leader} = \operatorname{popc}(\text{lowest\_bit} - 1)</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">leader</mtext><mo>=</mo><mrow><mi mathvariant="normal">popc</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">lowest_bit</mtext><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\text{leader} = \operatorname{popc}(\text{lowest\_bit} - 1)</annotation></semantics></math>,
 reserves
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>popc</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>m</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{popc}(m)</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">popc</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>m</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{popc}(m)</annotation></semantics></math>
 slots in one <code>arch.atomic_add</code>, and broadcasts
 <code>base</code> via <code>arch.shuffle_sync</code>:</p>
 <div class="code-block">
@@ -2183,7 +2193,7 @@ associative</strong></p>
 adjacent representable values near
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>s</mi><annotation encoding="application/x-tex">s</annotation></semantics></math>
 by one unit in the last place,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">u</mi><mi mathvariant="normal">l</mi><mi mathvariant="normal">p</mi></mrow><mo stretchy="false" form="prefix">(</mo><mi>s</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><msup><mn>2</mn><mrow><mo stretchy="false" form="prefix">⌊</mo><msub><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>s</mi><mo stretchy="false" form="postfix">⌋</mo><mo>−</mo><mn>23</mn></mrow></msup></mrow><annotation encoding="application/x-tex">\mathrm{ulp}(s) = 2^{\lfloor \log_2 s\rfloor - 23}</annotation></semantics></math>:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi mathvariant="normal">u</mi><mi mathvariant="normal">l</mi><mi mathvariant="normal">p</mi></mrow><mo stretchy="false" form="prefix">(</mo><mi>s</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><msup><mn>2</mn><mrow><mo stretchy="false" form="prefix">⌊</mo><msub><mrow><mi mathvariant="normal">log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>s</mi><mo stretchy="false" form="postfix">⌋</mo><mo>−</mo><mn>23</mn></mrow></msup></mrow><annotation encoding="application/x-tex">\mathrm{ulp}(s) = 2^{\lfloor \log_2 s\rfloor - 23}</annotation></semantics></math>:
 at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mn>10</mn><mn>8</mn></msup><mo>∈</mo><mo stretchy="false" form="prefix">[</mo><msup><mn>2</mn><mn>26</mn></msup><mo>,</mo><msup><mn>2</mn><mn>27</mn></msup><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">10^{8} \in [2^{26}, 2^{27})</annotation></semantics></math>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>≈</mo><mn>6.7</mn><mo>×</mo><msup><mn>10</mn><mn>7</mn></msup></mrow><annotation encoding="application/x-tex">\approx 6.7 \times 10^{7}</annotation></semantics></math>
@@ -2209,7 +2219,7 @@ href="ch05.html#ch11:determinism">Chapter 5, section 7</a>).</p>
 </div>
 <div class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 4 · ★★★★</strong> Compact the elements that pass
+<p><strong>Quick Drill 5 · ★★★★</strong> Compact the elements that pass
 a test: build a warp-aggregated atomic yourself</p>
 </div>
 <p><span id="ch02:p06" data-label="ch02:p06"></span> A recommender
@@ -2354,7 +2364,7 @@ values between the lanes of a warp
 (<code>arch.shuffle_sync(base, leader)</code>).</p>
 <p>Tail threads must also join the ballot and the shuffle, so they must
 not leave early (Practice <a href="#ch02:p03" data-reference-type="ref"
-data-reference="ch02:p03">5</a>, section <a
+data-reference="ch02:p03">6</a>, section <a
 href="#ch02:implementation-where-the-warp-ends-a"
 data-reference-type="ref"
 data-reference="ch02:implementation-where-the-warp-ends-a">4.3</a>’s
@@ -2692,7 +2702,7 @@ because it finishes in 5 steps with registers only.</p>
 <div class="quiz-option wrong">
 <p>(c) Both need 160</p>
 <p><em>Not correct.</em> N
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>N</mi></mrow><annotation encoding="application/x-tex">\log_2 N</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mrow><mi mathvariant="normal">log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>N</mi></mrow><annotation encoding="application/x-tex">\log_2 N</annotation></semantics></math>
 = 160 is only a rough value from the order of the Hillis-Steele work,
 O(n log n) (GPU Gems 3, chapter 39). The exact count is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi mathvariant="normal">Σ</mi><annotation encoding="application/x-tex">\Sigma</annotation></semantics></math>(N
@@ -2990,7 +3000,7 @@ Python. Preserved standalone C++ logs (<code>ch02_h1_run.log</code>,
 <code>ch02_h2_run.log</code>) likewise pass every
 tail/alignment/compaction check and reproduce Practice <a
 href="#ch02:p03" data-reference-type="ref"
-data-reference="ch02:p03">5</a>’s intentional <code>sum_bug</code> error
+data-reference="ch02:p03">6</a>’s intentional <code>sum_bug</code> error
 at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>n</mi><mo>=</mo><mn>65</mn><mo>,</mo><mn>436</mn></mrow><annotation encoding="application/x-tex">n = 65{,}436</annotation></semantics></math>
 (returning 65,532 instead of 65,436).</p>
@@ -3003,7 +3013,7 @@ all problems target NVIDIA B300 (SM103: 148 SMs, 8 TB/s vendor HBM peak,
 6221.7 GB/s = 77.8% measured BF16 copy), with B300 measurements cited in
 Quick Drill <a href="#ch02:p01" data-reference-type="ref"
 data-reference="ch02:p01">1</a> and Quick Drill <a href="#ch02:p02"
-data-reference-type="ref" data-reference="ch02:p02">2</a>.</p>
+data-reference-type="ref" data-reference="ch02:p02">3</a>.</p>
 <div class="callout callout-tip">
 <div class="callout-title">
 <p><strong>Run the checks</strong></p>
@@ -3019,7 +3029,7 @@ class="sourceCode bash"><code class="sourceCode bash"><span id="cb52-1"><a href=
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 5 · ★★★</strong> A reduction that hangs only at n =
+<p><strong>Practice 6 · ★★★</strong> A reduction that hangs only at n =
 1000: hunt the tail-warp bug</p>
 </div>
 <p><span id="ch02:p03" data-label="ch02:p03"></span> A colleague ships a
@@ -3199,7 +3209,7 @@ negligible, so correctness matters far more.</p>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 6 · ★★★</strong> Copy 3 billion floats: 16 B
+<p><strong>Practice 7 · ★★★</strong> Copy 3 billion floats: 16 B
 alignment, tail, grid size and Int32 overflow</p>
 </div>
 <p><span id="ch02:p04" data-label="ch02:p04"></span> A training data
@@ -3323,7 +3333,7 @@ by the 4 B float size. If the address is already a multiple of 16, the
 value 16 − 0 = 16 must become 0, so we apply <code>&amp; 15</code> once
 more.</p>
 <p>The formula is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>h</mi><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mo stretchy="false" form="prefix">(</mo><mo stretchy="false" form="prefix">(</mo><mn>16</mn><mo>−</mo><mo stretchy="false" form="prefix">(</mo><mi>a</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>16</mn></mrow><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo><mo>&amp;</mo><mn>15</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mn>4</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">h = (((16 - (a \bmod 16)) \mathbin{\&amp;} 15) / 4)</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>h</mi><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mo stretchy="false" form="prefix">(</mo><mo stretchy="false" form="prefix">(</mo><mn>16</mn><mo>−</mo><mo stretchy="false" form="prefix">(</mo><mi>a</mi><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>16</mn></mrow><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo><mo>&amp;</mo><mn>15</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mn>4</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">h = (((16 - (a \bmod 16)) \mathbin{\&amp;} 15) / 4)</annotation></semantics></math>
 floats. For an address with remainder 4 B,
 <code>(16 − 4) &amp; 15 = 12 B</code> remain, and
 <code>12 B ÷ 4 B/float = 3 floats</code>.</p>
@@ -3377,7 +3387,7 @@ data-reference="ch02:indexing">1</a>).</p>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 7 · ★★★★</strong> “The sums differ by 15 %”: an
+<p><strong>Practice 8 · ★★★★</strong> “The sums differ by 15 %”: an
 honest comparison of three float summation orders</p>
 </div>
 <p><span id="ch02:p07" data-label="ch02:p07"></span> A CI job turned
@@ -3449,14 +3459,14 @@ gap changes the amount that each add contributes.</p>
 <p>A float32 stores a number as 1.xxxx… ×
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mi>e</mi></msup><annotation encoding="application/x-tex">2^{e}</annotation></semantics></math>.
 Its fraction has 23 binary digits after the point, where e =
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><msub><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>s</mi><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">\lfloor \log_2 s\rfloor</annotation></semantics></math>.</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><msub><mrow><mi mathvariant="normal">log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>s</mi><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">\lfloor \log_2 s\rfloor</annotation></semantics></math>.</p>
 <p>So near a value s the gap is ulp(s) =
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mrow><mo stretchy="false" form="prefix">⌊</mo><msub><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>s</mi><mo stretchy="false" form="postfix">⌋</mo><mo>−</mo><mn>23</mn></mrow></msup><annotation encoding="application/x-tex">2^{\lfloor \log_2 s\rfloor - 23}</annotation></semantics></math>.
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mrow><mo stretchy="false" form="prefix">⌊</mo><msub><mrow><mi mathvariant="normal">log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>s</mi><mo stretchy="false" form="postfix">⌋</mo><mo>−</mo><mn>23</mn></mrow></msup><annotation encoding="application/x-tex">2^{\lfloor \log_2 s\rfloor - 23}</annotation></semantics></math>.
 If the accumulator lies in
 [<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>19</mn></msup><annotation encoding="application/x-tex">2^{19}</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>20</mn></msup><annotation encoding="application/x-tex">2^{20}</annotation></semantics></math>)
 = [524,288, 1,048,576), then
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><msub><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>s</mi><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">\lfloor \log_2 s\rfloor</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><msub><mrow><mi mathvariant="normal">log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>s</mi><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">\lfloor \log_2 s\rfloor</annotation></semantics></math>
 = 19 and ulp =
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mrow><mi>−</mi><mn>4</mn></mrow></msup><annotation encoding="application/x-tex">2^{-4}</annotation></semantics></math>
 = 0.0625.</p>
@@ -3520,10 +3530,10 @@ no level rounds anything.</p>
 = 1,677,721.625. This equals the exact sum, so the error is 0.</p>
 <p>For general input, the error of a tree grows with the number of
 levels. In a tree sum, each element passes through at most
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>N</mi></mrow><annotation encoding="application/x-tex">\log_2 N</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mrow><mi mathvariant="normal">log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>N</mi></mrow><annotation encoding="application/x-tex">\log_2 N</annotation></semantics></math>
 roundings, which is the height of the tree.</p>
 <p>So for general input the bound on the absolute error is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">|</mo><mi>v</mi><mo>−</mo><mi>R</mi><mo stretchy="false" form="prefix">|</mo><mo>≤</mo><mi>u</mi><msub><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>N</mi><msub><mo>∑</mo><mi>i</mi></msub><mo stretchy="false" form="prefix">|</mo><msub><mi>x</mi><mi>i</mi></msub><mo stretchy="false" form="prefix">|</mo></mrow><annotation encoding="application/x-tex">|v - R| \le u \log_2 N \sum_{i} |x_i|</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">|</mo><mi>v</mi><mo>−</mo><mi>R</mi><mo stretchy="false" form="prefix">|</mo><mo>≤</mo><mi>u</mi><msub><mrow><mi mathvariant="normal">log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>N</mi><msub><mo>∑</mo><mi>i</mi></msub><mo stretchy="false" form="prefix">|</mo><msub><mi>x</mi><mi>i</mi></msub><mo stretchy="false" form="prefix">|</mo></mrow><annotation encoding="application/x-tex">|v - R| \le u \log_2 N \sum_{i} |x_i|</annotation></semantics></math>,
 where
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>N</mi><annotation encoding="application/x-tex">N</annotation></semantics></math>
 is the element count and
@@ -3544,7 +3554,7 @@ rounding has a maximum relative error of u = (1/2) ×
 (no unit).</p>
 <p>For N =
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>24</mn></msup><annotation encoding="application/x-tex">2^{24}</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>N</mi></mrow><annotation encoding="application/x-tex">\log_2 N</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mrow><mi mathvariant="normal">log</mi><mo>&#8289;</mo></mrow><mn>2</mn></msub><mi>N</mi></mrow><annotation encoding="application/x-tex">\log_2 N</annotation></semantics></math>
 = 24, and the bound is 24 × 5.96 ×
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>10</mn><mrow><mi>−</mi><mn>8</mn></mrow></msup><annotation encoding="application/x-tex">10^{-8}</annotation></semantics></math>
 ≈ 1.4 ×
@@ -3655,16 +3665,13 @@ FP32 drift.</p>
 <div class="callout-title">
 <p><strong>Bridge to the next chapter</strong></p>
 </div>
-<p>Part II opens in <a href="ch04.html#ch03:pipeline">Chapter 4</a> by dropping
-beneath <code>@cute.kernel</code> to the multi-stage compilation
-pipeline
-(<code>Python -&gt; MLIR -&gt; NVVM -&gt; PTX -&gt; SM103 SASS</code>)—inspecting
-emitted <code>LDG.E.128</code>, <code>SHFL</code>,
-<code>cp.async</code>, <code>mbarrier</code> byte-parity signals, and
-generic vs. asynchronous memory proxies (<a href="ch04.html#ch03:proxy">Chapter
-4, section 8</a>)—followed by systematic <code>nsys</code>,
-<code>ncu</code>, <code>compute-sanitizer</code>, and
-bitwise-determinism triage in <a href="ch05.html#ch11:measure">Chapter 5</a>.</p>
+<p>A layout tells us which addresses a warp visits. To find out whether
+the compiler combined four scalar loads into one <code>LDG.E.128</code>,
+follow the kernel from Python through MLIR, NVVM and PTX to SM103 SASS
+in <a href="ch04.html#ch03:pipeline">Chapter 4</a>. For an asynchronous copy,
+also check <a href="ch04.html#ch03:proxy">when the destination becomes
+visible</a>. <a href="ch05.html#ch11:measure">Chapter 5</a> compares these
+predictions with timing and profiler data.</p>
 </div>
 </section>
 <section id="ch02:further" class="level2">

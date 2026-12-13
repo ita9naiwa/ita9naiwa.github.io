@@ -14,10 +14,11 @@ class="chapter-title">How GPUs Run Kernels</span></h1>
 <p><em>SIMT execution, occupancy, and the Roofline model in CuTe
 Python</em></p>
 <div class="chapterlead">
-<p>A slow GPU kernel stalls on either execution pipelines or late data
-movement. This chapter diagnoses which bound applies directly from
-hardware specifications and measured peaks before you run profiler
-traces.</p>
+<p>How fast could a kernel run if it used every available byte of memory
+bandwidth? How fast if it kept every arithmetic unit busy? Count the
+bytes and operations, then compare the two time estimates. The larger
+one sets a lower bound on runtime. We will compute it with both vendor
+specifications and measured rates.</p>
 </div>
 <div class="objectives">
 <p><strong>After this chapter you can</strong></p>
@@ -31,7 +32,7 @@ efficiency
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>η</mi><mo>=</mo><mn>1</mn><mi>/</mi><mi>P</mi></mrow><annotation encoding="application/x-tex">\eta = 1/P</annotation></semantics></math>
 across
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>P</mi><annotation encoding="application/x-tex">P</annotation></semantics></math>
-serialized branch paths.</p></li>
+equal-length serialized branch paths.</p></li>
 <li><p>Apply Little’s law
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>Q</mi><mtext mathvariant="normal">flight</mtext></msub><mo>=</mo><mi>B</mi><mo>⋅</mo><mi>L</mi></mrow><annotation encoding="application/x-tex">Q_{\text{flight}} = B \cdot L</annotation></semantics></math>,
 and per SM
@@ -41,7 +42,7 @@ B,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><mtext mathvariant="normal">Float32</mtext></mrow><annotation encoding="application/x-tex">4 \times \text{Float32}</annotation></semantics></math>)
 vectorized loads.</p></li>
 <li><p>Compute occupancy
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>W</mi><mtext mathvariant="normal">active</mtext></msub><mi>/</mi><msub><mi>W</mi><mi>max</mi></msub></mrow><annotation encoding="application/x-tex">W_{\text{active}} / W_{\max}</annotation></semantics></math>)
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>W</mi><mtext mathvariant="normal">active</mtext></msub><mi>/</mi><msub><mi>W</mi><mi mathvariant="normal">max</mi></msub></mrow><annotation encoding="application/x-tex">W_{\text{active}} / W_{\max}</annotation></semantics></math>)
 by hand from register, shared-memory, thread, and CTA limits, and
 identify the binding resource.</p></li>
 <li><p>Calculate arithmetic intensity
@@ -116,7 +117,7 @@ counts full CTAs that fit, whereas ceiling
 rounds up resource allocations.</p>
 <div class="mininote">
 <p>Practice <a href="#ch01:p04" data-reference-type="ref"
-data-reference="ch01:p04">5</a> in section <a href="#ch01:practice"
+data-reference="ch01:p04">6</a> in section <a href="#ch01:practice"
 data-reference-type="ref" data-reference="ch01:practice">11</a> targets
 unit-denominator errors.</p>
 </div>
@@ -205,21 +206,9 @@ raising arithmetic intensity
 </div>
 <p>Compute cores alone never guarantee speed; an SM runs at peak only
 when supplied with both independent instructions and sufficient memory
-bandwidth (bytes/s, in GB/s or TB/s). Sections <a
-href="#ch01:sm-warp-simt" data-reference-type="ref"
-data-reference="ch01:sm-warp-simt">2</a>–<a href="#ch01:roofline"
-data-reference-type="ref" data-reference="ch01:roofline">6</a> quantify
-both requirements across SMs and warps (section <a
-href="#ch01:sm-warp-simt" data-reference-type="ref"
-data-reference="ch01:sm-warp-simt">2</a>), the memory hierarchy
-(section <a href="#ch01:memory-hierarchy" data-reference-type="ref"
-data-reference="ch01:memory-hierarchy">3</a>), occupancy (section <a
-href="#ch01:occupancy" data-reference-type="ref"
-data-reference="ch01:occupancy">4</a>), Little’s-law latency hiding
-(section <a href="#ch01:latency-hiding" data-reference-type="ref"
-data-reference="ch01:latency-hiding">5</a>), and the roofline model
-(section <a href="#ch01:roofline" data-reference-type="ref"
-data-reference="ch01:roofline">6</a>).</p>
+bandwidth (bytes/s, in GB/s or TB/s). To see how the SM finds
+independent work, start with the way a kernel divides its threads into
+groups.</p>
 </section>
 <section id="ch01:sm-warp-simt" class="level2">
 <h2>2. SM, warp, SIMT: the units a GPU really runs</h2>
@@ -330,8 +319,17 @@ a 10-cycle path A and 40-cycle path B take
 cycles (a
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>50</mn><mi>/</mi><mn>40</mn><mo>=</mo><mn>1.25</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">50 / 40 = 1.25\times</annotation></semantics></math>
 slowdown over an unsplit 40-cycle path B, rather than the naive
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mo>×</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo>=</mo><mn>2</mn><mo>×</mo><mn>40</mn><mo>=</mo><mn>80</mn></mrow><annotation encoding="application/x-tex">P \times \max = 2 \times 40 = 80</annotation></semantics></math>
-cycles).</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mo>×</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo>=</mo><mn>2</mn><mo>×</mo><mn>40</mn><mo>=</mo><mn>80</mn></mrow><annotation encoding="application/x-tex">P \times \max = 2 \times 40 = 80</annotation></semantics></math>
+cycles). If
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>n</mi><mi>p</mi></msub><annotation encoding="application/x-tex">n_p</annotation></semantics></math>
+lanes take path
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>p</mi><annotation encoding="application/x-tex">p</annotation></semantics></math>,
+they contribute
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>n</mi><mi>p</mi></msub><msub><mi>t</mi><mi>p</mi></msub></mrow><annotation encoding="application/x-tex">n_p t_p</annotation></semantics></math>
+useful lane-cycles. Divide the sum by the
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><msub><mi>T</mi><mtext mathvariant="normal">warp</mtext></msub></mrow><annotation encoding="application/x-tex">32 T_{\text{warp}}</annotation></semantics></math>
+lane-cycles available. A long path taken by one lane can leave the other
+31 idle for most of the branch.</p>
 <ul>
 <li><p><strong>Uniform warp (all 32 lanes run 20-cycle
 <code>cute.math.exp</code>):</strong>
@@ -423,6 +421,11 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb3-1"><a hr
 <span id="cb3-36"><a href="#cb3-36" aria-hidden="true" tabindex="-1"></a>fn <span class="op">=</span> cute.<span class="bu">compile</span>(launch_bad, x_c, y_c, cutlass.Int32(x.numel()))</span>
 <span id="cb3-37"><a href="#cb3-37" aria-hidden="true" tabindex="-1"></a>fn(x_c, y_c, cutlass.Int32(x.numel()))</span></code></pre></div>
 </div>
+<p>These kernels compare two ways of assigning work. At index 1, for
+example, <code>divergence_bad</code> takes the square root and
+<code>divergence_good</code> takes the exponential. To preserve the
+original result, group inputs by operation and scatter each result back
+to its original index.</p>
 <p>In <code>divergence_bad</code>, lane parity splits every warp: if
 <code>exp</code> takes 20 cycles and <code>sqrt</code> takes 10, each
 warp takes 20 + 10 = 30 cycles, completing 16 × 20 + 16 × 10 = 480
@@ -497,14 +500,14 @@ CTA index <code>bidx</code> is
 (since
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><mn>256</mn><mo>=</mo><mn>1024</mn><mo>&gt;</mo><mn>1000</mn></mrow><annotation encoding="application/x-tex">4 \times 256 = 1024 &gt; 1000</annotation></semantics></math>),
 and intra-CTA offset <code>tidx</code> is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>i</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mi>T</mi></mrow><mo>=</mo><mn>1000</mn><mo>−</mo><mn>3</mn><mo>×</mo><mn>256</mn><mo>=</mo><mn>232</mn></mrow><annotation encoding="application/x-tex">i \bmod T = 1000 - 3 \times 256 = 232</annotation></semantics></math>.
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>i</mi><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mi>T</mi></mrow><mo>=</mo><mn>1000</mn><mo>−</mo><mn>3</mn><mo>×</mo><mn>256</mn><mo>=</mo><mn>232</mn></mrow><annotation encoding="application/x-tex">i \bmod T = 1000 - 3 \times 256 = 232</annotation></semantics></math>.
 Hardware partitions each CTA sequentially into 32-thread warps
 (<code>tidx</code>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mi>…</mi><mn>31</mn></mrow><annotation encoding="application/x-tex">0\dots 31</annotation></semantics></math>
 form warp 0), placing thread 232 in CTA warp
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mtext mathvariant="monospace">𝚝𝚒𝚍𝚡</mtext><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mn>232</mn><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mn>7</mn></mrow><annotation encoding="application/x-tex">\lfloor \texttt{tidx} / 32 \rfloor = \lfloor 232 / 32 \rfloor = 7</annotation></semantics></math>
 and lane
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="monospace">𝚝𝚒𝚍𝚡</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow><mo>=</mo><mn>232</mn><mo>−</mo><mn>224</mn><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">\texttt{tidx} \bmod 32 = 232 - 224 = 8</annotation></semantics></math>—global
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="monospace">𝚝𝚒𝚍𝚡</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow><mo>=</mo><mn>232</mn><mo>−</mo><mn>224</mn><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">\texttt{tidx} \bmod 32 = 232 - 224 = 8</annotation></semantics></math>—global
 warp
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mo>×</mo><mn>8</mn><mo>+</mo><mn>7</mn><mo>=</mo><mn>31</mn></mrow><annotation encoding="application/x-tex">3 \times 8 + 7 = 31</annotation></semantics></math>
 (matching
@@ -983,21 +986,22 @@ CTAs per SM. Threads allow 8 CTAs, CTA slots allow 32, and shared memory
 since 1 KiB = 1,024 B) is unused, leaving 2 × 8 = 16 resident warps and
 16 / 64 = 25 % occupancy.</p>
 <div class="formula">
-<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mtext mathvariant="normal">SM</mtext></msub><mo>=</mo><mrow><mi>min</mi><mo>&#8289;</mo></mrow><mspace width="-0.167em"></mspace><mrow><mo stretchy="true" form="prefix">(</mo><mrow><mo stretchy="true" form="prefix">⌊</mo><mstyle displaystyle="true"><mfrac><msub><mi>R</mi><mtext mathvariant="normal">SM</mtext></msub><msub><mi>R</mi><mtext mathvariant="normal">CTA</mtext></msub></mfrac></mstyle><mo stretchy="true" form="postfix">⌋</mo></mrow><mo>,</mo><mrow><mo stretchy="true" form="prefix">⌊</mo><mstyle displaystyle="true"><mfrac><msub><mi>S</mi><mtext mathvariant="normal">SM</mtext></msub><msub><mi>S</mi><mtext mathvariant="normal">CTA</mtext></msub></mfrac></mstyle><mo stretchy="true" form="postfix">⌋</mo></mrow><mo>,</mo><mrow><mo stretchy="true" form="prefix">⌊</mo><mstyle displaystyle="true"><mfrac><msub><mi>T</mi><mi>max</mi></msub><msub><mi>T</mi><mtext mathvariant="normal">CTA</mtext></msub></mfrac></mstyle><mo stretchy="true" form="postfix">⌋</mo></mrow><mo>,</mo><msub><mi>C</mi><mi>max</mi></msub><mo stretchy="true" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">C_{\text{SM}} = \min\!\left(\left\lfloor \dfrac{R_{\text{SM}}}{R_{\text{CTA}}} \right\rfloor, \left\lfloor \dfrac{S_{\text{SM}}}{S_{\text{CTA}}} \right\rfloor, \left\lfloor \dfrac{T_{\max}}{T_{\text{CTA}}} \right\rfloor, C_{\max}\right)</annotation></semantics></math>
+<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mtext mathvariant="normal">SM</mtext></msub><mo>=</mo><mrow><mi mathvariant="normal">min</mi><mo>&#8289;</mo></mrow><mspace width="-0.167em"></mspace><mrow><mo stretchy="true" form="prefix">(</mo><mrow><mo stretchy="true" form="prefix">⌊</mo><mstyle displaystyle="true"><mfrac><msub><mi>R</mi><mtext mathvariant="normal">SM</mtext></msub><msub><mi>R</mi><mtext mathvariant="normal">CTA</mtext></msub></mfrac></mstyle><mo stretchy="true" form="postfix">⌋</mo></mrow><mo>,</mo><mrow><mo stretchy="true" form="prefix">⌊</mo><mstyle displaystyle="true"><mfrac><msub><mi>S</mi><mtext mathvariant="normal">SM</mtext></msub><msub><mi>S</mi><mtext mathvariant="normal">CTA</mtext></msub></mfrac></mstyle><mo stretchy="true" form="postfix">⌋</mo></mrow><mo>,</mo><mrow><mo stretchy="true" form="prefix">⌊</mo><mstyle displaystyle="true"><mfrac><msub><mi>T</mi><mi mathvariant="normal">max</mi></msub><msub><mi>T</mi><mtext mathvariant="normal">CTA</mtext></msub></mfrac></mstyle><mo stretchy="true" form="postfix">⌋</mo></mrow><mo>,</mo><msub><mi>C</mi><mi mathvariant="normal">max</mi></msub><mo stretchy="true" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">C_{\text{SM}} = \min\!\left(\left\lfloor \dfrac{R_{\text{SM}}}{R_{\text{CTA}}} \right\rfloor, \left\lfloor \dfrac{S_{\text{SM}}}{S_{\text{CTA}}} \right\rfloor, \left\lfloor \dfrac{T_{\max}}{T_{\text{CTA}}} \right\rfloor, C_{\max}\right)</annotation></semantics></math>
 (B300:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>T</mi><mi>max</mi></msub><mo>=</mo><mn>2048</mn></mrow><annotation encoding="application/x-tex">T_{\max} = 2048</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>T</mi><mi mathvariant="normal">max</mi></msub><mo>=</mo><mn>2048</mn></mrow><annotation encoding="application/x-tex">T_{\max} = 2048</annotation></semantics></math>
 threads/SM,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mi>max</mi></msub><mo>=</mo><mn>32</mn></mrow><annotation encoding="application/x-tex">C_{\max} = 32</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mi mathvariant="normal">max</mi></msub><mo>=</mo><mn>32</mn></mrow><annotation encoding="application/x-tex">C_{\max} = 32</annotation></semantics></math>
 CTAs/SM)<br />
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">occ</mtext><mo>=</mo><mstyle displaystyle="true"><mfrac><mrow><msub><mi>C</mi><mtext mathvariant="normal">SM</mtext></msub><mo>⋅</mo><msub><mi>W</mi><mtext mathvariant="normal">CTA</mtext></msub></mrow><msub><mi>W</mi><mi>max</mi></msub></mfrac></mstyle></mrow><annotation encoding="application/x-tex">\text{occ} = \dfrac{C_{\text{SM}} \cdot W_{\text{CTA}}}{W_{\max}}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">occ</mtext><mo>=</mo><mstyle displaystyle="true"><mfrac><mrow><msub><mi>C</mi><mtext mathvariant="normal">SM</mtext></msub><mo>⋅</mo><msub><mi>W</mi><mtext mathvariant="normal">CTA</mtext></msub></mrow><msub><mi>W</mi><mi mathvariant="normal">max</mi></msub></mfrac></mstyle></mrow><annotation encoding="application/x-tex">\text{occ} = \dfrac{C_{\text{SM}} \cdot W_{\text{CTA}}}{W_{\max}}</annotation></semantics></math>
 (B300:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>W</mi><mi>max</mi></msub><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">W_{\max} = 64</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>W</mi><mi mathvariant="normal">max</mi></msub><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">W_{\max} = 64</annotation></semantics></math>
 warps/SM)</p>
 </div>
-<p>Because a CTA schedules as one indivisible unit, each per-SM ratio
+<p>When a CTA uses no shared memory, omit the shared-memory term.
+Because a CTA schedules as one indivisible unit, each per-SM ratio
 rounds down and the smallest cap governs theoretical occupancy. Achieved
-occupancy measured by a profiler is lower due to scheduling gaps between
-CTAs and the tail effect (section <a
+occupancy measured by a profiler can be lower due to scheduling gaps
+between CTAs and the tail effect (section <a
 href="#ch01:waves-and-the-tail-effect" data-reference-type="ref"
 data-reference="ch01:waves-and-the-tail-effect">4.3</a>).</p>
 <div class="callout callout-info">
@@ -1015,10 +1019,9 @@ data-reference="ch01:waves-and-the-tail-effect">4.3</a>).</p>
 capacity, so resident CTAs equal the minimum of the four floored
 ratios.</p>
 </div>
-<section id="the-exact-formula-the-hardware-allocates-in-chunks"
+<section id="accounting-for-allocation-granularity"
 class="level3 unnumbered">
-<h3 class="unnumbered">The exact formula: the hardware allocates in
-chunks</h3>
+<h3 class="unnumbered">Accounting for allocation granularity</h3>
 <p>Hardware allocates registers, threads, and shared memory in fixed
 chunks (the allocation granularity) rather than single units. Registers
 allocate per warp in 256-register blocks (100 registers per thread gives
@@ -1042,9 +1045,9 @@ for exact device residency.</p>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mtext mathvariant="normal">CTA</mtext></msub><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">S_{\text{CTA}} = 0</annotation></semantics></math>)<br />
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mtext mathvariant="normal">thr</mtext></msub><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mn>2048</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>32</mn><msub><mi>W</mi><mtext mathvariant="normal">CTA</mtext></msub><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">C_{\text{thr}} = \lfloor 2048 / (32 W_{\text{CTA}}) \rfloor</annotation></semantics></math>
 |
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mi>max</mi></msub><mo>=</mo><mn>32</mn></mrow><annotation encoding="application/x-tex">C_{\max} = 32</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mi mathvariant="normal">max</mi></msub><mo>=</mo><mn>32</mn></mrow><annotation encoding="application/x-tex">C_{\max} = 32</annotation></semantics></math>
 CTAs/SM<br />
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mtext mathvariant="normal">SM</mtext></msub><mo>=</mo><mrow><mi>min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>C</mi><mtext mathvariant="normal">regs</mtext></msub><mo>,</mo><msub><mi>C</mi><mtext mathvariant="normal">smem</mtext></msub><mo>,</mo><msub><mi>C</mi><mtext mathvariant="normal">thr</mtext></msub><mo>,</mo><msub><mi>C</mi><mi>max</mi></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">C_{\text{SM}} = \min(C_{\text{regs}}, C_{\text{smem}}, C_{\text{thr}}, C_{\max})</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mtext mathvariant="normal">SM</mtext></msub><mo>=</mo><mrow><mi mathvariant="normal">min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>C</mi><mtext mathvariant="normal">regs</mtext></msub><mo>,</mo><msub><mi>C</mi><mtext mathvariant="normal">smem</mtext></msub><mo>,</mo><msub><mi>C</mi><mtext mathvariant="normal">thr</mtext></msub><mo>,</mo><msub><mi>C</mi><mi mathvariant="normal">max</mi></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">C_{\text{SM}} = \min(C_{\text{regs}}, C_{\text{smem}}, C_{\text{thr}}, C_{\max})</annotation></semantics></math>
 |
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">occ</mtext><mo>=</mo><msub><mi>C</mi><mtext mathvariant="normal">SM</mtext></msub><mo>⋅</mo><msub><mi>W</mi><mtext mathvariant="normal">CTA</mtext></msub><mi>/</mi><mn>64</mn></mrow><annotation encoding="application/x-tex">\text{occ} = C_{\text{SM}} \cdot W_{\text{CTA}} / 64</annotation></semantics></math></p>
 </div>
@@ -1217,8 +1220,7 @@ when
 dynamic shared memory/CTA)</strong></th>
 <th style="text-align: right;"><strong>R
 (registers/thread)</strong></th>
-<th style="text-align: right;"><strong>H1 (CTAs/SM, registers
-only)</strong></th>
+<th style="text-align: right;"><strong>H1 (CTAs/SM)</strong></th>
 <th style="text-align: right;"><strong>H2 (CTAs/SM,
 warp-rounded)</strong></th>
 <th style="text-align: right;"><strong>H3 (CTAs/SM, H2 with
@@ -1303,6 +1305,13 @@ count)</strong></th>
 </tbody>
 </table>
 </div>
+<p>In the last two rows, H1 also reflects the shared-memory limit.
+Registers alone would allow
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>65</mn><mo>,</mo><mn>536</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>15</mn><mo>×</mo><mn>128</mn><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mn>34</mn></mrow><annotation encoding="application/x-tex">\lfloor 65{,}536/(15 \times 128)\rfloor=34</annotation></semantics></math>
+and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>65</mn><mo>,</mo><mn>536</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>15</mn><mo>×</mo><mn>64</mn><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mn>68</mn></mrow><annotation encoding="application/x-tex">\lfloor 65{,}536/(15 \times 64)\rfloor=68</annotation></semantics></math>
+CTAs. The requests for 48 and 100 KiB bring those counts down to 4 and
+2.</p>
 <p>H1 misses in 5 of 9 settings and H2 in 4 of 9 (ignoring shared memory
 and thread caps), whereas H3 matches the API in 8 of 9, missing only
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>=</mo><mn>64</mn><mo>,</mo><mi>R</mi><mo>=</mo><mn>46</mn></mrow><annotation encoding="application/x-tex">T = 64, R = 46</annotation></semantics></math>.
@@ -1314,24 +1323,99 @@ registers—capping each sub-partition at floor(16,384 / 1,536) = 10 warps
 </section>
 <section id="ch01:waves-and-the-tail-effect" class="level3">
 <h3>4.3 Waves and the tail effect</h3>
-<p>A wave is one full round of resident CTAs across every SM
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>N</mi><mtext mathvariant="normal">waves</mtext></msub><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><msub><mi>N</mi><mtext mathvariant="normal">CTA</mtext></msub><mi>/</mi><mo stretchy="false" form="prefix">(</mo><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><mo>⋅</mo><msub><mi>C</mi><mtext mathvariant="normal">SM</mtext></msub><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">⌉</mo></mrow><annotation encoding="application/x-tex">N_{\text{waves}} = \lceil N_{\text{CTA}} / (N_{\text{SM}} \cdot C_{\text{SM}}) \rceil</annotation></semantics></math>),
-equal to 148 SMs × 2 CTAs/SM = 296 CTAs for Case A on B300. The tail
-effect (wave quantization) occurs when the trailing wave is sparse: a
-297-CTA grid runs 296 CTAs in wave 1 and 1 CTA in wave 2, leaving 295 of
-296 slots idle and nearly doubling runtime. In <a
-href="ch07.html#ch04:step7">Chapter 7</a>’s GEMM ladder at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>2048</mn></mrow><annotation encoding="application/x-tex">N = 2048</annotation></semantics></math>,
-rung 6 launches 256 CTAs across 148 SMs (256 ÷ 148 = 1.73 waves: 148
-CTAs in wave 1 and 108 in wave 2 at 1 CTA/SM, idling 40 SMs); size grids
-to multiples of 296 or many waves to amortize the tail.</p>
+<p>Suppose each of the 148 SMs can keep two CTAs resident. A grid of 296
+CTAs fits at once. Where does CTA 297 go? It must wait for a slot to
+open. If every CTA takes the same time and all 296 start together, that
+last CTA finishes a full CTA time later.</p>
+<p>Call one round of work a <strong>wave</strong>. With
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>C</mi><mtext mathvariant="normal">SM</mtext></msub><annotation encoding="application/x-tex">C_{\text{SM}}</annotation></semantics></math>
+resident CTAs per SM, the capacity of a wave is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><msub><mi>C</mi><mtext mathvariant="normal">SM</mtext></msub></mrow><annotation encoding="application/x-tex">N_{\text{SM}} C_{\text{SM}}</annotation></semantics></math>.
+For
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>G</mi><annotation encoding="application/x-tex">G</annotation></semantics></math>
+CTAs and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><msub><mi>C</mi><mtext mathvariant="normal">SM</mtext></msub></mrow><annotation encoding="application/x-tex">C=N_{\text{SM}} C_{\text{SM}}</annotation></semantics></math>
+slots per wave, the grid takes
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>W</mi><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><mi>G</mi><mi>/</mi><mi>C</mi><mo stretchy="false" form="postfix">⌉</mo></mrow><annotation encoding="application/x-tex">W=\lceil G/C\rceil</annotation></semantics></math>
+waves. Count the
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>C</mi><annotation encoding="application/x-tex">C</annotation></semantics></math>
+slots once for each wave, even the last one. The fraction used over the
+run is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>G</mi><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mi>W</mi><mi>C</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">G/(WC)</annotation></semantics></math>.
+This model assumes equal running times. On hardware, an SM can admit
+another CTA as soon as it has enough free resources. There is no
+grid-wide barrier between waves.</p>
 <figure id="c01-wave-tail" class="visual">
 <img src="../figures/c01-wave-tail.png"
-alt="At two CTAs per SM, 148 SMs can host 296 CTAs at once. A grid of 297 CTAs leaves 295 slots idle in its second wave." />
-<figcaption aria-hidden="true">At two CTAs per SM, 148 SMs can host 296
-CTAs at once. A grid of 297 CTAs leaves 295 slots idle in its second
-wave.</figcaption>
+alt="The orange dot sits just above the step at 296 CTAs. The bar below shows the second wave alone. Only one of its 296 slots is busy, even though the first wave filled every slot." />
+<figcaption aria-hidden="true">The orange dot sits just above the step
+at 296 CTAs. The bar below shows the second wave alone. Only one of its
+296 slots is busy, even though the first wave filled every
+slot.</figcaption>
 </figure>
+<div class="practice quickdrill">
+<div class="practice-title">
+<p><strong>Quick Drill 1 · ★</strong> Which extra CTA costs a wave?</p>
+</div>
+<p>Assume 148 SMs, two resident CTAs per SM and equal running times.
+Compare grids of 296, 297 and 592 CTAs. For each grid, count the waves
+and the fraction of slots used across all waves. Would changing the grid
+from 297 to 592 CTAs change the occupancy limit of an SM?</p>
+<details class="solution"><summary>Solution</summary>
+<div class="tablewrap">
+<table>
+<thead>
+<tr>
+<th style="text-align: right;">Grid</th>
+<th style="text-align: right;">Wave 1</th>
+<th style="text-align: right;">Wave 2</th>
+<th style="text-align: right;">Slots used</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">296</td>
+<td style="text-align: right;">296</td>
+<td style="text-align: right;">—</td>
+<td
+style="text-align: right;"><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>296</mn><mi>/</mi><mn>296</mn><mo>=</mo><mn>100</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">296/296 = 100\%</annotation></semantics></math></td>
+</tr>
+<tr>
+<td style="text-align: right;">297</td>
+<td style="text-align: right;">296</td>
+<td style="text-align: right;">1</td>
+<td
+style="text-align: right;"><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>297</mn><mi>/</mi><mn>592</mn><mo>≈</mo><mn>50.2</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">297/592 \approx 50.2\%</annotation></semantics></math></td>
+</tr>
+<tr>
+<td style="text-align: right;">592</td>
+<td style="text-align: right;">296</td>
+<td style="text-align: right;">296</td>
+<td
+style="text-align: right;"><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>592</mn><mi>/</mi><mn>592</mn><mo>=</mo><mn>100</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">592/592 = 100\%</annotation></semantics></math></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>CTA 297 opens a second wave. The next 295 CTAs fit in that wave. In
+the second wave alone the 297-CTA grid uses just
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mi>/</mi><mn>296</mn></mrow><annotation encoding="application/x-tex">1/296</annotation></semantics></math>
+of the slots. Across both waves it uses
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>297</mn><mi>/</mi><mn>592</mn></mrow><annotation encoding="application/x-tex">297/592</annotation></semantics></math>.
+The two fractions answer different questions. The per-SM occupancy limit
+stays the same because each CTA still needs the same registers, shared
+memory and threads. The larger grid simply supplies enough work to fill
+the available slots.</p>
+</details>
+</div>
+<p>Recompute the capacity whenever the kernel changes. At
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>2048</mn></mrow><annotation encoding="application/x-tex">N=2048</annotation></semantics></math>,
+rung 6 of the GEMM ladder in <a href="ch07.html#ch04:step7">Chapter 7</a> fits
+only one CTA per SM. Its 256 CTAs fill 148 slots in the first wave and
+108 in the second. The ratio
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mi>/</mi><mn>148</mn><mo>≈</mo><mn>1.73</mn></mrow><annotation encoding="application/x-tex">256/148 \approx 1.73</annotation></semantics></math>
+describes the amount of work in units of a full wave. Completing it
+takes two rounds in the model.</p>
 <div class="callout callout-warn">
 <div class="callout-title">
 <p><strong>100 % occupancy is not the goal</strong></p>
@@ -1399,11 +1483,11 @@ href="ch04.html#ch03:pipeline">Chapter 4</a>) is the authoritative check for
 register count and local-memory spills. Each element moves 12 B (two 4 B
 loads, one 4 B store) for 2 FLOP (floating-point operations: one
 multiply, one add); Quick Drill <a href="#ch01:p02"
-data-reference-type="ref" data-reference="ch01:p02">1</a> below walks
+data-reference-type="ref" data-reference="ch01:p02">2</a> below walks
 through a <code>ptxas</code> log.</p>
 <div class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 1 · ★★</strong> Read the occupancy staircase from
+<p><strong>Quick Drill 2 · ★★</strong> Read the occupancy staircase from
 the register count in a ptxas log</p>
 </div>
 <p><span id="ch01:p02" data-label="ch01:p02"></span> On a B300, you dump
@@ -1526,7 +1610,7 @@ occupancy gain (1 to 2 CTAs) against spill or lower-ILP cost.</p>
 CTA—CTA counts always round down—and do not assume fewer registers
 always run faster; low occupancy is a clue, not a verdict, as
 Practice <a href="#ch01:p03" data-reference-type="ref"
-data-reference="ch01:p03">4</a> shows.</p>
+data-reference="ch01:p03">5</a> shows.</p>
 </details>
 </div>
 </section>
@@ -1560,15 +1644,17 @@ flight—issued by SMs but not yet returned from HBM:</p>
 | needed per SM:
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>Q</mi><mtext mathvariant="normal">SM</mtext></msub><mo>=</mo><mstyle displaystyle="true"><mfrac><mrow><mi>B</mi><mo>⋅</mo><mi>L</mi></mrow><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub></mfrac></mstyle></mrow><annotation encoding="application/x-tex">Q_{\text{SM}} = \dfrac{B \cdot L}{N_{\text{SM}}}</annotation></semantics></math></p>
 </div>
-<p>Dimensional check:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">B/s</mtext><mo stretchy="false" form="postfix">)</mo><mo>×</mo><mtext mathvariant="normal">s</mtext><mo>=</mo><mtext mathvariant="normal">B</mtext></mrow><annotation encoding="application/x-tex">(\text{B/s}) \times \text{s} = \text{B}</annotation></semantics></math>
-in flight across the GPU, divided by
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><annotation encoding="application/x-tex">N_{\text{SM}}</annotation></semantics></math>
-for the per-SM target. Below, we size B300 concurrency at both the 8
-TB/s vendor peak and the 6720.7 GB/s measured peak, starting with a
-600-cycle reference latency (600 ÷ 2.032 GHz = 295.3 ns at max SM clock)
-alongside the 754-cycle pointer-chase measurement (which raises required
-in-flight bytes and threads by 754 ÷ 600 = 1.257, or 25.7%).</p>
+<p>During the time one request spends in flight, the GPU must issue
+enough other requests to keep the link busy. At 8 TB/s and a reference
+latency of 600 cycles at 2.032 GHz (295.3 ns), that works out to about
+2.36 MB across the GPU. Dividing by 148 assumes an even load across all
+SMs. With only half the SMs active, each active SM would need twice as
+many bytes in flight to reach the same bandwidth.</p>
+<p>Below we compare the 8 TB/s vendor peak with the measured 6720.7
+GB/s. At a fixed clock and bandwidth, substituting the pointer-chase
+latency of 754 cycles raises the concurrency target by
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>754</mn><mi>/</mi><mn>600</mn><mo>−</mo><mn>1</mn><mo>=</mo><mn>25.7</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">754/600-1=25.7\%</annotation></semantics></math>
+(rounded).</p>
 <p><strong>Measured latency on B300.</strong> In
 <code>labs/ch01_latency_b300.cu</code>, a single thread executes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>20</mn></msup><annotation encoding="application/x-tex">2^{20}</annotation></semantics></math>
@@ -1637,7 +1723,7 @@ needs 8 TB/s × (600 / 2.032 GHz) = 2,362,205 B = 2.25 MiB (1 MiB =
 per SM; at the 6720.7 GB/s measured peak, that drops to 1,984,459 B/GPU
 and 13,408.5 B/SM (13.1 KiB). Each thread issues either scalar 4 B
 <code>Float32</code> loads or 16 B-aligned
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">addr</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>16</mn></mrow><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">\text{addr} \bmod 16 = 0</annotation></semantics></math>)
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">addr</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>16</mn></mrow><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">\text{addr} \bmod 16 = 0</annotation></semantics></math>)
 128-bit
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><mtext mathvariant="normal">Float32</mtext></mrow><annotation encoding="application/x-tex">4 \times \text{Float32}</annotation></semantics></math>)
 vectorized loads:</p>
@@ -1650,7 +1736,7 @@ HBM.</p></li>
 Needs 15,961 / 16 = 998 threads/SM, or
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌈</mo><mn>998</mn><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><mn>31.2</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mn>32</mn></mrow><annotation encoding="application/x-tex">\lceil 998 / 32 \rceil = \lceil 31.2 \rceil = 32</annotation></semantics></math>
 of 64 warps = 50% <a href="#ch01:occupancy">Occupancy</a>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>W</mi><mtext mathvariant="normal">active</mtext></msub><mi>/</mi><msub><mi>W</mi><mi>max</mi></msub></mrow><annotation encoding="application/x-tex">W_{\text{active}} / W_{\max}</annotation></semantics></math>);
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>W</mi><mtext mathvariant="normal">active</mtext></msub><mi>/</mi><msub><mi>W</mi><mi mathvariant="normal">max</mi></msub></mrow><annotation encoding="application/x-tex">W_{\text{active}} / W_{\max}</annotation></semantics></math>);
 at the measured peak, 839 threads require 27 warps (42.2%).</p></li>
 </ul>
 <div class="formula">
@@ -1728,7 +1814,7 @@ full hiding requires
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>+</mo><mn>600</mn><mi>/</mi><mn>8</mn><mo>=</mo><mn>76</mn></mrow><annotation encoding="application/x-tex">1 + 600/8 = 76</annotation></semantics></math>
 warps per scheduler, yet a B300 SM has 4 schedulers sharing at most 64
 warps (64 / 4 = 16 warps/scheduler). Scheduler utilization is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>U</mi><mo>=</mo><mrow><mi>min</mi><mo>&#8289;</mo></mrow><mspace width="-0.167em"></mspace><mrow><mo stretchy="true" form="prefix">(</mo><mn>1</mn><mo>,</mo><mspace width="0.167em"></mspace><mfrac><mrow><msub><mi>W</mi><mtext mathvariant="normal">sched</mtext></msub><mo>⋅</mo><mi>c</mi></mrow><mrow><mi>c</mi><mo>+</mo><mi>L</mi></mrow></mfrac><mo stretchy="true" form="postfix">)</mo></mrow><mo>=</mo><mn>16</mn><mo>×</mo><mn>8</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>8</mn><mo>+</mo><mn>600</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>128</mn><mi>/</mi><mn>608</mn><mo>=</mo><mn>0.2105</mn></mrow><annotation encoding="application/x-tex">U = \min\!\left(1,\, \frac{W_{\text{sched}} \cdot c}{c + L}\right) = 16 \times 8 / (8 + 600) = 128 / 608 = 0.2105</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>U</mi><mo>=</mo><mrow><mi mathvariant="normal">min</mi><mo>&#8289;</mo></mrow><mspace width="-0.167em"></mspace><mrow><mo stretchy="true" form="prefix">(</mo><mn>1</mn><mo>,</mo><mspace width="0.167em"></mspace><mfrac><mrow><msub><mi>W</mi><mtext mathvariant="normal">sched</mtext></msub><mo>⋅</mo><mi>c</mi></mrow><mrow><mi>c</mi><mo>+</mo><mi>L</mi></mrow></mfrac><mo stretchy="true" form="postfix">)</mo></mrow><mo>=</mo><mn>16</mn><mo>×</mo><mn>8</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>8</mn><mo>+</mo><mn>600</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>128</mn><mi>/</mi><mn>608</mn><mo>=</mo><mn>0.2105</mn></mrow><annotation encoding="application/x-tex">U = \min\!\left(1,\, \frac{W_{\text{sched}} \cdot c}{c + L}\right) = 16 \times 8 / (8 + 600) = 128 / 608 = 0.2105</annotation></semantics></math>
 (21%), proving warp count alone cannot hide 600-cycle loads without
 higher instruction-level parallelism (ILP—overlapping independent
 instructions per thread to raise
@@ -1768,9 +1854,9 @@ TFLOP/s = 0.895 µs, whereas HBM transfers take 100.66 µs at 8 TB/s
 floor.</p>
 <div class="formula">
 <p>runtime floor:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>≥</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mspace width="-0.167em"></mspace><mrow><mo stretchy="true" form="prefix">(</mo><mstyle displaystyle="true"><mfrac><mi>F</mi><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub></mfrac></mstyle><mo>,</mo><mspace width="0.167em"></mspace><mstyle displaystyle="true"><mfrac><mi>Q</mi><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub></mfrac></mstyle><mo stretchy="true" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">T \ge \max\!\left(\dfrac{F}{P_{\text{peak}}},\, \dfrac{Q}{B_{\text{peak}}}\right)</annotation></semantics></math><br />
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>≥</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mspace width="-0.167em"></mspace><mrow><mo stretchy="true" form="prefix">(</mo><mstyle displaystyle="true"><mfrac><mi>F</mi><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub></mfrac></mstyle><mo>,</mo><mspace width="0.167em"></mspace><mstyle displaystyle="true"><mfrac><mi>Q</mi><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub></mfrac></mstyle><mo stretchy="true" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">T \ge \max\!\left(\dfrac{F}{P_{\text{peak}}},\, \dfrac{Q}{B_{\text{peak}}}\right)</annotation></semantics></math><br />
 attainable throughput:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">AI</mtext><mo stretchy="false" form="postfix">)</mo><mo>≤</mo><mrow><mi>min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub><mo>×</mo><mtext mathvariant="normal">AI</mtext><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">P(\text{AI}) \le \min(P_{\text{peak}},\, B_{\text{peak}} \times \text{AI})</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">AI</mtext><mo stretchy="false" form="postfix">)</mo><mo>≤</mo><mrow><mi mathvariant="normal">min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub><mo>×</mo><mtext mathvariant="normal">AI</mtext><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">P(\text{AI}) \le \min(P_{\text{peak}},\, B_{\text{peak}} \times \text{AI})</annotation></semantics></math>
 | ridge point:
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">AI</mtext><mtext mathvariant="normal">ridge</mtext></msub><mo>=</mo><mstyle displaystyle="true"><mfrac><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub></mfrac></mstyle></mrow><annotation encoding="application/x-tex">\text{AI}_{\text{ridge}} = \dfrac{P_{\text{peak}}}{B_{\text{peak}}}</annotation></semantics></math></p>
 </div>
@@ -1779,7 +1865,7 @@ attainable throughput:
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">AI</mtext><mo>=</mo><mn>1</mn><mi>/</mi><mn>12</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> FLOP/B</mtext></mrow></mrow><annotation encoding="application/x-tex">\text{AI} = 1/12\text{ FLOP/B}</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mo>=</mo><mn>75</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> TFLOP/s</mtext></mrow></mrow><annotation encoding="application/x-tex">P_{\text{peak}} = 75\text{ TFLOP/s}</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub><mo>=</mo><mn>8</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> TB/s</mtext></mrow></mrow><annotation encoding="application/x-tex">B_{\text{peak}} = 8\text{ TB/s}</annotation></semantics></math>):</strong>
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mo>≤</mo><mrow><mi>min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>75</mn><mo>,</mo><mspace width="0.167em"></mspace><mn>8</mn><mo>×</mo><mn>1</mn><mi>/</mi><mn>12</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>0.67</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> TFLOP/s</mtext></mrow></mrow><annotation encoding="application/x-tex">P \le \min(75,\, 8 \times 1/12) = 0.67\text{ TFLOP/s}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mo>≤</mo><mrow><mi mathvariant="normal">min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>75</mn><mo>,</mo><mspace width="0.167em"></mspace><mn>8</mn><mo>×</mo><mn>1</mn><mi>/</mi><mn>12</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>0.67</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> TFLOP/s</mtext></mrow></mrow><annotation encoding="application/x-tex">P \le \min(75,\, 8 \times 1/12) = 0.67\text{ TFLOP/s}</annotation></semantics></math>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.89</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">0.89\%</annotation></semantics></math>
 of FP32 peak).</p></li>
 <li><p><strong>BF16 ridge crossover
@@ -1796,7 +1882,7 @@ BF16 GEMM
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mo>×</mo><mn>1</mn><mo>,</mo><mn>365.3</mn><mo>=</mo><mn>10</mn><mo>,</mo><mn>923</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> TFLOP/s</mtext></mrow></mrow><annotation encoding="application/x-tex">8 \times 1{,}365.3 = 10{,}923\text{ TFLOP/s}</annotation></semantics></math>
 is capped by
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mo>=</mo><mn>2</mn><mo>,</mo><mn>250</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> TFLOP/s</mtext></mrow></mrow><annotation encoding="application/x-tex">P_{\text{peak}} = 2{,}250\text{ TFLOP/s}</annotation></semantics></math>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>≥</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>61.08</mn><mo>,</mo><mspace width="0.167em"></mspace><mn>12.58</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>61.08</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs</mtext></mrow></mrow><annotation encoding="application/x-tex">T \ge \max(61.08,\, 12.58) = 61.08\text{ µs}</annotation></semantics></math>).</p></li>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>≥</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>61.08</mn><mo>,</mo><mspace width="0.167em"></mspace><mn>12.58</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>61.08</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs</mtext></mrow></mrow><annotation encoding="application/x-tex">T \ge \max(61.08,\, 12.58) = 61.08\text{ µs}</annotation></semantics></math>).</p></li>
 </ul>
 <div class="callout callout-info">
 <div class="callout-title">
@@ -1818,11 +1904,11 @@ B/s in
 seconds (0.895 µs vs. 100.66 µs for vector add at vendor peaks). Under
 full overlap, kernel runtime cannot finish faster than the slower
 hardware pipeline, giving
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>≥</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>F</mi><mi>/</mi><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><mi>Q</mi><mi>/</mi><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">T \ge \max(F / P_{\text{peak}},\, Q / B_{\text{peak}})</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>≥</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>F</mi><mi>/</mi><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><mi>Q</mi><mi>/</mi><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">T \ge \max(F / P_{\text{peak}},\, Q / B_{\text{peak}})</annotation></semantics></math>
 rather than a sum, and dividing
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mo>=</mo><mi>F</mi><mi>/</mi><mi>T</mi></mrow><annotation encoding="application/x-tex">P = F / T</annotation></semantics></math>
 yields
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">AI</mtext><mo stretchy="false" form="postfix">)</mo><mo>≤</mo><mrow><mi>min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub><mo>×</mo><mtext mathvariant="normal">AI</mtext><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">P(\text{AI}) \le \min(P_{\text{peak}},\, B_{\text{peak}} \times \text{AI})</annotation></semantics></math>.</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">AI</mtext><mo stretchy="false" form="postfix">)</mo><mo>≤</mo><mrow><mi mathvariant="normal">min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub><mo>×</mo><mtext mathvariant="normal">AI</mtext><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">P(\text{AI}) \le \min(P_{\text{peak}},\, B_{\text{peak}} \times \text{AI})</annotation></semantics></math>.</p>
 <div class="tablewrap">
 <table style="width:34%;">
 <colgroup>
@@ -2201,7 +2287,7 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb8-1"><a hr
 <span id="cb8-21"><a href="#cb8-21" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">&quot;crossover n* (H100):&quot;</span>, <span class="bu">round</span>(<span class="dv">3</span> <span class="op">*</span> ridge(SPECS[<span class="st">&quot;H100&quot;</span>][<span class="dv">2</span>], SPECS[<span class="st">&quot;H100&quot;</span>][<span class="dv">0</span>]), <span class="dv">1</span>))  <span class="co"># 885.7</span></span></code></pre></div>
 </div>
 <p>Because
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>≥</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>F</mi><mi>/</mi><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><mi>Q</mi><mi>/</mi><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">T \ge \max(F / P_{\text{peak}},\, Q / B_{\text{peak}})</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>≥</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>F</mi><mi>/</mi><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><mi>Q</mi><mi>/</mi><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">T \ge \max(F / P_{\text{peak}},\, Q / B_{\text{peak}})</annotation></semantics></math>
 assumes full compute-memory overlap, dependencies, launch latency,
 barriers, low occupancy (section <a href="#ch01:occupancy"
 data-reference-type="ref" data-reference="ch01:occupancy">4</a>), and
@@ -2226,7 +2312,7 @@ locate the active bound first, then profile the gap.</p>
 </div>
 <div class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 2 · ★</strong> How to read a vector add log: is
+<p><strong>Quick Drill 3 · ★</strong> How to read a vector add log: is
 this kernel slow?</p>
 </div>
 <p><span id="ch01:p01" data-label="ch01:p01"></span> In a team review, a
@@ -2245,7 +2331,7 @@ vec_add_f32       200        130.0     262144      256</code></pre>
 </div>
 <p>(a) Find the bytes this kernel moves, the bandwidth it reaches, and
 its share of the 8 TB/s datasheet value. (b) Use the runtime floor
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>≥</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>F</mi><mi>/</mi><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><mi>Q</mi><mi>/</mi><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">T \ge \max(F / P_{\text{peak}},\, Q / B_{\text{peak}})</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>≥</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>F</mi><mi>/</mi><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><mi>Q</mi><mi>/</mi><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">T \ge \max(F / P_{\text{peak}},\, Q / B_{\text{peak}})</annotation></semantics></math>
 from section <a href="#ch01:roofline" data-reference-type="ref"
 data-reference="ch01:roofline">6</a> to find the time floor, and state
 how many percent slower 130.0 µs runs than that floor. (c) On the same
@@ -2289,16 +2375,19 @@ takes 130.0 µs, and 130.0 ÷ 100.7 = 1.291, so it runs <strong>29.1 %
 slower</strong> than the floor—stating part (a) from the other side via
 1 ÷ 0.7743 = 1.291.</p>
 <p><strong>(c)</strong> Kernels rarely reach the 8 TB/s theoretical
-peak. On the same B300, a large copy kernel measures 6.22 TB/s, and the
-measured vector add reaches 6.72 TB/s, the closer baseline for this
-kernel. The ratio is 6.1947 ÷ 6.7207 = 0.9217, or <strong>92.2
-%</strong> of the measured add rate, changing the verdict from broken to
-well tuned. The remaining 7.8 % can come from launch delay and the tail
+peak. The kernel reaches
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>6.1947</mn><mi>/</mi><mn>6.22</mn><mo>≈</mo><mn>99.6</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">6.1947/6.22 \approx 99.6\%</annotation></semantics></math>
+of the copy rate on this B300. A copy reads one input and writes one
+output. Vector add reads two inputs, so the lab’s BF16 vector add (6.72
+TB/s in run 1) gives a closer comparison of the traffic pattern. The
+ratio is 6.1947 ÷ 6.7207 = 0.9217, or <strong>92.2 %</strong> of the
+measured add rate, changing the verdict from broken to well tuned. The
+two adds use different precisions and element counts. Check the tail
 effect (section <a href="#ch01:waves-and-the-tail-effect"
 data-reference-type="ref"
-data-reference="ch01:waves-and-the-tail-effect">4.3</a>), which a
-profiler such as Nsight Compute (<a href="ch05.html#ch11">Chapter 5</a>) can
-separate.</p>
+data-reference="ch01:waves-and-the-tail-effect">4.3</a>) and profile the
+kernel in Nsight Compute (<a href="ch05.html#ch11">Chapter 5</a>) before
+attributing the remaining 7.8 % to any one cause.</p>
 <p><strong>(d)</strong> The colleague’s 0.69 % compares achieved
 FLOP/s—<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>67</mn><mo>,</mo><mn>108</mn><mo>,</mo><mn>864</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> FLOP</mtext></mrow><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>130.0</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>6</mn></mrow></msup><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> s</mtext></mrow><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>0.5162</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> TFLOP/s</mtext></mrow></mrow><annotation encoding="application/x-tex">67{,}108{,}864\text{ FLOP} / (130.0 \times 10^{-6}\text{ s}) = 0.5162\text{ TFLOP/s}</annotation></semantics></math>—against
 the FP32 peak: 0.5162 ÷ 75 = 0.69 %. However, this kernel’s arithmetic
@@ -2324,7 +2413,7 @@ smaller data types such as BF16 instead of FP32.</p>
 </div>
 <div class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 3 · ★★★</strong> How many extra bytes does eager
+<p><strong>Quick Drill 4 · ★★★</strong> How many extra bytes does eager
 PyTorch move for RMSNorm?</p>
 </div>
 <p><span id="ch01:p05" data-label="ch01:p05"></span> Eager PyTorch
@@ -2581,10 +2670,9 @@ paths.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(d) A warp branch never costs anything</p>
-<p><em>Not correct.</em> A branch costs time only when lanes in one warp
-take different paths. If the condition is uniform across the warp, only
-one path runs and the cost is 0. Here the lanes differ, so the cost is
-real.</p>
+<p><em>Not correct.</em> A uniform branch can still cost an instruction
+to issue. Here the warp also spends issue slots on four paths with only
+eight lanes active on each.</p>
 </div>
 </div>
 <div class="quiz">
@@ -2705,7 +2793,7 @@ data-reference="ch01:b300-measured">10.1</a>.</p></li>
 <li><p>On a B300 GPU machine, run
 <code>python3 labs/ch01_cute_basics_b300.py</code> (and
 <code>query_device.py</code> / <code>query_device.cu</code> to verify SM
-limits), then solve ex01, the three inline Quick Drills, and the four
+limits), then solve ex01, the four inline Quick Drills, and the four
 integrative problems in Section <a href="#ch01:practice"
 data-reference-type="ref"
 data-reference="ch01:practice">11</a>.</p></li>
@@ -3154,7 +3242,7 @@ GB/s) and 0.0538 ms (2,493.6 GB/s,
 in the preserved CUDA C++ harness—a small end-to-end gap because 8 B HBM
 traffic dominates a single <code>exp</code> or <code>sqrt</code>.
 Practice <a href="#ch01:p03" data-reference-type="ref"
-data-reference="ch01:p03">4</a>’s unrolled <code>copy_ilp4</code>
+data-reference="ch01:p03">5</a>’s unrolled <code>copy_ilp4</code>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">K = 4</annotation></semantics></math>,
 148 × 8 CTAs of 256 threads) medians 0.0351–0.0364 ms (3,685.7–3,819.9
 GB/s, 0.0 max error; host dispatch overhead is visible at
@@ -3165,7 +3253,7 @@ checks printing PASS.</p>
 </section>
 <section id="ch01:practice" class="level2">
 <h2>11. Practice problems</h2>
-<p>Alongside the three inline Quick Drills earlier in the chapter, solve
+<p>Alongside the four inline Quick Drills earlier in the chapter, solve
 these four integrative problems on paper first (two to four stars) and
 open the solution only when stuck. Each solution shows every
 intermediate value and unit, recomputed for the B300 from the constants
@@ -3177,7 +3265,7 @@ Tensor Core peak, a 75 TFLOP/s FP32 CUDA-core peak, and a 2.032 GHz
 maximum SM clock ceiling. Each SM holds 65,536 registers, 2,048 resident
 threads, 32 resident CTAs, and 228 KiB (233,472 B) of shared memory.
 Practice <a href="#ch01:p07" data-reference-type="ref"
-data-reference="ch01:p07">7</a> ports a kernel from B300 to A100: 108
+data-reference="ch01:p07">8</a> ports a kernel from B300 to A100: 108
 SMs, 2.039 TB/s of HBM bandwidth, a 1.41 GHz clock, 164 KiB (167,936 B)
 of shared memory per SM, and identical other per-SM limits. Capacities
 use binary units (KiB, MiB, GiB; 1 KiB = 1,024 B); rates use decimal
@@ -3195,12 +3283,12 @@ value, and compare your ratio with the solution.</p>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 4 · ★★</strong> 25 % because of registers: how many
+<p><strong>Practice 5 · ★★</strong> 25 % because of registers: how many
 loads must a copy kernel overlap?</p>
 </div>
 <p><span id="ch01:p03" data-label="ch01:p03"></span> Cutting the Quick
 Drill <a href="#ch01:p02" data-reference-type="ref"
-data-reference="ch01:p02">1</a> kernel to 128 registers per thread fits
+data-reference="ch01:p02">2</a> kernel to 128 registers per thread fits
 two CTAs of 256 threads per SM (512 resident threads, 25 % occupancy).
 Assume a 600-cycle memory latency, the 2.032 GHz maximum SM clock, and
 the 8 TB/s datasheet bandwidth peak. With the measured 754-cycle HBM
@@ -3384,7 +3472,7 @@ SASS.</p>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 5 · ★★★</strong> The in-house roofline calculator
+<p><strong>Practice 6 · ★★★</strong> The in-house roofline calculator
 says that RMSNorm is compute-bound</p>
 </div>
 <p><span id="ch01:p04" data-label="ch01:p04"></span> A teammate’s script
@@ -3560,7 +3648,7 @@ the bytes counted.</p>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 6 · ★★★★</strong> Decode batch size and
+<p><strong>Practice 7 · ★★★★</strong> Decode batch size and
 quantization: how many tokens must you group to become
 compute-bound?</p>
 </div>
@@ -3669,7 +3757,7 @@ target.</p>
 </div>
 <div class="practice">
 <div class="practice-title">
-<p><strong>Practice 7 · ★★★★</strong> A kernel tuned on the B300 became
+<p><strong>Practice 8 · ★★★★</strong> A kernel tuned on the B300 became
 slow after the move to an A100</p>
 </div>
 <p><span id="ch01:p07" data-label="ch01:p07"></span> A streaming kernel
@@ -3726,10 +3814,10 @@ data-reference="ch01:latency-hiding">5</a> scales bytes in flight by 754
 ÷ 600 = 1.257). B300 needs
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mo>×</mo><msup><mn>10</mn><mn>12</mn></msup><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B/s</mtext></mrow><mo>×</mo><mn>295.3</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>9</mn></mrow></msup><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> s</mtext></mrow><mo>=</mo><mn>2</mn><mo>,</mo><mn>362</mn><mo>,</mo><mn>205</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">8 \times 10^{12}\text{ B/s} \times 295.3 \times 10^{-9}\text{ s} = 2,362,205\text{ B}</annotation></semantics></math>,
 or
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>,</mo><mn>362</mn><mo>,</mo><mn>205</mn><mi>/</mi><mn>148</mn><mo>=</mo><mrow><mn>𝟏𝟓</mn><mo mathvariant="bold">,</mo><mn>𝟗𝟔𝟏</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐁 𝐩𝐞𝐫 𝐒𝐌</mtext></mrow></mrow></mrow><annotation encoding="application/x-tex">2,362,205 / 148 = \mathbf{15,961\text{ B per SM}}</annotation></semantics></math>;
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>,</mo><mn>362</mn><mo>,</mo><mn>205</mn><mi>/</mi><mn>148</mn><mo>=</mo><mrow><mn mathvariant="bold">𝟏𝟓</mn><mo mathvariant="bold">,</mo><mn mathvariant="bold">𝟗𝟔𝟏</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐁 𝐩𝐞𝐫 𝐒𝐌</mtext></mrow></mrow></mrow><annotation encoding="application/x-tex">2,362,205 / 148 = \mathbf{15,961\text{ B per SM}}</annotation></semantics></math>;
 with 1,024 resident threads and one 4 B load each, the SM keeps 4,096 B
 in flight for a ceiling of
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>,</mo><mn>096</mn><mi>/</mi><mn>15</mn><mo>,</mo><mn>961</mn><mo>=</mo><mrow><mn mathvariant="bold">25.7</mn><mi mathvariant="bold">%</mi></mrow></mrow><annotation encoding="application/x-tex">4,096 / 15,961 = \mathbf{25.7\%}</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>,</mo><mn>096</mn><mi>/</mi><mn>15</mn><mo>,</mo><mn>961</mn><mo>=</mo><mrow><mn mathvariant="bold">𝟐𝟓.𝟕</mn><mi mathvariant="bold-italic">%</mi></mrow></mrow><annotation encoding="application/x-tex">4,096 / 15,961 = \mathbf{25.7\%}</annotation></semantics></math>,
 needing
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌈</mo><mn>15</mn><mo>,</mo><mn>961</mn><mi>/</mi><mn>4</mn><mo>,</mo><mn>096</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><mn>3.90</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">\lceil 15,961 / 4,096 \rceil = \lceil 3.90 \rceil = 4</annotation></semantics></math>
 loads per thread to saturate bandwidth.</p>
@@ -3738,10 +3826,10 @@ loads per thread to saturate bandwidth.</p>
 needing
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2.039</mn><mo>×</mo><msup><mn>10</mn><mn>12</mn></msup><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B/s</mtext></mrow><mo>×</mo><mn>425.5</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>9</mn></mrow></msup><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> s</mtext></mrow><mo>=</mo><mn>867</mn><mo>,</mo><mn>660</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">2.039 \times 10^{12}\text{ B/s} \times 425.5 \times 10^{-9}\text{ s} = 867,660\text{ B}</annotation></semantics></math>,
 or
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>867</mn><mo>,</mo><mn>660</mn><mi>/</mi><mn>108</mn><mo>=</mo><mrow><mn>𝟖</mn><mo mathvariant="bold">,</mo><mn>𝟎𝟑𝟒</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐁 𝐩𝐞𝐫 𝐒𝐌</mtext></mrow></mrow></mrow><annotation encoding="application/x-tex">867,660 / 108 = \mathbf{8,034\text{ B per SM}}</annotation></semantics></math>;
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>867</mn><mo>,</mo><mn>660</mn><mi>/</mi><mn>108</mn><mo>=</mo><mrow><mn mathvariant="bold">𝟖</mn><mo mathvariant="bold">,</mo><mn mathvariant="bold">𝟎𝟑𝟒</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="bold"> 𝐁 𝐩𝐞𝐫 𝐒𝐌</mtext></mrow></mrow></mrow><annotation encoding="application/x-tex">867,660 / 108 = \mathbf{8,034\text{ B per SM}}</annotation></semantics></math>;
 with 512 resident threads and one 4 B load each, the SM keeps 2,048 B in
 flight for a ceiling of
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>,</mo><mn>048</mn><mi>/</mi><mn>8</mn><mo>,</mo><mn>034</mn><mo>=</mo><mrow><mn mathvariant="bold">25.5</mn><mi mathvariant="bold">%</mi></mrow></mrow><annotation encoding="application/x-tex">2,048 / 8,034 = \mathbf{25.5\%}</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>,</mo><mn>048</mn><mi>/</mi><mn>8</mn><mo>,</mo><mn>034</mn><mo>=</mo><mrow><mn mathvariant="bold">𝟐𝟓.𝟓</mn><mi mathvariant="bold-italic">%</mi></mrow></mrow><annotation encoding="application/x-tex">2,048 / 8,034 = \mathbf{25.5\%}</annotation></semantics></math>,
 needing
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌈</mo><mn>8</mn><mo>,</mo><mn>034</mn><mi>/</mi><mn>2</mn><mo>,</mo><mn>048</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><mn>3.92</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">\lceil 8,034 / 2,048 \rceil = \lceil 3.92 \rceil = 4</annotation></semantics></math>
 loads per thread.</p>
@@ -3762,9 +3850,18 @@ registers with <code>CUTE_DSL_KEEP=ptx</code> + <code>ptxas -v</code>
 (or runtime residency with
 <code>cudaOccupancyMaxActiveBlocksPerMultiprocessor</code>) before and
 after porting.</p>
-<p><strong>Common mistake.</strong> Do not blame A100’s 108 SMs for the
-whole slowdown—SM count is already in the per-SM calculation; shared
-memory cutting residency from 4 CTAs to 2 is the real cause.</p>
+<p><strong>Common mistake.</strong> Compare bandwidth in TB/s as well as
+the fraction of peak. The two fractions are close
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>25.7</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">25.7\%</annotation></semantics></math>
+and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>25.5</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">25.5\%</annotation></semantics></math>),
+but they correspond to about
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>2.06</mn><annotation encoding="application/x-tex">2.06</annotation></semantics></math>
+TB/s on B300 and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>0.52</mn><annotation encoding="application/x-tex">0.52</annotation></semantics></math>
+TB/s on A100. Reducing shared memory on A100 lets a third CTA contribute
+outstanding loads. The bandwidth ceiling still depends on the clock, SM
+count and bytes in flight.</p>
 </details>
 </div>
 </section>
@@ -3774,7 +3871,7 @@ memory cutting residency from 4 CTAs to 2 is the real cause.</p>
 occupancy, ILP, or wide vectors per thread) to hide latency while
 waiting on memory, and arithmetic intensity (FLOP per byte moved). Five
 formulas summarize the chapter: (1) time floor:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>≥</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>F</mi><mi>/</mi><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><mi>Q</mi><mi>/</mi><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">T \ge \max(F / P_{\text{peak}},\, Q / B_{\text{peak}})</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>≥</mo><mrow><mi mathvariant="normal">max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>F</mi><mi>/</mi><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><mi>Q</mi><mi>/</mi><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">T \ge \max(F / P_{\text{peak}},\, Q / B_{\text{peak}})</annotation></semantics></math>
 (total FLOPs over peak compute vs. bytes moved over peak bandwidth); (2)
 ridge point:
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">AI</mtext><mtext mathvariant="normal">ridge</mtext></msub><mo>=</mo><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub><mi>/</mi><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub></mrow><annotation encoding="application/x-tex">\text{AI}_{\text{ridge}} = P_{\text{peak}} / B_{\text{peak}}</annotation></semantics></math>,
@@ -3783,7 +3880,7 @@ kernels above it; (3) bytes in flight:
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>Q</mi><mtext mathvariant="normal">flight</mtext></msub><mo>=</mo><mi>B</mi><mo>⋅</mo><mi>L</mi></mrow><annotation encoding="application/x-tex">Q_{\text{flight}} = B \cdot L</annotation></semantics></math>
 (bandwidth times latency) for pending memory requests needed to saturate
 bandwidth; (4) occupancy:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">occ</mtext><mo>=</mo><msub><mi>W</mi><mtext mathvariant="normal">active</mtext></msub><mi>/</mi><msub><mi>W</mi><mi>max</mi></msub></mrow><annotation encoding="application/x-tex">\text{occ} = W_{\text{active}} / W_{\max}</annotation></semantics></math>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">occ</mtext><mo>=</mo><msub><mi>W</mi><mtext mathvariant="normal">active</mtext></msub><mi>/</mi><msub><mi>W</mi><mi mathvariant="normal">max</mi></msub></mrow><annotation encoding="application/x-tex">\text{occ} = W_{\text{active}} / W_{\max}</annotation></semantics></math>
 (resident warps out of 64 warps per SM), set by the minimum of register,
 shared-memory, thread, and CTA-slot limits; and (5) warp divergence:
 splitting a warp into
@@ -3818,18 +3915,21 @@ at 263.5 FLOP/B measured (H100: n* ≈ 886).</p>
 <div class="callout-title">
 <p><strong>Bridge to the next chapter</strong></p>
 </div>
-<p>For memory-bound kernels, cut bytes moved or raise memory
-parallelism; for compute-bound kernels, keep compute units busy. <a
-href="ch02.html#ch05:why">Chapter 2</a> builds CuTe Python’s layout
-algebra—mapping multi-dimensional logical coordinates, hierarchical
-tiles, and <code>TV-Layout</code> thread-value partitions to linear
-memory offsets without hand-written index arithmetic. <a
-href="ch03.html#ch02:transactions">Chapter 3</a> then turns those layouts and
-this chapter’s bandwidth rules into high-throughput CuTe Python kernels:
-128 B cache-line coalescing, <a href="ch03.html#ch02:vector">128-bit vectorized
-<code>TiledCopy</code> loads and stores</a>, and intra-CTA reductions,
-<a href="ch03.html#ch02:scan">scans</a>, and <a
-href="ch03.html#ch02:atomics">warp-aggregated atomics</a>.</p>
+<p>For vector add, each lane needs one element of each input. We could
+use the thread index directly as the element offset. What if each lane
+reads a cell of a matrix instead? Consider cell
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>2</mn><mo>,</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(2,1)</annotation></semantics></math>
+of a matrix with four rows and three columns, counting from zero. If
+each column occupies consecutive locations, we skip one column of four
+elements and advance two more. If each row occupies consecutive
+locations, we skip two rows of three and advance one. The same cell is
+at offset 6 or 7. <a href="ch02.html#ch05:why">Chapter 2</a> starts with a matrix
+coordinate and follows it to a memory offset. <a
+href="ch03.html#ch02:transactions">Chapter 3</a> groups the offsets of an entire
+warp into sectors and asks when <a href="ch03.html#ch02:vector">128-bit vector
+loads</a> help. For reductions, <a href="ch03.html#ch02:scan">scans</a> and <a
+href="ch03.html#ch02:atomics">warp-aggregated atomics</a>, we also need to know
+which thread holds each partial result.</p>
 </div>
 </section>
 <section id="ch01:further" class="level2">
