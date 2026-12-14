@@ -165,11 +165,11 @@ Degree가 높은 node일수록, 수렴하기 위해 더 많은 Random walk이 �
 
 $$
 
-s_q = Degree(q)(C - \log(Degree(q))
+s_q = \deg(q)(C - \log \deg(q))
 
 $$
 
-where $C = max_p\in P, P$ is the set of all pins in the graph
+where $C = \max_{p\in P}\deg(p)$ and $P$ is the set of all pins in the graph
 
 
 
@@ -177,7 +177,7 @@ where $C = max_p\in P, P$ is the set of all pins in the graph
 
 $$
 
-N_q = w_q \frac{s_q}{\sum_{s'q \in Q}s_q'}
+N_q = w_q N \frac{s_q}{\sum_{r\in Q}s_r}
 
 $$
 

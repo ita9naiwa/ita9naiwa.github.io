@@ -29,19 +29,19 @@ Implementation is [here](https://github.com/ita9naiwa/playground/blob/master/ker
 These limitations made following implementation details.
 
 
-Since there's shuffle reduction. I didn't know that `__shfl` reads `threadIdx.x` first.
+A 16×16 block has two rows per warp because the x coordinate varies fastest. I use `tx` for the row and `ty` for the column.
 
 ```cpp
-int tx = threadIdx.x / BLOCK_SIZE;
-int ty = threadIdx.x % BLOCK_SIZE;
+int tx = threadIdx.y;
+int ty = threadIdx.x;
 ```
 
-I did this to enable `__shfl` among `ty`s. However, one bad thing is that **by setting `ROW_BLOCK_SIZE=COL_BLOCK_SIZE`**, I wasn't able to increase `COL_BLOCK_SIZE` to be 32 (shared memory size limit), thus using `__shfl_xor_sync` become difficult. Instead, I performed reduction in following way.
+All 32 lanes participate. Width 16 makes the shuffle reduce each half-warp independently.
 
 ```cpp
 float S_ij = S_ij_orig;
 for (int offset = 8; offset > 0; offset >>= 1) {
-  float val = __shfl_down_sync(0xffff, S_ij, offset, 16);
+  float val = __shfl_down_sync(0xffffffffu, S_ij, offset, 16);
   S_ij = fmaxf(S_ij, val);
 }
 
@@ -96,7 +96,7 @@ def test_perf():
 test_perf()
 ```
 
-Luckily my naive implementation won against pytorch one.
+These are host timings without explicit CUDA synchronization. They do not establish which GPU kernel ran faster.
 
 
 ```

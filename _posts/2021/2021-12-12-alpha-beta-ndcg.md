@@ -35,7 +35,7 @@ mathjax: true
 특정 유저 $u$가 rank $S \in \{1, 2, \dots, n\}$에 있는 item $i$를 선호할 확률은
 
 $$
-p(R=1  \vert u, i) = 1  -  \prod_{\phi} [1  - p(\alpha_\phi  \vert u, i) p(\alpha_\phi  \vert u, S)]
+p(R=1 \vert u,i,S) = 1  -  \prod_{\phi} [1  - p(\alpha_\phi  \vert u, i) p(\alpha_\phi  \vert u, S)]
 $$
 
 로 정의된다.
@@ -75,10 +75,10 @@ $p(\alpha_\phi  \vert u, S)$ (Novelty Term)는 유저가 특정 위치 $S\in \{1
 
 
 $$
-	p(\alpha_\phi  \vert u, S) = p(\alpha_\phi  \vert u)  \prod_{j = 1}^S [1-p(\alpha_\phi  \vert u, i_j)]
+	p(\alpha_\phi  \vert u, S) = p(\alpha_\phi  \vert u)  \prod_{j=1}^{S-1} [1-p(\alpha_\phi  \vert u, i_j)]
 $$
 
-유저가 이전에 본 항목에 같은 토픽의 아이템이 많이 들어있을 경우, Novelty Term은 감소한다. 새로운 토픽의 아이템이 추천될 경우, 이 값은 증가한다. 증가폭은 유저가 그 토픽을 선호할 확률 $p(\alpha_\phi \vert u)$에 비례한다.
+유저가 이전에 본 항목에 같은 토픽의 아이템이 많이 들어있을 경우, Novelty Term은 감소한다. 앞에서 한 번도 등장하지 않은 토픽이라면 이 값은 유저가 그 토픽을 선호할 확률 $p(\alpha_\phi \vert u)$과 같다.
 
 ### 구현
 > 약간 다르게 구현한 점

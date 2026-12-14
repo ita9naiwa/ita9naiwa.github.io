@@ -19,14 +19,14 @@ ICLR 2019에 실린 [Stochastic Optimization of Sorting Networks via Continuous 
 
 그런 예시 중 하나로, vector $q$가 주어졌을 때, 주어진 query $q$와 비슷한 여러 vector $v_1, \cdots, v_n$을 KNN을 생각할 수 있다.
 
-이는 각각의 vector $v_i$에 대해 score  $s(q, v_i) = q^Tv_i \text{ or } (q-v_i)^2$를 계산해서 score를 정렬해서 가장 큰/혹은 작은 k개의 아이템을 돌려주는 방식이 가장 일반적이다.
+이는 각각의 vector $v_i$에 대해 score  $s(q, v_i) = q^Tv_i \text{ or } \lVert q-v_i\rVert_2^2$를 계산해서 score를 정렬해서 가장 큰/혹은 작은 k개의 아이템을 돌려주는 방식이 가장 일반적이다.
 
 이런 Sorting은 보통 미분가능하지 않아서 Gradient Based Optimization을 할 수가 없다.
 
 그래서 IR/RecSys에서는 보통 이런 방식으로 업데이트를 한다.
 
 - MSE loss: Minimize $[s(q, v) - y(q, v)]^2$  $y(q,v)$ if $v$ is relevant to $q$
-- cross-entropy loss: Minimize $\textbf{I}[y(q, v) = 1]\log s(q,v) + \textbf{I}[y(q,v) = 0]\log(1 - s(q,v))$
+- cross-entropy loss: $p=\sigma(s(q,v))$에 대해 $-y\log p-(1-y)\log(1-p)$를 최소화한다.
 
 위에 적힌 두 Objective가 실제로 사용되는 metric이 아닌 surrogate function이고 내가 정말 필요로 하는 목적과는 다르다.
 
@@ -41,7 +41,7 @@ ICLR 2019에 실린 [Stochastic Optimization of Sorting Networks via Continuous 
 #### Permutation
 Permutation $\pi$란 [1, 3, 2]와 같이 $1$부터 $n$이 하나씩 유일하게 들어있는 vector를 말한다.
 
-$\pi=[3,2,1]$일 때, 다른 array $s [a, b, c]$에 $\pi$를 적용하면, $[c,b,a]$가 된다. 보통 python에서 자주 쓰는 notaiton으로 적는다면, $[c, b, a] = s[\pi]$가 되고, $s$에 대한 내림차순 정렬이 된다. 앞으로 우리가 관심있는 Permutation은 대체로 정렬이므로, 편의상  $z$를 $s$에 대한 정렬 permutation, $z=sort(s)$이라 하자.
+예를 들어 $a<b<c$이고 $s=[a,b,c]$이면 내림차순 정렬 permutation은 1부터 세어 $z=[3,2,1]$이다. NumPy에서는 `s[[2,1,0]]`으로 $[c,b,a]$를 얻는다. 앞으로 이 인덱스 순열을 $z=\operatorname{sort}(s)$라 하자.
 
 #### Represent Permuation as Matrix
 
@@ -59,16 +59,16 @@ $P^{(z)}{[k, :]}$는 $j$'th element가 1이고, 나머지는 다 0이다. $s$에
 
 이런 정렬을 하는 matrix를 $P_{z}$라 하자.
 
-P는 이렇게 계산할 수 있다.
+점수가 모두 다르면 $P$는 이렇게 계산할 수 있다.
 $$
-	P_{[i, j]} = \begin{cases}1 & \text{if} ~j = \text{argmax}+1 - 2i)s - A\mathbf{1} \\0  & \text{otherwise}\end{cases}
+d_i=(n+1-2i)s-A\mathbf 1,\qquad P_{[i,j]}=\mathbf 1\{j=\arg\max_\ell (d_i)_\ell\}
 $$
 where $A_{[i, j]} = \mid s_i - s_j \mid$.
 
 불연속적인 $P^{(z)}$의 row를 relax하는 식으로 Permutation 혹은 Sort를 미분 가능하게 바꾸는 간단한 방법을 제안했다. 그냥 argmax를 softmax with temperature $\tau$로 바꿔준 꼴이고, 엄청 간단하다.
 
 $$
-	\hat P_{[i, :]} = \begin{cases}1 & \text{if} ~j = \text{softmax}\left[\tau^{-1}[(n+1 - 2i)s - A\mathbf{1}] \right]\\0  & \text{otherwise}\end{cases}
+\hat P_{[i,:]}=\operatorname{softmax}(d_i/\tau),\qquad \tau>0
 $$ where $A_{[i, j]} = \mid s_i - s_j \mid$
 
 이러한 미분 불가능한 연산(정렬)을 미분 가능한 연산으로 relax하는 일반적인 방법은 이를 continuous한 공간에 매핑하는 것이다. 비슷한 예시로는, 흔히 사용되는 Classification objective가 있다.
@@ -81,13 +81,13 @@ $\hat P$는 다음과 같은 성질을 만족하는 행렬이다. ($P$도 이를
 
 1. Non-negativity: $U_{[i, j]} \geq 0 \forall i,j\in \{1, 2,..., n\}$
 2. Row Affinity: $\sum_{j=1}^n U_{[i, j]}= 1$
-3. Argmax Permuatiotn: $u = [u_1, u_2, ..., u_n]$ where $u_i = \text{argmax}_j(U_{[i,:]})$  then $u$ is a valid permutation of $\{n\}$
+3. Argmax Permuatiotn: $u = [u_1, u_2, ..., u_n]$ where $u_i = \text{argmax}_j(U_{[i,j]})$  then $u$ is a valid permutation of $\{1,\dots,n\}$
 
 (1), (2)는 discrete permutation에 대한 stochastic relaxation을 의미한다.
 $P_{[k, :]}$는 $j$'th elementh가 1이고, 나머지는 다 0이다. 즉, $s$에서 $k$번째로 큰 element는 $s_j$라는 의미였는데, $\hat P_{[k, :]}$는 $k$번째로 큰 element가 무엇인지에 대한 확률분포(에 가까운 것)이라 생각할 수 있다. $\hat P$는 argmax로 정의되어 있던 $P$의 i번째 row를 Softmax로 대체한 것이다.
 
 
-- $u = [u_1, ..., u_n]$, where $u_i = \text{argmax}(P_{[i, :]})$ , then $u$ = $\text{sort}(s)$
+- $u_i=\arg\max_j\hat P_{[i,j]}$이면 $u=\operatorname{sort}(s)$이다.
 - $\tau \rightarrow +0$인 경우 $\hat P \rightarrow P$이다.
 
 $\hat P$은 *미분 가능한 정렬 연산자*이다.
@@ -99,11 +99,11 @@ $\hat P$은 *미분 가능한 정렬 연산자*이다.
 
 #### Gumbel Distribution
 $$
-	g = gumbel(0, 1) =  -\log(-\log(\text{uniform}(0, 1))
+U\sim\operatorname{Uniform}(0,1),\qquad g=-\log(-\log U)\sim\operatorname{Gumbel}(0,1)
 $$
 이다. 길이가 $n$인 vector $v$가 있고, $n$개의 i.i.d 한 $g_1, g_2, ..., g_n$이 있다고 하자.
 
-$I_1 = \text{argmax}([v_1 + g_1, v_2 + g_2, ..., v_n + g_n]$)$이면,
+$I_1 = \arg\max_j(v_j+g_j)$이면,
 
 $$\Pr(I_1 = i) = \frac{\exp(v_i)}{\sum_j\exp(v_j)}$$
 
@@ -111,21 +111,24 @@ $$\Pr(I_1 = i) = \frac{\exp(v_i)}{\sum_j\exp(v_j)}$$
 
 k 이 n보다 작거나 같을 때, $I_1, ..., I_k = \text{argtop-k}([v_1 + g_1, v_2 + g_2, ..., v_n + g_n])$이라면,
 $$
-\Pr(I_1 = i_1, I_2 = i_2, ..., I_k = i_k) = \prod_{i=1}^k \frac{\exp(v_i)}{\sum_{j \notin (I_1,..., I_{k-1})} \exp(v_j)}
+\Pr(I_1=i_1,\ldots,I_k=i_k)=\prod_{t=1}^k\frac{\exp(v_{i_t})}{\sum_{j\notin\{i_1,\ldots,i_{t-1}\}}\exp(v_j)}
 $$
 가 성립한다.
 
 $v = \log(s)$로 생각하고, $v + g$에 대한 Relaxed Permutation matrix를 여러 개 만들어서 Objective를 업데이트해도 괜찮은 것이다.
 
 $$
-	L = E_{q(z|s)}[f(P_z)] \\
-	= E_g[f(P_{sort(\log s + z)})] \\
-	\simeq E_g[f(\hat P_{sort(\log s + z)})] \\
+L=\mathbb E_g[f(P_{\operatorname{sort}(\log s+g)})]
+\approx L_\tau=\mathbb E_g[f(\hat P_{\log s+g})]
 $$
 
+$s_i>0$이고 미분과 기대값을 교환할 수 있을 때,
+
 $$
-	\nabla_s L = E_g[ \nabla_s f(\hat P_{sort(\log s + z)})]
-$$이 성립한다. (By REINFORCE)
+\nabla_s L_\tau=\mathbb E_g[\nabla_s f(\hat P_{\log s+g})]
+$$
+
+이다. Gumbel noise를 고정하고 연속 완화한 식을 미분하는 reparameterization gradient다.
 
 
 
@@ -135,8 +138,10 @@ $$이 성립한다. (By REINFORCE)
 
 2. 내가 아는 한에서 미분 불가능한 Objective(주로 combinatorial problem)을 Neural Network으로 푸는 방법은 REINFORCE를 이용하는 거였다.
 
-$\nabla_\theta L = E_{z \sim q}[f(z) \nabla_{\theta} \log (q(z \| s; \theta)]$
+$\nabla_\theta L=\mathbb E_{z\sim q_\theta}[f(z)\nabla_\theta\log q_\theta(z\mid s)]$
 
-이 식을
+$f$도 $\theta$에 의존하면
 
-$\nabla_{\beta} L = E_{z \sim q}[f(z;\beta) \nabla_{\beta} \log (q(z \| s; \theta)] + E_{z \sim q}[\nabla_{\beta} f(z;\beta)]$로 생각해서, $\beta$에 대해 optimize를 하는 방식이라 되게 신기했다. 비슷한 류의 work이 몇개 더 있는데, Gumbel-Trick을 이용해 without replacement의 Categorical Distribution을 sampling하는 방법도 있고...
+$\nabla_\theta L=\mathbb E_{z\sim q_\theta}[f(z;\theta)\nabla_\theta\log q_\theta(z\mid s)+\nabla_\theta f(z;\theta)]$
+
+가 된다. NeuralSort에서는 샘플링에 쓰는 잡음의 분포를 고정하고 정렬을 부드럽게 근사해서 역전파할 수 있다는 점이 신기했다.

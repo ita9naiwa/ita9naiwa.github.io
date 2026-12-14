@@ -13,7 +13,7 @@ Linear contextual bandit is a necessary tool in modern machine learning, especia
 ## Cholskey Decomposition
 
 It decomposes a positive-definite matrix into the product of a lower triangular matrix and its transpose.
-And, Covariance Matrix of Multivariate Gaussian Distribution is also positive-definite.
+A covariance matrix is positive semidefinite. Assume a nondegenerate Gaussian here so its covariance is positive definite.
 Thus, covariance matrix $\Sigma$ in the Gaussian Distribution can be decomposed by $\Sigma = LL^T$ where $L$ is a lower trinalguar matrix.
 and, It's quite faster than inverse operation although they have same time complexity (as far as I know, this decomposition is used in some methods calculating matrix inverse)
 
@@ -41,8 +41,8 @@ $$
 $$
 where
 
-- $\theta$ : $\Sigma b$
-- $\text{UCB} = \sqrt{x\Sigma^{-1}x}$.
+- $\theta=\Sigma^{-1}b$, where $\Sigma$ is the positive definite design matrix.
+- $\text{UCB} = \sqrt{x^T\Sigma^{-1}x}$.
 
 Let's decompose $\Sigma$ using Cholsky Decomposition, $\Sigma = LL^T$.
 
@@ -50,17 +50,19 @@ Let's decompose $\Sigma$ using Cholsky Decomposition, $\Sigma = LL^T$.
 
 We will drive $\hat{s}$ without using inverse. First step is $\theta^T x$.
 $$
-    \theta^T x = b^T \Sigma = b^T(LL^T)^{-1}x = (b^T L^{-T}) (L^{-1}x) = (L^{-1}b)^T (L^{-1} x)
+    \theta^T x = b^T \Sigma^{-1}x = b^T(LL^T)^{-1}x = (b^T L^{-T}) (L^{-1}x) = (L^{-1}b)^T (L^{-1} x)
 $$
 
 ### deriving UCB without inverse calculation
 
 Followingly, we will derive $\text{UCB}$ without using inverse too.
 $$
-    \text{UCB}^2 = x \Sigma^{-1} x = x(LL^T)^{-1}x = (L^{-1}x)^T(L^{-1}x)
+    \text{UCB}^2 = x^T \Sigma^{-1} x = x^T(LL^T)^{-1}x = (L^{-1}x)^T(L^{-1}x)
 $$
 
 ### Python Implementation
+
+Here $\alpha=1$.
 
 ```python
 def usual_ucb_calc():
@@ -158,13 +160,13 @@ Linear Thompson Sampling with Gaussian Prior samples data from
 $$
     \text{Normal}(\mu, \alpha^2 B^{-1})
 $$
-where $\mu$ is some $d$ vector, and $\alpha$ is some hyperparameter, and $B$ is an inverse of some positive-semidefinite matrix.
+where $\mu\in\mathbb R^d$, $\alpha>0$ and $B$ is symmetric positive definite.
 
 Sampling from Multivariate Gaussian Distribution is one and largest bottleneck of Linear Thompson Sampling. Let's remove inverse operation and see how much it becomes faster! It has two bottlenecks. First Sampling from Gaussian itself is really slow, and it involves inverse operation.
 
 ### Reparametization Trick
 
-Drawing a sample X from Gaussian, $ X \sim \text{Normal}(\mu, a^2  B^{-1})$ We can do the same thing without removing "dependencies" among elements in $X$ and do it faster. It is equivalent to $X \sim \mu + U^{-1}Z$ where $Z$ is $\text{Normal}(0, 1)$. A further gain is from there's no inverse operation of the Covariance Matrix to retrieve $B$.
+Factor $B=U^TU$ with $U$ upper triangular. Draw $Z\sim\mathcal N(0,I_d)$ and solve $Uv=Z$. Then $X=\mu+\alpha v$ has covariance $\alpha^2 U^{-1}U^{-T}=\alpha^2 B^{-1}$.
 
 Thus, in python language, they are equivalent to
 
@@ -185,8 +187,10 @@ rv = mean + alpha * scipy.linalg.solve_triangular(U, np.random.normal(size=dim))
 
 ```python
 %%timeit -n 100 -t 3
-rv = np.random.multivariate_normal(mean, alpha * inv)
+rv = np.random.multivariate_normal(mean, alpha * inv)  # original timing used alpha, not alpha**2
 ```
+
+The original timing below used a covariance multiplier of `alpha`. For the distribution above, use `alpha**2` as in the equivalence check.
 
 > 52.1 ms ± 28.8 ms per loop (mean ± std. dev. of 7 runs, 100 loops each)
 > (154us vs 52.1ms!) It's about 300 times faster! It's definitely good to be used in most of cases.

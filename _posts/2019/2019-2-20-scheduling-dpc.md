@@ -90,8 +90,8 @@ $$z = g''(\sum_{i}f''(y_i)) $$
 #### 2.어떤 stage를 스케쥴링하고, 얼마나 많은 Executor를 할당할까?
 
 이번에 어떤 stage i을 scheduling할지는 다음과 같은 확률 분포로 정의한다.
-$$\Pr[a_t= v] = \frac{\exp(q(e_v, y_{p(v)}, z))]}{\sum_{w}\exp(q(e_w, y_{p(w)}, z))]}$$
-$p(v)$는 $v$를 포함하는 job $i$를 가리킨다.
+$$\Pr[a_t=v]=\frac{\exp(q(e_v,y_{p(v)},z))}{\sum_{w\in F_t}\exp(q(e_w,y_{p(w)},z))},\quad v\in F_t$$
+$F_t$는 현재 선택 가능한 stage의 집합이고 $p(v)$는 $v$를 포함하는 job $i$를 가리킨다.
 
 
 Exectuor를 할당할 때, Stage 레벨에서  executor를 할당할 수도 있지만, 여기서는 Job 레벨에서 Executor를 할당한다. 사실, job 레벨에서 Executor 수를 정해 놓으면, 그 밑의 단계(stage 단계)에서의 parallelism은 spark scheduler가 알아서 정해주기도 하고(확실하지 않음)...이렇게 처리하는 것이, inference time을 엄청나게 줄여준다고 한다.
@@ -102,8 +102,8 @@ Exectuor를 할당할 때, Stage 레벨에서  executor를 할당할 수도 있�
 세로축이 inference time인데, 위 방법을 적용한 경우 executor의 수가 늘어도 예측 시간에 그리 큰 변화가 생기지 않는다는 사실을 알 수 있다.
 
 job level에서의 얼마나 많은 Executor를 할당할지는 다음과 같이 정의한다.
-$$\Pr[b_t ==N] = \text{MLP}(y_i)$$
-Output이 $[1, 2, ..., N]$인 MLP를 정의해 이를 그대로 사용한다. 모든 Node에 대해 이 MLP를 계산해야 한다면, 확실히 양이 많긴 할 것 같다.
+$$\Pr[b_t=k\mid i]=\operatorname{softmax}(\operatorname{MLP}(y_i))_k,\quad k=1,\ldots,N$$
+MLP의 출력 $N$개를 softmax로 정규화한다. 모든 Node에 대해 이 MLP를 계산해야 한다면, 확실히 양이 많긴 할 것 같다.
 
 이를 그림으로 나타내면 다음과 같다.
 
@@ -139,7 +139,7 @@ input stream을 이용한 simulation 환경에서의 RL의 성능을 높일 수 
 #### 2. Differential Rewards
 (discount==1이라 가정하면) 일반적인 RL 환경이라 생각할 때, 이 환경의 Objective는 $E[-\sum_jT(j)]$, ($T(j)$는 j을 수행하는 데에 걸리는 시간)이다. 하지만, job scheduler와 같은 경우, 긴 긴 시간동안 서버 위에 떠 있고, 긴 긴 시간동안 들어오는 job들을 적당히 잘 처리하는 게 목표이다.
 즉, objective가
-$$\lim_{n->\inf} E[-\frac{\sum_jT(j)}{n}]$$
+$$\lim_{n\to\infty} E[-\frac{\sum_jT(j)}{n}]$$
 이라 생각하는 것이 더 합리적일 것이다.
 다행히도, 이렇게 formulation을 바꾸는 일이 그리 어렵지는 않다. Sutton책 10.3 챕터에 이를 간단히 바꾸는 방법을 소개해주고 있다. $\dot r := r_t - \hat r$,  $\hat r :=$ average value of $r$으로 바꿔주기만 하면 된다고 한다. 자세히는 설명하지 않겠지만(사실 나도 잘 모르겠다) 이렇게 reward formulation을 바꿔주는 것이 성능에 많은 영향을 미친다고 한다.
 

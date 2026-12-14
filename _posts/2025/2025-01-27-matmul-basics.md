@@ -18,6 +18,8 @@ for convenience, I set the notation:
 - C = A @ B, is M by N sized matrix
 
 
+Each loop nest starts with a zero-filled `M` by `N` matrix `C`. The tiled Python examples assume all three dimensions are multiples of 16. The CUDA version below also handles partial tiles.
+
 ### Loops 1
 ```python
 for i in range(M):
@@ -40,33 +42,33 @@ Or, we can unroll the loop as we want.
 
 **Loops 3**
 ```python
-for i in range(M, 16):
+for i in range(0, M, 16):
     for i0 in range(16):
-      for j in range(N, 16):
+      for j in range(0, N, 16):
         for j0 in range(16):
-          for k in range(K, 16):
+          for k in range(0, K, 16):
             for k0 in range(16):
-              C[i][j] += A[i][k + k0] * B[k + k0][j]
+              C[i+i0][j+j0] += A[i+i0][k+k0] * B[k+k0][j+j0]
 ```
 
 We can just reorder this loops again;
 
 **Loops 4**
 ```python
-for i in range(M, 16):                # Two loops are parallelized
-    for j in range(N, 16):            # by grids
-      for k in range(K, 16):          # Not parallelized
+for i in range(0, M, 16):                # Two loops are parallelized
+    for j in range(0, N, 16):            # by grids
+      for k in range(0, K, 16):          # Not parallelized
         for i0 in range(16):          # Two loops are parallelized
           for j0 in range(16):        # by blocks
             for k0 in range(16):      # Not parallelized
-              C[i][j] += A[i][k + k0] * B[k + k0][j]
+              C[i+i0][j+j0] += A[i+i0][k+k0] * B[k+k0][j+j0]
 ```
 This Loops 4 form is what we want, Slightly different image showing same procedure in sequential manner.
 
 - We can parallelize loops not involving k, and k0.
     - first two loops having i, j can be parallelized by Grids
     - i0, j0 loops are parallelized by Blocks
-- We can tile `A[i:i + 16][k * 16:(k + 1) * 16]`, and `B[k*16:(k+1) * 16][j:j + 16]` and store them to the shared memory
+- We can tile `A[i:i+16, k:k+16]`, and `B[k:k+16, j:j+16]` and store them to the shared memory
 
 Visualized figure is given below;
 

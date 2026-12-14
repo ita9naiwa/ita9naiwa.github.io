@@ -16,7 +16,7 @@ As I study Triton, I realized that one of the most difficult concepts in Triton 
 #### Motivation
 In Triton DSL, memory layout is presented at a very high level—rows and columns in a `torch.Tensor`-like way. But for actual hardware to run this, we somehow need to spread this data into an **appropriate** layout across the hardware. This is where LL comes into play.
 
-Previously, Triton had several attributes to represent such transformations from logical representation to hardware representation. But as more hardware variants emerged and new instructions kept coming out, a need for a unified representation arose. Linear Layout (LL) provides a way to represent this transformation in a (1) **unified** and (2) **composable** manner (these two characteristics will be discussed in detail in the next parts).
+Previously, Triton had several attributes to represent such transformations from hardware locations to logical indices. But as more hardware variants emerged and new instructions kept coming out, a need for a unified representation arose. Linear Layout (LL) provides a way to represent this transformation in a (1) **unified** and (2) **composable** manner (these two characteristics will be discussed in detail in the next parts).
 
 ## 1. The Basic Idea: Linear Layout (LL)
 
@@ -117,7 +117,7 @@ L(a) = a₁·B₁ + a₂·B₂ + ... + aₘ·Bₘ
 
 Where:
 - `a = [a₁, a₂, ..., aₘ]` is the input vector
-- `Bᵢ` is a basis vector
+- `Bᵢ = L(eᵢ)` is the image of the i-th input basis vector. Triton calls these images “bases” even when they are dependent or zero.
 - We use real addition (+) and multiplication (·)
 
 **In GF(2)**, we replace these operations with XOR and AND:
@@ -143,25 +143,17 @@ This is the key connection: Linear Layout is just linear algebra over GF(2)!
 ```
 := (col1 × 0) ⊕ (col2 × 1) ⊕ (col3 × 1) ⊕ (col4 × 0)
 
-:= |0|     |1|     |0|     |0|
-  |0|  ⊕  |1|  ⊕  |1|  ⊕  |0|
-  |0|     |0|     |1|     |0|
-  |0|     |0|     |1|     |0|
-
-:= |1|     |0|
-  |1|  ⊕  |1|
-  |0|     |1|
-  |0|     |1|
-
-:= |0|
-  |0|
-  |1|
-  |1|
+   |0|   |0|   |0|
+ = |1| ⊕ |1| = |0|
+   |0|   |1|   |1|
+   |0|   |1|   |1|
 ```
+
+The last two rows coincide, so this example has rank 3. Only eight of the sixteen output vectors are reachable.
 
 ### 2.4 Representing bitwise integer
 
-Compressing bit vectors into integers makes it more concise:
+Pack each column with the top entry as bit 0. Write the packed integers with the most significant bit on the left. Multiplying a column by a single bit selects the whole column or zero.
 
 ```
 Matrix:  | 0001  0010  1110  1100 |  (each column interpreted as integer bits)
@@ -172,7 +164,7 @@ Calculation:
 := (0001 × 0) ⊕ (0010 × 1) ⊕ (1110 × 1) ⊕ (1100× 0)
 := 1100
 ```
-- Input `a = 6 = 0b0110` has bits set at positions 2 and 3
+- Input `a = 6 = 0b0110` has bits set at positions 1 and 2 (zero-based)
 - XOR-ing the 2nd basis (`2`) and 3rd basis (`14`) gives the result
 - This is exactly how Linear Layout works!
 
@@ -185,6 +177,7 @@ Now that we understand the theory, let's look at some real examples of linear la
 ### 3.1 Identity Layout
 
 The simplest possible layout is the identity:
+
 $$
 L(x) = x
 $$
@@ -206,6 +199,7 @@ These basis vectors are independent over GF(2), so any index can be expressed as
 - `L(100) = 100`
 
 An index like `011` (decimal 3) is the XOR of the first two basis vectors:
+
 $$
 L(011) = L(010 \oplus 001) = L(010) \oplus L(001) = 010 \oplus 001 = 011
 $$
@@ -235,7 +229,7 @@ L(2, 0) = (2, 2)  ← thread basis 2 (swizzled!)
 L(0,0) = L(1⊕1, 0⊕0) = L(1,0) ⊕ L(1,0) = (1,1) ⊕ (1,1) = (0,0)
 L(1,1) = L(1, 0⊕1) = L(1,0) ⊕ L(0,1) = (1,1) ⊕ (0,1) = (1,0)
 L(2,1) = L(2, 0⊕1) = L(2,0) ⊕ L(0,1) = (2,2) ⊕ (0,1) = (2,3)
-L(3,3) = L(1⊕2, 1⊕2) = L(1,1) ⊕ L(2,2) = ...
+L(3,3) = L(1⊕2, 1⊕2) = L(1,1) ⊕ L(2,2) = (1,0) ⊕ (2,0) = (3,0)
 ```
 
 **Resulting mapping table:**
@@ -281,12 +275,12 @@ auto result = swizzled.apply({{kThread, 3}, {kWarp, 2}});
 ```
 {% endraw %}
 
-Notice how we only specify the basis vectors (powers of 2), and the `LinearLayout` class automatically computes all other values using the linearity rule!
+Notice how we only specify the images of the power-of-two inputs, and the `LinearLayout` class automatically computes all other values using the linearity rule!
 
 ---
 
 ## Conclusion
-The key insight is that by specifying just a few basis vectors (powers of 2), we can compactly represent complex hardware-to-logical mappings. This makes Linear Layout both **memory-efficient** and **composable**—we can combine multiple layouts together.
+The key insight is that by specifying just one output per input bit, we can compactly represent complex hardware-to-logical mappings. This makes Linear Layout both **memory-efficient** and **composable**—we can combine multiple layouts together.
 
 In the next parts of this series, we'll explore:
 - **Part 2**: Dimension naming conventions, core API, and practical examples

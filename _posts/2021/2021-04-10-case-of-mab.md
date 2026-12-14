@@ -14,12 +14,11 @@ mathjax: true
 을 보고 오면 좋을 듯...해요...
 
 > Concept가 $A \rightarrow p(r)$인 경우를 다룬다.
-> $p(r)$의 Support는 $[0, 1]$이다.
-> 글 군데군데 support가 $\{0, 1\}$인 경우를 가정하고 적힌 부분이 있는데, 문맥에 따라 이해하기 어렵지 않을 것 같아 자세히 명시하지 않았음.
+> Bernoulli 예시에서 $r\in\{0,1\}$이고, 정규분포 예시에서는 $r\in\mathbb R$이다.
 
 
 ### MAB의 독특한 점.
-- MAB에서 특정 가설 $h$에 대한 손실 함수를 Regret, 혹은 Reward라 부른다.
+- MAB에서 reward는 얻은 보상이고, regret은 최적 행동에 비해 놓친 보상이다.
 - MAB에서는 특정 observation $(a, r)$이 현재 가설 $h$에 의존적이다.
   - e.g., 가위바위보를 할 때, 가위만 내는 사람($h$)은 $(a=주먹, r)$인 data sample $x$를 관측할 수 없다.
 - 좋은 action을 빨리 알아내는 목적이 있다.
@@ -55,16 +54,16 @@ WIP...
 #### 어떤 가설 집합을 사용할 것인지
 1. Conjugate Prior가 Beta-Bernoulli일 때
 $$
-  \mathcal{H} = A \rightarrow \text{reward } r \sim \text{Bern}(r \vert \theta) \\
+  r\mid\theta\sim\operatorname{Bernoulli}(\theta) \\
   \theta \sim \text{Beta}(\alpha, \beta)
 $$
 
 2. Conjugate Prior가 Normal-Gamma일 때
 
 $$
-  \mathcal{H} = A \rightarrow \text{reward } r \sim \text{Normal}(r \vert \theta, \lambda^{-1}) \\
-  \theta \sim \text{Normal}(\theta \vert  \mu, \lambda) \\
-  \lambda \sim \text{Gamma}(\lambda \vert \alpha, \beta)
+  r\mid\theta,\lambda\sim\mathcal N(\theta,\lambda^{-1}) \\
+  \theta\mid\lambda \sim \mathcal N(\mu,(\kappa\lambda)^{-1}) \\
+  \lambda \sim \operatorname{Gamma}(\alpha,\beta)
 $$ where $\lambda^{-1} = (\sigma^2)$.
 
 #### (2) 어떻게 오차를 표현할 것인지
@@ -75,40 +74,37 @@ $$
 
 $h_i$는 $1, 2, \dots, i-1$까지의 $(a_i, r_i)$를 관측하고 업데이트 된 hypothesis를 말한다.
 
-#### (3) Predictive Distribution
-1. Conjugate Prior가 Beta-Bernoulli일 때
+#### (3) Posterior와 Predictive Distribution
+1. Beta-Bernoulli에서 $n$번 관측한 보상의 평균이 $\bar r$이면
 $$
-  \theta \sim \text{Beta}(\alpha + n r, \beta + n(1 - r))
-$$
-
-
-2. Conjugate Prior가 Normal-Gamma일 때
-$$
-  \theta \sim \text{Normal}(\theta \vert  \mu, \lambda) \\
-  \lambda \sim \text{Gamma}(\lambda \vert \alpha, \beta)
-$$ where $\lambda^{-1} = (\sigma^2)$.
-
-보통, 이에 대해 예측 분포를 만들려면, Marginal Predictive Distribution을 계산한다. 다시 말하자면, $p(r, \theta) \propto p(\theta \vert r)$이므로, Posterior distribution(혹은 Posterior distribution의 커널)에서 그냥 $\theta$를 하나 뽑는 방법인데, 밑의 적분을 계산해야 한다.
-
-$$
-  p(\theta) = \int p(\theta)dr
+\theta\mid D\sim\operatorname{Beta}(\alpha+n\bar r,\beta+n(1-\bar r))
 $$
 
 
-Thompson Sampling에서는 이를 간단하게 처리한다. 이게 가능한 이유는..
+2. Normal-Gamma에서는 $\lambda$를 정밀도, $\beta$를 Gamma 분포의 rate로 쓰자.
+
 $$
-  \int p(r, \theta)dr \simeq \frac{1}{m} \sum_{t=1}^{t=m} p(r, \theta)
+\begin{aligned}
+\kappa_n&=\kappa+n,\quad \mu_n=(\kappa\mu+n\bar r)/\kappa_n\\
+\alpha_n&=\alpha+n/2,\quad \beta_n=\beta+\tfrac12\sum_i(r_i-\bar r)^2+\tfrac{\kappa n}{2\kappa_n}(\bar r-\mu)^2\\
+\lambda\mid D&\sim\operatorname{Gamma}(\alpha_n,\beta_n)\\
+\theta\mid\lambda,D&\sim\mathcal N(\mu_n,(\kappa_n\lambda)^{-1}).
+\end{aligned}
 $$
-이기 때문에, 어차피 저런 방식으로 Sampling Draw를 아주 많이 하면, 긴 기간에서 보면 적분을 하는 것과 그리 다르지 않다고 생각하는 것이다. 그래서 코드가 무척 간단해진다.
-1. Conjugate Prior가 Beta-Bernoulli일 때
+
+패러미터 전체를 $\eta$라고 하면 다음 보상의 예측 분포는
+
+$$
+p(r_{\rm new}\mid D)=\int p(r_{\rm new}\mid\eta)p(\eta\mid D)\,d\eta
+\approx \frac1M\sum_{t=1}^M p(r_{\rm new}\mid\eta_t),\qquad \eta_t\sim p(\eta\mid D).
+$$
+
+Thompson Sampling은 각 arm의 posterior에서 한 번씩 뽑고, 그 패러미터에서 기대 보상이 가장 큰 arm을 고른다. Bernoulli라면 성공 확률 자체가 기대 보상이다.
+
 ```python
-  def get_sample_reward(alpha, beta):
-    theta = sample from Beta(alpha + r_sum, beta + (n - r_sum))
-    reward = Bernoulli(theta)
-    return reward
-
-  def choose_arm():
-    Monte_Carlo_Rewards = {arm: get_sample_reward(arm['alpha'], arm['beta']) for arm in arms}
-    chosen_arm = choose an arm with highest sample_score in Monte_Carlo_Rewards
-    return chosen arm
+def choose_arm(arms, rng):
+    # Each arm stores its posterior Beta parameters.
+    scores = {a: rng.beta(params['alpha'], params['beta'])
+              for a, params in arms.items()}
+    return max(scores, key=scores.get)
 ```

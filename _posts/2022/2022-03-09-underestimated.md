@@ -18,7 +18,7 @@ Summary of the paper "Well-Classified Examples are Underestimated in Classificat
 https://arxiv.org/abs/2110.06537
 
 ### different losses/derivations w.r.t $p$ or $\theta$
-where $p = \sigma(f(x))$ and $\sigma$ is sigmoid, and $f(x) \in \mathbb{R}^n$ is the output of the Neural Network.
+where $p = \sigma(f(x))$ and $\sigma$ is sigmoid, and $f(x) \in \mathbb{R}$ is the output of the Neural Network.
 
 #### MSE with Sigmoid Activation
 $L = (p - y)^2$
@@ -33,7 +33,7 @@ Since y is either 0 or 1, gradients vanish quadratically as $p$  converges.
 $L = -\log p(y \vert x)$
 
 $$
-  \frac{\partial}{\partial \theta} L = (1-p) \nabla_\theta f(x)
+  \frac{\partial}{\partial \theta} L = (p-y) \nabla_\theta f(x)
 $$
 in BCE, gradients converges linearly as $p(y \vert x) \rightarrow  1$
 
@@ -47,7 +47,7 @@ Thus, BCE gives more steep graidents than MSE.
 $$
   \frac{\partial}{\partial \theta} L = \text{sign}(p - y)p(1-p) \nabla_\theta f(x)
 $$
-See that $p(1 - p) \simeq p$ if $p \rightarrow 1$ and  $p(1-p) \simeq (1 - p)$ if $p \rightarrow 0$, Therefore, MAE shows similar convergence behavior to BCE e.g., gradient convernges linearly.
+As $p\to1$, $p(1-p)\sim1-p$. As $p\to0$, $p(1-p)\sim p$. For either binary label the MAE logit gradient therefore vanishes linearly near a correct prediction, just like BCE.
 
 
 

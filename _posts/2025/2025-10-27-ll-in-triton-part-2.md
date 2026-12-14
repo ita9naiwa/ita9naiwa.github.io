@@ -34,9 +34,9 @@ Input dimensions describe **where** a value lives in hardware. The standard prog
 it depicts physical layout in hardware.
 ```
 "register" → Index into per-thread register slots (values held by one thread)
-"lane"     → Thread ID within a warp (0–31 on NVIDIA, 0–63 on AMD)
+"lane"     → Thread ID within a warp (0–31 on NVIDIA, 0–31 or 0–63 on AMD, depending on wave size)
 "warp"     → Warp ID within a CTA (Cooperative Thread Array)
-"block"    → Block (CTA) ID within the grid/cluster
+"block"    → Block (CTA) ID within the cluster
 ```
 
 
@@ -74,11 +74,13 @@ These attributes decompose into basis vectors. For a quick sanity check, evaluat
 
 {% raw %}
 ```cpp
-// Thread 0, register 0 should map to tensor index 0
-assert(ll.apply({{S("register"), 0}, {S("lane"), 0}, {S("warp"), 0}})[0].second == 0);
-
-// Thread 0, register 1 should map to the next element along the first axis
-assert(ll.apply({{S("register"), 1}, {S("lane"), 0}, {S("warp"), 0}})[0].second == 1);
+auto at = [&](int r) {
+  return ll.apply({{S("register"), r}, {S("lane"), 0},
+                   {S("warp"), 0}, {S("block"), 0}});
+};
+assert(at(0)[0].second == 0 && at(0)[1].second == 0);
+assert(at(1)[0].second == 0 && at(1)[1].second == 1);
+assert(at(2)[0].second == 1 && at(2)[1].second == 0);
 ```
 {% endraw %}
 
@@ -133,7 +135,7 @@ This represents shared memory. Shared encodings replace the fine-grained hardwar
 //  - block is a size 1 dimension
 // where out dims are: [dim0 (size 64), dim1 (size 16)]
 // Swizzled: #ttg.swizzled_shared<{vec = 8, perPhase = 2, maxPhase = 4, order = [1, 0]}>
-// 8x8 swizzled layout:
+// 64x16 swizzled layout:
 //  - offset=1 -> (0, 1)
 //    offset=2 -> (0, 2)
 //    offset=4 -> (0, 4)
@@ -147,6 +149,8 @@ This represents shared memory. Shared encodings replace the fine-grained hardwar
 //  - block is a size 1 dimension
 
 ```
+
+For `offset = 16 * row + col`, the second layout returns `(row, col ^ ((8 * ((row / 2) % 4)) % 16))` with integer division. Only the low phase bit survives.
 
 Use this form when you need to reason about shared-memory bank conflicts at the IR level, before lowering to LLVM.
 
@@ -163,8 +167,8 @@ Output dimensions always correspond to the **logical tensor axes** in their orig
 
 ### 1.3. Dimension Ordering, Flattening, and Reshaping
 
-All `LinearLayout` operations interpret dimensions in **minor-to-major** order:
-- The **first** dimension is the most minor (changes fastest in memory).
+Flattening and reshaping interpret the listed dimensions in **minor-to-major** order:
+- The **first** dimension is the most minor (occupies the low bits of the flattened index).
 - The **last** dimension is the most major (changes slowest).
 
 This convention affects how `flattenIns`, `flattenOuts`, `reshapeIns`, and `reshapeOuts` combine or split dimensions.
@@ -214,7 +218,7 @@ This convention affects how `flattenIns`, `flattenOuts`, `reshapeIns`, and `resh
 // where out dims are: [dim0 (size 64), dim1 (size 16)]
 ```
 
-If you want a different flattening order (e.g., lane-major), transpose first:
+If you want a different flattening order (e.g., lane as the minor dimension), transpose first:
 
 ```cpp
   auto transposed_layout = ll.transposeIns({S("lane"), S("register"), S("warp"), S("block")});
@@ -234,6 +238,8 @@ If you want a different flattening order (e.g., lane-major), transpose first:
 //  - block is a size 1 dimension
 // where out dims are: [dim0 (size 64), dim1 (size 16)]
 ```
+
+Calling `transposed_layout.flattenIns()` now packs `lane + 32 * (reg + 8 * warp)`, compared with `reg + 8 * (lane + 32 * warp)` before the transpose.
 
 #### Reshape Checklist
 
@@ -295,7 +301,7 @@ The following scenarios show how the APIs above compose into real Triton workflo
 
 ```cpp
 auto L1 = LinearLayout::identity1D(4, S("lane"), S("dim0"));
-auto L2 = LinearLayout::strided1D(8, 4, S("register"), S("dim0"));  // shift register by 2 bits
+auto L2 = LinearLayout::identity1D(8, S("register"), S("dim0"));
 auto L  = L1 * L2;
 
 // Effective arithmetic form (disjoint bitfields):
@@ -303,7 +309,7 @@ auto L  = L1 * L2;
 //      = (lane % 4) + (register % 8) * 4
 ```
 
-This works because `lane` occupies the lower 2 bits of `dim0`, while `register` occupies the next 3 bits (shifted by 2 via stride=4). If the bitfields overlap (e.g., you deliberately place both on the same bit positions), the combination is true XOR, not integer addition.
+This works because `lane` occupies the lower 2 bits of `dim0`, while `register` occupies the next 3 bits (shifted by the product itself). Using `strided1D(8, 4, ...)` here would shift twice, giving `lane + 16 * reg`. Overlapping contributions can occur within a manually specified layout, where they combine by XOR.
 
 ### 2.1. Example 1 — Simple 1D Distribution Across Lanes
 
@@ -339,15 +345,15 @@ dim0 = (lane % 4) + ((register % 8) << 2)
 
 ### 2.2. Example 2 — 2D Blocked Layout (MMA Tile)
 
-**Scenario:** A CTA cooperatively computes a 32×32 accumulator tile. Each warp handles a 16×8 MMA fragment (`m16n8k16`), and each lane packs two accumulator values in registers. We want a `LinearLayout` that maps `(register, lane)` coordinates back to logical `(row, col)` indices while respecting the register packing and warp tiling order used by NVIDIA's `nvidiaMmaTile`.
+**Scenario:** One warp computes a 16×8 accumulator fragment (`m16n8k16`). Each of its 32 lanes owns four accumulator elements. We want a `LinearLayout` that maps `(register, lane)` coordinates back to logical `(row, col)` indices while respecting the register packing and warp tiling order used by NVIDIA's `nvidiaMmaTile`.
 
 ![mma_fig86]({{ "/assets/images/mma_fig86.png" | absolute_url }})
 Image brought from https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#mma-16816-c-i8
 
 
-**Goal:** Produce a layout equivalent to the relevant portion of `LinearLayout.cpp::nvidiaMmaTile`, but stripped down to just the accumulator mapping. The fragment is parameterised by
+**Goal:** Produce a layout equivalent to the relevant portion of `LinearLayoutConversions.cpp::nvidiaMmaTile`, but stripped down to just the accumulator mapping. The fragment uses power-of-two extents and is parameterised by
 - `tileShape = {m=16, n=8}`
-- `repOrder = {dimM, dimN}`
+- `order = {1, 0}` (columns first), `repOrder = {0, 1}` (output tuple in row, column order)
 - `kWidth = 2`
 
 
@@ -387,64 +393,39 @@ ctaLayout = ctaLayout *
 - `identity1D(m/8, register → dimM)` repeats the strip across the vertical extent of the tile.
 - `identity1D(n/(kWidth*4), register → dimN)` handles column repetitions when `n > kWidth*4`.
 
-Together these six factors pack lane quads into rows, distribute row groups across registers, and make the layout cyclic over the 16×8 accumulator tile contained in each warp.
+The five identity factors append bits from low to high. For a 16×8 tile, the final column repetition factor is one. With `kWidth = 2`, the low register bit selects a column within a pair, and the next register bit selects the lower or upper group of eight rows.
 
 **Mapper / demapper sanity checks**
 
-You can test the layout by reproducing the PTX warp-tile mapping in Python. The helper below mirrors how the layout turns `(register, lane)` pairs into `(outer=row, inner=col)` coordinates and back:
-
 ```python
-import numpy as np
-from collections import defaultdict
+def mapper(register, lane, kWidth=2, m=16, n=8):
+    assert all(x > 0 and (x & (x - 1)) == 0 for x in (kWidth, m, n))
+    assert m % 8 == 0 and n % (4 * kWidth) == 0
+    assert 0 <= lane < 32 and 0 <= register < m * n // 32
+    repeat, col_in_pair = divmod(register, kWidth)
+    col_group, row_group = divmod(repeat, m // 8)
+    row = lane // 4 + 8 * row_group
+    col = col_in_pair + kWidth * (lane % 4 + 4 * col_group)
+    return row, col
 
-def mapper(register, lane, kWidth=8, m=16, n=8):
-    """(lane, register) → (outer=row, inner=col)"""
-    m_prime = m // 8                     # row repetition (two 8-row halves)
-    n_prime = max(1, n // (kWidth * 4))  # column repetition (>=1 when n≥32)
+def demapper(row, col, kWidth=2, m=16, n=8):
+    assert all(x > 0 and (x & (x - 1)) == 0 for x in (kWidth, m, n))
+    assert m % 8 == 0 and n % (4 * kWidth) == 0
+    assert 0 <= row < m and 0 <= col < n
+    group, col_in_pair = divmod(col, kWidth)
+    lane = 4 * (row % 8) + group % 4
+    register = col_in_pair + kWidth * (row // 8 + (m // 8) * (group // 4))
+    return register, lane
 
-    inner = (register % kWidth) * 4 + lane % 4
-    outer = (lane // 4) % 8
-
-    outer = outer * m_prime + (register // kWidth) % m_prime
-    inner = inner * n_prime + (register // (kWidth * m_prime)) % n_prime
-    return outer, inner
-
-def demapper(outer, inner, kWidth=8, m=16, n=8):
-    """(outer=row, inner=col) → (lane, register)"""
-    m_prime = max(1, m // 8)
-    n_prime = max(1, n // (kWidth * 4))
-
-    inner_base = inner // n_prime
-    rep_inner = inner % n_prime
-
-    lane = (outer % 8) * 4 + (inner % 4)
-
-    reg0 = (inner_base // 4) % kWidth
-    reg1 = outer % m_prime
-    reg2 = rep_inner
-
-    register = reg0 + kWidth * (reg1 + m_prime * reg2)
-    return lane, register
+for m, n in [(16, 8), (16, 16), (32, 32)]:
+    for row in range(m):
+        for col in range(n):
+            reg, lane = demapper(row, col, m=m, n=n)
+            assert mapper(reg, lane, m=m, n=n) == (row, col)
 ```
 
-Running `demapper` across the 16×16 accumulator viewport prints the lane/register assignments for each row. You should see the familiar Hopper-style pattern where four consecutive columns belong to the same four-lane subgroup, and rows advance in steps of eight threads:
+For the 16×8 fragment, lane 5 holds `(1,2), (1,3), (9,2), (9,3)` in register order. The larger examples test repetitions of the same factors within a warp.
 
-```python
-kWidth, m, n = 8, 16, 16
-array = [[demapper(row, col, kWidth=kWidth, m=m, n=n) for col in range(n)]
-         for row in range(m)]
-
-def tie(row):
-    d = defaultdict(list)
-    for reg, lane in row:
-        d[reg].append(lane)
-    return [(r, d[r]) for r in sorted(d.keys())]
-
-for row, r in enumerate(array):
-    print(f"row {row:2d}", tie(r))
-```
-
-The output packs each row into eight-lane groups (`lane >> 2`) and shows how registers cycle every `kWidth` columns. This is a direct confirmation that our simplified `ctaLayout` reproduces the PTX accumulator expectations—exactly what you need before calling `invertAndCompose` to stitch the accumulator to shared-memory staging buffers.
 ## 3. Core API Detailed Guide
 
 This section walks through the core `LinearLayout` constructors and combinators, showing you how to build, manipulate, and apply layouts in practice, with extra commentary and quick sanity checks you can paste into your own code.
@@ -512,6 +493,10 @@ assert(L.apply({{S("lane"), 5}})[0].second == 0);
 
 **Optional parameter:** `outDimSize` lets you record the logical extent even though all values collapse to zero. This is useful when you later compose or invert the layout and need to track the full codomain.
 
+#### 3.1.3. `strided1D` — Shift by a Fixed Number of Bits
+
+For a power-of-two stride, `strided1D(8, 4, in, out)` maps `x` to `4 * x`. The output size is 32, but only multiples of four are reachable. The three bases are 4, 8 and 16.
+
 ### 3.2. Direct Construction from Basis Vectors
 
 When the helper constructors can't express your pattern (swizzles, MMA layouts, custom permutations), build the layout manually from basis vectors.
@@ -552,7 +537,7 @@ LinearLayout swizzle({
 // offset=17 → binary decomposition: 16 + 1
 auto result = swizzle.apply({{S("offset"), 17}});
 // L(17) = L(16) ⊕ L(1) = (1,0) ⊕ (0,1) = (1,1)
-assert(result == SmallVector{{S("dim0"), 1}, {S("dim1"), 1}});
+assert(result[0].second == 1 && result[1].second == 1);
 ```
 {% endraw %}
 
@@ -562,35 +547,28 @@ assert(result == SmallVector{{S("dim0"), 1}, {S("dim1"), 1}});
 friend LinearLayout operator*(LinearLayout inner, LinearLayout outer);
 ```
 
-`operator*` builds the **direct sum** of two layouts. Think of it as:
-- Concatenating the input spaces (inner inputs remain independent of outer inputs)
-- XOR-accumulating contributions to shared output dimensions
-
-**Rules of thumb:**
-1. **Input dimensions can overlap** — overlapping in-dims are merged; use disjoint dims when you want Cartesian products.
-2. **Shared output dimensions receive XOR contributions** from both operands.
-3. **The left operand is more minor** — its dimensions change faster.
+The product builds a **direct sum** over GF(2). For each shared input or output dimension, the left operand supplies the low bits and the right operand supplies the high bits. If the left output has size `s`, the combined coordinate is `left + s * right`. A missing dimension has size one. The two layouts must agree on the relative order of shared dimensions.
 
 **Example 1: Building a 2D identity**
 ```cpp
 auto L = LinearLayout::identity1D(4, S("lane"), S("dim1")) *
          LinearLayout::identity1D(8, S("register"), S("dim0"));
 
-// Inputs: (register, lane)  — register is minor, lane is major
-// Outputs: (dim0, dim1)
-// L(register=3, lane=2) = (dim0=3, dim1=2)
+// Inputs: (lane, register)  — lane is minor
+// Outputs: (dim1, dim0)
+// L(lane=2, register=3) = (dim1=2, dim0=3)
 ```
 
-**Example 2: Sharing an output dimension (XOR interaction)**
+**Example 2: Sharing an output dimension (bit concatenation)**
 {% raw %}
 ```cpp
 auto L1 = LinearLayout::identity1D(4, S("lane"), S("dim0"));
 auto L2 = LinearLayout::identity1D(8, S("register"), S("dim0"));
 auto L = L1 * L2;
 
-// Both contribute to dim0, so their outputs XOR:
-// L(lane=2, register=3) = (dim0 = 2 ⊕ 3 = 1)
-assert(L.apply({{S("lane"), 2}, {S("register"), 3}})[0].second == 1);
+// The lane occupies two bits, so shift the register by two:
+// L(lane=2, register=3) = (dim0 = 2 ⊕ (3 << 2) = 14)
+assert(L.apply({{S("lane"), 2}, {S("register"), 3}})[0].second == 14);
 ```
 {% endraw %}
 
@@ -599,11 +577,11 @@ assert(L.apply({{S("lane"), 2}, {S("register"), 3}})[0].second == 1);
 auto L = LinearLayout::zeros1D(4, S("lane"), S("dim1")) *
          LinearLayout::identity1D(8, S("register"), S("dim0"));
 
-// L(lane=?, register=5) = (dim0=5, dim1=0)
+// L(lane=?, register=5) = (dim1=0, dim0=5)
 // All lanes share dim1=0 (broadcast), but register contributes to dim0
 ```
 
-**Mental model:** Use `operator*` whenever two hardware dimensions co-exist at runtime (e.g., `register × lane`, `warp × block`). The result is a layout that maps the Cartesian product of inputs to (possibly XOR-ed) outputs.
+**Mental model:** Use `operator*` whenever two hardware dimensions co-exist at runtime (e.g., `register × lane`, `warp × block`). The result is a layout that maps the Cartesian product of inputs to outputs packed by dimension.
 
 ### 3.4. Function Composition — `compose`
 
@@ -616,7 +594,7 @@ LinearLayout compose(const LinearLayout &outer) const;
 Use `compose` when the **output** of one layout feeds directly into the **input** of another, creating a pipeline.
 
 **Requirements:**
-- `this`'s output dimensions must exactly match `outer`'s input dimensions (names and sizes)
+- `this`'s output dimensions must match `outer`'s input dimensions by name, in any order
 - `this->getOutDimSize(d) ≤ outer.getInDimSize(d)` for all output dimensions `d`
 
 **Example:**
@@ -682,6 +660,8 @@ Use `compose` when the **output** of one layout feeds directly into the **input*
 
 {% endraw %}
 
+The result reaches only rows 0–7 of the 32×32 tensor because the register input supplies just eight offset bits.
+
 **Why use `compose`?**
 - **Modularity:** Test `L1` and `L2` independently before stitching them together.
 - **Clarity:** Express multi-stage transformations (register → offset → tensor) explicitly in code.
@@ -699,19 +679,20 @@ This is the **workhorse function** for data layout conversions. It computes a la
 **Typical use case: Register → Shared Memory Store**
 
 ```cpp
-// Source layout: (register, lane, warp) → (dim0, dim1)
+// Source layout: (register, lane, warp, block) → (dim0, dim1)
 auto regLayout = blocked.toLinearLayout(shape);
 
 // Destination layout: (offset, block) → (dim0, dim1)
-auto sharedLayout = swizzledSharedToLinearLayout(shape, sharedAttr);
+auto sharedLayout = mlir::triton::gpu::toLinearLayout(shape, sharedAttr);
 
-// Conversion layout: (register, lane, warp) → (offset, block)
+// Conversion layout: (register, lane, warp, block) → (offset, block)
 auto cvt = regLayout.invertAndCompose(sharedLayout);
 
 // Meaning: "Which shared memory offset should (register=r, lane=l, warp=w) write to?"
 ```
 
 **Requirements:**
+- Both layouts must have the same output names.
 - `outer` must be **surjective** (cover all possible outputs)
 - `outer`'s codomain ≥ `this`'s codomain
 - `outer` can be **non-injective** (multiple inputs map to same output); the algorithm picks the smallest pre-image
@@ -719,20 +700,20 @@ auto cvt = regLayout.invertAndCompose(sharedLayout);
 **Detailed example:**
 {% raw %}
 ```cpp
-// 1) Register layout: thread 0, register 0 holds tensor[2,3]
-auto regLayout = toLinearLayout(blockedEncoding);
-assert(regLayout.apply({{S("register"),0}, {S("lane"),0}, {S("warp"),0}})
-       == SmallVector{{S("dim0"),2}, {S("dim1"),3}});
-
-// 2) Shared layout: offset 10 corresponds to tensor[2,3]
-auto memLayout = toLinearLayout(sharedEncoding);
-assert(memLayout.apply({{S("offset"),10}})
-       == SmallVector{{S("dim0"),2}, {S("dim1"),3}});
-
-// 3) Conversion: (register=0, lane=0, warp=0) → offset=10
+// Reuse the 64×16 blocked layout and the unswizzled shared layout from §1.1.
+SmallVector<int64_t> shape = {64, 16};
+auto regLayout = blocked.toLinearLayout(shape);
+auto memLayout = mlir::triton::gpu::toLinearLayout(shape, direct);
 auto cvt = regLayout.invertAndCompose(memLayout);
-assert(cvt.apply({{S("register"),0}, {S("lane"),0}, {S("warp"),0}})
-       == SmallVector{{S("offset"),10}});
+
+// register 5 contributes (2,1), lane 1 adds (0,2).
+auto inputs = llvm::SmallVector<std::pair<StringAttr, int32_t>>{
+    {S("register"), 5}, {S("lane"), 1}, {S("warp"), 0}, {S("block"), 0}};
+auto index = regLayout.apply(inputs);
+assert(index[0].second == 2 && index[1].second == 3);
+auto address = cvt.apply(inputs);
+assert(address[0].second == 35 && address[1].second == 0); // 2 * 16 + 3
+assert(memLayout.apply(address) == index);
 ```
 {% endraw %}
 
@@ -760,7 +741,8 @@ Feed integer inputs, get integer outputs. Perfect for:
 auto result = layout.apply({
   {S("register"), 3},
   {S("lane"), 5},
-  {S("warp"), 1}
+  {S("warp"), 1},
+  {S("block"), 0}
 });
 // result: {{S("dim0"), ...}, {S("dim1"), ...}}
 
@@ -794,7 +776,8 @@ Value warpId = getWarpId(rewriter, loc);
 auto offsets = applyLinearLayout(loc, rewriter, cvtLayout, {
   {S("register"), regId},
   {S("lane"), laneId},
-  {S("warp"), warpId}
+  {S("warp"), warpId},
+  {S("block"), b.i32_val(0)}
 });
 
 Value sharedOffset = offsets[0].second;  // MLIR Value representing offset

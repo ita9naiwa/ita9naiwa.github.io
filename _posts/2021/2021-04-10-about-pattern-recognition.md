@@ -14,13 +14,13 @@ mathjax: true
 
 
 ## 머신 러닝이 뭘 하는 걸까?
-이 장에서의 예시는, $\mathcal{X} = $ (키, 몸무게) 공간, $\mathcal{Y}=$ 생물학적 성별 = {남성, 여성}이라고 생각하면 좋다.
+이 장에서의 예시는, $\mathcal{X} =$ (키, 몸무게) 공간, $\mathcal{Y}=$ 생물학적 성별 = {남성, 여성}이라고 생각하면 좋다.
 $x$, $y$는 각각 $\mathcal{X}$, $\mathcal{Y}$의 한 원소를 말한다.
 
-Let define a concept $\mathcal{C}$ a family of measurable functions
+Let $\mathcal C$ be a family of conditional distributions.
 
 $$
-    \mathcal{C}: \mathcal{X} \rightarrow p(\mathcal{Y} \vert \mathcal{X})
+c\in\mathcal C,\quad c:x\mapsto p(\cdot\mid x)
 $$
 
 
@@ -29,10 +29,10 @@ Conept는 여러 가지일 수 있지만, "한 가지 문제"라고 생각하면
 그리고, hypothesis $\mathcal{H}$을 정의하자.
 
 $$
-    \mathcal{H}: \mathcal{X} \rightarrow y
+\mathcal H\subseteq\{h:\mathcal X\to\mathcal Y\}
 $$
 where somehow we can choose $h \in \mathcal{H}$.
-이를테면, $h = (w, b)$이고 , $h = \mathbb{I}[w^Tx+b > 100]$인 경우를 생각할 수 있다. 우리는 적당한 방법으로 $h$, 즉 $w, b$를 선택할 수 있어야 한다. 이 과정은 머신러닝에서는 fitting이라던가, learning이라던가, finding posterior라던가, burn-in이라던가, 암튼 여러 이름으로 부르는데, 아무튼..
+이를테면, $h = (w, b)$이고 , $h(x) = \mathbb{I}[w^Tx+b > 100]$인 경우를 생각할 수 있다. 우리는 적당한 방법으로 $h$, 즉 $w, b$를 선택할 수 있어야 한다. 이 과정은 머신러닝에서는 fitting이라던가, learning이라던가, finding posterior라던가, burn-in이라던가, 암튼 여러 이름으로 부르는데, 아무튼..
 
 > 이 글에서는.. 추가적으로 $\mathcal{H}$이 deterministic이라고 가정한다.실제로는 그렇지 않아도 괜찮을 뿐더러, 거의 모든 통계적 머신 러닝 방법은 $\mathcal{H}$가 확률 분포를 모델링한다.
 
@@ -43,7 +43,7 @@ where somehow we can choose $h \in \mathcal{H}$.
 **Risk, or Error $R$.**
 
 $$
-    R(h) = \mathop{\mathbb{E}}_{x'\in \mathcal{X}} \mathop{\mathbb{E}}_{y' \in p[y \vert x']}\left[\mathbb{I}(h(x') \neq c(x'))\right]
+R(h)=\mathbb E_{(X,Y)\sim p}\left[\mathbf 1\{h(X)\ne Y\}\right]
 $$
 
 **Empirical Error**
@@ -52,7 +52,7 @@ Empirical Error는 $\{(x_1, y_1), (x_2, y_2), \dots, (x_m, y_m)\}$을 관측했�
 > $y_i$는 확률분포 $c(x_i)$의 한 sample입니다.
 
 $$
-        \hat{R}(h) = \frac{1}{m} \sum_{i=1}^m \left[\mathbb{I}(x_i \neq y_i))\right]
+\hat R(h)=\frac1m\sum_{i=1}^m\mathbf 1\{h(x_i)\ne y_i\}
 $$
 
 ### 우리의 한계
@@ -65,18 +65,18 @@ $$
 
 Bayes Error가 만드는 가설 $h^*$를 정의할 수도 있다.
 $$
-    h_{\text{Bayes}}(x) = \text{argmax}_{x} c(x) = \text{argmax}_{x}([p(y_1 \vert x), p(y_2 \vert x), ..., ])
+h_{\text{Bayes}}(x)\in\arg\max_{y\in\mathcal Y} p(y\mid x)
 $$
 
-우리가 제거할 수 없는 Error는 Noise라고 부르고 $\text{Noise} = 1 - \frac{1}{m}r(h^*(x))$으로 정의한다.
+0–1 손실에서 제거할 수 없는 Error는 $\text{Noise}=R^*=1-\mathbb E_X[\max_y p(y\mid X)]$이다.
 
-노이즈가 큰 문제는 본질적으로 풀 수 없다. 노이즈가 크다는 것은 보통 $x$와 $y$의 관계가 없는 경우라고 생각하는데, 사실 꼭 그런 것만은 아니다. $y = $지구의 반지름이 1cm보다 큰 경우. 라고 했을 때, $x$가 어떤 공간에 놓여 있던간에, $y$는 참이므로... 뭐... 반례를 위한 반례지만 이런 경우도 생각할 수 있다.
+$X$와 $Y$가 독립이라도 $Y$가 항상 참이면 $R^*=0$이다. 반대로 모든 $x$에서 두 클래스의 조건부 확률이 각각 $1/2$라면 $R^*=1/2$이다.
 
 
 그래서 지금까지 왜 노이즈 얘기를 했냐면... 머신 러닝으로 어떤 문제를 푼다에 대한 얘기를 이제 할 수 있기 때문이다. 우리가 잘 하고 싶은 일은,
 
 $$
-    \mathcal{L} = \text{argmin}_h[R(h) - R^* \vert \mathcal{H}]
+\inf_{h\in\mathcal H}\mathcal L(h),\qquad \mathcal L(h)=R(h)-R^*
 $$인데, 이를 일반적으로 손실 함수, 혹은 오브젝티브라고 한다. $\mathcal{L}$의 바람직한 성질을 유지하면서 뭔가를 곱하거나 더해주거나 로그를 취하거나 지수를 취하거나 한 것도 다 손실 함수, 혹은 오브젝티브라고 부른다.
 
 이는 또 다시 이렇게 분리가 가능한데,
@@ -124,31 +124,31 @@ Estimation Error의 예시. $y = 1 + x \text{ mod }2$의 경우 linear regressio
 **Least Squares**
 $y = w^Tx$, where $w \in \mathbb{R}^d$.
 
-**Bayesian Linear Regression**
+**Gaussian Linear Regression**
 $y \sim \text{Normal}(y \vert  w^Tx, \sigma^2)$
 
 #### (2) 어떻게 오차를 표현할 것인지.
 Let $y \sim \text{Normal}(y \vert  w^Tx, \sigma^2)$.
-Then The likelihood $p(y_1, \dots, y_n)$ = $\prod_{i=1}^{m} \text{Normal}(y_i \vert  w^Tx, \sigma^2) \propto$
+For independent observations conditional on the inputs, the likelihood is
 
 $$
-    (\sigma^2)^{-n/2} \exp\left[-\frac{1}{2\sigma^2} \sum_{i=1}^m (y-w^Tx)^2 \right]
+p(y_{1:m}\mid X,w,\sigma^2)=(2\pi\sigma^2)^{-m/2}\exp\left[-\frac{1}{2\sigma^2}\sum_{i=1}^m(y_i-w^Tx_i)^2\right]
 $$
 
 Take a log to the previous equation yields
 
 $$
-    -\frac{n}{2} \log( \sigma^2 ) + -\frac{1}{2\sigma^2} \sum_{i=1}^m (y-w^Tx)^2
+-\frac m2\log(2\pi\sigma^2)-\frac{1}{2\sigma^2}\sum_{i=1}^m(y_i-w^Tx_i)^2
 $$
 
 Let us treat $\sigma^2$ as a constant and just leave terms related to $w$ gives us
 
 $$
-  \text{Maximize } -\sum_{i=1}^m (y-w^Tx)^2
+  \text{Maximize } -\sum_{i=1}^m (y_i-w^Tx_i)^2
 $$ or equivalently,
 
 $$
-    \text{Minimize }  \sum_{i=1}^m (y-w^Tx)^2
+    \text{Minimize }  \sum_{i=1}^m (y_i-w^Tx_i)^2
 $$
 
 #### (3) 오차를 어떻게 줄일 것인지.
@@ -156,11 +156,11 @@ $$
 
 **3-1 Gradient Descent**
 
-$w \leftarrow w - \lambda \frac{\partial}{\partial w}\sum_{i=1}^m (y-w^Tx)^2$
+$w \leftarrow w - \lambda \frac{\partial}{\partial w}\sum_{i=1}^m (y_i-w^Tx_i)^2$
 
 **3-2 Least Ssquare**
 
-Let $w$ be a solution of the equation $\frac{\partial}{\partial w} \sum_{i=1}^m (y-w^Tx)^2 = 0$.
+Let $w$ be a solution of the equation $\frac{\partial}{\partial w} \sum_{i=1}^m (y_i-w^Tx_i)^2 = 0$.
 
 
 

@@ -18,13 +18,13 @@ It would be good to fill the embedding space with a similar density of embedding
 So [1] Proposed the following objective.
 
 $$
-    L_\text{DeCov} = \frac{1}{2}(\vert \vert C \vert \vert_F - \vert \vert diag(C) \vert \vert_2^2 )
+L_{\text{DeCov}}=\tfrac12(\lVert C\rVert_F^2-\lVert\operatorname{diag}(C)\rVert_2^2)
 $$
 
 $C$ is empirical covariance among feature vectors, or embeddings, defined as
 
 $$
-    \{C_{i, j}\} = \frac{1}{\vert V \vert} \sum_{v \in V}(v_i - \mu_i)(v_j - \mu_j)
+    C_{i, j} = \frac{1}{\vert V \vert} \sum_{v \in V}(v_i - \mu_i)(v_j - \mu_j)
 $$
 
 where $\mu = \frac{1}{\vert V\vert }\sum_{v \in V} v$
@@ -49,8 +49,7 @@ I came up with a simple idea. We can't approximate the covariance matrix, but we
 1. We want to spread embeddings in the range of the embedding mappings.
 2. The range of embedding space is bounded in CML modeling such that $\vert\vert v \vert\vert_2 \leq 1$
 
-Cogswell Loss attempts to distribute embeddings in equal density in the range by making their correlation zero.
-
+DeCov penalizes off-diagonal covariances. Zero covariance alone does not imply uniformity or independence.
 First, consider the ideal case,
 
 If embeddings are identically distributed in the range,
@@ -60,14 +59,9 @@ $$
     D = \mathbb{E}_{p_1}\mathbb{E}_{p_2}[\text{distance}(p_1, p_2)]
 $$
 
-where, $p_1$ and $p_2$ is drawn from in the unit hypersphere i.i.d fashion.
+Here $p_1$ and $p_2$ are independent uniform draws from the unit ball. The value $36/35$ applies in three dimensions. For other dimensions we can estimate $D$ by sampling.
 
-$D$ is $36/35$ [I found the answer in Quora](https://www.quora.com/What-is-the-average-distance-between-two-random-points-in-a-sphere#:~:text=The%20surface%20distance%20between%202,pi%20radians%20equals%20360%20degrees)
-
-For logics, the converse of "if A then B" does not usually hold if "if A then B" holds. However, in the probability world, we can say that P(A \vert B) is high, then P(B \vert A) will be high too.
-
-
-So, at least we can regularize the distances of embeddings towards $ D $. Then, we'll have more chances to get those embeddings less correlated and identically distributed. This can be done by minimizing below.
+My idea was to regularize pairwise distances towards $D$. The squared deviation is
 $$
     \vert \vert D - \text{distance}(v_1, v_2) \vert \vert_2^2
 $$ However, distance involves square root calcuation that makes calculating gradient descent clumsy, thus instead I used
@@ -75,9 +69,9 @@ $$
 L =  \text{abs}(D^2 - \text{distance}(v_1, v_2)^2)
 $$
 
-This regularizer can be easily implemented, and the gradient is:
+For Euclidean distance, away from $\|v_1-v_2\|_2=D$, the gradient is
 $$
-\frac{\partial L}{\partial v_1} = \text{sign}(D^2- \text{distance}(v_1, v_2))[2 \text{distance}(v_1, v_2)\frac{\partial \text{distance}(v_1, v_2)}{\partial v_1}]
+\nabla_{v_1} L = 2\operatorname{sign}(\lVert v_1-v_2\rVert_2^2-D^2)(v_1-v_2)
 $$
 
 I implemented this with Implicit library and tested on ML-1M dataset and found that about 6\% of performance gain was achieved.

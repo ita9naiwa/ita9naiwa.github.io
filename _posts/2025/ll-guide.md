@@ -108,12 +108,12 @@ L(a) = (a₁ × B₁) ⊕ (a₂ × B₂) ⊕ ... ⊕ (aₘ × Bₘ)
 ```
 = (열1 × 0) ⊕ (열2 × 1) ⊕ (열3 × 1) ⊕ (열4 × 0)
 
-= |0|     |1|     |0|     |0|
+= |0|     |0|     |0|     |0|
   |0|  ⊕  |1|  ⊕  |1|  ⊕  |0|
   |0|     |0|     |1|     |0|
   |0|     |0|     |1|     |0|
 
-= |1|     |0|
+= |0|     |0|
   |1|  ⊕  |1|
   |0|     |1|
   |0|     |1|
@@ -126,7 +126,7 @@ L(a) = (a₁ × B₁) ⊕ (a₂ × B₂) ⊕ ... ⊕ (aₘ × Bₘ)
 
 ### 2.4 정수로 표현하기
 
-비트 벡터를 정수로 압축하면 더 간결합니다:
+각 열의 맨 위 원소를 최하위 비트로 두고 정수로 읽습니다. 위 행렬은 마지막 두 행이 같고 랭크가 3이므로 가능한 출력은 8개입니다.
 
 ```
 행렬:  | 1  2  14  12 |  (각 열을 비트로 해석한 정수)
@@ -142,7 +142,7 @@ L(a) = (a₁ × B₁) ⊕ (a₂ × B₂) ⊕ ... ⊕ (aₘ × Bₘ)
 ```
 
 **핵심 통찰:**
-- 입력 `a = 6 = 0b0110`에서 설정된 비트는 2번, 3번 위치
+- 입력 `a = 6 = 0b0110`에서 설정된 비트는 오른쪽에서 두 번째와 세 번째
 - 2번 기저(`2`)와 3번 기저(`14`)를 XOR하면 결과가 나옵니다
 - 이것이 바로 Linear Layout의 작동 원리입니다!
 
@@ -152,7 +152,7 @@ L(a) = (a₁ × B₁) ⊕ (a₂ × B₂) ⊕ ... ⊕ (aₘ × Bₘ)
 
 ### 3.1 기저 벡터란?
 
-**기저는 2의 거듭제곱 입력에서의 함수 값입니다.**
+Triton에서 기저라고 부르는 값은 입력 표준기저의 상입니다. 이 값들은 서로 종속일 수도 있고 0일 수도 있습니다.
 
 **1D 예시:** 8-요소 레이아웃 `L(x)`
 - 기저 = `[L(1), L(2), L(4)]`
@@ -195,7 +195,7 @@ L(2, 0) = (2, 2)  ← thread 기저 2 (스위즐!)
 L(0,0) = L(1⊕1, 0⊕0) = L(1,0) ⊕ L(1,0) = (1,1) ⊕ (1,1) = (0,0)
 L(1,1) = L(1, 0⊕1) = L(1,0) ⊕ L(0,1) = (1,1) ⊕ (0,1) = (1,0)
 L(2,1) = L(2, 0⊕1) = L(2,0) ⊕ L(0,1) = (2,2) ⊕ (0,1) = (2,3)
-L(3,3) = L(1⊕2, 1⊕2) = L(1,1) ⊕ L(2,2) = ...
+L(3,3) = L(1,1) ⊕ L(2,2) = (1,0) ⊕ (2,0) = (3,0)
 ```
 
 **결과 매핑 테이블:**
@@ -247,14 +247,14 @@ auto result = swizzled.apply({{kThread, 3}, {kWarp, 2}});
 #### 레지스터 분산 레이아웃 (Distributed Layout)
 ```
 "register" → 한 쓰레드가 보유한 여러 레지스터 요소의 인덱스
-"lane"     → 워프 내 쓰레드 ID (0~31 for NVIDIA, 0~63 for AMD)
+"lane"     → 워프 내 쓰레드 ID (0~31 for NVIDIA, 0~31 or 0~63 for AMD)
 "warp"     → CTA 내 워프 ID
 "block"    → 클러스터 내 블록(CTA) ID
 ```
 
 **예시: BlockedEncodingAttr 변환**
 ```cpp
-// sizePerThread=[4,2], threadsPerWarp=[8,4], warpsPerCTA=[2,2]
+// shape=[64,16], 단일 CTA, sizePerThread=[4,2], threadsPerWarp=[8,4], warpsPerCTA=[2,2]
 auto layout = BlockedEncodingAttr::get(...);
 auto ll = layout.toLinearLayout(shape);
 
@@ -298,7 +298,7 @@ auto ll = swizzledSharedToLinearLayout(shape, shared);
 ### 4.3 차원 순서와 Reshape
 
 차원들은 **minor-to-major 순서**를 가집니다:
-- 첫 번째 차원이 가장 minor (메모리에서 가장 빠르게 변함)
+- 첫 번째 차원이 가장 minor (flatten한 인덱스의 하위 비트를 차지함)
 - 마지막 차원이 가장 major
 
 **reshape 시 중요:**
@@ -414,18 +414,16 @@ friend LinearLayout operator*(LinearLayout inner, LinearLayout outer);
 **의미:** Direct sum (직합) - 두 레이아웃을 독립적으로 결합
 
 **규칙:**
-1. 입력 차원이 겹치지 않으면: 두 입력 공간의 직합
-2. 출력 차원이 겹치면: 동일 출력에 함께 기여
-3. 순서: `inner` 차원이 더 minor
+1. 같은 이름의 차원은 왼쪽 비트를 하위에, 오른쪽 비트를 상위에 둡니다.
+2. 왼쪽 출력 차원의 크기가 s라면 결합된 값은 left + s × right입니다.
+3. 공통 차원의 상대적인 순서는 양쪽에서 같아야 합니다.
 
 **예시 1: 2D 항등 만들기**
 ```cpp
 auto L = LinearLayout::identity1D(4, S("lane"), S("dim1"))
        * LinearLayout::identity1D(8, S("register"), S("dim0"));
 
-// 입력: (register, lane)
-// 출력: (dim0, dim1)
-// L(reg=3, lane=2) = (dim0=3, dim1=2)
+// L(lane=2, register=3) = (dim1=2, dim0=3)
 ```
 
 **예시 2: 출력 차원 공유**
@@ -434,8 +432,7 @@ auto L1 = LinearLayout::identity1D(4, S("lane"), S("dim0"));
 auto L2 = LinearLayout::identity1D(8, S("register"), S("dim0"));
 auto L = L1 * L2;
 
-// L(lane=2, register=3) = (dim0 = 2 ⊕ 3 = 1)
-// 두 입력이 같은 출력 차원에 XOR로 결합됨
+// L(lane=2, register=3) = (dim0 = 2 ⊕ (3 << 2) = 14)
 ```
 
 **예시 3: 브로드캐스트와 결합**
@@ -443,7 +440,7 @@ auto L = L1 * L2;
 auto L = LinearLayout::zeros1D(4, S("lane"), S("dim1"))
        * LinearLayout::identity1D(8, S("register"), S("dim0"));
 
-// L(lane=?, register=5) = (dim0=5, dim1=0)
+// L(lane=?, register=5) = (dim1=0, dim0=5)
 // lane 값과 무관하게 dim1은 항상 0
 ```
 
@@ -497,20 +494,14 @@ auto cvt = regLayout.invertAndCompose(memLayout);
 
 **예시 시나리오:**
 ```cpp
-// 1) 레지스터 분산: thread 0의 reg 0이 tensor[2,3]을 보유
-auto regLayout = toLinearLayout(blockedEncoding);
-assert(regLayout.apply({{S("register"),0}, {S("lane"),0}, {S("warp"),0}})
-       == {{S("dim0"),2}, {S("dim1"),3}});
-
-// 2) Shared 메모리: offset 10이 tensor[2,3] 위치
-auto memLayout = toLinearLayout(sharedEncoding);
-assert(memLayout.apply({{S("offset"),10}})
-       == {{S("dim0"),2}, {S("dim1"),3}});
-
-// 3) 변환: thread 0, reg 0은 offset 10에 저장해야 함
+// 4×4 텐서에서 lane은 행, register는 열을 선택합니다.
+auto regLayout = LinearLayout::identity1D(4, S("lane"), S("dim0")) *
+                 LinearLayout::identity1D(4, S("register"), S("dim1"));
+auto memLayout = LinearLayout::identity1D(4, S("offset"), S("dim1")) *
+                 LinearLayout::identity1D(4, S("offset"), S("dim0"));
 auto cvt = regLayout.invertAndCompose(memLayout);
-assert(cvt.apply({{S("register"),0}, {S("lane"),0}, {S("warp"),0}})
-       == {{S("offset"),10}});
+// (2,3)의 행 우선 offset은 2*4+3 = 11입니다.
+assert(cvt.apply({{S("lane"),2}, {S("register"),3}})[0].second == 11);
 ```
 
 ### 5.6 형태 변환
@@ -539,9 +530,9 @@ LinearLayout reshapeIns(
 차원을 재구성. 먼저 flatten 후 unstack.
 
 ```cpp
-auto reshaped = layout.reshapeIns({
+auto reshaped = flat.reshapeIns({
   {S("register"), 8},
-  {S("lane"), 32}
+  {S("lane"), 8}
 });
 ```
 
@@ -615,14 +606,14 @@ auto offsets = applyLinearLayout(loc, rewriter, cvt, {
 // 쓰레드 3: 요소 [3,7,11,15,19,23,27,31]
 
 auto layout =
-  LinearLayout::identity1D(8, S("register"), S("dim0")) *
-  LinearLayout::strided1D(4, 1, S("lane"), S("dim0"));
+  LinearLayout::identity1D(4, S("lane"), S("dim0")) *
+  LinearLayout::identity1D(8, S("register"), S("dim0"));
 
 // 검증
-assert(layout.apply({{S("register"),0}, {S("lane"),0}}) == {{S("dim0"),0}});
-assert(layout.apply({{S("register"),1}, {S("lane"),0}}) == {{S("dim0"),4}});
-assert(layout.apply({{S("register"),0}, {S("lane"),1}}) == {{S("dim0"),1}});
-assert(layout.apply({{S("register"),2}, {S("lane"),3}}) == {{S("dim0"),11}});
+assert(layout.apply({{S("register"),0}, {S("lane"),0}})[0].second == 0);
+assert(layout.apply({{S("register"),1}, {S("lane"),0}})[0].second == 4);
+assert(layout.apply({{S("register"),0}, {S("lane"),1}})[0].second == 1);
+assert(layout.apply({{S("register"),2}, {S("lane"),3}})[0].second == 11);
 ```
 
 **설명:**
@@ -639,32 +630,17 @@ assert(layout.apply({{S("register"),2}, {S("lane"),3}}) == {{S("dim0"),11}});
 - warpsPerCTA = [2, 2]: CTA당 4 워프
 
 ```cpp
-// 1) Register 레이아웃: 2×2 블록
-auto regLayout =
-  LinearLayout::identity1D(2, S("register"), S("dim0")) *
-  LinearLayout::identity1D(2, S("register"), S("dim1"));
-
-// 2) Lane 레이아웃: 4×4 블록
-auto laneLayout =
-  LinearLayout::strided1D(4, 2, S("lane"), S("dim0")) *  // stride=2
-  LinearLayout::strided1D(4, 2, S("lane"), S("dim1"));   // stride=2
-
-// 3) Warp 레이아웃: 2×2 블록
-auto warpLayout =
-  LinearLayout::strided1D(2, 8, S("warp"), S("dim0")) *  // stride=8
-  LinearLayout::strided1D(2, 8, S("warp"), S("dim1"));   // stride=8
-
-// 4) 결합
-auto layout = regLayout * laneLayout * warpLayout;
-
-// 검증: lane=5(=0b0101), register=2(=0b10)
-// dim0: reg_contrib=0, lane_contrib=2×1=2, warp_contrib=0 → 2
-// dim1: reg_contrib=2, lane_contrib=2×0=0, warp_contrib=0 → 2
-assert(layout.apply({
-  {S("register"), 2},
-  {S("lane"), 5},
-  {S("warp"), 0}
-}) == {{S("dim0"), 2}, {S("dim1"), 2}});
+// order={1,0}이므로 각 단계에서 dim1이 먼저 변합니다.
+auto tile = [&](int size, StringAttr in) {
+  return LinearLayout::identity1D(size, in, S("dim1")) *
+         LinearLayout::identity1D(size, in, S("dim0"));
+};
+auto layout = (tile(2, S("register")) * tile(4, S("lane")) *
+               tile(2, S("warp"))).transposeOuts({S("dim0"), S("dim1")});
+// register=2 → (1,0), lane=5 → (2,2)
+auto index = layout.apply({
+  {S("register"), 2}, {S("lane"), 5}, {S("warp"), 0}});
+assert(index[0].second == 3 && index[1].second == 2);
 ```
 
 **BlockedEncodingAttr 자동 변환:**
@@ -679,19 +655,19 @@ auto blocked = BlockedEncodingAttr::get(
 );
 
 auto layout = blocked.toLinearLayout({16,16});
-// 위의 수동 구성과 동일한 결과
+// block=0으로 고정하면 위 수동 구성과 같은 좌표를 얻습니다.
 ```
 
 ### 6.3 예제 3: Shared Memory Swizzle
 
-**시나리오:** 128×32 shared 메모리, 128-byte swizzle
+**시나리오:** 128×32 FP32 배열, 한 행의 크기는 128바이트
 
 ```cpp
 int numRows = 128;
 int numCols = 32;  // FP32 기준
 int vec = 8;       // 8 요소 = 32 bytes
 int perPhase = 4;  // 4 rows per phase
-int maxPhase = 8;  // 8 phases
+int maxPhase = 4;  // 한 행에 8개짜리 그룹이 4개
 
 // 기저 구성
 std::vector<std::vector<int>> bases2D;
@@ -712,9 +688,9 @@ LinearLayout swizzled({
   {S("offset"), bases2D}
 }, {S("dim0"), S("dim1")});
 
-// 예: offset=17 (row=4, col=1)
-// row 기저: row=4 → phase=4/4%8=1, swizzle=8×1=8
-// L(offset=17) = L(16) ⊕ L(1)
+// offset=129 (row=4, col=1)
+// phase=4/4%4=1, swizzle=8×1=8
+// L(offset=129) = L(128) ⊕ L(1)
 //              = (4, 8) ⊕ (0, 1)
 //              = (4, 9)
 ```
@@ -882,9 +858,8 @@ actualCol = baseCol ⊕ colSwizzle
 ```
 
 **뱅크 충돌 회피 원리:**
-- Shared 메모리는 32개 뱅크 (NVIDIA) 또는 64개 뱅크 (AMD)
-- 같은 row의 연속된 요소들이 다른 뱅크에 분산되도록 swizzle
-- `vec` 크기의 그룹이 phase마다 회전
+- 행마다 열 그룹의 인덱스에 phase를 XOR합니다.
+- 충돌이 줄어드는지는 같은 명령에서 각 lane이 접근하는 주소에 달려 있습니다.
 
 ### 7.4 NVMMASharedEncodingAttr 변환 (Hopper)
 
@@ -994,12 +969,12 @@ LinearLayout makeCgaLayout(CTALayoutAttr layout) {
 // CTAsPerCGA = [2, 4], CTASplitNum = [2, 2], CTAOrder = [1, 0]
 //
 // dim0: split=2, total=2 → 완전 분산
-//   block 0 → dim0 위치 0
-//   block 1 → dim0 위치 1
+//   block 0~3 → dim0 위치 0
+//   block 4~7 → dim0 위치 1
 //
 // dim1: split=2, total=4 → 부분 분산 + 복제
-//   block 0,2 → dim1 위치 0
-//   block 1,3 → dim1 위치 1
+//   block 0,2,4,6 → dim1 위치 0
+//   block 1,3,5,7 → dim1 위치 1
 ```
 
 ---
@@ -1170,36 +1145,21 @@ Value getSharedMemoryMMAOperand(
 
 ### 9.1 Bank Conflict 분석
 
-**Shared 메모리 뱅크:**
-- NVIDIA: 32개 뱅크, 4-byte 단위
-- AMD: 64개 뱅크, 4-byte 단위
+NVIDIA에서 한 워프가 정렬된 FP32 값을 lane당 하나씩 읽는 경우를 보겠습니다. 한 번의 요청에서 같은 뱅크의 서로 다른 32비트 워드를 읽으면 충돌합니다. 같은 워드를 읽는 경우에는 브로드캐스트가 가능합니다.
 
-**충돌 조건:** 동일 워프의 여러 쓰레드가 같은 뱅크의 다른 주소 접근
-
-**LinearLayout으로 검증:**
 ```cpp
-bool hasNoBankConflicts(const LinearLayout &layout) {
-  // 1) Layout을 (lane, offset) → (dim0, dim1)으로 제한
-  auto laneToTensor = layout.sublayout({S("lane")}, {...});
-
-  // 2) 역변환: (dim0, dim1) → lane
-  auto tensorToLane = laneToTensor.invert();
-
-  // 3) Shared offset → bank 매핑
-  // bank = (offset % numElements) % numBanks
-  auto offsetToBank = LinearLayout::identity1D(
-    numElements, S("offset"), S("bank")
-  ).reshapeOuts({{S("bank"), numBanks}});
-
-  // 4) (dim0,dim1) → offset (shared layout)
-  auto tensorToOffset = sharedLayout.invert();
-
-  // 5) 합성: (dim0,dim1) → lane, (dim0,dim1) → offset → bank
-  auto tensorToLaneBank = tensorToLane * (tensorToOffset.compose(offsetToBank));
-
-  // 6) Lane → bank 매핑이 단사(injective)인지 확인
-  // 즉, 다른 lane은 다른 bank에 접근하는지
-  return tensorToLaneBank.sublayout({S("lane")}, {S("bank")}).isInjective();
+// 단일 CTA, 단일 block. offset의 단위는 FP32 원소입니다.
+auto cvt = regLayout.invertAndCompose(sharedLayout);
+std::map<int, int> words;
+bool conflict = false;
+for (int lane = 0; lane < 32; ++lane) {
+  auto addr = cvt.apply({{S("register"), reg}, {S("lane"), lane},
+                         {S("warp"), warp}, {S("block"), 0}});
+  int word = addr[0].second;
+  int bank = word % 32;
+  auto [it, inserted] = words.emplace(bank, word);
+  if (!inserted && it->second != word)
+    conflict = true;
 }
 ```
 
@@ -1572,7 +1532,7 @@ auto r2 = r.reshapeIns({{S("x"), 8}, {S("y"), 4}});
 - 원하는 flatten 순서가 아니면 먼저 transpose
 
 ```cpp
-// (register:4, lane:8)을 lane-major로 flatten하려면:
+// (register:4, lane:8)을 lane을 minor 차원으로 flatten하려면:
 auto t = layout.transposeIns({S("lane"), S("register")});
 auto f = t.flattenIns();
 // lane이 더 빠르게 변함
@@ -1580,9 +1540,9 @@ auto f = t.flattenIns();
 
 ### Q7: LinearLayout을 직접 수정할 수 있나?
 
-**답: 불가능 (Immutable)**
+**변환 함수의 반환값을 확인하세요.**
 
-모든 LinearLayout 변환 함수는 새 객체를 반환합니다 (`[[nodiscard]]`).
+`*=`는 좌변을 갱신합니다. `transposeOuts`는 새 객체를 반환합니다 (`[[nodiscard]]`).
 
 ```cpp
 // 잘못된 예

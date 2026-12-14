@@ -19,7 +19,7 @@ The goal of this post is to provide conceptual understanding of FlashAttention f
 
 ```python
 # a = log(a)
-a = [0, 1, 2, ..., 99]
+a = list(range(1, 101))
 for i in range(100):
     a[i] = log(a[i])
 ```
@@ -42,8 +42,8 @@ This kind of `Reduction` is somewhat parallelizable, but with some constraints.
 Place a mutex on  `s` allowing only one thread to write to `s` at a time. If computation per thread is large, it would be useful but for a simple sum it can be inefficient.
 
 - Parallelization approach 2
-It employs some property of reduction operations's Associativitiy.
-`a + b + c d = ((a + b) + (c + d))`
+Addition is associative in exact arithmetic. Floating-point rounding can change the result.
+`a + b + c + d = ((a + b) + (c + d))`
 
 - Realization 1
 ```
@@ -113,7 +113,7 @@ multiple score modification can be applied. For example, it's common to apply bo
 1. softmax
 1. matmul
 
-For simplicity, we omit `score_mod` in examples below. It's relatively to apply score modification since they're elementwise function and can run in parallel easily.
+Assume finite scores and at least one key per query in the pseudocode. For simplicity, we omit `score_mod` in examples below. It's relatively to apply score modification since they're elementwise function and can run in parallel easily.
 
 ### matmul
 
@@ -125,10 +125,10 @@ Matrix Multiplication, as you know, is presented in `3-nested loops`
 - `C: M by N` matrix
 
 ```python
-    for i in 1 ... M: # Parallel Loop
-        for j in 1 ... N: # Parallel Loop
+    for i in range(M): # Parallel Loop
+        for j in range(N): # Parallel Loop
             C[i][j] = 0
-            for k in 1 ... K: # Reduction Loop
+            for k in range(K): # Reduction Loop
                 C[i][j] += A[i][k] * B[k][j]
 ```
 
@@ -136,8 +136,8 @@ or, it can be written `sum of outer products`.
 
 ```python
     C[:][:] = 0
-    for i in 1 ... M: # Reduction Loop
-        C += outerProduct(A[:][i], B[i][:])
+    for k in range(K): # Reduction Loop
+        C += outerProduct(A[:, k], B[k, :])
 ```
 
 To me, at first glimpse, this `sum-of-outer-products` view looks strange, but it offers tiling and cache friendly optimizations. For example, we can split C into 4 subblocks and perform matmul in smaller tiles (more cache hit against C and A, B). Further decomposing `outerProduct` is somewhat implementation detail and also related to the outer reduction loop. In the rest of this post, we use `sum-of-outer-products` view of matrix multiplication. How inner `outerProduct` is decomposed is omitted, otherwise mentioned.
@@ -149,10 +149,10 @@ To me, at first glimpse, this `sum-of-outer-products` view looks strange, but it
     n = len(v)
     s = 0
     y = [0 for _ in range(n)]
-    for i in 1 ... n: # Reduction Loop
-        y_i = exp(v_i)
-        s += y_i
-    for i in 1 ... n: # Parallel Loop
+    for i in range(n): # Reduction Loop
+        y[i] = exp(v[i])
+        s += y[i]
+    for i in range(n): # Parallel Loop
         y[i] = y[i] / s
     return y
 ```
@@ -162,20 +162,22 @@ While straightforward, this can overflow if exp(v[i]) is large.
 
 #### safeSoftmax
 
-`exp(v)` can be really large. `Max<FP16>() ~= 65504` and `log(65504) ~= 4.81`, so overflow can occur very easily. One solution is to bound `exp` function by `exp(v - max(v))`.
+`exp(v)` can be really large. `Max<FP16>() ~= 65504` and `ln(65504) ~= 11.09`, so overflow can occur very easily. One solution is to bound `exp` function by `exp(v - max(v))`.
 
 `safeSoftmax(v)`
 ```python
+    n = len(v)
+    y = [0] * n
     m = -inf
-    for i in 1 ... n: # Reduction Loop
+    for i in range(n): # Reduction Loop
         m = max(m, v[i])
 
     s = 0
-    for i in 1 ... n: # Reduction Loop
+    for i in range(n): # Reduction Loop
         y[i] = exp(v[i] - m)
         s += y[i]
 
-    for i in 1 ... n: # Parallel Loop
+    for i in range(n): # Parallel Loop
         y[i] = y[i] / s
 
     return y
@@ -188,16 +190,12 @@ Proposed in https://arxiv.org/abs/1805.02867, FastSafeSoftmax merges two loop bl
 
 `fastSafeSoftmax(v)`
 ```python
-    m = -inf # n sized array
-    d = 0    # n sized array
-    for i in 1 ... n: # Reduction Loop
-        # Each chunk calculates:
-        m[i] = max(m[i - 1], x[i])
-        d[i] = d[i - 1] * exp(m[i - 1] - m[i]) + exp(x[i] - m[i])
-        # m[n - 1], d[n - 1] are reduced finally
-
-    for i in 1 ... n: # Parallel Loop
-        y[i] = exp(x[i] - m[n - 1]) / d[n - 1]
+    m, d = -inf, 0
+    for x in v:
+        new_m = max(m, x)
+        d = d * exp(m - new_m) + exp(x - new_m)
+        m = new_m
+    y = [exp(x - m) / d for x in v]
     return y
 ```
 
@@ -215,142 +213,65 @@ I just assume here that readers know basic semantics of Attention.
 ```python
     P = Q @ K.T # M by K_2 matrix
         # - unnormalized weights over K_2 candidates
-    S = M by K_2 matrix
-    for i in 1 ... m: # Parallel loop
+    S = np.empty_like(P)
+    for i in range(M): # Parallel loop
         S[i][:] = softmax(P[i][:])
     O = S @ V
     return O
 ```
 
-Let's decompose Softmax Operation, as mentioned above.
+Let's decompose the softmax operation. For each row, keep only the running maximum and the normalizer. This version still materializes both the scores and probabilities.
 
 ```python
-    # loop block 1
-    P = Q @ K.T # M by K_2 matrix
-        # - unnormalized weights over K_2 candidates of M queries
-
-    S = 0 # M by K_2 matrix initialized by zeros
-          # - normalized weights over K_2 candidates of M queries
-
-    # loop block 2
-    for i in 1 ... M: # Parallel loop
-        m = -inf # size of M by K_2 array
-        d = 0    # size of M by K_2 array
-        for j in 1 ... K_2: # Reduction Loop
-            # Each chunk calculates:
-            m[i][j] = max(m[i][j - 1], P[i][j])
-            d[i][j] = d[i][j - 1] * exp(m[i][j-1] - m[i][j]) + exp(P[i][j] - m[i][j])
-        # m[i][K_2 - 1], d[i][K_2 - 1] are final value generated by this loop.
-
-    # loop block 3
-    for i in 1 ... M: # Parallel Loop
-        for j in 1 ... K_2: # Parallel Loop
-            S[i][j] = exp(P[i][j] - m[i][K_2 - 1]) / d[i][K_2 - 1]
-
-    # loop block 4
-    O = S @ V
-    return O
+def attention(Q, K, V):
+    P = Q @ K.T                                  # 1. scores
+    M, K_2 = P.shape
+    m = np.full(M, -np.inf)
+    d = np.zeros(M)
+    for i in range(M):                           # 2. row statistics
+        for j in range(K_2):
+            new_m = max(m[i], P[i, j])
+            d[i] = d[i] * np.exp(m[i] - new_m) + np.exp(P[i, j] - new_m)
+            m[i] = new_m
+    S = np.exp(P - m[:, None]) / d[:, None]     # 3. probabilities
+    return S @ V                                 # 4. weighted sum
 ```
 
 ### FlashAttention
 
-FlashAttention v1 merges loop blocks 2, 3, and 4. The idea is very similar to merging two reduction loops in `fastSafeSoftmax`. Concretely:
-
-
-```python
-    # loop block 1
-    P = Q @ K.T # M by K_2 matrix
-        # - unnormalized weights over K_2 candidates of M queries
-
-    S = 0 # M by K_2 matrix initialized by zeros
-          # - normalized weights over K_2 candidates of M queries
-
-    # loop block 2
-    for i in 1 ... M: # Parallel loop
-        m = -inf # size of M by K_2 array
-        d = 0    # size of M by K_2 array
-        for j in 1 ... K_2: # Reduction Loop
-            # Each chunk calculates:
-            m[i][j] = max(m[i][j - 1], P[i][j])
-            d[i][j] = d[i][j - 1] * exp(m[i][j-1] - m[i][j]) + exp(P[i][j] - m[i][j])
-        # m[i][K_2 - 1], d[i][K_2 - 1] are final value generated by this loop.
-
-    # loop block 3
-    for i in 1 ... M: # Parallel Loop
-        for j in 1 ... K_2: # Parallel Loop
-            S[i][j] = exp(P[i][j] - m[i][K_2 - 1]) / d[i][K_2 - 1]
-
-    # loop block 4
-    ## <- Before
-    O = S @ V
-```
-
-Let's see the loop block 2 first. The first parallel loop `for i in 1 ... M:` can be omitted, if we think as if we're using SIMD/SIMT operations. This is what we were already doing when viewing `outerProduct`.
-
-#### <- before
-```python
-# loop block 2
-for i in 1 ... M: # Parallel loop
-    m = -inf # size of M by K_2 array
-    d = 0    # size of M by K_2 array
-    for j in 1 ... K_2: # Reduction Loop
-        # Each chunk calculates:
-        m[i][j] = max(m[i][j - 1], P[i][j])
-        d[i][j] = d[i][j - 1] * exp(m[i][j-1] - m[i][j]) + exp(P[i][j] - m[i][j])
-    # m[i][K_2 - 1], d[i][K_2 - 1] are final value generated by this loop.
-```
-
-#### <- After
+First, merge steps 3 and 4. With the final maximum `m` and denominator `d` for each row, we can move the division outside the sum over keys.
 
 ```python
-# loop block 2
-    m = -inf # size of M by K_2 array
-    d = 0    # size of M by K_2 array
-    for j in 1 ... K_2: # Reduction Loop
-        # Each chunk calculates:
-        m[:][j] = max(m[:][j - 1], P[:][j])
-        d[:][j] = d[:][j - 1] * exp(m[:][j-1] - m[:][j]) + exp(P[:][j] - m[:][j])
-    # m[:][K_2 - 1], d[i][K_2 - 1] are final value generated by this loop.
+    ret = np.zeros((M, V.shape[1]))
+    for j in range(K_2):
+        ret += np.outer(np.exp(P[:, j] - m), V[j])
+    return ret / d[:, None]
 ```
 
-Then we go to the loop block 3 and 4. Actually What loop block 3 does is `S = exp(P - m) / d` and loop block 4 does is `S @ V`. We mathematically view this, and represent in a single loop block.
-```
-    S @ V =
-    (exp(P - m) / d) @ V
-    (exp(P - m) @ V)  / d
-```
+Now merge in step 2. The running maximum can increase when a key arrives. Every previous weight then changes by the same factor `exp(old_m - new_m)` within its row. Apply that factor to both the numerator and denominator before adding the new contribution.
 
-Then, $exp(P - m) @ V / d$ can be represented in
+We can also compute one score column at a time. This gives a NumPy version of the online recurrence for unscaled attention.
 
 ```python
-    # 3-4 merged block
-    ret = 0 # M by N Matrix
-    for i in 1 ... K_2: # Reduction Loop
-        ret += outerProduct(exp(P - m)[:][i], V[i][:])
-    return ret / d
+import numpy as np
+
+def online_attention(Q, K, V):
+    M = Q.shape[0]
+    m = np.full(M, -np.inf)
+    d = np.zeros(M)
+    O = np.zeros((M, V.shape[1]))
+    for j in range(K.shape[0]):
+        scores = Q @ K[j]
+        new_m = np.maximum(m, scores)
+        rescale = np.exp(m - new_m)
+        weight = np.exp(scores - new_m)
+        d = d * rescale + weight
+        O = O * rescale[:, None] + np.outer(weight, V[j])
+        m = new_m
+    return O / d[:, None]
 ```
 
-The core idea of fusing 3-4 merged block into the loop block 2 is that
-
-> While we are constructing `m`, `d`, we can use intermediate values of `m`, `d` and calculate partial outcome and run Reduction. So, our final Attention procedure is that:
-
-```python
-    # loop block 1
-    P = Q @ K.T # M by K_2 matrix
-                # - unnormalized weights over K_2 candidates of M queries
-    # 2-3-4 merged block
-    m = -inf # size of M by K_2 array
-    d = 0    # size of M by K_2 array
-    O = 0    # M by N Matrix
-    for j in 1 ... K_2: # Reduction Loop
-        # Each chunk calculates:
-        m[:][j] = max(m[:][j - 1], P[:][j])
-        d[:][j] = d[:][j - 1] * exp(m[:][j-1] - m[:][j]) + exp(P[:][j] - m[:][j])
-        O = O * exp(m[:][j - 1] - m[:][j]) + outerProduct(exp(P[:][j] - m[:][j]), V[j][:])
-    return O / d[:][K_2 - 1]
-```
-
-In practice, FlashAttention kernels break this loop into tile-sized chunks (in the sequence dimension) and also tile the outerProduct for GPU efficiency. The key insight is doing all computations in a single pass, reducing intermediate reads/writes and improving numerical stability by keeping values in higher-precision registers.
+In practice, FlashAttention kernels process tiles of queries and keys and keep the running statistics on chip. The full score and probability matrices never have to be written to HBM.
 
 ### Conclusion
 

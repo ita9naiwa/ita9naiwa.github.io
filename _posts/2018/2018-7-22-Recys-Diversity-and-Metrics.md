@@ -241,14 +241,14 @@ $p_i$는 개별 아이템이 추천될 확률이고, 추천 모델이 개별 아
 | C 모델이 추천한 횟수    | 0             | 0                   | 0                      | 10              |
 
 
-다시 toy data로 돌아가, 각 모델의 Entropy를 계산해 보자.
+아래에서는 상용로그를 쓴다. 다시 toy data로 돌아가, 각 모델의 Entropy를 계산해 보자.
 
 $$
-  \text{Entropy}(A) = -[(3/18)\log(3/18)+(5/18)\log(5/18)+(2/18)\log(2/18)+(8/18)\log(8/18)] = 0.54
+  \text{Entropy}(A) = -[(3/18)\log(3/18)+(5/18)\log(5/18)+(2/18)\log(2/18)+(8/18)\log(8/18)] \approx 0.55
 $$
 
 $$
-  \text{Entropy}(B) = -[(3/12)\log(3/12)+(3/12)\log(3/12)+(3/12)\log(3/12)+(3/12)\log(3/12)] = 0.60
+  \text{Entropy}(B) = -[(3/12)\log(3/12)+(3/12)\log(3/12)+(3/12)\log(3/12)+(3/12)\log(3/12)] \approx 0.60
 $$
 
 $$
@@ -274,21 +274,21 @@ Entropy를 기준으로 했을 때, B 모델이 A, C 모델보다 다양성이 �
 
 정의는 다음과 같다.
 $$
-  KL(P \mid Q) := \sum_i{p_i}\log(\frac{p_i}{q_i}) = -\text{Entropy}(P) + \text{Entropy}(P \mid Q)
+  KL(P \mid Q) := \sum_i{p_i}\log(\frac{p_i}{q_i}) = -\text{Entropy}(P) + H(P,Q)
 $$
 
-계산은 살짝 번거로우니 결과만 보여주면 다음과 같다.
+여기서 $H(P,Q)=-\sum_i p_i\log q_i$는 교차 엔트로피다. 계산은 살짝 번거로우니 결과만 보여주면 다음과 같다.
 
 $$
-  KL(A \mid O) := 0.21
-$$
-
-$$
-  KL(B \mid O) := 0.07
+  KL(A \mid O) \approx 0.22
 $$
 
 $$
-  KL(C \mid O) := 0.89
+  KL(B \mid O) \approx 0.07
+$$
+
+$$
+  KL(C \mid O) \approx 0.90
 $$
 
 

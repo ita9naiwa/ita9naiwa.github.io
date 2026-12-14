@@ -28,7 +28,7 @@ Logistic Matrix Factorization은 User $u$와 Item $i$가 interaction할 확률�
 
 
 $$
-    p(l_{ui} \vert x_u^Ty_i + b_u + b_i) = \text{sigmoid}(x_u^Ty_i + b_u + b_i)
+    p(l_{ui}=1 \vert x_u^Ty_i + b_u + b_i) = \text{sigmoid}(x_u^Ty_i + b_u + b_i)
 $$
 
 where $l_ui$ is the event the user $u$ interacts with the item $i$, $x_u$, $y_i$ are latent representation for user $u$, and item $i$. $b_u$, $b_i$ are usre, item bias, respectively.
@@ -42,29 +42,25 @@ where $l_ui$ is the event the user $u$ interacts with the item $i$, $x_u$, $y_i$
 또한 likelihood는 다음과 같은 형태를 띄게 된다.
 
 $$
-    \prod_i p(y_i)^{y_i}(1-p(y_i))^{1-y_i}
+\prod_i p_i^{y_i}(1-p_i)^{1-y_i},\quad p_i=\Pr(y_i=1)
 $$
 
 근데, 이 논문에서는 왜인지 likelihood를 다음과 같이 정의했다.
 
 $$
-    \prod_i p(y_i)^{c_i}(1-p(y_i))
+\prod_i p_i^{c_i}(1-p_i)
 $$
 
 $c_i$는 (WMF에도 존재하는)Confidence Term이다.
 
-> 이게 어떤 분포의 likelihood인지 조금 생각을 해 봤는데,
-> $y_i$는 $\text{Beta}(c_i+1, 2)$ 분포를 따르게 되는 것 같다.
-> 베타 분포는 값이 0과 1 사이에 존재하는 분포이다.
+> $p_i$의 함수로 보면 $p_i^{c_i}(1-p_i)$는 $\text{Beta}(c_i+1,2)$의 밀도에 비례한다.
 
 ![](https://upload.wikimedia.org/wikipedia/commons/thumb/f/f3/Beta_distribution_pdf.svg/540px-Beta_distribution_pdf.svg.png)
 
-왜 이렇게 정의한지 잘 이해가 가지 않는다. 아무튼 이런 식으로 유저가 아이템을 좋아할 만한 사건을 정의하면, $y_i$는 "유저가 아이템을 좋아한다"는 사건이 아니라, "유저가 아이템을 좋아하는 정도"이며, 이는 0과 1사이의 값을 갖는다는 식으로 생각할 수 있다.
-
-$y_i$를 유저 $u$가 아이템 $i$를 좋아하는 정도 $l_{ui}$로 바꿔 likelihood를 다시 한 번 표현해 보면 다음과 같다.
+유저 $u$가 아이템 $i$를 좋아할 확률을 $p_{ui}=\Pr(l_{ui}=1)$로 두고 likelihood를 다시 표현해 보면 다음과 같다.
 
 $$
-    \textbf{L}(D\vert X, Y, B_u, B_i)\prod_{u, i} p(l_{ui})^{c_{ui}}(1-p(l{ui}))
+\mathbf L(D\mid X,Y,B_u,B_i)=\prod_{u,i} p_{ui}^{c_{ui}}(1-p_{ui})
 $$
 
 where $X = [x_1, x_2, \cdots], Y = [y_1, y_2, \cdots], B_u = [b_{u1}, \cdots], B_i = [b_{i1}, \cdots]$
@@ -72,22 +68,22 @@ where $X = [x_1, x_2, \cdots], Y = [y_1, y_2, \cdots], B_u = [b_{u1}, \cdots], B
 likelihood에 log를 취한 후에, X, Y에 L2 regularization을 더해 주면 모델의 objective를 유도할 수 있다.
 
 $$
-    \log \textbf{L}(D|X,Y,B_u, B_i) = \\
-    \sum_{u,i}c_{ui}(r_{ui}) - (1 + c_{ui})\log(1 + \exp(r_{ui})) - \frac{\sigma_u}{2}2x_u^Tx_u -\frac{\sigma_i}{2}2y_i^Ty_i
+J=\sum_{u,i}\left[c_{ui}r_{ui}-(1+c_{ui})\log(1+\exp(r_{ui}))\right]
+-\frac{\lambda}{2}\left(\sum_u x_u^Tx_u+\sum_i y_i^Ty_i\right)
 $$
 
 where $r_{ui} =  x_u^Ty_i + b_u+b_i$
 
-$\sigma_u$와 $\sigma_i$를 $\lambda$로 놓고, $x_u$에 대해 gradient를 구하면 다음과 같다.
+두 regularization 계수를 $\lambda$로 놓고, $x_u$에 대해 gradient를 구하면 다음과 같다.
 
 $$
-\frac{\partial}{\partial x_u} = \sum_i [c_{ui}y_i - \frac{(1+c_{ui})\exp(r_{ui})}{1 + \exp(r_{ui})}y_i -\lambda x_u]
+\nabla_{x_u}J = \sum_i [c_{ui}-(1+c_{ui})p_{ui}]y_i-\lambda x_u
 $$
 
 $b_u$에 대한 gradient도 비슷하다.
 
 $$
-\frac{\partial}{\partial x_b} = \sum_i [c_{ui} - \frac{(1+c_{ui})\exp(r_{ui})}{1 + \exp(r_{ui})}]
+\frac{\partial J}{\partial b_u} = \sum_i [c_{ui}-(1+c_{ui})p_{ui}]
 $$
 
 ($y_i$, $b_i$에 대한 gradient는 대칭적이므로 생략한다)
@@ -97,10 +93,10 @@ $$
 #### Approximating full loss using negative sampling
 Gradient를 Approximate하는 방법에 대해 제대로 설명이 안 되어 있어서 유도해봤다. 논문에서도 언급되어 있듯 모델이 그리 어렵지 않아 근사식을 유도하는 것도 어렵지는 않았다.
 
-위에서 정의된 Loss 함수는 일부 negative item을 선택하기 위해 딱 맞춰져 있는 것 같다. 이를 위해 Beta distribution을 사건의 확률로 가정한게 아닌가 싶다. Negative item만을 sampling하기 위해 $\frac{\partial}{\partial x_u}$을 풀어 써 보면 다음과 같다.
+위에서 정의된 Loss 함수는 일부 negative item을 선택하기 위해 딱 맞춰져 있는 것 같다. Negative item만을 sampling하기 위해 $\frac{\partial}{\partial x_u}$을 풀어 써 보면 다음과 같다.
 
 $$
-    \frac{\partial}{\partial x_u} = \sum_{i\in I^+}{c_{ui}y_i} - \sum_{i\in I^+}  \frac{c_{ui}\exp(r_{ui})}{1 + \exp(r_{ui})}y_i - \sum_{i\in I}  \frac{\exp(r_{ui})}{1 + \exp(r_{ui})}y_i
+    \nabla_{x_u}\log\mathbf L = \sum_{i\in I^+}{c_{ui}y_i} - \sum_{i\in I^+}  \frac{c_{ui}\exp(r_{ui})}{1 + \exp(r_{ui})}y_i - \sum_{i\in I}  \frac{\exp(r_{ui})}{1 + \exp(r_{ui})}y_i
 $$
 
 $I^+$은 유저의 interaction이 존재하는 아이템들, $I$는 전체 아이템셋을 말한다.
@@ -108,7 +104,7 @@ $I^+$은 유저의 interaction이 존재하는 아이템들, $I$는 전체 아�
 
 저기서 오른쪽 항의 마지막 텀인, $\sum_{i\in I}  \frac{\exp(r_{ui})}{1 + \exp(r_{ui})}y_i$을 보면, $i \in I$에서 하는 부분을 $\vert I' \vert << \vert I \vert$가 성립하는 $I'$에 대해서 sampling해도 괜찮을 것 같지 않은가?
 
-식을 간단히 바꿔 적어 보자.
+전체 합의 불편추정량이 필요하다면 $I$에서 균등하게 뽑은 부분집합 $I'$의 합에 $|I|/|I'|$을 곱해야 한다. 아래에서는 가중치를 바꾸지 않고 일부 항만 남긴다.
 
 **마지막 텀을 전체 아이템을 iterate하지 않고, 아이템의 서브셋에서 iterate하는 것으로 model의 time complexity를 다음과 같이 줄일 수 있다.**
 
