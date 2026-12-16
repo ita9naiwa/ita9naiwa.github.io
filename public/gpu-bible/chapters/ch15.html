@@ -14,11 +14,13 @@ class="chapter-title">Grouped GEMM for Mixture-of-Experts</span></h1>
 <p><em>Routing tokens and multiplying NVFP4 expert weights on
 Blackwell</em></p>
 <div class="chapterlead">
-<p>A router selects a few experts for each token. The model stores every
-expert’s weights, but the cost of a step depends on how many tokens
-reach each expert. During small-batch decode, a weight may be read from
-HBM for a single token. During prefill, many tokens can share that read,
-although uneven groups leave partially filled tiles.</p>
+<p>A token goes to experts 1 and 4. If the next token goes to the same
+pair, both tokens can share one read of each expert’s weights. If it
+goes to experts 2 and 3, we may need to read twice as many weights for
+exactly the same number of multiplies.</p>
+<p>During small-batch decode, an expert may see just one token. During
+prefill, many tokens can share a weight read, although uneven groups
+still leave partially filled tiles.</p>
 <p>On B300 (<code>sm_103a</code>), <code>NVFP4</code> reduces the weight
 footprint by about
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3.56</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">3.56\times</annotation></semantics></math>
@@ -72,8 +74,9 @@ counts products per output element.</p>
 <p>A dense feed-forward network (FFN) applies the same projections to
 every token. Doubling the intermediate width doubles both the parameter
 count and the projection work.</p>
-<p>A mixture of experts can increase these two quantities independently.
-The router chooses
+<p>A mixture of experts gives us two choices. How many feed-forward
+networks do we store, and how many do we run for one token? The router
+chooses
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
 of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>E</mi><annotation encoding="application/x-tex">E</annotation></semantics></math>
@@ -121,8 +124,9 @@ FLOPs per token. Each shared expert adds another
 weights and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>6</mn><mi>H</mi><mi>I</mi></mrow><annotation encoding="application/x-tex">6HI</annotation></semantics></math>
 FLOPs.</p>
-<p>Follow one output coordinate through the unpermute step. Two experts
-return 4 and 12 for the same token. Routing weights 0.75 and 0.25 give
+<p>Follow one output coordinate for the token we sent to experts 1 and
+4. Suppose expert 1 returns 4 and expert 4 returns 12. With routing
+weights 0.75 and 0.25 the unpermute step gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.75</mn><mo>×</mo><mn>4</mn><mo>+</mo><mn>0.25</mn><mo>×</mo><mn>12</mn><mo>=</mo><mn>6</mn></mrow><annotation encoding="application/x-tex">0.75\times4+0.25\times12=6</annotation></semantics></math>.
 Add the shared expert’s output separately. It never entered the routed
 top-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
@@ -213,11 +217,15 @@ a single token activates eight experts. Sixteen tokens activate 82.4 on
 average. By 128 tokens the expectation is 127.97. A batch can therefore
 touch nearly every weight even though a single token uses only 6.25% of
 the experts.</p>
-<p>If 16 tokens reach 80 experts in one batch, the 128 assignments
-average <strong>1.6 rows per active expert</strong>. At prefill with
-8,192 tokens and all experts active, the average is <strong>512
-rows</strong>. Compare those two cases on the <a
-href="ch01.html#ch01:roofline">roofline</a>.</p>
+<p>Suppose the 16 tokens in one batch reach 80 experts. Each token
+appears in eight input matrices, giving
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><mo>×</mo><mn>8</mn><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">16\times8=128</annotation></semantics></math>
+rows in total. Dividing by 80 gives <strong>1.6 rows per active
+expert</strong>. In prefill with 8,192 tokens and all experts active,
+the average rises to
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mo>,</mo><mn>192</mn><mo>×</mo><mn>8</mn><mi>/</mi><mn>128</mn><mo>=</mo></mrow><annotation encoding="application/x-tex">8{,}192\times8/128=</annotation></semantics></math>
+<strong>512 rows</strong>. How does that extra reuse change where we
+land on the <a href="ch01.html#ch01:roofline">roofline</a>?</p>
 <div class="workedexample callout-tip">
 <div class="callout-title">
 <p><strong>Worked example: A 116B expert stack on one B300</strong></p>
@@ -276,11 +284,13 @@ then add two bytes per BF16 output. FC1 reaches 1,129.9 FLOP/B and FC2
 reaches 788.0. Dividing total work by total bytes gives <strong>987.2
 FLOP/B</strong>, down from 1,820.4 for weights alone. This excludes the
 separate SwiGLU and packing passes.</p>
-<p>Which compute rate should we compare against? Dividing 4,278.1
-TFLOP/s from a grouped run by 6.7207 TB/s gives 636.6 FLOP/B. The <a
-href="ch09.html#ch08">dense SM103 result</a> gives 1,085.3. The combined
-intensity falls between them. Using the dense rate to predict a grouped
-kernel can change the diagnosis.</p>
+<p>At <strong>987.2 FLOP/B</strong>, which limit do we hit first? Divide
+the grouped run’s 4,278.1 TFLOP/s by 6.7207 TB/s. Its roofline bends at
+636.6 FLOP/B, so our estimate lands on the compute side. Use the <a
+href="ch09.html#ch08">dense SM103 result</a> instead and the bend moves to
+1,085.3 FLOP/B. The very same workload now looks bandwidth-limited. For
+a grouped kernel, the rate we measured with groups is the better
+starting point.</p>
 </div>
 <div id="ch15:p01" class="practice quickdrill">
 <div class="practice-title">
@@ -416,21 +426,28 @@ the full softmax is approximately
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>0.6439</mn><mo>,</mo><mn>0.2369</mn><mo>,</mo><mn>0.0871</mn><mo>,</mo><mn>0.0321</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[0.6439,0.2369,0.0871,0.0321]</annotation></semantics></math>.
 The first two probabilities sum to 0.8808. Renormalizing gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>0.7311</mn><mo>,</mo><mn>0.2689</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[0.7311,0.2689]</annotation></semantics></math>.</p>
-<p>If the router keeps choosing the same experts, other experts get few
-training examples and the busiest GPU can delay the step. One way to
-discourage concentration is to add
+<p>If the router keeps choosing the same experts, others get few
+training examples and the busiest GPU can delay the step. To discourage
+this, add
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>α</mi><mrow><mi mathvariant="normal">a</mi><mi mathvariant="normal">u</mi><mi mathvariant="normal">x</mi></mrow></msub><mi>E</mi><msub><mo>∑</mo><mi>e</mi></msub><msub><mi>f</mi><mi>e</mi></msub><msub><mi>P</mi><mi>e</mi></msub></mrow><annotation encoding="application/x-tex">\alpha_{\mathrm{aux}} E\sum_e f_eP_e</annotation></semantics></math>
-to the training loss. Here
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>f</mi><mi>e</mi></msub><annotation encoding="application/x-tex">f_e</annotation></semantics></math>
-counts assignments to expert
+to the training loss. The two factors describe different stages of
+routing.</p>
+<ul>
+<li><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>f</mi><mi>e</mi></msub><annotation encoding="application/x-tex">f_e</annotation></semantics></math>
+is the fraction of the
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mi>K</mi></mrow><annotation encoding="application/x-tex">TK</annotation></semantics></math>
+assignments that went to expert
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>e</mi><annotation encoding="application/x-tex">e</annotation></semantics></math>
-divided by
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mi>K</mi></mrow><annotation encoding="application/x-tex">TK</annotation></semantics></math>,
-and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>P</mi><mi>e</mi></msub><annotation encoding="application/x-tex">P_e</annotation></semantics></math>
-is the mean softmax probability for that expert across tokens. The
-counts are discrete. Gradients flow through
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>P</mi><mi>e</mi></msub><annotation encoding="application/x-tex">P_e</annotation></semantics></math>.</p>
+after selection.</li>
+<li><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>P</mi><mi>e</mi></msub><annotation encoding="application/x-tex">P_e</annotation></semantics></math>
+is the mean probability of expert
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>e</mi><annotation encoding="application/x-tex">e</annotation></semantics></math>
+across tokens before selection.</li>
+</ul>
+<p>The assignment counts are discrete. Gradients flow through
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>P</mi><mi>e</mi></msub><annotation encoding="application/x-tex">P_e</annotation></semantics></math>,
+with a larger coefficient for an expert that received more
+assignments.</p>
 <p>With four experts and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>f</mi><mi>e</mi></msub><mo>=</mo><msub><mi>P</mi><mi>e</mi></msub><mo>=</mo><mn>1</mn><mi>/</mi><mn>4</mn></mrow><annotation encoding="application/x-tex">f_e=P_e=1/4</annotation></semantics></math>,
 the factor multiplying
@@ -464,9 +481,12 @@ of 32. Score each group by summing its two largest biased scores. Keep
 the four highest-scoring groups, then choose the eight highest-scoring
 experts across those groups. If the groups correspond to nodes, this
 caps the number of destination nodes at four.</p>
-<p>Gather the <strong>unbiased</strong> values
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>s</mi><annotation encoding="application/x-tex">s</annotation></semantics></math>
-at the chosen indices and normalize them. The lab uses a routed scale
+<p>Once we have the winning indices, go back to the
+<strong>unbiased</strong> values
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>s</mi><annotation encoding="application/x-tex">s</annotation></semantics></math>.
+In the kernel below, <code>s_biased</code> determines who wins and
+<code>s_aff</code> supplies the values we normalize. The lab scales the
+result by
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>γ</mi><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">o</mi><mi mathvariant="normal">u</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">d</mi></mrow></msub><mo>=</mo><mn>2.5</mn></mrow><annotation encoding="application/x-tex">\gamma_{\mathrm{routed}}=2.5</annotation></semantics></math>
 and adds
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>10</mn><mrow><mi>−</mi><mn>20</mn></mrow></msup><annotation encoding="application/x-tex">10^{-20}</annotation></semantics></math>
@@ -494,73 +514,73 @@ thread per expert and one CTA per token.</p>
 <p>labs/ch15/exp_p2_cute_py_kernels_b300.py · DeepSeek-V3 grouped
 sigmoid + dynamic bias CuTe Python router</p>
 </div>
-<div class="sourceCode" id="cb389"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb389-1"><a href="#cb389-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb389-2"><a href="#cb389-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> dsv3_grouped_router_kernel(</span>
-<span id="cb389-3"><a href="#cb389-3" aria-hidden="true" tabindex="-1"></a>    gLogits: cute.Tensor, gBias: cute.Tensor, gWeights: cute.Tensor, gIds: cute.Tensor,</span>
-<span id="cb389-4"><a href="#cb389-4" aria-hidden="true" tabindex="-1"></a>    routed_scale: cutlass.Float32,</span>
-<span id="cb389-5"><a href="#cb389-5" aria-hidden="true" tabindex="-1"></a>    E: cutlass.Constexpr[<span class="bu">int</span>], G: cutlass.Constexpr[<span class="bu">int</span>],</span>
-<span id="cb389-6"><a href="#cb389-6" aria-hidden="true" tabindex="-1"></a>    TOPK_GROUP: cutlass.Constexpr[<span class="bu">int</span>], K: cutlass.Constexpr[<span class="bu">int</span>], USE_EPS: cutlass.Constexpr[<span class="bu">int</span>],</span>
-<span id="cb389-7"><a href="#cb389-7" aria-hidden="true" tabindex="-1"></a>):</span>
-<span id="cb389-8"><a href="#cb389-8" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb389-9"><a href="#cb389-9" aria-hidden="true" tabindex="-1"></a>    t, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb389-10"><a href="#cb389-10" aria-hidden="true" tabindex="-1"></a>    t64, E_PER_G <span class="op">=</span> cutlass.Int64(t), E <span class="op">//</span> G</span>
-<span id="cb389-11"><a href="#cb389-11" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
-<span id="cb389-12"><a href="#cb389-12" aria-hidden="true" tabindex="-1"></a>    s_aff    <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout((E,)), <span class="dv">16</span>)</span>
-<span id="cb389-13"><a href="#cb389-13" aria-hidden="true" tabindex="-1"></a>    s_biased <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout((E,)), <span class="dv">16</span>)</span>
-<span id="cb389-14"><a href="#cb389-14" aria-hidden="true" tabindex="-1"></a>    s_gscore <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout((G,)), <span class="dv">16</span>)</span>
-<span id="cb389-15"><a href="#cb389-15" aria-hidden="true" tabindex="-1"></a>    s_keep   <span class="op">=</span> smem.allocate_tensor(cutlass.Int32,   cute.make_layout((G,)), <span class="dv">16</span>)</span>
-<span id="cb389-16"><a href="#cb389-16" aria-hidden="true" tabindex="-1"></a>    s <span class="op">=</span> cutlass.Float32(<span class="fl">1.0</span>) <span class="op">/</span> (cutlass.Float32(<span class="fl">1.0</span>) <span class="op">+</span> cute.math.exp(<span class="op">-</span>cutlass.Float32(gLogits[t64, tid])))</span>
-<span id="cb389-17"><a href="#cb389-17" aria-hidden="true" tabindex="-1"></a>    s_aff[tid], s_biased[tid] <span class="op">=</span> s, s <span class="op">+</span> cutlass.Float32(gBias[tid])   <span class="co"># unbiased s vs biased s + bias</span></span>
-<span id="cb389-18"><a href="#cb389-18" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
-<span id="cb389-19"><a href="#cb389-19" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tid <span class="op">&lt;</span> G:                                      <span class="co"># top-2 biased score sum per group</span></span>
-<span id="cb389-20"><a href="#cb389-20" aria-hidden="true" tabindex="-1"></a>        m1, m2 <span class="op">=</span> cutlass.Float32(<span class="op">-</span><span class="fl">1e30</span>), cutlass.Float32(<span class="op">-</span><span class="fl">1e30</span>)</span>
-<span id="cb389-21"><a href="#cb389-21" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(E_PER_G):</span>
-<span id="cb389-22"><a href="#cb389-22" aria-hidden="true" tabindex="-1"></a>            v <span class="op">=</span> s_biased[tid <span class="op">*</span> E_PER_G <span class="op">+</span> j]</span>
-<span id="cb389-23"><a href="#cb389-23" aria-hidden="true" tabindex="-1"></a>            <span class="cf">if</span> v <span class="op">&gt;</span> m1: m2, m1 <span class="op">=</span> m1, v</span>
-<span id="cb389-24"><a href="#cb389-24" aria-hidden="true" tabindex="-1"></a>            <span class="cf">elif</span> v <span class="op">&gt;</span> m2: m2 <span class="op">=</span> v</span>
-<span id="cb389-25"><a href="#cb389-25" aria-hidden="true" tabindex="-1"></a>        s_gscore[tid], s_keep[tid] <span class="op">=</span> m1 <span class="op">+</span> m2, cutlass.Int32(<span class="dv">0</span>)</span>
-<span id="cb389-26"><a href="#cb389-26" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
-<span id="cb389-27"><a href="#cb389-27" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tid <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb389-28"><a href="#cb389-28" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> _ <span class="kw">in</span> cutlass.range_constexpr(TOPK_GROUP):</span>
-<span id="cb389-29"><a href="#cb389-29" aria-hidden="true" tabindex="-1"></a>            best_g, best_v <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>), cutlass.Float32(<span class="op">-</span><span class="fl">1e30</span>)</span>
-<span id="cb389-30"><a href="#cb389-30" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> g <span class="kw">in</span> cutlass.range_constexpr(G):</span>
-<span id="cb389-31"><a href="#cb389-31" aria-hidden="true" tabindex="-1"></a>                <span class="cf">if</span> s_gscore[g] <span class="op">&gt;</span> best_v: best_v, best_g <span class="op">=</span> s_gscore[g], cutlass.Int32(g)</span>
-<span id="cb389-32"><a href="#cb389-32" aria-hidden="true" tabindex="-1"></a>            s_keep[best_g], s_gscore[best_g] <span class="op">=</span> cutlass.Int32(<span class="dv">1</span>), cutlass.Float32(<span class="op">-</span><span class="fl">1e30</span>)</span>
-<span id="cb389-33"><a href="#cb389-33" aria-hidden="true" tabindex="-1"></a>        denom <span class="op">=</span> cutlass.Float32(<span class="fl">1e-20</span>) <span class="cf">if</span> USE_EPS <span class="op">!=</span> <span class="dv">0</span> <span class="cf">else</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
-<span id="cb389-34"><a href="#cb389-34" aria-hidden="true" tabindex="-1"></a>        picked_s <span class="op">=</span> cute.make_rmem_tensor(cute.make_layout((K,)), cutlass.Float32)</span>
-<span id="cb389-35"><a href="#cb389-35" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> k <span class="kw">in</span> cutlass.range_constexpr(K):</span>
-<span id="cb389-36"><a href="#cb389-36" aria-hidden="true" tabindex="-1"></a>            best_e, best_v <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>), cutlass.Float32(<span class="op">-</span><span class="fl">1e30</span>)</span>
-<span id="cb389-37"><a href="#cb389-37" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> e <span class="kw">in</span> cutlass.range_constexpr(E):</span>
-<span id="cb389-38"><a href="#cb389-38" aria-hidden="true" tabindex="-1"></a>                <span class="cf">if</span> s_keep[e <span class="op">//</span> E_PER_G] <span class="op">!=</span> <span class="dv">0</span> <span class="kw">and</span> s_biased[e] <span class="op">&gt;</span> best_v:</span>
-<span id="cb389-39"><a href="#cb389-39" aria-hidden="true" tabindex="-1"></a>                    best_v, best_e <span class="op">=</span> s_biased[e], cutlass.Int32(e)</span>
-<span id="cb389-40"><a href="#cb389-40" aria-hidden="true" tabindex="-1"></a>            s_biased[best_e] <span class="op">=</span> cutlass.Float32(<span class="op">-</span><span class="fl">1e30</span>)</span>
-<span id="cb389-41"><a href="#cb389-41" aria-hidden="true" tabindex="-1"></a>            gIds[t64, k] <span class="op">=</span> best_e</span>
-<span id="cb389-42"><a href="#cb389-42" aria-hidden="true" tabindex="-1"></a>            picked_s[k] <span class="op">=</span> s_aff[best_e]              <span class="co"># gather UNBIASED s, never s + bias</span></span>
-<span id="cb389-43"><a href="#cb389-43" aria-hidden="true" tabindex="-1"></a>            denom <span class="op">=</span> denom <span class="op">+</span> picked_s[k]</span>
-<span id="cb389-44"><a href="#cb389-44" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> k <span class="kw">in</span> cutlass.range_constexpr(K):</span>
-<span id="cb389-45"><a href="#cb389-45" aria-hidden="true" tabindex="-1"></a>            gWeights[t64, k] <span class="op">=</span> (picked_s[k] <span class="op">/</span> denom) <span class="op">*</span> routed_scale</span></code></pre></div>
+<div class="sourceCode" id="cb404"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb404-1"><a href="#cb404-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb404-2"><a href="#cb404-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> dsv3_grouped_router_kernel(</span>
+<span id="cb404-3"><a href="#cb404-3" aria-hidden="true" tabindex="-1"></a>    gLogits: cute.Tensor, gBias: cute.Tensor, gWeights: cute.Tensor, gIds: cute.Tensor,</span>
+<span id="cb404-4"><a href="#cb404-4" aria-hidden="true" tabindex="-1"></a>    routed_scale: cutlass.Float32,</span>
+<span id="cb404-5"><a href="#cb404-5" aria-hidden="true" tabindex="-1"></a>    E: cutlass.Constexpr[<span class="bu">int</span>], G: cutlass.Constexpr[<span class="bu">int</span>],</span>
+<span id="cb404-6"><a href="#cb404-6" aria-hidden="true" tabindex="-1"></a>    TOPK_GROUP: cutlass.Constexpr[<span class="bu">int</span>], K: cutlass.Constexpr[<span class="bu">int</span>], USE_EPS: cutlass.Constexpr[<span class="bu">int</span>],</span>
+<span id="cb404-7"><a href="#cb404-7" aria-hidden="true" tabindex="-1"></a>):</span>
+<span id="cb404-8"><a href="#cb404-8" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb404-9"><a href="#cb404-9" aria-hidden="true" tabindex="-1"></a>    t, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb404-10"><a href="#cb404-10" aria-hidden="true" tabindex="-1"></a>    t64, E_PER_G <span class="op">=</span> cutlass.Int64(t), E <span class="op">//</span> G</span>
+<span id="cb404-11"><a href="#cb404-11" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
+<span id="cb404-12"><a href="#cb404-12" aria-hidden="true" tabindex="-1"></a>    s_aff    <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout((E,)), <span class="dv">16</span>)</span>
+<span id="cb404-13"><a href="#cb404-13" aria-hidden="true" tabindex="-1"></a>    s_biased <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout((E,)), <span class="dv">16</span>)</span>
+<span id="cb404-14"><a href="#cb404-14" aria-hidden="true" tabindex="-1"></a>    s_gscore <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout((G,)), <span class="dv">16</span>)</span>
+<span id="cb404-15"><a href="#cb404-15" aria-hidden="true" tabindex="-1"></a>    s_keep   <span class="op">=</span> smem.allocate_tensor(cutlass.Int32,   cute.make_layout((G,)), <span class="dv">16</span>)</span>
+<span id="cb404-16"><a href="#cb404-16" aria-hidden="true" tabindex="-1"></a>    s <span class="op">=</span> cutlass.Float32(<span class="fl">1.0</span>) <span class="op">/</span> (cutlass.Float32(<span class="fl">1.0</span>) <span class="op">+</span> cute.math.exp(<span class="op">-</span>cutlass.Float32(gLogits[t64, tid])))</span>
+<span id="cb404-17"><a href="#cb404-17" aria-hidden="true" tabindex="-1"></a>    s_aff[tid], s_biased[tid] <span class="op">=</span> s, s <span class="op">+</span> cutlass.Float32(gBias[tid])   <span class="co"># unbiased s vs biased s + bias</span></span>
+<span id="cb404-18"><a href="#cb404-18" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
+<span id="cb404-19"><a href="#cb404-19" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tid <span class="op">&lt;</span> G:                                      <span class="co"># top-2 biased score sum per group</span></span>
+<span id="cb404-20"><a href="#cb404-20" aria-hidden="true" tabindex="-1"></a>        m1, m2 <span class="op">=</span> cutlass.Float32(<span class="op">-</span><span class="fl">1e30</span>), cutlass.Float32(<span class="op">-</span><span class="fl">1e30</span>)</span>
+<span id="cb404-21"><a href="#cb404-21" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(E_PER_G):</span>
+<span id="cb404-22"><a href="#cb404-22" aria-hidden="true" tabindex="-1"></a>            v <span class="op">=</span> s_biased[tid <span class="op">*</span> E_PER_G <span class="op">+</span> j]</span>
+<span id="cb404-23"><a href="#cb404-23" aria-hidden="true" tabindex="-1"></a>            <span class="cf">if</span> v <span class="op">&gt;</span> m1: m2, m1 <span class="op">=</span> m1, v</span>
+<span id="cb404-24"><a href="#cb404-24" aria-hidden="true" tabindex="-1"></a>            <span class="cf">elif</span> v <span class="op">&gt;</span> m2: m2 <span class="op">=</span> v</span>
+<span id="cb404-25"><a href="#cb404-25" aria-hidden="true" tabindex="-1"></a>        s_gscore[tid], s_keep[tid] <span class="op">=</span> m1 <span class="op">+</span> m2, cutlass.Int32(<span class="dv">0</span>)</span>
+<span id="cb404-26"><a href="#cb404-26" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
+<span id="cb404-27"><a href="#cb404-27" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tid <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb404-28"><a href="#cb404-28" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> _ <span class="kw">in</span> cutlass.range_constexpr(TOPK_GROUP):</span>
+<span id="cb404-29"><a href="#cb404-29" aria-hidden="true" tabindex="-1"></a>            best_g, best_v <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>), cutlass.Float32(<span class="op">-</span><span class="fl">1e30</span>)</span>
+<span id="cb404-30"><a href="#cb404-30" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> g <span class="kw">in</span> cutlass.range_constexpr(G):</span>
+<span id="cb404-31"><a href="#cb404-31" aria-hidden="true" tabindex="-1"></a>                <span class="cf">if</span> s_gscore[g] <span class="op">&gt;</span> best_v: best_v, best_g <span class="op">=</span> s_gscore[g], cutlass.Int32(g)</span>
+<span id="cb404-32"><a href="#cb404-32" aria-hidden="true" tabindex="-1"></a>            s_keep[best_g], s_gscore[best_g] <span class="op">=</span> cutlass.Int32(<span class="dv">1</span>), cutlass.Float32(<span class="op">-</span><span class="fl">1e30</span>)</span>
+<span id="cb404-33"><a href="#cb404-33" aria-hidden="true" tabindex="-1"></a>        denom <span class="op">=</span> cutlass.Float32(<span class="fl">1e-20</span>) <span class="cf">if</span> USE_EPS <span class="op">!=</span> <span class="dv">0</span> <span class="cf">else</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
+<span id="cb404-34"><a href="#cb404-34" aria-hidden="true" tabindex="-1"></a>        picked_s <span class="op">=</span> cute.make_rmem_tensor(cute.make_layout((K,)), cutlass.Float32)</span>
+<span id="cb404-35"><a href="#cb404-35" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> k <span class="kw">in</span> cutlass.range_constexpr(K):</span>
+<span id="cb404-36"><a href="#cb404-36" aria-hidden="true" tabindex="-1"></a>            best_e, best_v <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>), cutlass.Float32(<span class="op">-</span><span class="fl">1e30</span>)</span>
+<span id="cb404-37"><a href="#cb404-37" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> e <span class="kw">in</span> cutlass.range_constexpr(E):</span>
+<span id="cb404-38"><a href="#cb404-38" aria-hidden="true" tabindex="-1"></a>                <span class="cf">if</span> s_keep[e <span class="op">//</span> E_PER_G] <span class="op">!=</span> <span class="dv">0</span> <span class="kw">and</span> s_biased[e] <span class="op">&gt;</span> best_v:</span>
+<span id="cb404-39"><a href="#cb404-39" aria-hidden="true" tabindex="-1"></a>                    best_v, best_e <span class="op">=</span> s_biased[e], cutlass.Int32(e)</span>
+<span id="cb404-40"><a href="#cb404-40" aria-hidden="true" tabindex="-1"></a>            s_biased[best_e] <span class="op">=</span> cutlass.Float32(<span class="op">-</span><span class="fl">1e30</span>)</span>
+<span id="cb404-41"><a href="#cb404-41" aria-hidden="true" tabindex="-1"></a>            gIds[t64, k] <span class="op">=</span> best_e</span>
+<span id="cb404-42"><a href="#cb404-42" aria-hidden="true" tabindex="-1"></a>            picked_s[k] <span class="op">=</span> s_aff[best_e]              <span class="co"># gather UNBIASED s, never s + bias</span></span>
+<span id="cb404-43"><a href="#cb404-43" aria-hidden="true" tabindex="-1"></a>            denom <span class="op">=</span> denom <span class="op">+</span> picked_s[k]</span>
+<span id="cb404-44"><a href="#cb404-44" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> k <span class="kw">in</span> cutlass.range_constexpr(K):</span>
+<span id="cb404-45"><a href="#cb404-45" aria-hidden="true" tabindex="-1"></a>            gWeights[t64, k] <span class="op">=</span> (picked_s[k] <span class="op">/</span> denom) <span class="op">*</span> routed_scale</span></code></pre></div>
 </div>
 <div class="workedexample callout-tip">
 <div class="callout-title">
 <p><strong>Worked example: When the winning experts have zero
 affinity</strong></p>
 </div>
-<p>Take
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>E</mi><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">E = 8</annotation></semantics></math>
-experts split into
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>G</mi><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">G = 2</annotation></semantics></math>
-groups of
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>4</mn><annotation encoding="application/x-tex">4</annotation></semantics></math>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">{</mo><mn>0</mn><mo>,</mo><mn>1</mn><mo>,</mo><mn>2</mn><mo>,</mo><mn>3</mn><mo stretchy="false" form="postfix">}</mo></mrow><annotation encoding="application/x-tex">\{0,1,2,3\}</annotation></semantics></math>
+<p>Split eight experts into two groups,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">{</mo><mn>0</mn><mo>,</mo><mn>1</mn><mo>,</mo><mn>2</mn><mo>,</mo><mn>3</mn><mo stretchy="false" form="postfix">}</mo></mrow><annotation encoding="application/x-tex">\{0,1,2,3\}</annotation></semantics></math>
 and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">{</mo><mn>4</mn><mo>,</mo><mn>5</mn><mo>,</mo><mn>6</mn><mo>,</mo><mn>7</mn><mo stretchy="false" form="postfix">}</mo></mrow><annotation encoding="application/x-tex">\{4,5,6,7\}</annotation></semantics></math>),
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>G</mi><mtext mathvariant="normal">top</mtext></msub><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">G_{\text{top}} = 1</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">K = 2</annotation></semantics></math>,
-and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>γ</mi><mtext mathvariant="normal">routed</mtext></msub><mo>=</mo><mn>2.5</mn></mrow><annotation encoding="application/x-tex">\gamma_{\text{routed}} = 2.5</annotation></semantics></math>
-for raw logits
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>ℓ</mi><mo>=</mo><mo stretchy="false" form="prefix">[</mo><mi>−</mi><mn>1.5</mn><mo>,</mo><mn>0.0</mn><mo>,</mo><mn>1.0</mn><mo>,</mo><mi>−</mi><mn>0.5</mn><mo>,</mo><mi>−</mi><mn>105.0</mn><mo>,</mo><mi>−</mi><mn>108.0</mn><mo>,</mo><mi>−</mi><mn>2.0</mn><mo>,</mo><mi>−</mi><mn>3.0</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">\ell = [-1.5, 0.0, 1.0, -0.5, -105.0, -108.0, -2.0, -3.0]</annotation></semantics></math>.</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">{</mo><mn>4</mn><mo>,</mo><mn>5</mn><mo>,</mo><mn>6</mn><mo>,</mo><mn>7</mn><mo stretchy="false" form="postfix">}</mo></mrow><annotation encoding="application/x-tex">\{4,5,6,7\}</annotation></semantics></math>.
+Choose one group
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>G</mi><mtext mathvariant="normal">top</mtext></msub><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">G_{\text{top}}=1</annotation></semantics></math>),
+then two experts from it
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">K=2</annotation></semantics></math>).
+If the selected affinities sum to much more than
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>10</mn><mrow><mi>−</mi><mn>20</mn></mrow></msup><annotation encoding="application/x-tex">10^{-20}</annotation></semantics></math>,
+their weights should add up to about
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>γ</mi><mtext mathvariant="normal">routed</mtext></msub><mo>=</mo><mn>2.5</mn></mrow><annotation encoding="application/x-tex">\gamma_{\text{routed}}=2.5</annotation></semantics></math>.
+Keep the logits fixed at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>ℓ</mi><mo>=</mo><mo stretchy="false" form="prefix">[</mo><mi>−</mi><mn>1.5</mn><mo>,</mo><mn>0.0</mn><mo>,</mo><mn>1.0</mn><mo>,</mo><mi>−</mi><mn>0.5</mn><mo>,</mo><mi>−</mi><mn>105.0</mn><mo>,</mo><mi>−</mi><mn>108.0</mn><mo>,</mo><mi>−</mi><mn>2.0</mn><mo>,</mo><mi>−</mi><mn>3.0</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">\ell = [-1.5, 0.0, 1.0, -0.5, -105.0, -108.0, -2.0, -3.0]</annotation></semantics></math>
+and try two sets of biases.</p>
 <p><strong>Affinities.</strong> In FP32 the two groups give
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>0.182426</mn><mo>,</mo><mn>0.500000</mn><mo>,</mo><mn>0.731059</mn><mo>,</mo><mn>0.377541</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[0.182426,0.500000,0.731059,0.377541]</annotation></semantics></math>
 and
@@ -594,20 +614,22 @@ affinities, yielding 1.6486 and 0.8514.</figcaption>
 router by hand
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>E</mi><mo>=</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">E = 16</annotation></semantics></math>)</p>
 </div>
-<p>Trace
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>E</mi><mo>=</mo><mn>16</mn><mo>,</mo><mi>G</mi><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">E = 16, G = 4</annotation></semantics></math>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>4</mn><annotation encoding="application/x-tex">4</annotation></semantics></math>
-experts/group),
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>G</mi><mtext mathvariant="normal">top</mtext></msub><mo>=</mo><mn>2</mn><mo>,</mo><mi>K</mi><mo>=</mo><mn>4</mn><mo>,</mo><msub><mi>γ</mi><mtext mathvariant="normal">routed</mtext></msub><mo>=</mo><mn>2.5</mn></mrow><annotation encoding="application/x-tex">G_{\text{top}} = 2, K = 4, \gamma_{\text{routed}} = 2.5</annotation></semantics></math>
-when groups 0 and 1 have top-2 biased sums below
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>1.80</mn><annotation encoding="application/x-tex">1.80</annotation></semantics></math>,
-while groups 2 and 3 have logits
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>ℓ</mi><mrow><mn>8</mn><mi>.</mi><mn>.15</mn></mrow></msub><mo>=</mo><mi>−</mi><mn>110.0</mn></mrow><annotation encoding="application/x-tex">\ell_{8..15} = -110.0</annotation></semantics></math>
-with starved biases
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>b</mi><mn>8</mn></msub><mo>=</mo><mi>+</mi><mn>0.95</mn><mo>,</mo><msub><mi>b</mi><mn>9</mn></msub><mo>=</mo><mi>+</mi><mn>0.90</mn><mo>,</mo><msub><mi>b</mi><mn>12</mn></msub><mo>=</mo><mi>+</mi><mn>0.92</mn><mo>,</mo><msub><mi>b</mi><mn>13</mn></msub><mo>=</mo><mi>+</mi><mn>0.88</mn></mrow><annotation encoding="application/x-tex">b_{8} = +0.95, b_{9} = +0.90, b_{12} = +0.92, b_{13} = +0.88</annotation></semantics></math>
-(and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>0.0</mn><annotation encoding="application/x-tex">0.0</annotation></semantics></math>
-on the remaining experts). State the selected experts and weights with
+<p>Split 16 experts into four groups of four. Keep two groups and choose
+four experts in total
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>G</mi><mtext mathvariant="normal">top</mtext></msub><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">G_{\text{top}}=2</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">K=4</annotation></semantics></math>).
+Set
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>γ</mi><mtext mathvariant="normal">routed</mtext></msub><mo>=</mo><mn>2.5</mn></mrow><annotation encoding="application/x-tex">\gamma_{\text{routed}}=2.5</annotation></semantics></math>.</p>
+<p>In groups 0 and 1 the two largest biased scores in each group sum to
+less than 1.80. In groups 2 and 3 all eight logits are
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>−</mi><mn>110.0</mn></mrow><annotation encoding="application/x-tex">-110.0</annotation></semantics></math>.
+Give four experts a positive bias,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>b</mi><mn>8</mn></msub><mo>=</mo><mn>0.95</mn></mrow><annotation encoding="application/x-tex">b_8=0.95</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>b</mi><mn>9</mn></msub><mo>=</mo><mn>0.90</mn></mrow><annotation encoding="application/x-tex">b_9=0.90</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>b</mi><mn>12</mn></msub><mo>=</mo><mn>0.92</mn></mrow><annotation encoding="application/x-tex">b_{12}=0.92</annotation></semantics></math>
+and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>b</mi><mn>13</mn></msub><mo>=</mo><mn>0.88</mn></mrow><annotation encoding="application/x-tex">b_{13}=0.88</annotation></semantics></math>.
+All other biases are zero. State the selected experts and weights with
 and without
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>+</mi><msup><mn>10</mn><mrow><mi>−</mi><mn>20</mn></mrow></msup></mrow><annotation encoding="application/x-tex">+ 10^{-20}</annotation></semantics></math>.</p>
 <details class="solution"><summary>Solution</summary>
@@ -656,6 +678,16 @@ Fill unused slots with
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>R</mi><annotation encoding="application/x-tex">R</annotation></semantics></math>
 and store one expert ID per active tile.</li>
 </ol>
+<p>For example, with
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">K=2</annotation></semantics></math>,
+assignment
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>r</mi><mo>=</mo><mn>7</mn></mrow><annotation encoding="application/x-tex">r=7</annotation></semantics></math>
+belongs to token
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>7</mn><mi>/</mi><mn>2</mn><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mn>3</mn></mrow><annotation encoding="application/x-tex">\lfloor7/2\rfloor=3</annotation></semantics></math>
+and routing slot
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>7</mn><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">7\bmod2=1</annotation></semantics></math>.
+The gather uses token 3 to fetch the input. Later the weighted sum uses
+slot 1 to find the matching coefficient.</p>
 <p>At height 128, an empty expert takes no tile and 128 assignments fill
 one. The 129th assignment needs a second tile with 127 empty slots.</p>
 <figure>
@@ -802,28 +834,41 @@ experts one each. This uses
 assignments and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>7</mn><mo>×</mo><mn>2</mn><mo>+</mo><mn>1</mn><mo>+</mo><mn>8</mn><mo>=</mo><mn>23</mn></mrow><annotation encoding="application/x-tex">7\times2+1+8=23</annotation></semantics></math>
 tiles.</p>
-<p>For tile height
+<p>When can we use <strong>every</strong> reserved row? For tile height
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>M</mi><mo>&gt;</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">M&gt;1</annotation></semantics></math>,
-reaching the full reservation requires every count to be
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>+</mo><msub><mi>q</mi><mi>e</mi></msub><mi>M</mi></mrow><annotation encoding="application/x-tex">1+q_eM</annotation></semantics></math>.
-Since one token can visit an expert at most once,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>q</mi><mi>e</mi></msub><annotation encoding="application/x-tex">q_e</annotation></semantics></math>
-ranges from zero to
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mo stretchy="false" form="prefix">(</mo><mi>T</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mi>M</mi><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">\lfloor(T-1)/M\rfloor</annotation></semantics></math>.
-Thus
+every expert must need exactly
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>M</mi><mo>−</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">M-1</annotation></semantics></math>
+padding rows. That happens when
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>m</mi><mi>e</mi></msub><mo>=</mo><mn>1</mn><mo>+</mo><msub><mi>q</mi><mi>e</mi></msub><mi>M</mi></mrow><annotation encoding="application/x-tex">m_e=1+q_eM</annotation></semantics></math>.
+Give each expert its first row. The remaining
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>R</mi><mo>−</mo><mi>E</mi></mrow><annotation encoding="application/x-tex">R-E</annotation></semantics></math>
+assignments must now come in whole groups of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>M</mi><annotation encoding="application/x-tex">M</annotation></semantics></math>.
+In this example
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>,</mo><mn>024</mn><mo>−</mo><mn>16</mn><mo>=</mo><mn>1</mn><mo>,</mo><mn>008</mn></mrow><annotation encoding="application/x-tex">1{,}024-16=1{,}008</annotation></semantics></math>
+is not divisible by 128, so the full reservation is out of reach.</p>
+<p>There is one more constraint. Each expert can see a token only once,
+so
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>m</mi><mi>e</mi></msub><mo>≤</mo><mi>T</mi></mrow><annotation encoding="application/x-tex">m_e\le T</annotation></semantics></math>
+and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mo>≤</mo><msub><mi>q</mi><mi>e</mi></msub><mo>≤</mo><mo stretchy="false" form="prefix">⌊</mo><mo stretchy="false" form="prefix">(</mo><mi>T</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mi>M</mi><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">0\le q_e\le\lfloor(T-1)/M\rfloor</annotation></semantics></math>.
+In general,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>R</mi><mo>−</mo><mi>E</mi></mrow><annotation encoding="application/x-tex">R-E</annotation></semantics></math>
 must be a nonnegative multiple of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>M</mi><annotation encoding="application/x-tex">M</annotation></semantics></math>
 no larger than
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>E</mi><mi>M</mi><mo stretchy="false" form="prefix">⌊</mo><mo stretchy="false" form="prefix">(</mo><mi>T</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mi>M</mi><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">EM\lfloor(T-1)/M\rfloor</annotation></semantics></math>.
-Conversely, distribute
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>E</mi><mi>M</mi><mo stretchy="false" form="prefix">⌊</mo><mo stretchy="false" form="prefix">(</mo><mi>T</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mi>M</mi><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">EM\lfloor(T-1)/M\rfloor</annotation></semantics></math>.</p>
+<p>To see why these conditions suffice, distribute
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>R</mi><mo>−</mo><mi>E</mi><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mi>M</mi></mrow><annotation encoding="application/x-tex">(R-E)/M</annotation></semantics></math>
-complete groups among the experts up to that limit. Assign consecutive
-rows cyclically to the
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>
-tokens. Each expert sees distinct tokens and each token gets exactly
+complete groups among the experts up to that limit. Walk through the
+resulting rows in expert order, assigning token IDs
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mo>,</mo><mn>1</mn><mo>,</mo><mi>…</mi><mo>,</mo><mi>T</mi><mo>−</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">0,1,\ldots,T-1</annotation></semantics></math>
+repeatedly. Keep going where you left off when the expert changes. No
+expert spans more than one cycle, and the
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>R</mi><mo>=</mo><mi>T</mi><mi>K</mi></mrow><annotation encoding="application/x-tex">R=TK</annotation></semantics></math>
+rows cover exactly
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
-assignments.</p>
+cycles.</p>
 </details>
 </div>
 </section>
@@ -859,45 +904,45 @@ increases from 16 to 256.</p>
 <p>labs/ch15/exp_p2_cute_py_kernels_b300.py · Single-CTA CuTe Python
 moe_align_block_size fast path</p>
 </div>
-<div class="sourceCode" id="cb390"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb390-1"><a href="#cb390-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb390-2"><a href="#cb390-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> align_small_fused_kernel(</span>
-<span id="cb390-3"><a href="#cb390-3" aria-hidden="true" tabindex="-1"></a>    gTopkIds: cute.Tensor, gCounts: cute.Tensor, gOffs: cute.Tensor, gOffsPad: cute.Tensor,</span>
-<span id="cb390-4"><a href="#cb390-4" aria-hidden="true" tabindex="-1"></a>    gPostPad: cute.Tensor, gSortedIds: cute.Tensor, gExpertIds: cute.Tensor,</span>
-<span id="cb390-5"><a href="#cb390-5" aria-hidden="true" tabindex="-1"></a>    R: cutlass.Int32, M_alloc: cutlass.Int32, max_tiles: cutlass.Int32, tile_M: cutlass.Int32,</span>
-<span id="cb390-6"><a href="#cb390-6" aria-hidden="true" tabindex="-1"></a>    E: cutlass.Constexpr[<span class="bu">int</span>], BLOCK_THREADS: cutlass.Constexpr[<span class="bu">int</span>],</span>
-<span id="cb390-7"><a href="#cb390-7" aria-hidden="true" tabindex="-1"></a>):</span>
-<span id="cb390-8"><a href="#cb390-8" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb390-9"><a href="#cb390-9" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
-<span id="cb390-10"><a href="#cb390-10" aria-hidden="true" tabindex="-1"></a>    s_counts   <span class="op">=</span> smem.allocate_tensor(cutlass.Int32, cute.make_layout((E,)), <span class="dv">16</span>)</span>
-<span id="cb390-11"><a href="#cb390-11" aria-hidden="true" tabindex="-1"></a>    s_offs_pad <span class="op">=</span> smem.allocate_tensor(cutlass.Int32, cute.make_layout((E,)), <span class="dv">16</span>)</span>
-<span id="cb390-12"><a href="#cb390-12" aria-hidden="true" tabindex="-1"></a>    s_cursor   <span class="op">=</span> smem.allocate_tensor(cutlass.Int32, cute.make_layout((E,)), <span class="dv">16</span>)</span>
-<span id="cb390-13"><a href="#cb390-13" aria-hidden="true" tabindex="-1"></a>    pos <span class="op">=</span> tid</span>
-<span id="cb390-14"><a href="#cb390-14" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> pos <span class="op">&lt;</span> M_alloc:</span>
-<span id="cb390-15"><a href="#cb390-15" aria-hidden="true" tabindex="-1"></a>        gSortedIds[pos] <span class="op">=</span> R<span class="op">;</span> pos <span class="op">=</span> pos <span class="op">+</span> BLOCK_THREADS                 <span class="co"># sentinel R for padded slots</span></span>
-<span id="cb390-16"><a href="#cb390-16" aria-hidden="true" tabindex="-1"></a>    pos <span class="op">=</span> tid</span>
-<span id="cb390-17"><a href="#cb390-17" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> pos <span class="op">&lt;</span> max_tiles:</span>
-<span id="cb390-18"><a href="#cb390-18" aria-hidden="true" tabindex="-1"></a>        gExpertIds[pos] <span class="op">=</span> cutlass.Int32(<span class="op">-</span><span class="dv">1</span>)<span class="op">;</span> pos <span class="op">=</span> pos <span class="op">+</span> BLOCK_THREADS <span class="co"># sentinel -1 exits CTAs</span></span>
-<span id="cb390-19"><a href="#cb390-19" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tid <span class="op">&lt;</span> E: s_counts[tid] <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>)</span>
-<span id="cb390-20"><a href="#cb390-20" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
-<span id="cb390-21"><a href="#cb390-21" aria-hidden="true" tabindex="-1"></a>    r <span class="op">=</span> tid</span>
-<span id="cb390-22"><a href="#cb390-22" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> r <span class="op">&lt;</span> R:</span>
-<span id="cb390-23"><a href="#cb390-23" aria-hidden="true" tabindex="-1"></a>        ev <span class="op">=</span> gTopkIds[r]</span>
-<span id="cb390-24"><a href="#cb390-24" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> ev <span class="op">&gt;=</span> <span class="dv">0</span> <span class="kw">and</span> ev <span class="op">&lt;</span> E:</span>
-<span id="cb390-25"><a href="#cb390-25" aria-hidden="true" tabindex="-1"></a>            cute.arch.atomic_add(s_counts.iterator <span class="op">+</span> ev, cutlass.Int32(<span class="dv">1</span>))</span>
-<span id="cb390-26"><a href="#cb390-26" aria-hidden="true" tabindex="-1"></a>        r <span class="op">=</span> r <span class="op">+</span> BLOCK_THREADS</span>
-<span id="cb390-27"><a href="#cb390-27" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
-<span id="cb390-28"><a href="#cb390-28" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tid <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb390-29"><a href="#cb390-29" aria-hidden="true" tabindex="-1"></a>        run, run_pad <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>), cutlass.Int32(<span class="dv">0</span>)</span>
-<span id="cb390-30"><a href="#cb390-30" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> e <span class="kw">in</span> cutlass.range_constexpr(E):</span>
-<span id="cb390-31"><a href="#cb390-31" aria-hidden="true" tabindex="-1"></a>            c <span class="op">=</span> s_counts[e]</span>
-<span id="cb390-32"><a href="#cb390-32" aria-hidden="true" tabindex="-1"></a>            gCounts[e], gOffs[e] <span class="op">=</span> c, run<span class="op">;</span> run <span class="op">=</span> run <span class="op">+</span> c</span>
-<span id="cb390-33"><a href="#cb390-33" aria-hidden="true" tabindex="-1"></a>            pad_c <span class="op">=</span> ((c <span class="op">+</span> tile_M <span class="op">-</span> cutlass.Int32(<span class="dv">1</span>)) <span class="op">//</span> tile_M) <span class="op">*</span> tile_M  <span class="co"># m_e = 0 -&gt; 0 tiles</span></span>
-<span id="cb390-34"><a href="#cb390-34" aria-hidden="true" tabindex="-1"></a>            s_offs_pad[e], gOffsPad[e], s_cursor[e] <span class="op">=</span> run_pad, run_pad, run_pad</span>
-<span id="cb390-35"><a href="#cb390-35" aria-hidden="true" tabindex="-1"></a>            run_pad <span class="op">=</span> run_pad <span class="op">+</span> pad_c</span>
-<span id="cb390-36"><a href="#cb390-36" aria-hidden="true" tabindex="-1"></a>        gPostPad[<span class="dv">0</span>] <span class="op">=</span> run_pad                                          <span class="co"># device-only M_post_pad</span></span>
-<span id="cb390-37"><a href="#cb390-37" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
-<span id="cb390-38"><a href="#cb390-38" aria-hidden="true" tabindex="-1"></a>    <span class="co"># ... parallel fill gExpertIds[t0..t0+n_tiles) and scatter valid r -&gt; gSortedIds[s_cursor[ev]++] ...</span></span></code></pre></div>
+<div class="sourceCode" id="cb405"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb405-1"><a href="#cb405-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb405-2"><a href="#cb405-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> align_small_fused_kernel(</span>
+<span id="cb405-3"><a href="#cb405-3" aria-hidden="true" tabindex="-1"></a>    gTopkIds: cute.Tensor, gCounts: cute.Tensor, gOffs: cute.Tensor, gOffsPad: cute.Tensor,</span>
+<span id="cb405-4"><a href="#cb405-4" aria-hidden="true" tabindex="-1"></a>    gPostPad: cute.Tensor, gSortedIds: cute.Tensor, gExpertIds: cute.Tensor,</span>
+<span id="cb405-5"><a href="#cb405-5" aria-hidden="true" tabindex="-1"></a>    R: cutlass.Int32, M_alloc: cutlass.Int32, max_tiles: cutlass.Int32, tile_M: cutlass.Int32,</span>
+<span id="cb405-6"><a href="#cb405-6" aria-hidden="true" tabindex="-1"></a>    E: cutlass.Constexpr[<span class="bu">int</span>], BLOCK_THREADS: cutlass.Constexpr[<span class="bu">int</span>],</span>
+<span id="cb405-7"><a href="#cb405-7" aria-hidden="true" tabindex="-1"></a>):</span>
+<span id="cb405-8"><a href="#cb405-8" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb405-9"><a href="#cb405-9" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
+<span id="cb405-10"><a href="#cb405-10" aria-hidden="true" tabindex="-1"></a>    s_counts   <span class="op">=</span> smem.allocate_tensor(cutlass.Int32, cute.make_layout((E,)), <span class="dv">16</span>)</span>
+<span id="cb405-11"><a href="#cb405-11" aria-hidden="true" tabindex="-1"></a>    s_offs_pad <span class="op">=</span> smem.allocate_tensor(cutlass.Int32, cute.make_layout((E,)), <span class="dv">16</span>)</span>
+<span id="cb405-12"><a href="#cb405-12" aria-hidden="true" tabindex="-1"></a>    s_cursor   <span class="op">=</span> smem.allocate_tensor(cutlass.Int32, cute.make_layout((E,)), <span class="dv">16</span>)</span>
+<span id="cb405-13"><a href="#cb405-13" aria-hidden="true" tabindex="-1"></a>    pos <span class="op">=</span> tid</span>
+<span id="cb405-14"><a href="#cb405-14" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> pos <span class="op">&lt;</span> M_alloc:</span>
+<span id="cb405-15"><a href="#cb405-15" aria-hidden="true" tabindex="-1"></a>        gSortedIds[pos] <span class="op">=</span> R<span class="op">;</span> pos <span class="op">=</span> pos <span class="op">+</span> BLOCK_THREADS                 <span class="co"># sentinel R for padded slots</span></span>
+<span id="cb405-16"><a href="#cb405-16" aria-hidden="true" tabindex="-1"></a>    pos <span class="op">=</span> tid</span>
+<span id="cb405-17"><a href="#cb405-17" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> pos <span class="op">&lt;</span> max_tiles:</span>
+<span id="cb405-18"><a href="#cb405-18" aria-hidden="true" tabindex="-1"></a>        gExpertIds[pos] <span class="op">=</span> cutlass.Int32(<span class="op">-</span><span class="dv">1</span>)<span class="op">;</span> pos <span class="op">=</span> pos <span class="op">+</span> BLOCK_THREADS <span class="co"># sentinel -1 exits CTAs</span></span>
+<span id="cb405-19"><a href="#cb405-19" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tid <span class="op">&lt;</span> E: s_counts[tid] <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>)</span>
+<span id="cb405-20"><a href="#cb405-20" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
+<span id="cb405-21"><a href="#cb405-21" aria-hidden="true" tabindex="-1"></a>    r <span class="op">=</span> tid</span>
+<span id="cb405-22"><a href="#cb405-22" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> r <span class="op">&lt;</span> R:</span>
+<span id="cb405-23"><a href="#cb405-23" aria-hidden="true" tabindex="-1"></a>        ev <span class="op">=</span> gTopkIds[r]</span>
+<span id="cb405-24"><a href="#cb405-24" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> ev <span class="op">&gt;=</span> <span class="dv">0</span> <span class="kw">and</span> ev <span class="op">&lt;</span> E:</span>
+<span id="cb405-25"><a href="#cb405-25" aria-hidden="true" tabindex="-1"></a>            cute.arch.atomic_add(s_counts.iterator <span class="op">+</span> ev, cutlass.Int32(<span class="dv">1</span>))</span>
+<span id="cb405-26"><a href="#cb405-26" aria-hidden="true" tabindex="-1"></a>        r <span class="op">=</span> r <span class="op">+</span> BLOCK_THREADS</span>
+<span id="cb405-27"><a href="#cb405-27" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
+<span id="cb405-28"><a href="#cb405-28" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tid <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb405-29"><a href="#cb405-29" aria-hidden="true" tabindex="-1"></a>        run, run_pad <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>), cutlass.Int32(<span class="dv">0</span>)</span>
+<span id="cb405-30"><a href="#cb405-30" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> e <span class="kw">in</span> cutlass.range_constexpr(E):</span>
+<span id="cb405-31"><a href="#cb405-31" aria-hidden="true" tabindex="-1"></a>            c <span class="op">=</span> s_counts[e]</span>
+<span id="cb405-32"><a href="#cb405-32" aria-hidden="true" tabindex="-1"></a>            gCounts[e], gOffs[e] <span class="op">=</span> c, run<span class="op">;</span> run <span class="op">=</span> run <span class="op">+</span> c</span>
+<span id="cb405-33"><a href="#cb405-33" aria-hidden="true" tabindex="-1"></a>            pad_c <span class="op">=</span> ((c <span class="op">+</span> tile_M <span class="op">-</span> cutlass.Int32(<span class="dv">1</span>)) <span class="op">//</span> tile_M) <span class="op">*</span> tile_M  <span class="co"># m_e = 0 -&gt; 0 tiles</span></span>
+<span id="cb405-34"><a href="#cb405-34" aria-hidden="true" tabindex="-1"></a>            s_offs_pad[e], gOffsPad[e], s_cursor[e] <span class="op">=</span> run_pad, run_pad, run_pad</span>
+<span id="cb405-35"><a href="#cb405-35" aria-hidden="true" tabindex="-1"></a>            run_pad <span class="op">=</span> run_pad <span class="op">+</span> pad_c</span>
+<span id="cb405-36"><a href="#cb405-36" aria-hidden="true" tabindex="-1"></a>        gPostPad[<span class="dv">0</span>] <span class="op">=</span> run_pad                                          <span class="co"># device-only M_post_pad</span></span>
+<span id="cb405-37"><a href="#cb405-37" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
+<span id="cb405-38"><a href="#cb405-38" aria-hidden="true" tabindex="-1"></a>    <span class="co"># ... parallel fill gExpertIds[t0..t0+n_tiles) and scatter valid r -&gt; gSortedIds[s_cursor[ev]++] ...</span></span></code></pre></div>
 </div>
 <p>For a stride of 32,768, the last safe starting row in signed 32-bit
 arithmetic is 65,535. Row 100,000 starts at element 3,276,800,000.
@@ -922,15 +967,20 @@ The scale determines where the gaps between them fall. With an MXFP4
 scale of two, the adjacent reconstructed values around 9.60 are eight
 and twelve. Rounding selects eight. Values smaller than 0.5 in magnitude
 round to zero.</p>
-<p>NVFP4 uses a 16-element block instead of 32 and stores a fractional
-UE4M3 scale. A second, FP32 multiplier makes use of the scale’s full
-range. For a nonzero tensor
+<p>NVFP4 groups 16 values per block and stores a fractional UE4M3 scale.
+To see why it needs a second scale, start with the largest magnitude in
+a block. Dividing it by six would put it at the largest E2M1 magnitude.
+But we still have to fit that block scale into UE4M3.</p>
+<p>For a nonzero tensor
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>X</mi><annotation encoding="application/x-tex">X</annotation></semantics></math>,
-set
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>s</mi><mrow><mi mathvariant="normal">e</mi><mi mathvariant="normal">n</mi><mi mathvariant="normal">c</mi></mrow></msub><mo>=</mo><mn>6</mn><mo>×</mo><mn>448</mn><mi>/</mi><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">|</mo><mi>X</mi><mo stretchy="false" form="prefix">|</mo></mrow><annotation encoding="application/x-tex">s_{\mathrm{enc}}=6\times448/\max|X|</annotation></semantics></math>
-and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>g</mi><mi>X</mi></msub><mo>=</mo><mn>1</mn><mi>/</mi><msub><mi>s</mi><mrow><mi mathvariant="normal">e</mi><mi mathvariant="normal">n</mi><mi mathvariant="normal">c</mi></mrow></msub></mrow><annotation encoding="application/x-tex">g_X=1/s_{\mathrm{enc}}</annotation></semantics></math>.
-The largest block then gets the largest representable scale, 448.</p>
+we want its largest block scale,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">|</mo><mi>X</mi><mo stretchy="false" form="prefix">|</mo><mi>/</mi><mn>6</mn></mrow><annotation encoding="application/x-tex">\max|X|/6</annotation></semantics></math>,
+to use the largest available UE4M3 value, 448. That gives the encoding
+multiplier
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>s</mi><mrow><mi mathvariant="normal">e</mi><mi mathvariant="normal">n</mi><mi mathvariant="normal">c</mi></mrow></msub><mo>=</mo><mn>6</mn><mo>×</mo><mn>448</mn><mi>/</mi><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">|</mo><mi>X</mi><mo stretchy="false" form="prefix">|</mo></mrow><annotation encoding="application/x-tex">s_{\mathrm{enc}}=6\times448/\max|X|</annotation></semantics></math>.
+Store its reciprocal
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>g</mi><mi>X</mi></msub><mo>=</mo><mn>1</mn><mi>/</mi><msub><mi>s</mi><mrow><mi mathvariant="normal">e</mi><mi mathvariant="normal">n</mi><mi mathvariant="normal">c</mi></mrow></msub></mrow><annotation encoding="application/x-tex">g_X=1/s_{\mathrm{enc}}</annotation></semantics></math>
+in FP32 to undo the scaling at decode time.</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mtable><mtr><mtd columnalign="right" style="text-align: right; padding-right: 0"><msub><mi>s</mi><mtext mathvariant="normal">fp8</mtext></msub><mo stretchy="false" form="prefix">(</mo><mi>b</mi><mo stretchy="false" form="postfix">)</mo></mtd><mtd columnalign="left" style="text-align: left; padding-left: 0"><mo>=</mo><mrow><mi>round_UE4M3</mi><mo>&#8289;</mo></mrow><mspace width="-0.167em"></mspace><mrow><mo stretchy="true" form="prefix">(</mo><mfrac><mrow><munder><mi>max</mi><mrow><mi>i</mi><mo>∈</mo><mi>b</mi></mrow></munder><mo stretchy="false" form="prefix">|</mo><msub><mi>x</mi><mi>i</mi></msub><mo stretchy="false" form="prefix">|</mo></mrow><mn>6.0</mn></mfrac><mo>⋅</mo><msub><mi>s</mi><mtext mathvariant="normal">enc</mtext></msub><mo stretchy="true" form="postfix">)</mo></mrow><mo>,</mo><mspace width="2.0em"></mspace><msub><mi>s</mi><mtext mathvariant="normal">real</mtext></msub><mo stretchy="false" form="prefix">(</mo><mi>b</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mfrac><mrow><msub><mi>s</mi><mtext mathvariant="normal">fp8</mtext></msub><mo stretchy="false" form="prefix">(</mo><mi>b</mi><mo stretchy="false" form="postfix">)</mo></mrow><msub><mi>s</mi><mtext mathvariant="normal">enc</mtext></msub></mfrac><mo>,</mo></mtd></mtr><mtr><mtd columnalign="right" style="text-align: right; padding-right: 0"><msub><mi>q</mi><mi>i</mi></msub></mtd><mtd columnalign="left" style="text-align: left; padding-left: 0"><mo>=</mo><mrow><mi>round_E2M1</mi><mo>&#8289;</mo></mrow><mspace width="-0.167em"></mspace><mrow><mo stretchy="true" form="prefix">(</mo><mfrac><msub><mi>x</mi><mi>i</mi></msub><mrow><msub><mi>s</mi><mtext mathvariant="normal">real</mtext></msub><mo stretchy="false" form="prefix">(</mo><mi>b</mi><mo stretchy="false" form="postfix">)</mo></mrow></mfrac><mo stretchy="true" form="postfix">)</mo></mrow><mo>,</mo><mspace width="2.0em"></mspace><msub><mover><mi>x</mi><mo accent="true">̂</mo></mover><mi>i</mi></msub><mo>=</mo><msub><mi>q</mi><mi>i</mi></msub><mo>⋅</mo><msub><mi>s</mi><mtext mathvariant="normal">fp8</mtext></msub><mo stretchy="false" form="prefix">(</mo><mi>b</mi><mo stretchy="false" form="postfix">)</mo><mo>⋅</mo><msub><mi>g</mi><mi>X</mi></msub><mi>.</mi></mtd></mtr></mtable><annotation encoding="application/x-tex">\begin{align}
 s_{\text{fp8}}(b) &amp;= \operatorname{round\_UE4M3}\!\left(\frac{\max_{i \in b} |x_{i}|}{6.0} \cdot s_{\text{enc}}\right), \qquad s_{\text{real}}(b) = \frac{s_{\text{fp8}}(b)}{s_{\text{enc}}}, \nonumber\\
 q_{i} &amp;= \operatorname{round\_E2M1}\!\left(\frac{x_{i}}{s_{\text{real}}(b)}\right), \qquad \hat{x}_{i} = q_{i} \cdot s_{\text{fp8}}(b) \cdot g_{X}.
@@ -995,8 +1045,8 @@ dB below NVFP4 on this input.</p>
 </div>
 <div id="ch15:p02" class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 4 · ★</strong> Hand quantization in dual-level
-NVFP4 and scale-rounding compensation</p>
+<p><strong>Quick Drill 4 · ★</strong> How rounding a scale changes the
+code for 0.89</p>
 </div>
 <p>Quantize the 8-element vector
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>x</mi><mo>=</mo><mo stretchy="false" form="prefix">[</mo><mn>0.25</mn><mo>,</mo><mi>−</mi><mn>0.60</mn><mo>,</mo><mn>1.10</mn><mo>,</mo><mi>−</mi><mn>0.45</mn><mo>,</mo><mn>0.89</mn><mo>,</mo><mi>−</mi><mn>1.30</mn><mo>,</mo><mn>0.15</mn><mo>,</mo><mn>7.20</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">x = [0.25, -0.60, 1.10, -0.45, 0.89, -1.30, 0.15, 7.20]</annotation></semantics></math>
@@ -1064,8 +1114,10 @@ starts
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo stretchy="false" form="prefix">(</mo><mi>K</mi><mi>/</mi><mn>16</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">32(K/16)</annotation></semantics></math>
 bytes after row
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>m</mi><annotation encoding="application/x-tex">m</annotation></semantics></math>.
-The scale-copy instruction needs a different grouping. Each of 32 lanes
-takes a 16-byte strip containing four bytes from each of four rows.</p>
+Picture the copy from the perspective of lane 0. It needs four bytes
+from each of rows 0, 32, 64 and 96 in one contiguous 16-byte strip. Lane
+1 needs the same four columns from rows 1, 33, 65 and 97. How can we
+pack these strips for all 32 lanes?</p>
 <p>The <code>SWIZZLE_32_4_4</code> layout groups 128 rows and four scale
 columns into a 512-byte atom. Store it in that order in global memory so
 TMA can stage it in shared memory without a separate permutation.</p>
@@ -1109,19 +1161,19 @@ logical data positions, which share 512 scale bytes.</p>
 <p>labs/ch15/exp4_fused_swiglu_nvfp4_quant_b300.py &amp;
 sm103_grouped_blockscaled_gemm.py · 512 B scale atom</p>
 </div>
-<div class="sourceCode" id="cb391"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb391-1"><a href="#cb391-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> to_blocked_1d(sf_2d: torch.Tensor) <span class="op">-&gt;</span> torch.Tensor:</span>
-<span id="cb391-2"><a href="#cb391-2" aria-hidden="true" tabindex="-1"></a>    <span class="co">&quot;&quot;&quot;Pack row-major [M, K // 16] UE4M3 scales into 512 B SWIZZLE_32_4_4 atoms.&quot;&quot;&quot;</span></span>
-<span id="cb391-3"><a href="#cb391-3" aria-hidden="true" tabindex="-1"></a>    rows, cols <span class="op">=</span> sf_2d.shape</span>
-<span id="cb391-4"><a href="#cb391-4" aria-hidden="true" tabindex="-1"></a>    rm, rk <span class="op">=</span> (rows <span class="op">+</span> <span class="dv">127</span>) <span class="op">//</span> <span class="dv">128</span>, (cols <span class="op">+</span> <span class="dv">3</span>) <span class="op">//</span> <span class="dv">4</span></span>
-<span id="cb391-5"><a href="#cb391-5" aria-hidden="true" tabindex="-1"></a>    u8 <span class="op">=</span> sf_2d.view(torch.uint8)</span>
-<span id="cb391-6"><a href="#cb391-6" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> rm <span class="op">*</span> <span class="dv">128</span> <span class="op">!=</span> rows <span class="kw">or</span> rk <span class="op">*</span> <span class="dv">4</span> <span class="op">!=</span> cols:</span>
-<span id="cb391-7"><a href="#cb391-7" aria-hidden="true" tabindex="-1"></a>        u8 <span class="op">=</span> F.pad(u8, (<span class="dv">0</span>, rk <span class="op">*</span> <span class="dv">4</span> <span class="op">-</span> cols, <span class="dv">0</span>, rm <span class="op">*</span> <span class="dv">128</span> <span class="op">-</span> rows), value<span class="op">=</span><span class="dv">0</span>)</span>
-<span id="cb391-8"><a href="#cb391-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> u8.view(rm, <span class="dv">4</span>, <span class="dv">32</span>, rk, <span class="dv">4</span>).permute(<span class="dv">0</span>, <span class="dv">3</span>, <span class="dv">2</span>, <span class="dv">1</span>, <span class="dv">4</span>).contiguous().reshape(<span class="op">-</span><span class="dv">1</span>).view(sf_2d.dtype)</span>
-<span id="cb391-9"><a href="#cb391-9" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb391-10"><a href="#cb391-10" aria-hidden="true" tabindex="-1"></a><span class="co"># In Sm103GroupedBlockScaledGemmKernel.Sm103BlockScaledBasicChunk (CuTe DSL):</span></span>
-<span id="cb391-11"><a href="#cb391-11" aria-hidden="true" tabindex="-1"></a><span class="co">#   atom_shape  = ((8, 4, 4), (sf_vec_size, 4))</span></span>
-<span id="cb391-12"><a href="#cb391-12" aria-hidden="true" tabindex="-1"></a><span class="co">#   atom_stride = ((16, 128, 4), (0, 1))   # coalesces (8, 4):(16, 128) -&gt; 32:16 == SM100!</span></span></code></pre></div>
+<div class="sourceCode" id="cb406"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb406-1"><a href="#cb406-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> to_blocked_1d(sf_2d: torch.Tensor) <span class="op">-&gt;</span> torch.Tensor:</span>
+<span id="cb406-2"><a href="#cb406-2" aria-hidden="true" tabindex="-1"></a>    <span class="co">&quot;&quot;&quot;Pack row-major [M, K // 16] UE4M3 scales into 512 B SWIZZLE_32_4_4 atoms.&quot;&quot;&quot;</span></span>
+<span id="cb406-3"><a href="#cb406-3" aria-hidden="true" tabindex="-1"></a>    rows, cols <span class="op">=</span> sf_2d.shape</span>
+<span id="cb406-4"><a href="#cb406-4" aria-hidden="true" tabindex="-1"></a>    rm, rk <span class="op">=</span> (rows <span class="op">+</span> <span class="dv">127</span>) <span class="op">//</span> <span class="dv">128</span>, (cols <span class="op">+</span> <span class="dv">3</span>) <span class="op">//</span> <span class="dv">4</span></span>
+<span id="cb406-5"><a href="#cb406-5" aria-hidden="true" tabindex="-1"></a>    u8 <span class="op">=</span> sf_2d.view(torch.uint8)</span>
+<span id="cb406-6"><a href="#cb406-6" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> rm <span class="op">*</span> <span class="dv">128</span> <span class="op">!=</span> rows <span class="kw">or</span> rk <span class="op">*</span> <span class="dv">4</span> <span class="op">!=</span> cols:</span>
+<span id="cb406-7"><a href="#cb406-7" aria-hidden="true" tabindex="-1"></a>        u8 <span class="op">=</span> F.pad(u8, (<span class="dv">0</span>, rk <span class="op">*</span> <span class="dv">4</span> <span class="op">-</span> cols, <span class="dv">0</span>, rm <span class="op">*</span> <span class="dv">128</span> <span class="op">-</span> rows), value<span class="op">=</span><span class="dv">0</span>)</span>
+<span id="cb406-8"><a href="#cb406-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> u8.view(rm, <span class="dv">4</span>, <span class="dv">32</span>, rk, <span class="dv">4</span>).permute(<span class="dv">0</span>, <span class="dv">3</span>, <span class="dv">2</span>, <span class="dv">1</span>, <span class="dv">4</span>).contiguous().reshape(<span class="op">-</span><span class="dv">1</span>).view(sf_2d.dtype)</span>
+<span id="cb406-9"><a href="#cb406-9" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb406-10"><a href="#cb406-10" aria-hidden="true" tabindex="-1"></a><span class="co"># In Sm103GroupedBlockScaledGemmKernel.Sm103BlockScaledBasicChunk (CuTe DSL):</span></span>
+<span id="cb406-11"><a href="#cb406-11" aria-hidden="true" tabindex="-1"></a><span class="co">#   atom_shape  = ((8, 4, 4), (sf_vec_size, 4))</span></span>
+<span id="cb406-12"><a href="#cb406-12" aria-hidden="true" tabindex="-1"></a><span class="co">#   atom_stride = ((16, 128, 4), (0, 1))   # coalesces (8, 4):(16, 128) -&gt; 32:16 == SM100!</span></span></code></pre></div>
 </div>
 <figure id="ch15-fig03">
 <img src="../figures/ch15-fig03.png"
@@ -1214,13 +1266,17 @@ along
 </tbody>
 </table>
 </div>
-<p>This layout uses <strong>292 columns</strong> (146 KiB) of the <a
-href="ch12.html#ch13:tmem-numbers">allocation</a>. Reusing the nine scale atoms
-four times over
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>=</mo><mn>768</mn></mrow><annotation encoding="application/x-tex">K=768</annotation></semantics></math>
-requires 36 copies. A second full accumulator would raise the total to
-<strong>548 columns</strong>. The supplied SM103 kernel chooses one
-accumulator stage at
+<p>The <a href="ch12.html#ch13:tmem-numbers">allocation</a> uses
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mo>+</mo><mn>12</mn><mo>+</mo><mn>24</mn><mo>=</mo></mrow><annotation encoding="application/x-tex">256+12+24=</annotation></semantics></math>
+<strong>292 columns</strong> (146 KiB). Over
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>=</mo><mn>768</mn></mrow><annotation encoding="application/x-tex">K=768</annotation></semantics></math>,
+we load scales four times because each substage covers 192 values. Each
+round copies nine atoms into the same 36 columns. That gives 36 copies
+in total.</p>
+<p>Can a second accumulator fit while the epilogue reads the first?
+Another 256 columns would bring the total to <strong>548</strong>, past
+the 512-column limit. The supplied SM103 kernel chooses one accumulator
+stage at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">N=256</annotation></semantics></math>
 and two at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">N=128</annotation></semantics></math>.</p>
@@ -1476,12 +1532,12 @@ style="text-align: left;"><code>buf2</code><math display="inline" xmlns="http://
 </tbody>
 </table>
 </div>
-<p>The two inputs advance through three buffers while their scales
-advance through four. The kernel assigns a <a
-href="ch08.html#ch07:warp-spec">producer warp</a> to each schedule. Warp 5 stages
-A and B, warp 6 stages the scales, warp 4 issues the multiplies, and
-warps 0–3 run the epilogue. That gives seven warps, or 224 threads per
-CTA.</p>
+<p>Why give scales their own <a href="ch08.html#ch07:warp-spec">producer
+warp</a>? For the same 768 values, A and B advance through three
+128-byte buffers while the scales advance through four 192-value
+substages. The boundaries fall at different steps. Warp 5 stages A and
+B, and warp 6 stages the scales. Warp 4 issues the multiplies and warps
+0–3 run the epilogue, for seven warps or 224 threads per CTA.</p>
 </div>
 <figure id="c15-fp4-window" class="visual">
 <img src="../figures/c15-fp4-window.png"
@@ -1495,21 +1551,21 @@ bytes lie in buffer 1.</figcaption>
 <p>labs/ch15/kernels/sm103_grouped_blockscaled_gemm.py · Circular
 next_src SMEM wrap on MMA2 &amp; MMA5</p>
 </div>
-<div class="sourceCode" id="cb392"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb392-1"><a href="#cb392-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Inside Sm103GroupedBlockScaledGemmKernel MMA warp (warp 4):</span></span>
-<span id="cb392-2"><a href="#cb392-2" aria-hidden="true" tabindex="-1"></a><span class="co"># Three 128 B SMEM buffers (ab_full0, ab_full1, ab_full2) feed eight 48 B UTCOMMA.BLOCK16 steps:</span></span>
-<span id="cb392-3"><a href="#cb392-3" aria-hidden="true" tabindex="-1"></a><span class="co">#   MMA0: cur=(..., 0, ab_full0), next=(..., 0, ab_full0)  # [0..48) B of buf0</span></span>
-<span id="cb392-4"><a href="#cb392-4" aria-hidden="true" tabindex="-1"></a><span class="co">#   MMA1: cur=(..., 3, ab_full0), next=(..., 0, ab_full0)  # [48..96) B of buf0</span></span>
-<span id="cb392-5"><a href="#cb392-5" aria-hidden="true" tabindex="-1"></a>ab_full1 <span class="op">=</span> ab_consumer.wait_and_advance(peek_ab_full_status)</span>
-<span id="cb392-6"><a href="#cb392-6" aria-hidden="true" tabindex="-1"></a><span class="co">#   MMA2 straddles buf0[96..128) + buf1[0..16) -&gt; next_src points to ab_full1.index (lbo_mode=1)!</span></span>
-<span id="cb392-7"><a href="#cb392-7" aria-hidden="true" tabindex="-1"></a>k_block_coord_cur  <span class="op">=</span> (<span class="va">None</span>, <span class="dv">0</span>, <span class="dv">6</span>, ab_full0.index)</span>
-<span id="cb392-8"><a href="#cb392-8" aria-hidden="true" tabindex="-1"></a>k_block_coord_next <span class="op">=</span> (<span class="va">None</span>, <span class="dv">0</span>, <span class="dv">0</span>, ab_full1.index)</span>
-<span id="cb392-9"><a href="#cb392-9" aria-hidden="true" tabindex="-1"></a><span class="va">self</span>.make_desc_and_call_mma(</span>
-<span id="cb392-10"><a href="#cb392-10" aria-hidden="true" tabindex="-1"></a>    tiled_mma, tCtAcc,</span>
-<span id="cb392-11"><a href="#cb392-11" aria-hidden="true" tabindex="-1"></a>    sA[k_block_coord_cur], sA[k_block_coord_next],</span>
-<span id="cb392-12"><a href="#cb392-12" aria-hidden="true" tabindex="-1"></a>    sB[k_block_coord_cur], sB[k_block_coord_next], tCtAcc,</span>
-<span id="cb392-13"><a href="#cb392-13" aria-hidden="true" tabindex="-1"></a>)</span>
-<span id="cb392-14"><a href="#cb392-14" aria-hidden="true" tabindex="-1"></a><span class="co"># Likewise MMA5 straddles buf1[112..128) + buf2[0..32) via cur=(..., 7, ab_full1), next=(..., 0, ab_full2).</span></span></code></pre></div>
+<div class="sourceCode" id="cb407"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb407-1"><a href="#cb407-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Inside Sm103GroupedBlockScaledGemmKernel MMA warp (warp 4):</span></span>
+<span id="cb407-2"><a href="#cb407-2" aria-hidden="true" tabindex="-1"></a><span class="co"># Three 128 B SMEM buffers (ab_full0, ab_full1, ab_full2) feed eight 48 B UTCOMMA.BLOCK16 steps:</span></span>
+<span id="cb407-3"><a href="#cb407-3" aria-hidden="true" tabindex="-1"></a><span class="co">#   MMA0: cur=(..., 0, ab_full0), next=(..., 0, ab_full0)  # [0..48) B of buf0</span></span>
+<span id="cb407-4"><a href="#cb407-4" aria-hidden="true" tabindex="-1"></a><span class="co">#   MMA1: cur=(..., 3, ab_full0), next=(..., 0, ab_full0)  # [48..96) B of buf0</span></span>
+<span id="cb407-5"><a href="#cb407-5" aria-hidden="true" tabindex="-1"></a>ab_full1 <span class="op">=</span> ab_consumer.wait_and_advance(peek_ab_full_status)</span>
+<span id="cb407-6"><a href="#cb407-6" aria-hidden="true" tabindex="-1"></a><span class="co">#   MMA2 straddles buf0[96..128) + buf1[0..16) -&gt; next_src points to ab_full1.index (lbo_mode=1)!</span></span>
+<span id="cb407-7"><a href="#cb407-7" aria-hidden="true" tabindex="-1"></a>k_block_coord_cur  <span class="op">=</span> (<span class="va">None</span>, <span class="dv">0</span>, <span class="dv">6</span>, ab_full0.index)</span>
+<span id="cb407-8"><a href="#cb407-8" aria-hidden="true" tabindex="-1"></a>k_block_coord_next <span class="op">=</span> (<span class="va">None</span>, <span class="dv">0</span>, <span class="dv">0</span>, ab_full1.index)</span>
+<span id="cb407-9"><a href="#cb407-9" aria-hidden="true" tabindex="-1"></a><span class="va">self</span>.make_desc_and_call_mma(</span>
+<span id="cb407-10"><a href="#cb407-10" aria-hidden="true" tabindex="-1"></a>    tiled_mma, tCtAcc,</span>
+<span id="cb407-11"><a href="#cb407-11" aria-hidden="true" tabindex="-1"></a>    sA[k_block_coord_cur], sA[k_block_coord_next],</span>
+<span id="cb407-12"><a href="#cb407-12" aria-hidden="true" tabindex="-1"></a>    sB[k_block_coord_cur], sB[k_block_coord_next], tCtAcc,</span>
+<span id="cb407-13"><a href="#cb407-13" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb407-14"><a href="#cb407-14" aria-hidden="true" tabindex="-1"></a><span class="co"># Likewise MMA5 straddles buf1[112..128) + buf2[0..32) via cur=(..., 7, ab_full1), next=(..., 0, ab_full2).</span></span></code></pre></div>
 </div>
 <div id="ch15:p08" class="practice quickdrill">
 <div class="practice-title">
@@ -1536,6 +1592,12 @@ miss the error.</p>
 </section>
 <section id="ch15:grouped-gemm" class="level2">
 <h2>6. Organizing a grouped GEMM for variable expert sizes</h2>
+<p>From here on,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
+in a GEMM shape means the length of a dot product. The router has
+already chosen the experts. Its
+top-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
+setting determines how many rows reach them.</p>
 <p>Expert
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>e</mi><annotation encoding="application/x-tex">e</annotation></semantics></math>
 receives
@@ -1548,8 +1610,8 @@ activation matrix and an
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>×</mo><mi>K</mi></mrow><annotation encoding="application/x-tex">N\times K</annotation></semantics></math>
 weight matrix to produce
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>m</mi><mi>e</mi></msub><mo>×</mo><mi>N</mi></mrow><annotation encoding="application/x-tex">m_e\times N</annotation></semantics></math>
-outputs. The row count varies with the routing decisions. How can one <a
-href="ch08.html#ch07:persistent">persistent launch</a> handle all
+outputs. How can one <a href="ch08.html#ch07:persistent">persistent launch</a>
+handle all
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>E</mi><annotation encoding="application/x-tex">E</annotation></semantics></math>
 shapes?</p>
 <p>Two layouts are useful here. When experts share
@@ -1626,11 +1688,12 @@ implementation advances the pipeline three times, each time loading
 <strong>32 KiB</strong>. Its stage calculation uses the size of one
 buffer.</li>
 </ul>
-<p>The larger logical tile alone does not imply a threefold reduction in
-pipeline depth. Check <code>_compute_stages</code> for the separate
-scale, output, tensor-map and barrier allocations. Likewise, a serial
-traversal of 32 groups crosses 31 boundaries, but each CTA follows its
-own tile sequence.</p>
+<p>The pipeline only needs room for 32 KiB of packed inputs per stage in
+either case. To see how many stages fit, check
+<code>_compute_stages</code> for the separate scale, output, tensor-map
+and barrier allocations. Descriptor updates need a different count. A
+serial traversal of 32 groups crosses 31 boundaries, but in a persistent
+launch you have to follow each CTA’s own sequence of tiles.</p>
 </div>
 </section>
 <section id="ch15:swap-ab" class="level3">
@@ -1658,42 +1721,46 @@ reloads the weights.</p>
 <p>labs/ch15/exp5_e2e_moe_shared_overlap_cudagraph_b300.py · Regular
 (tile_M=128) vs Swap-AB (MMA_N=16) MoE</p>
 </div>
-<div class="sourceCode" id="cb393"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb393-1"><a href="#cb393-1" aria-hidden="true" tabindex="-1"></a>qcfg <span class="op">=</span> QuantConfig(QuantFormat.NVFP4, QuantFormat.NVFP4, QuantFormat.BF16)</span>
-<span id="cb393-2"><a href="#cb393-2" aria-hidden="true" tabindex="-1"></a>v_reg <span class="op">=</span> prepare_cute_dsl_weights(w1_bf16, w2_bf16, quant<span class="op">=</span>qcfg, num_local_experts<span class="op">=</span>E,</span>
-<span id="cb393-3"><a href="#cb393-3" aria-hidden="true" tabindex="-1"></a>                                 hidden_size<span class="op">=</span>H, intermediate_size<span class="op">=</span>I, swap_ab<span class="op">=</span><span class="va">False</span>)</span>
-<span id="cb393-4"><a href="#cb393-4" aria-hidden="true" tabindex="-1"></a>v_swp <span class="op">=</span> prepare_cute_dsl_weights(w1_bf16, w2_bf16, quant<span class="op">=</span>qcfg, num_local_experts<span class="op">=</span>E,</span>
-<span id="cb393-5"><a href="#cb393-5" aria-hidden="true" tabindex="-1"></a>                                 hidden_size<span class="op">=</span>H, intermediate_size<span class="op">=</span>I, swap_ab<span class="op">=</span><span class="va">True</span>)</span>
-<span id="cb393-6"><a href="#cb393-6" aria-hidden="true" tabindex="-1"></a>moe_reg <span class="op">=</span> CuteDslMoEWrapper(num_experts<span class="op">=</span>E, top_k<span class="op">=</span>K_TOP, hidden_size<span class="op">=</span>H, intermediate_size<span class="op">=</span>I,</span>
-<span id="cb393-7"><a href="#cb393-7" aria-hidden="true" tabindex="-1"></a>                            quant_mode<span class="op">=</span><span class="st">&quot;w4a4&quot;</span>, swap_ab<span class="op">=</span><span class="va">False</span>, use_cuda_graph<span class="op">=</span><span class="va">True</span>)</span>
-<span id="cb393-8"><a href="#cb393-8" aria-hidden="true" tabindex="-1"></a>moe_swp <span class="op">=</span> CuteDslMoEWrapper(num_experts<span class="op">=</span>E, top_k<span class="op">=</span>K_TOP, hidden_size<span class="op">=</span>H, intermediate_size<span class="op">=</span>I,</span>
-<span id="cb393-9"><a href="#cb393-9" aria-hidden="true" tabindex="-1"></a>                            quant_mode<span class="op">=</span><span class="st">&quot;w4a4&quot;</span>, swap_ab<span class="op">=</span><span class="va">True</span>, use_cuda_graph<span class="op">=</span><span class="va">True</span>)</span>
-<span id="cb393-10"><a href="#cb393-10" aria-hidden="true" tabindex="-1"></a><span class="co"># Decode tactic: route_tile=16, FC1/FC2 MMA=(128, 16), cluster=(1, 1) -&gt; 8x less token padding!</span></span>
-<span id="cb393-11"><a href="#cb393-11" aria-hidden="true" tabindex="-1"></a>tactic_swp16 <span class="op">=</span> (<span class="dv">16</span>, ((<span class="dv">128</span>, <span class="dv">16</span>), (<span class="dv">1</span>, <span class="dv">1</span>), <span class="va">False</span>), ((<span class="dv">128</span>, <span class="dv">16</span>), (<span class="dv">1</span>, <span class="dv">1</span>), <span class="va">False</span>), (<span class="dv">4</span>, <span class="dv">4</span>), <span class="va">True</span>)</span></code></pre></div>
+<div class="sourceCode" id="cb408"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb408-1"><a href="#cb408-1" aria-hidden="true" tabindex="-1"></a>qcfg <span class="op">=</span> QuantConfig(QuantFormat.NVFP4, QuantFormat.NVFP4, QuantFormat.BF16)</span>
+<span id="cb408-2"><a href="#cb408-2" aria-hidden="true" tabindex="-1"></a>v_reg <span class="op">=</span> prepare_cute_dsl_weights(w1_bf16, w2_bf16, quant<span class="op">=</span>qcfg, num_local_experts<span class="op">=</span>E,</span>
+<span id="cb408-3"><a href="#cb408-3" aria-hidden="true" tabindex="-1"></a>                                 hidden_size<span class="op">=</span>H, intermediate_size<span class="op">=</span>I, swap_ab<span class="op">=</span><span class="va">False</span>)</span>
+<span id="cb408-4"><a href="#cb408-4" aria-hidden="true" tabindex="-1"></a>v_swp <span class="op">=</span> prepare_cute_dsl_weights(w1_bf16, w2_bf16, quant<span class="op">=</span>qcfg, num_local_experts<span class="op">=</span>E,</span>
+<span id="cb408-5"><a href="#cb408-5" aria-hidden="true" tabindex="-1"></a>                                 hidden_size<span class="op">=</span>H, intermediate_size<span class="op">=</span>I, swap_ab<span class="op">=</span><span class="va">True</span>)</span>
+<span id="cb408-6"><a href="#cb408-6" aria-hidden="true" tabindex="-1"></a>moe_reg <span class="op">=</span> CuteDslMoEWrapper(num_experts<span class="op">=</span>E, top_k<span class="op">=</span>K_TOP, hidden_size<span class="op">=</span>H, intermediate_size<span class="op">=</span>I,</span>
+<span id="cb408-7"><a href="#cb408-7" aria-hidden="true" tabindex="-1"></a>                            quant_mode<span class="op">=</span><span class="st">&quot;w4a4&quot;</span>, swap_ab<span class="op">=</span><span class="va">False</span>, use_cuda_graph<span class="op">=</span><span class="va">True</span>)</span>
+<span id="cb408-8"><a href="#cb408-8" aria-hidden="true" tabindex="-1"></a>moe_swp <span class="op">=</span> CuteDslMoEWrapper(num_experts<span class="op">=</span>E, top_k<span class="op">=</span>K_TOP, hidden_size<span class="op">=</span>H, intermediate_size<span class="op">=</span>I,</span>
+<span id="cb408-9"><a href="#cb408-9" aria-hidden="true" tabindex="-1"></a>                            quant_mode<span class="op">=</span><span class="st">&quot;w4a4&quot;</span>, swap_ab<span class="op">=</span><span class="va">True</span>, use_cuda_graph<span class="op">=</span><span class="va">True</span>)</span>
+<span id="cb408-10"><a href="#cb408-10" aria-hidden="true" tabindex="-1"></a><span class="co"># Decode tactic: route_tile=16, FC1/FC2 MMA=(128, 16), cluster=(1, 1) -&gt; 8x less token padding!</span></span>
+<span id="cb408-11"><a href="#cb408-11" aria-hidden="true" tabindex="-1"></a>tactic_swp16 <span class="op">=</span> (<span class="dv">16</span>, ((<span class="dv">128</span>, <span class="dv">16</span>), (<span class="dv">1</span>, <span class="dv">1</span>), <span class="va">False</span>), ((<span class="dv">128</span>, <span class="dv">16</span>), (<span class="dv">1</span>, <span class="dv">1</span>), <span class="va">False</span>), (<span class="dv">4</span>, <span class="dv">4</span>), <span class="va">True</span>)</span></code></pre></div>
 </div>
 <div id="ch15:p09" class="practice quickdrill">
 <div class="practice-title">
 <p><strong>Quick Drill 8 · ★★★</strong> Swap-AB decode efficiency and
 SMEM traffic crossover</p>
 </div>
-<p>Compare SMEM tile bytes loaded per expert
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>H</mi><mo>=</mo><mn>4096</mn><mo>,</mo><mn>2</mn><mi>I</mi><mo>=</mo><mn>3072</mn></mrow><annotation encoding="application/x-tex">H = 4096, 2I = 3072</annotation></semantics></math>,
-NVFP4
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.5625</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B/elem</mtext></mrow></mrow><annotation encoding="application/x-tex">0.5625\text{ B/elem}</annotation></semantics></math>)
-between regular token-on-A
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">MMA_M</mtext><mo>=</mo><mn>128</mn><mo>,</mo><mtext mathvariant="normal">MMA_N</mtext><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">\text{MMA\_M} = 128, \text{MMA\_N} = 128</annotation></semantics></math>)
-and Swap-AB weight-on-A
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">MMA_M</mtext><mo>=</mo><mn>128</mn><mo>,</mo><mtext mathvariant="normal">MMA_N</mtext><mo>=</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">\text{MMA\_M} = 128, \text{MMA\_N} = 16</annotation></semantics></math>)
-across
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>m</mi><mi>e</mi></msub><mo>∈</mo><mo stretchy="false" form="prefix">{</mo><mn>1</mn><mo>,</mo><mn>2</mn><mo>,</mo><mn>8</mn><mo>,</mo><mn>16</mn><mo>,</mo><mn>17</mn><mo>,</mo><mn>32</mn><mo>,</mo><mn>128</mn><mo stretchy="false" form="postfix">}</mo></mrow><annotation encoding="application/x-tex">m_{e} \in \{1, 2, 8, 16, 17, 32, 128\}</annotation></semantics></math>.
+<p>An expert receives 16 tokens. What happens to the bytes staged in
+shared memory when a seventeenth token arrives?</p>
+<p>Use
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>H</mi><mo>=</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">H=4096</annotation></semantics></math>
+and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mi>I</mi><mo>=</mo><mn>3072</mn></mrow><annotation encoding="application/x-tex">2I=3072</annotation></semantics></math>
+with NVFP4 at 0.5625 B per element. The regular kernel puts tokens on A
+and uses a
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">128\times128</annotation></semantics></math>
+MMA tile. Swap-AB puts weights on A and uses a
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">128\times16</annotation></semantics></math>
+tile. Compare the bytes staged by each kernel for
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>m</mi><mi>e</mi></msub><mo>∈</mo><mo stretchy="false" form="prefix">{</mo><mn>1</mn><mo>,</mo><mn>2</mn><mo>,</mo><mn>8</mn><mo>,</mo><mn>16</mn><mo>,</mo><mn>17</mn><mo>,</mo><mn>32</mn><mo>,</mo><mn>128</mn><mo stretchy="false" form="postfix">}</mo></mrow><annotation encoding="application/x-tex">m_e\in\{1,2,8,16,17,32,128\}</annotation></semantics></math>.
 At what exact token count
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>m</mi><mi>e</mi></msub><annotation encoding="application/x-tex">m_{e}</annotation></semantics></math>
 does regular layout load fewer total SMEM bytes than
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">MMA_N</mtext><mo>=</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">\text{MMA\_N} = 16</annotation></semantics></math>
 Swap-AB?</p>
 <details class="solution"><summary>Solution</summary>
-<p>Each of the 24 output-channel tiles needs 128 rows of weights.
-Together they read
+<p>The 3,072 output channels span
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3072</mn><mi>/</mi><mn>128</mn><mo>=</mo><mn>24</mn></mrow><annotation encoding="application/x-tex">3072/128=24</annotation></semantics></math>
+tiles. Each tile needs 128 rows of weights. Together they read
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3072</mn><mo>×</mo><mn>4096</mn><mo>×</mo><mn>0.5625</mn><mo>=</mo></mrow><annotation encoding="application/x-tex">3072\times4096\times0.5625=</annotation></semantics></math>
 <strong>6.75 MiB</strong> of weights per token tile. Assume no reuse of
 input tiles between CTAs.</p>
@@ -1730,30 +1797,43 @@ tiles.</p>
 </tbody>
 </table>
 </div>
-<p>The crossover is <strong>17 rows</strong>. The second 16-row tile
-reloads the weights. This counts bytes staged into shared memory. Cache
-hits, instruction shapes and scheduling can move the runtime
-crossover.</p>
+<p>The extra token takes Swap-AB from one tile to two. The second tile
+reloads all 6.75 MiB of weights even though it has only one useful
+token. That puts the crossover at <strong>17 rows</strong> for bytes
+staged in shared memory. Cache hits, instruction shapes and scheduling
+can move the runtime crossover.</p>
 </details>
 </div>
 </section>
 </section>
 <section id="ch15:end-to-end" class="level2">
 <h2>7. From FC1 through SwiGLU to FC2</h2>
-<p>The routed branch expands the tokens from
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mi>T</mi><mo>,</mo><mi>H</mi><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[T,H]</annotation></semantics></math>
-to
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><msub><mi>M</mi><mtext mathvariant="normal">pad</mtext></msub><mo>,</mo><mn>2</mn><mi>I</mi><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[M_{\text{pad}},2I]</annotation></semantics></math>.
-SwiGLU reduces the width to
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>I</mi><annotation encoding="application/x-tex">I</annotation></semantics></math>,
-and the second multiply and routing combine the rows back into
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mi>T</mi><mo>,</mo><mi>H</mi><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[T,H]</annotation></semantics></math>.
-The shared branch keeps
+<p>Follow one token through the routed branch. Its
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
+assignments become
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
+rows among the
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>M</mi><mtext mathvariant="normal">pad</mtext></msub><annotation encoding="application/x-tex">M_{\text{pad}}</annotation></semantics></math>
+slots. FC1 writes
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mi>I</mi></mrow><annotation encoding="application/x-tex">2I</annotation></semantics></math>
+values per row, one half for the up projection and one for the gate.
+SwiGLU combines each pair into one value, leaving
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>I</mi><annotation encoding="application/x-tex">I</annotation></semantics></math>
+inputs for FC2. FC2 produces
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>H</mi><annotation encoding="application/x-tex">H</annotation></semantics></math>
+values per row. Gathering the
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
+rows and taking their weighted sum gives one output of width
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>H</mi><annotation encoding="application/x-tex">H</annotation></semantics></math>
+for the original token.</p>
+<p>The shared branch keeps all
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>
-rows and expands to width
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><msub><mi>S</mi><mtext mathvariant="normal">shared</mtext></msub><mi>I</mi></mrow><annotation encoding="application/x-tex">2S_{\text{shared}}I</annotation></semantics></math>
-before returning to
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>H</mi><annotation encoding="application/x-tex">H</annotation></semantics></math>.</p>
+tokens in their original order. Its first projection expands the width
+to
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><msub><mi>S</mi><mtext mathvariant="normal">shared</mtext></msub><mi>I</mi></mrow><annotation encoding="application/x-tex">2S_{\text{shared}}I</annotation></semantics></math>.
+Both branches return tensors of shape
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mi>T</mi><mo>,</mo><mi>H</mi><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[T,H]</annotation></semantics></math>,
+ready for the residual add.</p>
 <p>The widest routed intermediate is the first place to look for <a
 href="ch10.html#ch10:fusion">avoidable HBM traffic</a>. The shared expert can
 also run during routing. <a href="ch14.html#ch12:sm-contention-fusion">Check
@@ -1785,60 +1865,68 @@ BF16 values. Quantization reads them back to find the maximum magnitude
 in each block of 16, then reads them again to pack the nibbles. The
 scales still need rearranging for FC2.</p>
 <p>The kernel below keeps 16 results in registers until it knows their
-shared scale. It rounds the scale first so the encoder and decoder use
-the same value. It writes eight packed bytes and one scale directly in
-FC2's layout, or <strong>0.5625 byte per value</strong>. This also
-avoids rounding the SwiGLU result to BF16. A separate fused kernel still
-reads the FC1 output. Moving the work into the FC1 epilogue can
-eliminate that round trip too.</p>
+shared scale. Why round the scale before packing? FC2 will read the
+rounded scale. If we encode with a more precise one, FC2 will
+reconstruct the values with a different multiplier.</p>
+<p>Notice the test <code>row_i &lt; R_valid</code>. This example assumes
+the valid rows come first and all padding is at the end. If you use the
+<a href="#ch15:permute-safety">per-expert padding</a> from earlier, a
+valid row can follow a padding row. Check each row’s assignment against
+the sentinel in that layout.</p>
+<p>For each block the kernel writes eight packed bytes and one scale
+directly in FC2’s layout, or <strong>0.5625 byte per value</strong>. It
+also skips the intermediate BF16 rounding of the SwiGLU result. We still
+write and reread the FC1 output. Moving this work into the FC1 epilogue
+can eliminate that round trip too.</p>
 <div class="code-block">
 <div class="code-title">
 <p>labs/ch15/exp_p2_cute_py_kernels_b300.py · Fused CuTe Python SwiGLU +
 NVFP4 quant + SWIZZLE_32_4_4</p>
 </div>
-<div class="sourceCode" id="cb394"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb394-1"><a href="#cb394-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb394-2"><a href="#cb394-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> fused_swiglu_nvfp4_quant_swizzle_kernel(</span>
-<span id="cb394-3"><a href="#cb394-3" aria-hidden="true" tabindex="-1"></a>    gFc1: cute.Tensor, gOutFp4: cute.Tensor, gOutSf: cute.Tensor, gSEnc: cute.Tensor,</span>
-<span id="cb394-4"><a href="#cb394-4" aria-hidden="true" tabindex="-1"></a>    R_valid: cutlass.Int32, M_pad: cutlass.Int32,</span>
-<span id="cb394-5"><a href="#cb394-5" aria-hidden="true" tabindex="-1"></a>    I: cutlass.Constexpr[<span class="bu">int</span>], BLOCK_BLK: cutlass.Constexpr[<span class="bu">int</span>], rk_blocks: cutlass.Constexpr[<span class="bu">int</span>],</span>
-<span id="cb394-6"><a href="#cb394-6" aria-hidden="true" tabindex="-1"></a>):</span>
-<span id="cb394-7"><a href="#cb394-7" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb394-8"><a href="#cb394-8" aria-hidden="true" tabindex="-1"></a>    row_i, blk_tile, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb394-9"><a href="#cb394-9" aria-hidden="true" tabindex="-1"></a>    blk <span class="op">=</span> blk_tile <span class="op">*</span> BLOCK_BLK <span class="op">+</span> tid                                   <span class="co"># 1 thread = one 16-elem NVFP4 block</span></span>
-<span id="cb394-10"><a href="#cb394-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> row_i <span class="op">&lt;</span> M_pad <span class="kw">and</span> blk <span class="op">&lt;</span> (I <span class="op">//</span> <span class="dv">16</span>):</span>
-<span id="cb394-11"><a href="#cb394-11" aria-hidden="true" tabindex="-1"></a>        row <span class="op">=</span> cutlass.Int64(row_i)                                     <span class="co"># widen before computing offsets</span></span>
-<span id="cb394-12"><a href="#cb394-12" aria-hidden="true" tabindex="-1"></a>        swz_off <span class="op">=</span> ((((row <span class="op">//</span> <span class="dv">128</span>) <span class="op">*</span> rk_blocks <span class="op">+</span> (blk <span class="op">//</span> <span class="dv">4</span>)) <span class="op">*</span> <span class="dv">32</span> <span class="op">+</span> (row <span class="op">%</span> <span class="dv">32</span>)) <span class="op">*</span> <span class="dv">4</span> <span class="op">+</span> ((row <span class="op">%</span> <span class="dv">128</span>) <span class="op">//</span> <span class="dv">32</span>)) <span class="op">*</span> <span class="dv">4</span> <span class="op">+</span> (blk <span class="op">%</span> <span class="dv">4</span>)</span>
-<span id="cb394-13"><a href="#cb394-13" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> row_i <span class="op">&lt;</span> R_valid:</span>
-<span id="cb394-14"><a href="#cb394-14" aria-hidden="true" tabindex="-1"></a>            s_enc <span class="op">=</span> cutlass.Float32(gSEnc[<span class="dv">0</span>])</span>
-<span id="cb394-15"><a href="#cb394-15" aria-hidden="true" tabindex="-1"></a>            r_act <span class="op">=</span> cute.make_rmem_tensor(cute.make_layout((<span class="dv">16</span>,)), cutlass.Float32)</span>
-<span id="cb394-16"><a href="#cb394-16" aria-hidden="true" tabindex="-1"></a>            amax <span class="op">=</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
-<span id="cb394-17"><a href="#cb394-17" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">16</span>):</span>
-<span id="cb394-18"><a href="#cb394-18" aria-hidden="true" tabindex="-1"></a>                up <span class="op">=</span> cutlass.Float32(gFc1[row, cutlass.Int64(blk <span class="op">*</span> <span class="dv">16</span> <span class="op">+</span> j)])</span>
-<span id="cb394-19"><a href="#cb394-19" aria-hidden="true" tabindex="-1"></a>                gt <span class="op">=</span> cutlass.Float32(gFc1[row, cutlass.Int64(I <span class="op">+</span> blk <span class="op">*</span> <span class="dv">16</span> <span class="op">+</span> j)])</span>
-<span id="cb394-20"><a href="#cb394-20" aria-hidden="true" tabindex="-1"></a>                act <span class="op">=</span> (gt <span class="op">/</span> (cutlass.Float32(<span class="fl">1.0</span>) <span class="op">+</span> cute.math.exp(<span class="op">-</span>gt))) <span class="op">*</span> up</span>
-<span id="cb394-21"><a href="#cb394-21" aria-hidden="true" tabindex="-1"></a>                r_act[j] <span class="op">=</span> act</span>
-<span id="cb394-22"><a href="#cb394-22" aria-hidden="true" tabindex="-1"></a>                <span class="cf">if</span> cute.math.absf(act) <span class="op">&gt;</span> amax: amax <span class="op">=</span> cute.math.absf(act)</span>
-<span id="cb394-23"><a href="#cb394-23" aria-hidden="true" tabindex="-1"></a>            sf_fp32 <span class="op">=</span> (amax <span class="op">/</span> cutlass.Float32(<span class="fl">6.0</span>)) <span class="op">*</span> s_enc</span>
-<span id="cb394-24"><a href="#cb394-24" aria-hidden="true" tabindex="-1"></a>            <span class="cf">if</span> sf_fp32 <span class="op">&gt;</span> cutlass.Float32(<span class="fl">448.0</span>): sf_fp32 <span class="op">=</span> cutlass.Float32(<span class="fl">448.0</span>)</span>
-<span id="cb394-25"><a href="#cb394-25" aria-hidden="true" tabindex="-1"></a>            sf_e4m3 <span class="op">=</span> cutlass.Float8E4M3FN(sf_fp32)</span>
-<span id="cb394-26"><a href="#cb394-26" aria-hidden="true" tabindex="-1"></a>            real_scale <span class="op">=</span> cutlass.Float32(sf_e4m3) <span class="op">/</span> s_enc              <span class="co"># match the stored scale</span></span>
-<span id="cb394-27"><a href="#cb394-27" aria-hidden="true" tabindex="-1"></a>            inv_scale <span class="op">=</span> cutlass.Float32(<span class="fl">1.0</span>) <span class="op">/</span> real_scale <span class="cf">if</span> real_scale <span class="op">&gt;</span> cutlass.Float32(<span class="fl">0.0</span>) <span class="cf">else</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
-<span id="cb394-28"><a href="#cb394-28" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> p <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
-<span id="cb394-29"><a href="#cb394-29" aria-hidden="true" tabindex="-1"></a>                q_e <span class="op">=</span> _round_e2m1_nibble(r_act[<span class="dv">2</span> <span class="op">*</span> p] <span class="op">*</span> inv_scale)</span>
-<span id="cb394-30"><a href="#cb394-30" aria-hidden="true" tabindex="-1"></a>                q_o <span class="op">=</span> _round_e2m1_nibble(r_act[<span class="dv">2</span> <span class="op">*</span> p <span class="op">+</span> <span class="dv">1</span>] <span class="op">*</span> inv_scale)</span>
-<span id="cb394-31"><a href="#cb394-31" aria-hidden="true" tabindex="-1"></a>                gOutFp4[row, cutlass.Int64(blk <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> p)] <span class="op">=</span> q_e <span class="op">|</span> (q_o <span class="op">&lt;&lt;</span> cutlass.Uint8(<span class="dv">4</span>))</span>
-<span id="cb394-32"><a href="#cb394-32" aria-hidden="true" tabindex="-1"></a>            gOutSf[swz_off] <span class="op">=</span> sf_e4m3</span>
-<span id="cb394-33"><a href="#cb394-33" aria-hidden="true" tabindex="-1"></a>        <span class="cf">else</span>:                                                          <span class="co"># zero-fill padded rows</span></span>
-<span id="cb394-34"><a href="#cb394-34" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> p <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
-<span id="cb394-35"><a href="#cb394-35" aria-hidden="true" tabindex="-1"></a>                gOutFp4[row, cutlass.Int64(blk <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> p)] <span class="op">=</span> cutlass.Uint8(<span class="dv">0</span>)</span>
-<span id="cb394-36"><a href="#cb394-36" aria-hidden="true" tabindex="-1"></a>            gOutSf[swz_off] <span class="op">=</span> cutlass.Float8E4M3FN(<span class="fl">0.0</span>)</span></code></pre></div>
+<div class="sourceCode" id="cb409"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb409-1"><a href="#cb409-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb409-2"><a href="#cb409-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> fused_swiglu_nvfp4_quant_swizzle_kernel(</span>
+<span id="cb409-3"><a href="#cb409-3" aria-hidden="true" tabindex="-1"></a>    gFc1: cute.Tensor, gOutFp4: cute.Tensor, gOutSf: cute.Tensor, gSEnc: cute.Tensor,</span>
+<span id="cb409-4"><a href="#cb409-4" aria-hidden="true" tabindex="-1"></a>    R_valid: cutlass.Int32, M_pad: cutlass.Int32,</span>
+<span id="cb409-5"><a href="#cb409-5" aria-hidden="true" tabindex="-1"></a>    I: cutlass.Constexpr[<span class="bu">int</span>], BLOCK_BLK: cutlass.Constexpr[<span class="bu">int</span>], rk_blocks: cutlass.Constexpr[<span class="bu">int</span>],</span>
+<span id="cb409-6"><a href="#cb409-6" aria-hidden="true" tabindex="-1"></a>):</span>
+<span id="cb409-7"><a href="#cb409-7" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb409-8"><a href="#cb409-8" aria-hidden="true" tabindex="-1"></a>    row_i, blk_tile, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb409-9"><a href="#cb409-9" aria-hidden="true" tabindex="-1"></a>    blk <span class="op">=</span> blk_tile <span class="op">*</span> BLOCK_BLK <span class="op">+</span> tid                                   <span class="co"># 1 thread = one 16-elem NVFP4 block</span></span>
+<span id="cb409-10"><a href="#cb409-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> row_i <span class="op">&lt;</span> M_pad <span class="kw">and</span> blk <span class="op">&lt;</span> (I <span class="op">//</span> <span class="dv">16</span>):</span>
+<span id="cb409-11"><a href="#cb409-11" aria-hidden="true" tabindex="-1"></a>        row <span class="op">=</span> cutlass.Int64(row_i)                                     <span class="co"># widen before computing offsets</span></span>
+<span id="cb409-12"><a href="#cb409-12" aria-hidden="true" tabindex="-1"></a>        swz_off <span class="op">=</span> ((((row <span class="op">//</span> <span class="dv">128</span>) <span class="op">*</span> rk_blocks <span class="op">+</span> (blk <span class="op">//</span> <span class="dv">4</span>)) <span class="op">*</span> <span class="dv">32</span> <span class="op">+</span> (row <span class="op">%</span> <span class="dv">32</span>)) <span class="op">*</span> <span class="dv">4</span> <span class="op">+</span> ((row <span class="op">%</span> <span class="dv">128</span>) <span class="op">//</span> <span class="dv">32</span>)) <span class="op">*</span> <span class="dv">4</span> <span class="op">+</span> (blk <span class="op">%</span> <span class="dv">4</span>)</span>
+<span id="cb409-13"><a href="#cb409-13" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> row_i <span class="op">&lt;</span> R_valid:</span>
+<span id="cb409-14"><a href="#cb409-14" aria-hidden="true" tabindex="-1"></a>            s_enc <span class="op">=</span> cutlass.Float32(gSEnc[<span class="dv">0</span>])</span>
+<span id="cb409-15"><a href="#cb409-15" aria-hidden="true" tabindex="-1"></a>            r_act <span class="op">=</span> cute.make_rmem_tensor(cute.make_layout((<span class="dv">16</span>,)), cutlass.Float32)</span>
+<span id="cb409-16"><a href="#cb409-16" aria-hidden="true" tabindex="-1"></a>            amax <span class="op">=</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
+<span id="cb409-17"><a href="#cb409-17" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">16</span>):</span>
+<span id="cb409-18"><a href="#cb409-18" aria-hidden="true" tabindex="-1"></a>                up <span class="op">=</span> cutlass.Float32(gFc1[row, cutlass.Int64(blk <span class="op">*</span> <span class="dv">16</span> <span class="op">+</span> j)])</span>
+<span id="cb409-19"><a href="#cb409-19" aria-hidden="true" tabindex="-1"></a>                gt <span class="op">=</span> cutlass.Float32(gFc1[row, cutlass.Int64(I <span class="op">+</span> blk <span class="op">*</span> <span class="dv">16</span> <span class="op">+</span> j)])</span>
+<span id="cb409-20"><a href="#cb409-20" aria-hidden="true" tabindex="-1"></a>                act <span class="op">=</span> (gt <span class="op">/</span> (cutlass.Float32(<span class="fl">1.0</span>) <span class="op">+</span> cute.math.exp(<span class="op">-</span>gt))) <span class="op">*</span> up</span>
+<span id="cb409-21"><a href="#cb409-21" aria-hidden="true" tabindex="-1"></a>                r_act[j] <span class="op">=</span> act</span>
+<span id="cb409-22"><a href="#cb409-22" aria-hidden="true" tabindex="-1"></a>                <span class="cf">if</span> cute.math.absf(act) <span class="op">&gt;</span> amax: amax <span class="op">=</span> cute.math.absf(act)</span>
+<span id="cb409-23"><a href="#cb409-23" aria-hidden="true" tabindex="-1"></a>            sf_fp32 <span class="op">=</span> (amax <span class="op">/</span> cutlass.Float32(<span class="fl">6.0</span>)) <span class="op">*</span> s_enc</span>
+<span id="cb409-24"><a href="#cb409-24" aria-hidden="true" tabindex="-1"></a>            <span class="cf">if</span> sf_fp32 <span class="op">&gt;</span> cutlass.Float32(<span class="fl">448.0</span>): sf_fp32 <span class="op">=</span> cutlass.Float32(<span class="fl">448.0</span>)</span>
+<span id="cb409-25"><a href="#cb409-25" aria-hidden="true" tabindex="-1"></a>            sf_e4m3 <span class="op">=</span> cutlass.Float8E4M3FN(sf_fp32)</span>
+<span id="cb409-26"><a href="#cb409-26" aria-hidden="true" tabindex="-1"></a>            real_scale <span class="op">=</span> cutlass.Float32(sf_e4m3) <span class="op">/</span> s_enc              <span class="co"># match the stored scale</span></span>
+<span id="cb409-27"><a href="#cb409-27" aria-hidden="true" tabindex="-1"></a>            inv_scale <span class="op">=</span> cutlass.Float32(<span class="fl">1.0</span>) <span class="op">/</span> real_scale <span class="cf">if</span> real_scale <span class="op">&gt;</span> cutlass.Float32(<span class="fl">0.0</span>) <span class="cf">else</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
+<span id="cb409-28"><a href="#cb409-28" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> p <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
+<span id="cb409-29"><a href="#cb409-29" aria-hidden="true" tabindex="-1"></a>                q_e <span class="op">=</span> _round_e2m1_nibble(r_act[<span class="dv">2</span> <span class="op">*</span> p] <span class="op">*</span> inv_scale)</span>
+<span id="cb409-30"><a href="#cb409-30" aria-hidden="true" tabindex="-1"></a>                q_o <span class="op">=</span> _round_e2m1_nibble(r_act[<span class="dv">2</span> <span class="op">*</span> p <span class="op">+</span> <span class="dv">1</span>] <span class="op">*</span> inv_scale)</span>
+<span id="cb409-31"><a href="#cb409-31" aria-hidden="true" tabindex="-1"></a>                gOutFp4[row, cutlass.Int64(blk <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> p)] <span class="op">=</span> q_e <span class="op">|</span> (q_o <span class="op">&lt;&lt;</span> cutlass.Uint8(<span class="dv">4</span>))</span>
+<span id="cb409-32"><a href="#cb409-32" aria-hidden="true" tabindex="-1"></a>            gOutSf[swz_off] <span class="op">=</span> sf_e4m3</span>
+<span id="cb409-33"><a href="#cb409-33" aria-hidden="true" tabindex="-1"></a>        <span class="cf">else</span>:                                                          <span class="co"># zero-fill padded rows</span></span>
+<span id="cb409-34"><a href="#cb409-34" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> p <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
+<span id="cb409-35"><a href="#cb409-35" aria-hidden="true" tabindex="-1"></a>                gOutFp4[row, cutlass.Int64(blk <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> p)] <span class="op">=</span> cutlass.Uint8(<span class="dv">0</span>)</span>
+<span id="cb409-36"><a href="#cb409-36" aria-hidden="true" tabindex="-1"></a>            gOutSf[swz_off] <span class="op">=</span> cutlass.Float8E4M3FN(<span class="fl">0.0</span>)</span></code></pre></div>
 </div>
-<p>Moving an expert's weight
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>α</mi><mo>=</mo><msub><mi>w</mi><mrow><mi>t</mi><mo>,</mo><mi>k</mi></mrow></msub></mrow><annotation encoding="application/x-tex">\alpha=w_{t,k}</annotation></semantics></math>
-all the way back to the input changes both factors of SwiGLU and the
-argument of its sigmoid. For bias-free projections with gate and up
-values
+<p>When should we apply the routing weight
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>α</mi><mo>=</mo><msub><mi>w</mi><mrow><mi>t</mi><mo>,</mo><mi>k</mi></mrow></msub></mrow><annotation encoding="application/x-tex">\alpha=w_{t,k}</annotation></semantics></math>?
+It might seem convenient to multiply each token by its weight as we
+gather it for FC1. But that scales the input to both projections. It
+also changes the argument of the sigmoid. For bias-free projections with
+gate and up values
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>x</mi><mi>g</mi></msub><annotation encoding="application/x-tex">x_g</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>x</mi><mi>u</mi></msub><annotation encoding="application/x-tex">x_u</annotation></semantics></math>,</p>
@@ -1902,19 +1990,19 @@ ends.</p>
 <p>labs/ch15/exp5_e2e_moe_shared_overlap_cudagraph_b300.py · Dual-stream
 shared-expert CUDA Graph</p>
 </div>
-<div class="sourceCode" id="cb395"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb395-1"><a href="#cb395-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> step_dual_stream():</span>
-<span id="cb395-2"><a href="#cb395-2" aria-hidden="true" tabindex="-1"></a>    main_s <span class="op">=</span> torch.cuda.current_stream()</span>
-<span id="cb395-3"><a href="#cb395-3" aria-hidden="true" tabindex="-1"></a>    fork_ev.record(main_s)                    <span class="co"># fork aux_stream BEFORE router &amp; permutation</span></span>
-<span id="cb395-4"><a href="#cb395-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">with</span> torch.cuda.stream(aux_stream):</span>
-<span id="cb395-5"><a href="#cb395-5" aria-hidden="true" tabindex="-1"></a>        aux_stream.wait_event(fork_ev)</span>
-<span id="cb395-6"><a href="#cb395-6" aria-hidden="true" tabindex="-1"></a>        s_out <span class="op">=</span> shared_mlp_bf16(x, w_sh_ug, w_sh_dn)</span>
-<span id="cb395-7"><a href="#cb395-7" aria-hidden="true" tabindex="-1"></a>        join_ev.record(aux_stream)</span>
-<span id="cb395-8"><a href="#cb395-8" aria-hidden="true" tabindex="-1"></a>    r_out <span class="op">=</span> run_routed_only()                 <span class="co"># router + fp4_quantize + CuteDslMoEWrapper</span></span>
-<span id="cb395-9"><a href="#cb395-9" aria-hidden="true" tabindex="-1"></a>    main_s.wait_event(join_ev)                <span class="co"># join right before residual add</span></span>
-<span id="cb395-10"><a href="#cb395-10" aria-hidden="true" tabindex="-1"></a>    torch.add(x, r_out, out<span class="op">=</span>out_ovl)</span>
-<span id="cb395-11"><a href="#cb395-11" aria-hidden="true" tabindex="-1"></a>    out_ovl.add_(s_out)</span>
-<span id="cb395-12"><a href="#cb395-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> out_ovl</span></code></pre></div>
+<div class="sourceCode" id="cb410"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb410-1"><a href="#cb410-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> step_dual_stream():</span>
+<span id="cb410-2"><a href="#cb410-2" aria-hidden="true" tabindex="-1"></a>    main_s <span class="op">=</span> torch.cuda.current_stream()</span>
+<span id="cb410-3"><a href="#cb410-3" aria-hidden="true" tabindex="-1"></a>    fork_ev.record(main_s)                    <span class="co"># fork aux_stream BEFORE router &amp; permutation</span></span>
+<span id="cb410-4"><a href="#cb410-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">with</span> torch.cuda.stream(aux_stream):</span>
+<span id="cb410-5"><a href="#cb410-5" aria-hidden="true" tabindex="-1"></a>        aux_stream.wait_event(fork_ev)</span>
+<span id="cb410-6"><a href="#cb410-6" aria-hidden="true" tabindex="-1"></a>        s_out <span class="op">=</span> shared_mlp_bf16(x, w_sh_ug, w_sh_dn)</span>
+<span id="cb410-7"><a href="#cb410-7" aria-hidden="true" tabindex="-1"></a>        join_ev.record(aux_stream)</span>
+<span id="cb410-8"><a href="#cb410-8" aria-hidden="true" tabindex="-1"></a>    r_out <span class="op">=</span> run_routed_only()                 <span class="co"># router + fp4_quantize + CuteDslMoEWrapper</span></span>
+<span id="cb410-9"><a href="#cb410-9" aria-hidden="true" tabindex="-1"></a>    main_s.wait_event(join_ev)                <span class="co"># join right before residual add</span></span>
+<span id="cb410-10"><a href="#cb410-10" aria-hidden="true" tabindex="-1"></a>    torch.add(x, r_out, out<span class="op">=</span>out_ovl)</span>
+<span id="cb410-11"><a href="#cb410-11" aria-hidden="true" tabindex="-1"></a>    out_ovl.add_(s_out)</span>
+<span id="cb410-12"><a href="#cb410-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> out_ovl</span></code></pre></div>
 </div>
 <p>A second stream gives the scheduler a choice. To see whether it
 helps, time the whole graph both ways. Short routing kernels can leave
@@ -2016,14 +2104,13 @@ lower for NVFP4 than for BF16?</strong></p>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>6</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">6\times</annotation></semantics></math>
 higher than BF16’s 2,250 TFLOP/s roof.</p>
 <p><em>Not correct.</em> At
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>=</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">T = 16</annotation></semantics></math>,
-arithmetic intensity is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>=</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">T=16</annotation></semantics></math>,
+the weight-only intensities are
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>1.60</mn><annotation encoding="application/x-tex">1.60</annotation></semantics></math>
-FLOP/B (BF16) and
+FLOP/B for BF16 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>5.69</mn><annotation encoding="application/x-tex">5.69</annotation></semantics></math>
-FLOP/B (NVFP4), over
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>190</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">190\times</annotation></semantics></math>
-below the Tensor Core ridge, so peak FLOP/s does not set runtime.</p>
+FLOP/B for NVFP4. Both are far below their Tensor Core ridge points. The
+time to read the weights sets the floor in this example.</p>
 </div>
 <div class="quiz-option correct">
 <p>(b) Both formats read 80 experts. NVFP4 stores each parameter in 0.5
@@ -2092,17 +2179,15 @@ SM100.</p>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> KiB</mtext></mrow></mrow><annotation encoding="application/x-tex">256\text{ KiB}</annotation></semantics></math>/SM).</p>
 </div>
 <div class="quiz-option correct">
-<p>(b) Because one 128 B swizzled TMA SMEM atom holds 256 FP4 elements
-while one SM103 instruction consumes
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>K</mi><mtext mathvariant="normal">inst</mtext></msub><mo>=</mo><mn>96</mn></mrow><annotation encoding="application/x-tex">K_{\text{inst}} = 96</annotation></semantics></math>
-elements
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>48</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">48\text{ B}</annotation></semantics></math>);
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>lcm</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>256</mn><mo>,</mo><mn>96</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>768</mn></mrow><annotation encoding="application/x-tex">\operatorname{lcm}(256, 96) = 768</annotation></semantics></math>
-spans three 128 B buffers across eight MMAs, and <code>MMA2</code>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>96</mn><mi>.</mi><mn>.144</mn><mo stretchy="false" form="postfix">)</mo><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">[96..144)\text{ B}</annotation></semantics></math>)
-and <code>MMA5</code>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>240</mn><mi>.</mi><mn>.288</mn><mo stretchy="false" form="postfix">)</mo><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">[240..288)\text{ B}</annotation></semantics></math>)
-straddle buffer boundaries.</p>
+<p>(b) A 128 B swizzle region holds 256 FP4 values. An SM103 instruction
+takes 96 values (48 B). The boundaries line up again after
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>lcm</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>256</mn><mo>,</mo><mn>96</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>768</mn></mrow><annotation encoding="application/x-tex">\operatorname{lcm}(256,96)=768</annotation></semantics></math>
+values, or three regions and eight instructions. <code>MMA2</code>
+covers bytes
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>96</mn><mo>,</mo><mn>144</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">[96,144)</annotation></semantics></math>
+across the first boundary. <code>MMA5</code> covers
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>240</mn><mo>,</mo><mn>288</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">[240,288)</annotation></semantics></math>
+across the second.</p>
 <p><em>Correct.</em> <code>lbo_mode = 1</code> wraps the SMEM read from
 the end of one 128 B buffer into the start of the next without extra
 copies.</p>
@@ -2127,17 +2212,17 @@ computes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>M</mi><mtext mathvariant="normal">post_pad</mtext></msub><annotation encoding="application/x-tex">M_{\text{post\_pad}}</annotation></semantics></math>?</strong></p>
 </div>
 <div class="quiz-option correct">
-<p>(a) Because
+<p>(a) The router computes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>M</mi><mtext mathvariant="normal">post_pad</mtext></msub><annotation encoding="application/x-tex">M_{\text{post\_pad}}</annotation></semantics></math>
-depends on runtime router decisions and sits in GPU memory; reading it
-on the host requires a stream sync (illegal during graph capture),
-whereas
+on the GPU at runtime. Reading it back would require the host to
+synchronize the stream during graph capture, which CUDA forbids. The
+host can calculate
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>M</mi><mtext mathvariant="normal">alloc</mtext></msub><annotation encoding="application/x-tex">M_{\text{alloc}}</annotation></semantics></math>
-is a routing-independent host upper bound.</p>
-<p><em>Correct.</em> Fixed-address workspace buffers of size
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>M</mi><mtext mathvariant="normal">alloc</mtext></msub><annotation encoding="application/x-tex">M_{\text{alloc}}</annotation></semantics></math>
-let the graph replay arbitrary token-to-expert skews safely via sentinel
-predication.</p>
+before capture because it depends only on the shape and routing
+limits.</p>
+<p><em>Correct.</em> Each replay can use the same buffer addresses even
+if the router sends tokens to different experts. The kernel checks the
+row and tile sentinels to skip unused space.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(b) Because <code>tcgen05.mma</code> requires every expert to process
@@ -2320,15 +2405,18 @@ changes from those on operand loads, compare schedules with the same
 tile count and different numbers of descriptor updates. The <a
 href="#ch15:ragged-vs-ptrarray">buffer sizes</a> alone cannot explain
 the gap.</p>
-<p>There is also a bounds issue in this version of
+<p>The FP32 reference check misses a bounds issue in this version of
 <code>Sm103GroupedBlockScaledGemmKernel</code>. The TMA atom addresses
 bytes, but the updated descriptor gives the row width in FP4 elements.
 At
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>=</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">K=4096</annotation></semantics></math>
-the sixth tile can therefore fetch 256 bytes beyond the final 2,048-byte
-row. <code>exp1_nvfp4_sm103_vs_sm100_grouped_b300.py</code> adds an 8
-KiB zero guard to each packed allocation. The guard keeps the access
-mapped. It does not correct the descriptor.</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>=</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">K=4096</annotation></semantics></math>,
+a packed row occupies 2,048 bytes. Five tiles of 384 bytes cover the
+first 1,920 bytes. Just 128 bytes remain, so a sixth full tile can read
+256 bytes past the final row.</p>
+<p>The benchmark <code>exp1_nvfp4_sm103_vs_sm100_grouped_b300.py</code>
+adds an 8 KiB zero guard to each packed allocation. This keeps the extra
+read inside mapped memory. The descriptor still specifies the wrong
+width.</p>
 </section>
 <section
 id="experiment-2-deepseek-v3-grouped-sigmoid-router-and-gpu-moe_align_block_size"
@@ -2418,10 +2506,14 @@ The weights occupy 2,304 MiB in BF16 and 648 MiB in NVFP4. At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">T=64</annotation></semantics></math>,
 cosine similarity was 0.999995 between the two NVFP4 variants, 0.998482
 against the W4A4 reference and 0.97201 against BF16.</p>
-<p>The last two columns use the faster <strong>NVFP4</strong> time. GB/s
-divides the script's byte estimate by that time. TFLOP/s counts useful
-work on the unpadded rows. The BF16 speedup uses <code>grouped_mm</code>
-as the baseline.</p>
+<p>Read the
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">T=64</annotation></semantics></math>
+row first. Swap-AB takes 447.0 µs, so the speedup over BF16
+<code>grouped_mm</code> is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>591.9</mn><mi>/</mi><mn>447.0</mn><mo>=</mo><mn>1.32</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">591.9/447.0=1.32\times</annotation></semantics></math>.
+The last two columns use the faster NVFP4 time in each row. GB/s divides
+the script’s byte estimate by that time. TFLOP/s counts useful work on
+the unpadded rows.</p>
 <div class="tablewrap">
 <table style="width:100%;">
 <colgroup>
@@ -2846,25 +2938,29 @@ and return
 as <code>global_scale</code>. If the peak is zero, use unit global scale
 and zero codes.</p>
 <p><strong>(b) Dual-level 16-element quantization and nibble
-packing.</strong> Reshape to <code>[M_pad, I // 16, 16]</code>. Round
-each block's
+packing.</strong> Reshape to <code>[M_pad, I // 16, 16]</code> so each
+group along the last axis shares a scale. Round each block’s
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">|</mo><mi>x</mi><mo stretchy="false" form="prefix">|</mo><mi>/</mi><mn>6</mn><mo stretchy="false" form="postfix">)</mo><msub><mi>s</mi><mtext mathvariant="normal">enc</mtext></msub></mrow><annotation encoding="application/x-tex">(\max|x|/6)s_{\text{enc}}</annotation></semantics></math>
-to UE4M3. Divide by the rounded scale converted back to real units,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>s</mi><mtext mathvariant="normal">fp8</mtext></msub><mi>/</mi><msub><mi>s</mi><mtext mathvariant="normal">enc</mtext></msub></mrow><annotation encoding="application/x-tex">s_{\text{fp8}}/s_{\text{enc}}</annotation></semantics></math>.
-Use zero codes for a zero scale. Round to nearest even on the E2M1 grid,
-reshape the codes to <code>[M_pad, I]</code> and pack
+to UE4M3. Convert that rounded scale back to real units by dividing it
+by
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>s</mi><mtext mathvariant="normal">enc</mtext></msub><annotation encoding="application/x-tex">s_{\text{enc}}</annotation></semantics></math>.
+If the result is zero, emit zero codes. Otherwise divide the 16 values
+by this scale and round to nearest even on the E2M1 grid.</p>
+<p>Reshape the codes to <code>[M_pad, I]</code>. Put the even column in
+the low four bits and its odd neighbor in the high four bits with
 <code>codes[:, 0::2] | (codes[:, 1::2] &lt;&lt; 4)</code>.</p>
 <p><strong>(c) 512-byte <code>SWIZZLE_32_4_4</code> scale
-packing.</strong> Reshape the 2D <code>[M_pad, I // 16]</code> scale
-array
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>M</mi><mtext mathvariant="normal">pad</mtext></msub><annotation encoding="application/x-tex">M_{\text{pad}}</annotation></semantics></math>
-a multiple of
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>128</mn><annotation encoding="application/x-tex">128</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>I</mi><mi>/</mi><mn>16</mn></mrow><annotation encoding="application/x-tex">I / 16</annotation></semantics></math>
-a multiple of
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>4</mn><annotation encoding="application/x-tex">4</annotation></semantics></math>)
-to <code>(M_pad // 128, 4, 32, (I // 16) // 4, 4)</code>, transpose to
-<code>(0, 3, 2, 1, 4)</code>, and flatten so every 512-byte atom matches
+packing.</strong> Assume
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>M</mi><mtext mathvariant="normal">pad</mtext></msub><annotation encoding="application/x-tex">M_{\text{pad}}</annotation></semantics></math>
+is a multiple of 128 and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>I</mi><mi>/</mi><mn>16</mn></mrow><annotation encoding="application/x-tex">I/16</annotation></semantics></math>
+a multiple of four. Split each 128-row strip into four groups of 32 rows
+and split the scale columns into groups of four. This reshapes
+<code>[M_pad, I // 16]</code> to
+<code>(M_pad // 128, 4, 32, (I // 16) // 4, 4)</code>. Permute the axes
+in order <code>(0, 3, 2, 1, 4)</code> and flatten. Now the innermost
+four bytes for row 0 sit next to the four for row 32, as required by the
+<a href="#ch15:sf-atom">512-byte atom</a> for
 <code>tcgen05.cp...32x128b.warpx4</code>.</p>
 </details>
 </div>
@@ -2890,14 +2986,21 @@ and BF16 FC2 output of width
 <p>Use 128 as an initial cutoff, with two streams through 128 and one
 above it. Test the unsampled buckets individually. Experiment 5 already
 gives a reason to make an exception at 2,048 if you add that bucket.</p>
-<p>The four buffers need
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2304</mn><mo>+</mo><mn>6144</mn><mo>+</mo><mn>864</mn><mo>+</mo><mn>8192</mn><mo>=</mo><mn>17</mn><mo>,</mo><mn>504</mn></mrow><annotation encoding="application/x-tex">2304+6144+864+8192=17{,}504</annotation></semantics></math>
-bytes per row. Each bucket reserves
+<p>Each row needs
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4096</mn><mo>×</mo><mn>0.5625</mn><mo>=</mo><mn>2</mn><mo>,</mo><mn>304</mn></mrow><annotation encoding="application/x-tex">4096\times0.5625=2{,}304</annotation></semantics></math>
+bytes for the packed input and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3072</mn><mo>×</mo><mn>2</mn><mo>=</mo><mn>6</mn><mo>,</mo><mn>144</mn></mrow><annotation encoding="application/x-tex">3072\times2=6{,}144</annotation></semantics></math>
+bytes for the first projection. The packed SwiGLU result adds
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1536</mn><mo>×</mo><mn>0.5625</mn><mo>=</mo><mn>864</mn></mrow><annotation encoding="application/x-tex">1536\times0.5625=864</annotation></semantics></math>
+bytes, and the final projection adds
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4096</mn><mo>×</mo><mn>2</mn><mo>=</mo><mn>8</mn><mo>,</mo><mn>192</mn></mrow><annotation encoding="application/x-tex">4096\times2=8{,}192</annotation></semantics></math>
+bytes. Together that makes 17,504 bytes per row.</p>
+<p>Each bucket reserves
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mi>T</mi><mo>+</mo><mn>64</mn><mo>×</mo><mn>127</mn><mo>=</mo><mn>8</mn><mi>T</mi><mo>+</mo><mn>8128</mn></mrow><annotation encoding="application/x-tex">8T+64\times127=8T+8128</annotation></semantics></math>
 rows. Summing over the eight buckets gives 113,488 rows or
-<strong>1,986,493,952 bytes (1.850 GiB)</strong>. This counts only the
-four payloads. Check scale alignment, allocator rounding and graph
-metadata against the remaining space.</p>
+<strong>1,986,493,952 bytes (1.850 GiB)</strong>. The four payloads fit.
+Check scale alignment, allocator rounding and graph metadata against the
+remaining space.</p>
 <p>If replays never overlap, preallocate one set of buffers at the
 largest size and capture each graph against those addresses. The
 4,096-token bucket needs 40,896 rows (0.667 GiB).</p>
@@ -2906,12 +3009,13 @@ largest size and capture each graph against those addresses. The
 </section>
 <section id="ch15:summary" class="level2">
 <h2>13. Following a token back to its row</h2>
-<p>The token we sent to experts 1 and 4 has two results to collect. Use
-the <a href="#ch15:histogram-scan">permutation map</a> to recover the
-token and slot of each result, multiply by the corresponding routing
-weight and sum. A padded slot has no contribution. This is why the
-number of rows visited by the grouped GEMM can differ from the number of
-values the combine step needs.</p>
+<p>Return to the token we sent to experts 1 and 4. The two output rows
+may now be thousands of rows apart. The <a
+href="#ch15:histogram-scan">permutation map</a> tells us that both
+belong to the same token and which routing weight goes with each one.
+For our example coordinate, the gather recovers
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.75</mn><mo>×</mo><mn>4</mn><mo>+</mo><mn>0.25</mn><mo>×</mo><mn>12</mn><mo>=</mo><mn>6</mn></mrow><annotation encoding="application/x-tex">0.75\times4+0.25\times12=6</annotation></semantics></math>.
+All the padding the grouped GEMM processed falls away here.</p>
 <p>When decode is slow, inspect the <a
 href="#ch15:grouped-gemm">distribution of group sizes</a>. The <a
 href="#ch15:nvfp4-layout">NVFP4 representation</a> reduces weight

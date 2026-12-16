@@ -15,15 +15,22 @@ class="chapter-title">Multi-GPU Scaling and LLM Serving</span></h1>
 caches</em></p>
 <div class="chapterlead">
 <p>A GPU finishes its part of a matrix multiplication. Can it start the
-next layer, or must it wait for a result from another GPU? Split
+next layer, or must it wait for a result from another GPU? Suppose we
+split
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><mi>A</mi><mi>B</mi></mrow><annotation encoding="application/x-tex">C=AB</annotation></semantics></math>
 along
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
-across two GPUs. Both produce a partial sum for every entry of
+across two GPUs. Each computes part of the dot product for every entry
+of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>C</mi><annotation encoding="application/x-tex">C</annotation></semantics></math>.
-To normalize a row, we must first add corresponding entries. Squaring
-each partial result locally would lose the cross term in
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>a</mi><mo>+</mo><mi>b</mi><msup><mo stretchy="false" form="postfix">)</mo><mn>2</mn></msup></mrow><annotation encoding="application/x-tex">(a+b)^2</annotation></semantics></math>.</p>
+For one entry, say the two partial sums are 2 and 3. A row normalization
+that uses squared values needs
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>2</mn><mo>+</mo><mn>3</mn><msup><mo stretchy="false" form="postfix">)</mo><mn>2</mn></msup><mo>=</mo><mn>25</mn></mrow><annotation encoding="application/x-tex">(2+3)^2=25</annotation></semantics></math>.
+Squaring locally and then adding would give
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mn>2</mn><mn>2</mn></msup><mo>+</mo><msup><mn>3</mn><mn>2</mn></msup><mo>=</mo><mn>13</mn></mrow><annotation encoding="application/x-tex">2^2+3^2=13</annotation></semantics></math>.
+We lose the cross term in
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>a</mi><mo>+</mo><mi>b</mi><msup><mo stretchy="false" form="postfix">)</mo><mn>2</mn></msup></mrow><annotation encoding="application/x-tex">(a+b)^2</annotation></semantics></math>,
+so the GPUs need to combine their partial sums first.</p>
 <p>Estimate the local kernel time as in <a href="ch12.html#ch13">Chapter 12</a>
 and <a href="ch13.html#ch14">Chapter 13</a>. Which bytes must cross the link
 before the next kernel can start? Later we’ll count bytes again to see
@@ -167,17 +174,21 @@ GPU</strong></th>
 </tbody>
 </table>
 </div>
-<p>To turn FLOP/B into tokens, let each rank train on
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>
-tokens with
+<p>How many tokens per rank give us enough computation to cover the
+transfer? Training a dense model with
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>P</mi><annotation encoding="application/x-tex">P</annotation></semantics></math>
-dense parameters. Training costs about
+parameters on
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>
+local tokens costs about
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>6</mn><mi>P</mi><mi>T</mi></mrow><annotation encoding="application/x-tex">6PT</annotation></semantics></math>
-FLOPs. If the rank sends
+FLOPs. If a rank sends
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>b</mi><mi>P</mi></mrow><annotation encoding="application/x-tex">bP</annotation></semantics></math>
-bytes, the balance point is
+bytes, each byte buys
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>6</mn><mi>T</mi><mi>/</mi><mi>b</mi></mrow><annotation encoding="application/x-tex">6T/b</annotation></semantics></math>
+FLOPs. Set this equal to the ridge point to get
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mi>b</mi><mi>/</mi><mn>6</mn><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>P</mi><mrow><mi mathvariant="normal">p</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">k</mi></mrow></msub><mi>/</mi><msub><mi>B</mi><mrow><mi mathvariant="normal">l</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">n</mi><mi mathvariant="normal">k</mi></mrow></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">T=(b/6)(P_{\mathrm{peak}}/B_{\mathrm{link}})</annotation></semantics></math>.
-The parameter count cancels. The bytes per parameter still matter.</p>
+The parameter count cancels, but the bytes sent per parameter still
+matter.</p>
 <p>For example, on eight ranks a BF16 gradient <a
 href="#ch12:derivation-why-2-n-1-n-s">ring all-reduce</a> sends
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>b</mi><mo>=</mo><mn>4</mn><mo stretchy="false" form="prefix">(</mo><mn>7</mn><mi>/</mi><mn>8</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">b=4(7/8)</annotation></semantics></math>
@@ -353,11 +364,17 @@ vector into
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>N</mi><annotation encoding="application/x-tex">N</annotation></semantics></math>
 chunks of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>S</mi><mi>/</mi><mi>N</mi></mrow><annotation encoding="application/x-tex">S/N</annotation></semantics></math>
-bytes. In <strong>reduce-scatter</strong>, each GPU adds its
-contribution to an incoming chunk and forwards the partial sum. After
+bytes. Each GPU starts with its own version of all
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>N</mi><annotation encoding="application/x-tex">N</annotation></semantics></math>
+chunks. In the first step of <strong>reduce-scatter</strong>, each GPU
+sends a different chunk to its neighbor. The neighbor adds its own
+values at those positions and forwards the partial sum in the next step.
+After
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>−</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">N-1</annotation></semantics></math>
-steps each GPU owns one complete sum. Stop here if the optimizer needs
-only that shard.</p>
+steps each GPU holds the sum from all
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>N</mi><annotation encoding="application/x-tex">N</annotation></semantics></math>
+GPUs for one chunk. Stop here if the optimizer needs only that
+shard.</p>
 <p>In <strong>all-gather</strong>, each GPU forwards the completed
 chunks unchanged. Another
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>−</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">N-1</annotation></semantics></math>
@@ -396,10 +413,10 @@ All-reduce adds seven more for a total of <strong>3.89 ms</strong>.</p>
 </section>
 <section id="ch12:follow-the-numbers-with-four-gpus" class="level3">
 <h3>2.2 Follow the numbers with four GPUs</h3>
-<p>Let four GPUs hold GPU0 = [1, 2, 3, 4], GPU1 = [10, 20, 30, 40], GPU2
-= [100, 200, 300, 400], and GPU3 = [1000, 2000, 3000, 4000], targeting
-<code>[1111, 2222, 3333, 4444]</code>. Tracing chunk 0 around the
-ring:</p>
+<p>GPU 0 holds <code>[1, 2, 3, 4]</code>. GPUs 1, 2 and 3 hold the same
+vector multiplied by 10, 100 and 1,000 respectively. Adding the four
+vectors gives <code>[1111, 2222, 3333, 4444]</code>. Use one element per
+chunk. Follow the first element to see where the sum 1111 ends up.</p>
 <div class="tablewrap" data-widths="0,28,22">
 <table style="width:70%;">
 <colgroup>
@@ -467,10 +484,10 @@ without adding again.</figcaption>
 </figure>
 <figure id="ch12-fig01">
 <img src="../web/color/ch12-fig01.svg" class="colorfig"
-alt="Figure 1. A 4-GPU ring, where every link carries one piece in every step. The amount sent is 2(N−1)/N · S, which barely depends on N." />
-<figcaption aria-hidden="true"><strong>Figure 1.</strong> A 4-GPU ring,
-where every link carries one piece in every step. The amount sent is
-<code>2(N−1)/N · S</code>, which barely depends on N.</figcaption>
+alt="Figure 1. Each link in a four-GPU ring carries one chunk per step. Over six steps each GPU sends six quarters of the vector, or 1.5 times its size." />
+<figcaption aria-hidden="true"><strong>Figure 1.</strong> Each link in a
+four-GPU ring carries one chunk per step. Over six steps each GPU sends
+six quarters of the vector, or 1.5 times its size.</figcaption>
 </figure>
 <p>Suppose each step costs an extra 5 µs. On eight GPUs, startup adds
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>14</mn><mo>×</mo><mn>5</mn><mo>=</mo><mn>70</mn></mrow><annotation encoding="application/x-tex">14\times5=70</annotation></semantics></math>
@@ -653,10 +670,10 @@ least
 ms. Finally, all-gather within each node. Together the two NVLink steps
 move 3.5 GB per GPU and take at least 4.86 ms.</p>
 <p>With three sequential phases and eight independent ports, the
-estimate is <strong>11.11 ms</strong>. Now B takes <strong>11.7
-times</strong> as long. Check the topology, algorithm and active
-interfaces before diagnosing a fault. A also warrants a look across
-several message sizes.</p>
+hierarchy would take about <strong>11.11 ms</strong>. Run B took
+<strong>11.7 times</strong> that estimate. Check which algorithm and
+interfaces the run actually used before diagnosing a fault. For A, try
+several message sizes to see whether the gap persists.</p>
 <p><strong>(e)</strong> The receiver takes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>14</mn><mi>/</mi><mn>720</mn><mo>=</mo></mrow><annotation encoding="application/x-tex">14/720=</annotation></semantics></math>
 <strong>19.4 ms</strong> just to accept seven vectors. That is four
@@ -776,13 +793,14 @@ stream. Grouping calls with <code>dist._coalescing_manager</code> allows
 NCCL to dispatch them together when the group closes
 (<code>ncclGroupStart</code> and <code>ncclGroupEnd</code>). NCCL also
 offers a device API.</p>
+<p>Suppose one rank sees a NaN loss and skips a gradient all-reduce. Its
+peers may still be waiting for it when it launches the next collective.
+The first sign of the mistake may be a watchdog timeout.</p>
 <p>Ranks on the same communicator must issue matching collectives in the
-same order. Suppose one rank sees a NaN loss and skips an update
-locally. The next collective on that rank can now mismatch its peers,
-and the first visible symptom may be a watchdog timeout. Reduce a skip
-flag with <code>dist.all_reduce(flag, op=dist.ReduceOp.MAX)</code>
-<strong>before</strong> deciding to skip. Every rank must participate in
-that decision.</p>
+same order. Have every rank set a flag to 1 for a NaN loss or 0
+otherwise, then call
+<code>dist.all_reduce(flag, op=dist.ReduceOp.MAX)</code>. If any rank
+saw a NaN, every rank sees 1 and skips the same update.</p>
 <figure id="c14-order" class="visual">
 <img src="../figures/c14-order.png"
 alt="Both ranks must issue matching collectives in order on the communicator. If one skips the all-reduce, its next operation no longer matches the peer." />
@@ -853,29 +871,29 @@ optimizer after wrapping the model.</p>
 a PyTorch launcher that starts one process per GPU) · excerpt; full
 program: labs/ch12_ddp_fsdp_b300.py</p>
 </div>
-<div class="sourceCode" id="cb366"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb366-1"><a href="#cb366-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> os, torch, torch.distributed <span class="im">as</span> dist</span>
-<span id="cb366-2"><a href="#cb366-2" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> torch.nn.parallel <span class="im">import</span> DistributedDataParallel <span class="im">as</span> DDP</span>
-<span id="cb366-3"><a href="#cb366-3" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> torch.distributed.fsdp <span class="im">import</span> fully_shard          <span class="co"># FSDP2: shard the parameters along dim 0 (spread across the GPUs) (equivalent to ZeRO-3)</span></span>
-<span id="cb366-4"><a href="#cb366-4" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb366-5"><a href="#cb366-5" aria-hidden="true" tabindex="-1"></a>dist.init_process_group(<span class="st">&quot;nccl&quot;</span>)                          <span class="co"># GPU backend is NCCL (PyTorch docs: best performance for GPU training, supports IB/GPUDirect)</span></span>
-<span id="cb366-6"><a href="#cb366-6" aria-hidden="true" tabindex="-1"></a>local <span class="op">=</span> <span class="bu">int</span>(os.environ[<span class="st">&quot;LOCAL_RANK&quot;</span>])<span class="op">;</span> torch.cuda.set_device(local)</span>
-<span id="cb366-7"><a href="#cb366-7" aria-hidden="true" tabindex="-1"></a>model <span class="op">=</span> build_model().cuda()</span>
-<span id="cb366-8"><a href="#cb366-8" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb366-9"><a href="#cb366-9" aria-hidden="true" tabindex="-1"></a>USE_FSDP <span class="op">=</span> <span class="va">True</span></span>
-<span id="cb366-10"><a href="#cb366-10" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> USE_FSDP:</span>
-<span id="cb366-11"><a href="#cb366-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> block <span class="kw">in</span> model.layers:                           <span class="co"># shard per layer: all-gather right before forward, reshard right after (split again, keep only the own share)</span></span>
-<span id="cb366-12"><a href="#cb366-12" aria-hidden="true" tabindex="-1"></a>        fully_shard(block)</span>
-<span id="cb366-13"><a href="#cb366-13" aria-hidden="true" tabindex="-1"></a>    fully_shard(model)</span>
-<span id="cb366-14"><a href="#cb366-14" aria-hidden="true" tabindex="-1"></a><span class="cf">else</span>:</span>
-<span id="cb366-15"><a href="#cb366-15" aria-hidden="true" tabindex="-1"></a>    <span class="co"># DDP: during backward, gather gradients into buckets (default 25 MiB) and all-reduce them, overlapping with compute</span></span>
-<span id="cb366-16"><a href="#cb366-16" aria-hidden="true" tabindex="-1"></a>    model <span class="op">=</span> DDP(model, device_ids<span class="op">=</span>[local], bucket_cap_mb<span class="op">=</span><span class="dv">25</span>)</span>
-<span id="cb366-17"><a href="#cb366-17" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb366-18"><a href="#cb366-18" aria-hidden="true" tabindex="-1"></a>opt <span class="op">=</span> torch.optim.AdamW(model.parameters(), lr<span class="op">=</span><span class="fl">1e-4</span>)</span>
-<span id="cb366-19"><a href="#cb366-19" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> batch <span class="kw">in</span> loader:</span>
-<span id="cb366-20"><a href="#cb366-20" aria-hidden="true" tabindex="-1"></a>    loss <span class="op">=</span> model(batch).mean()</span>
-<span id="cb366-21"><a href="#cb366-21" aria-hidden="true" tabindex="-1"></a>    loss.backward()                                      <span class="co"># reduce-scatter / all-reduce overlap with backward</span></span>
-<span id="cb366-22"><a href="#cb366-22" aria-hidden="true" tabindex="-1"></a>    opt.step()<span class="op">;</span> opt.zero_grad(set_to_none<span class="op">=</span><span class="va">True</span>)</span></code></pre></div>
+<div class="sourceCode" id="cb381"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb381-1"><a href="#cb381-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> os, torch, torch.distributed <span class="im">as</span> dist</span>
+<span id="cb381-2"><a href="#cb381-2" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> torch.nn.parallel <span class="im">import</span> DistributedDataParallel <span class="im">as</span> DDP</span>
+<span id="cb381-3"><a href="#cb381-3" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> torch.distributed.fsdp <span class="im">import</span> fully_shard          <span class="co"># FSDP2: shard the parameters along dim 0 (spread across the GPUs) (equivalent to ZeRO-3)</span></span>
+<span id="cb381-4"><a href="#cb381-4" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb381-5"><a href="#cb381-5" aria-hidden="true" tabindex="-1"></a>dist.init_process_group(<span class="st">&quot;nccl&quot;</span>)                          <span class="co"># GPU backend is NCCL (PyTorch docs: best performance for GPU training, supports IB/GPUDirect)</span></span>
+<span id="cb381-6"><a href="#cb381-6" aria-hidden="true" tabindex="-1"></a>local <span class="op">=</span> <span class="bu">int</span>(os.environ[<span class="st">&quot;LOCAL_RANK&quot;</span>])<span class="op">;</span> torch.cuda.set_device(local)</span>
+<span id="cb381-7"><a href="#cb381-7" aria-hidden="true" tabindex="-1"></a>model <span class="op">=</span> build_model().cuda()</span>
+<span id="cb381-8"><a href="#cb381-8" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb381-9"><a href="#cb381-9" aria-hidden="true" tabindex="-1"></a>USE_FSDP <span class="op">=</span> <span class="va">True</span></span>
+<span id="cb381-10"><a href="#cb381-10" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> USE_FSDP:</span>
+<span id="cb381-11"><a href="#cb381-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> block <span class="kw">in</span> model.layers:                           <span class="co"># shard per layer: all-gather right before forward, reshard right after (split again, keep only the own share)</span></span>
+<span id="cb381-12"><a href="#cb381-12" aria-hidden="true" tabindex="-1"></a>        fully_shard(block)</span>
+<span id="cb381-13"><a href="#cb381-13" aria-hidden="true" tabindex="-1"></a>    fully_shard(model)</span>
+<span id="cb381-14"><a href="#cb381-14" aria-hidden="true" tabindex="-1"></a><span class="cf">else</span>:</span>
+<span id="cb381-15"><a href="#cb381-15" aria-hidden="true" tabindex="-1"></a>    <span class="co"># DDP: during backward, gather gradients into buckets (default 25 MiB) and all-reduce them, overlapping with compute</span></span>
+<span id="cb381-16"><a href="#cb381-16" aria-hidden="true" tabindex="-1"></a>    model <span class="op">=</span> DDP(model, device_ids<span class="op">=</span>[local], bucket_cap_mb<span class="op">=</span><span class="dv">25</span>)</span>
+<span id="cb381-17"><a href="#cb381-17" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb381-18"><a href="#cb381-18" aria-hidden="true" tabindex="-1"></a>opt <span class="op">=</span> torch.optim.AdamW(model.parameters(), lr<span class="op">=</span><span class="fl">1e-4</span>)</span>
+<span id="cb381-19"><a href="#cb381-19" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> batch <span class="kw">in</span> loader:</span>
+<span id="cb381-20"><a href="#cb381-20" aria-hidden="true" tabindex="-1"></a>    loss <span class="op">=</span> model(batch).mean()</span>
+<span id="cb381-21"><a href="#cb381-21" aria-hidden="true" tabindex="-1"></a>    loss.backward()                                      <span class="co"># reduce-scatter / all-reduce overlap with backward</span></span>
+<span id="cb381-22"><a href="#cb381-22" aria-hidden="true" tabindex="-1"></a>    opt.step()<span class="op">;</span> opt.zero_grad(set_to_none<span class="op">=</span><span class="va">True</span>)</span></code></pre></div>
 </div>
 <p>The <a
 href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/deviceapi.html">NCCL
@@ -892,16 +910,16 @@ access.</p>
 collectives in Python · full program:
 labs/ch12_symm_mem_and_graph_cute_b300.py</p>
 </div>
-<div class="sourceCode" id="cb367"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb367-1"><a href="#cb367-1" aria-hidden="true" tabindex="-1"></a>comm_stream <span class="op">=</span> torch.cuda.Stream(device<span class="op">=</span>dev)</span>
-<span id="cb367-2"><a href="#cb367-2" aria-hidden="true" tabindex="-1"></a>comm_stream.wait_stream(torch.cuda.current_stream(dev))     <span class="co"># wait for upstream compute on dev</span></span>
-<span id="cb367-3"><a href="#cb367-3" aria-hidden="true" tabindex="-1"></a><span class="cf">with</span> torch.cuda.stream(comm_stream):</span>
-<span id="cb367-4"><a href="#cb367-4" aria-hidden="true" tabindex="-1"></a>    dist.all_reduce(buf, op<span class="op">=</span>dist.ReduceOp.SUM)              <span class="co"># stream-ordered NCCL all-reduce</span></span>
-<span id="cb367-5"><a href="#cb367-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">with</span> dist._coalescing_manager(group<span class="op">=</span>dist.group.WORLD, device<span class="op">=</span>dev, async_ops<span class="op">=</span><span class="va">True</span>) <span class="im">as</span> cm:</span>
-<span id="cb367-6"><a href="#cb367-6" aria-hidden="true" tabindex="-1"></a>        dist.all_reduce(g0, op<span class="op">=</span>dist.ReduceOp.SUM)           <span class="co"># batched into one grouped NCCL launch</span></span>
-<span id="cb367-7"><a href="#cb367-7" aria-hidden="true" tabindex="-1"></a>        dist.all_reduce(g1, op<span class="op">=</span>dist.ReduceOp.SUM)           <span class="co"># (ncclGroupStart / ncclGroupEnd under the hood)</span></span>
-<span id="cb367-8"><a href="#cb367-8" aria-hidden="true" tabindex="-1"></a>    cm.wait()</span>
-<span id="cb367-9"><a href="#cb367-9" aria-hidden="true" tabindex="-1"></a>torch.cuda.current_stream(dev).wait_stream(comm_stream)</span></code></pre></div>
+<div class="sourceCode" id="cb382"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb382-1"><a href="#cb382-1" aria-hidden="true" tabindex="-1"></a>comm_stream <span class="op">=</span> torch.cuda.Stream(device<span class="op">=</span>dev)</span>
+<span id="cb382-2"><a href="#cb382-2" aria-hidden="true" tabindex="-1"></a>comm_stream.wait_stream(torch.cuda.current_stream(dev))     <span class="co"># wait for upstream compute on dev</span></span>
+<span id="cb382-3"><a href="#cb382-3" aria-hidden="true" tabindex="-1"></a><span class="cf">with</span> torch.cuda.stream(comm_stream):</span>
+<span id="cb382-4"><a href="#cb382-4" aria-hidden="true" tabindex="-1"></a>    dist.all_reduce(buf, op<span class="op">=</span>dist.ReduceOp.SUM)              <span class="co"># stream-ordered NCCL all-reduce</span></span>
+<span id="cb382-5"><a href="#cb382-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">with</span> dist._coalescing_manager(group<span class="op">=</span>dist.group.WORLD, device<span class="op">=</span>dev, async_ops<span class="op">=</span><span class="va">True</span>) <span class="im">as</span> cm:</span>
+<span id="cb382-6"><a href="#cb382-6" aria-hidden="true" tabindex="-1"></a>        dist.all_reduce(g0, op<span class="op">=</span>dist.ReduceOp.SUM)           <span class="co"># batched into one grouped NCCL launch</span></span>
+<span id="cb382-7"><a href="#cb382-7" aria-hidden="true" tabindex="-1"></a>        dist.all_reduce(g1, op<span class="op">=</span>dist.ReduceOp.SUM)           <span class="co"># (ncclGroupStart / ncclGroupEnd under the hood)</span></span>
+<span id="cb382-8"><a href="#cb382-8" aria-hidden="true" tabindex="-1"></a>    cm.wait()</span>
+<span id="cb382-9"><a href="#cb382-9" aria-hidden="true" tabindex="-1"></a>torch.cuda.current_stream(dev).wait_stream(comm_stream)</span></code></pre></div>
 </div>
 <div class="code-block">
 <div class="code-title">
@@ -909,25 +927,25 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb367-1"><a 
 (_symmetric_memory) · full program:
 labs/ch12_symm_mem_and_graph_cute_b300.py</p>
 </div>
-<div class="sourceCode" id="cb368"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb368-1"><a href="#cb368-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass, cutlass.cute <span class="im">as</span> cute</span>
-<span id="cb368-2"><a href="#cb368-2" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> torch.distributed._symmetric_memory <span class="im">as</span> symm</span>
-<span id="cb368-3"><a href="#cb368-3" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> cutlass.cute.runtime <span class="im">import</span> from_dlpack</span>
-<span id="cb368-4"><a href="#cb368-4" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb368-5"><a href="#cb368-5" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb368-6"><a href="#cb368-6" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> symm_ring_put_kernel(gLocalTx: cute.Tensor, gPeerRx: cute.Tensor, n: cutlass.Int32):</span>
-<span id="cb368-7"><a href="#cb368-7" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb368-8"><a href="#cb368-8" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb368-9"><a href="#cb368-9" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
-<span id="cb368-10"><a href="#cb368-10" aria-hidden="true" tabindex="-1"></a>    idx <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
-<span id="cb368-11"><a href="#cb368-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> idx <span class="op">&lt;</span> n:</span>
-<span id="cb368-12"><a href="#cb368-12" aria-hidden="true" tabindex="-1"></a>        gPeerRx[idx] <span class="op">=</span> gLocalTx[idx]                        <span class="co"># direct NVLink store into neighbor&#39;s symmetric RX slice</span></span>
-<span id="cb368-13"><a href="#cb368-13" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb368-14"><a href="#cb368-14" aria-hidden="true" tabindex="-1"></a>sym_buf <span class="op">=</span> symm.empty((<span class="dv">2</span> <span class="op">*</span> n,), dtype<span class="op">=</span>torch.float32, device<span class="op">=</span>dev)</span>
-<span id="cb368-15"><a href="#cb368-15" aria-hidden="true" tabindex="-1"></a>hdl <span class="op">=</span> symm.rendezvous(sym_buf, group<span class="op">=</span>dist.group.WORLD)      <span class="co"># exchange peer NVLink pointers across ranks</span></span>
-<span id="cb368-16"><a href="#cb368-16" aria-hidden="true" tabindex="-1"></a>peer <span class="op">=</span> (rank <span class="op">+</span> <span class="dv">1</span>) <span class="op">%</span> world</span>
-<span id="cb368-17"><a href="#cb368-17" aria-hidden="true" tabindex="-1"></a>peer_rx <span class="op">=</span> hdl.get_buffer(peer, (<span class="dv">2</span> <span class="op">*</span> n,), torch.float32)[n:] <span class="co"># right neighbor&#39;s [n..2n) receive slice</span></span>
-<span id="cb368-18"><a href="#cb368-18" aria-hidden="true" tabindex="-1"></a><span class="co"># Launch compiled @cute.jit wrapper on an explicit stream, then hdl.barrier(channel=0)</span></span></code></pre></div>
+<div class="sourceCode" id="cb383"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb383-1"><a href="#cb383-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass, cutlass.cute <span class="im">as</span> cute</span>
+<span id="cb383-2"><a href="#cb383-2" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> torch.distributed._symmetric_memory <span class="im">as</span> symm</span>
+<span id="cb383-3"><a href="#cb383-3" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> cutlass.cute.runtime <span class="im">import</span> from_dlpack</span>
+<span id="cb383-4"><a href="#cb383-4" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb383-5"><a href="#cb383-5" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb383-6"><a href="#cb383-6" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> symm_ring_put_kernel(gLocalTx: cute.Tensor, gPeerRx: cute.Tensor, n: cutlass.Int32):</span>
+<span id="cb383-7"><a href="#cb383-7" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb383-8"><a href="#cb383-8" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb383-9"><a href="#cb383-9" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
+<span id="cb383-10"><a href="#cb383-10" aria-hidden="true" tabindex="-1"></a>    idx <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
+<span id="cb383-11"><a href="#cb383-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> idx <span class="op">&lt;</span> n:</span>
+<span id="cb383-12"><a href="#cb383-12" aria-hidden="true" tabindex="-1"></a>        gPeerRx[idx] <span class="op">=</span> gLocalTx[idx]                        <span class="co"># direct NVLink store into neighbor&#39;s symmetric RX slice</span></span>
+<span id="cb383-13"><a href="#cb383-13" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb383-14"><a href="#cb383-14" aria-hidden="true" tabindex="-1"></a>sym_buf <span class="op">=</span> symm.empty((<span class="dv">2</span> <span class="op">*</span> n,), dtype<span class="op">=</span>torch.float32, device<span class="op">=</span>dev)</span>
+<span id="cb383-15"><a href="#cb383-15" aria-hidden="true" tabindex="-1"></a>hdl <span class="op">=</span> symm.rendezvous(sym_buf, group<span class="op">=</span>dist.group.WORLD)      <span class="co"># exchange peer NVLink pointers across ranks</span></span>
+<span id="cb383-16"><a href="#cb383-16" aria-hidden="true" tabindex="-1"></a>peer <span class="op">=</span> (rank <span class="op">+</span> <span class="dv">1</span>) <span class="op">%</span> world</span>
+<span id="cb383-17"><a href="#cb383-17" aria-hidden="true" tabindex="-1"></a>peer_rx <span class="op">=</span> hdl.get_buffer(peer, (<span class="dv">2</span> <span class="op">*</span> n,), torch.float32)[n:] <span class="co"># right neighbor&#39;s [n..2n) receive slice</span></span>
+<span id="cb383-18"><a href="#cb383-18" aria-hidden="true" tabindex="-1"></a><span class="co"># Launch compiled @cute.jit wrapper on an explicit stream, then hdl.barrier(channel=0)</span></span></code></pre></div>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
@@ -950,10 +968,12 @@ allow overlap.</p>
 transmit values followed by
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>n</mi><annotation encoding="application/x-tex">n</annotation></semantics></math>
 receive values. <code>symm.rendezvous</code> maps the peer buffers, and
-<code>from_dlpack</code> gives CuTe a view into each half. After the
-store, the sender signals the receiver. The receiver waits for that
-signal or joins a barrier before it reads the second half. A valid
-pointer alone says nothing about whether the data is ready.</p>
+<code>from_dlpack</code> gives CuTe a view into each half. The store
+writes into the second half of the neighbor’s buffer. How does the
+neighbor know when it can read? Here all ranks join
+<code>hdl.barrier</code> after their stores. A point-to-point
+implementation could instead signal the receiver and have it wait for
+that signal.</p>
 </div>
 </section>
 <section id="ch12:memory" class="level2">
@@ -1024,12 +1044,18 @@ inputs. Which tensors are worth saving depends on the kernel and
 sequence length.</p>
 <section id="ch12:dp-zero-and-fsdp-from-copies-to-shar" class="level3">
 <h3>4.1 DP, ZeRO and FSDP: from copies to shards</h3>
-<p>DDP keeps all 16 bytes per parameter on each GPU. Adding replicas
-leaves the 7B model’s 104.3 GiB per GPU unchanged. ZeRO divides selected
-arrays among
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>N</mi><mrow><mi mathvariant="normal">d</mi><mi mathvariant="normal">p</mi></mrow></msub><annotation encoding="application/x-tex">N_{\mathrm{dp}}</annotation></semantics></math>
-ranks. In the table,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><msub><mi>N</mi><mrow><mi mathvariant="normal">d</mi><mi mathvariant="normal">p</mi></mrow></msub></mrow><annotation encoding="application/x-tex">N=N_{\mathrm{dp}}</annotation></semantics></math>.</p>
+<p>In distributed data parallel training (DDP), each GPU processes
+different examples but keeps all 16 bytes per parameter. Adding replicas
+leaves the 7B model’s 104.3 GiB per GPU unchanged.</p>
+<p>Consider the 12 B that Adam uses for the master weight and two
+moments. If eight GPUs each update one eighth of the parameters, each
+needs just
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>12</mn><mi>/</mi><mn>8</mn><mo>=</mo><mn>1.5</mn></mrow><annotation encoding="application/x-tex">12/8=1.5</annotation></semantics></math>
+B per parameter on average for those arrays. Add 4 B for the full
+weights and gradients and we get 5.5 B per parameter. This is the first
+row below. Each successive ZeRO stage divides another array among the
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><msub><mi>N</mi><mrow><mi mathvariant="normal">d</mi><mi mathvariant="normal">p</mi></mrow></msub></mrow><annotation encoding="application/x-tex">N=N_{\mathrm{dp}}</annotation></semantics></math>
+data-parallel ranks.</p>
 <div class="tablewrap">
 <table style="width:100%;">
 <colgroup>
@@ -1119,10 +1145,9 @@ teammate suggests switching straight to ZeRO-3.</p>
 <ul>
 <li><p>(a) Use 16 B per parameter for DDP. Explain the OOM with the
 memory on one GPU.</p></li>
-<li><p>(b) Find the memory per GPU for ZeRO-1, 2, and 3. Split it into
-parameters, gradients, and optimizer state, and include the 18 ×
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>10</mn><mn>9</mn></msup><annotation encoding="application/x-tex">10^{9}</annotation></semantics></math>
-B of activation.</p></li>
+<li><p>(b) Find the memory per GPU for ZeRO-1, 2, and 3. Show the
+weights, gradients and optimizer state separately. Include 18 GB of
+activations on each GPU.</p></li>
 <li><p>(c) Which is the lowest stage that fits in 268.6 GiB?</p></li>
 <li><p>(d) What is the communication difference between that choice and
 ZeRO-3?</p></li>
@@ -1352,18 +1377,24 @@ microbatches and balanced stages, let
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>F</mi><annotation encoding="application/x-tex">F</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>B</mi><annotation encoding="application/x-tex">B</annotation></semantics></math>
-be the forward and backward times per stage. Useful work takes
+be the forward and backward times per stage. Each stage does
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>m</mi><mo stretchy="false" form="prefix">(</mo><mi>F</mi><mo>+</mo><mi>B</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">m(F+B)</annotation></semantics></math>
-per stage. The <strong>bubble</strong> lasts
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>p</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="prefix">(</mo><mi>F</mi><mo>+</mo><mi>B</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(p-1)(F+B)</annotation></semantics></math>.
-Divide by useful work to get
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>p</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mi>m</mi></mrow><annotation encoding="application/x-tex">(p-1)/m</annotation></semantics></math>,
-or by total time to get
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>p</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mi>m</mi><mo>+</mo><mi>p</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(p-1)/(m+p-1)</annotation></semantics></math>.
-At
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>p</mi><mo>=</mo><mn>8</mn><mo>,</mo><mi>m</mi><mo>=</mo><mn>32</mn></mrow><annotation encoding="application/x-tex">p=8,m=32</annotation></semantics></math>
-these give 21.9% and 17.9% respectively. To keep idle time at or below
-5% of the step, solve
+of useful work. The last stage waits
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>p</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mi>F</mi></mrow><annotation encoding="application/x-tex">(p-1)F</annotation></semantics></math>
+for the first microbatch to reach it. After it sends back the last
+gradient, the other stages still need
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>p</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mi>B</mi></mrow><annotation encoding="application/x-tex">(p-1)B</annotation></semantics></math>
+to finish. Together these idle intervals form the
+<strong>bubble</strong>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>p</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="prefix">(</mo><mi>F</mi><mo>+</mo><mi>B</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(p-1)(F+B)</annotation></semantics></math>.</p>
+<p>With
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>p</mi><mo>=</mo><mn>8</mn><mo>,</mo><mi>m</mi><mo>=</mo><mn>32</mn></mrow><annotation encoding="application/x-tex">p=8,m=32</annotation></semantics></math>,
+the pipeline spends the equivalent of seven microbatches idle. Relative
+to useful work, that is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>p</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mi>m</mi><mo>=</mo><mn>7</mn><mi>/</mi><mn>32</mn></mrow><annotation encoding="application/x-tex">(p-1)/m=7/32</annotation></semantics></math>,
+or 21.9%. As a fraction of the whole step, it is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>p</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mi>m</mi><mo>+</mo><mi>p</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>7</mn><mi>/</mi><mn>39</mn></mrow><annotation encoding="application/x-tex">(p-1)/(m+p-1)=7/39</annotation></semantics></math>,
+or 17.9%. To keep idle time at or below 5% of the step, solve
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>7</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mi>m</mi><mo>+</mo><mn>7</mn><mo stretchy="false" form="postfix">)</mo><mo>≤</mo><mn>0.05</mn></mrow><annotation encoding="application/x-tex">7/(m+7)\le0.05</annotation></semantics></math>.
 You need at least 133 microbatches.</p>
 <p><strong>1F1B</strong> alternates one forward and one backward pass
@@ -1443,13 +1474,15 @@ style="text-align: left;"><math display="inline" xmlns="http://www.w3.org/1998/M
 <p><strong>The bubble as a grid: GPipe forward (p = 4, m = 4) and 1F1B
 (p = 4, m = 8)</strong></p>
 </div>
-<p>In a 4-stage pipeline, stage
+<p>Read the GPipe table one column at a time. In slot 3, stage 1 starts
+microbatch 3, stage 2 works on microbatch 2 and stage 3 receives
+microbatch 1. Stage 4 is still waiting. In general, stage
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>s</mi><annotation encoding="application/x-tex">s</annotation></semantics></math>
-executes microbatch
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>t</mi><mo>−</mo><mi>s</mi><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">t - s + 1</annotation></semantics></math>
-in time slot
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>t</mi><annotation encoding="application/x-tex">t</annotation></semantics></math>
-(and idles when out of range):</p>
+runs microbatch
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>t</mi><mo>−</mo><mi>s</mi><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">t-s+1</annotation></semantics></math>
+in slot
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>t</mi><annotation encoding="application/x-tex">t</annotation></semantics></math>.
+A dot means that index falls outside the batch.</p>
 <div class="tablewrap">
 <table>
 <thead>
@@ -1514,17 +1547,15 @@ At eight microbatches it drops to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mi>/</mi><mn>11</mn></mrow><annotation encoding="application/x-tex">3/11</annotation></semantics></math>
 and at 32 to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mi>/</mi><mn>35</mn></mrow><annotation encoding="application/x-tex">3/35</annotation></semantics></math>.
-Under 1F1B
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>p</mi><mo>=</mo><mn>4</mn><mo>,</mo><mi>m</mi><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">p = 4, m = 8</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>F</mi><mo>=</mo><mi>B</mi><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">F = B = 1</annotation></semantics></math>
-slot), stage
+Now follow microbatch 1 through 1F1B
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>p</mi><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">p=4</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>m</mi><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">m=8</annotation></semantics></math>).
+F1 travels down the rows and B1 travels back up. Each pass takes one
+slot per stage. Stage
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>s</mi><annotation encoding="application/x-tex">s</annotation></semantics></math>
-runs
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>p</mi><mo>−</mo><mi>s</mi><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">p - s + 1</annotation></semantics></math>
-warm-up forwards before alternating
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>B</mi><annotation encoding="application/x-tex">B</annotation></semantics></math>
-and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>F</mi><annotation encoding="application/x-tex">F</annotation></semantics></math>:</p>
+starts with
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>p</mi><mo>−</mo><mi>s</mi><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">p-s+1</annotation></semantics></math>
+forward passes, then alternates backward and forward passes.</p>
 <div class="tablewrap">
 <table style="width:100%;">
 <colgroup>
@@ -1858,8 +1889,8 @@ saves.</p>
 <th style="text-align: left;"><strong>Method</strong></th>
 <th style="text-align: left;"><strong>What it saves (per
 GPU)</strong></th>
-<th style="text-align: left;"><strong>Communication cost (example, with
-denominator)</strong></th>
+<th style="text-align: left;"><strong>Traffic per GPU in the
+examples</strong></th>
 <th style="text-align: left;"><strong>Where to place it</strong></th>
 </tr>
 </thead>
@@ -1897,17 +1928,15 @@ boundaries</td>
 <tr>
 <td style="text-align: left;">CP</td>
 <td style="text-align: left;">Activations of a long sequence</td>
-<td style="text-align: left;">K and V about 101 ×
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>10</mn><mn>6</mn></msup><annotation encoding="application/x-tex">10^{6}</annotation></semantics></math>
-B per GPU per layer per microbatch (example)</td>
+<td style="text-align: left;">96 MiB of K and V per forward layer per
+microbatch</td>
 <td style="text-align: left;">NVLink first</td>
 </tr>
 <tr>
 <td style="text-align: left;">EP</td>
 <td style="text-align: left;">Expert parameters</td>
-<td style="text-align: left;">all-to-all about 117 ×
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>10</mn><mn>6</mn></msup><annotation encoding="application/x-tex">10^{6}</annotation></semantics></math>
-B per GPU, 4 times per layer per microbatch (example)</td>
+<td style="text-align: left;">112 MiB per all-to-all, four exchanges per
+layer per microbatch</td>
 <td style="text-align: left;">Consider node-limited routing</td>
 </tr>
 </tbody>
@@ -1916,15 +1945,19 @@ B per GPU, 4 times per layer per microbatch (example)</td>
 </section>
 <section id="ch12:fitting-a-70b-model-onto-64-gpus" class="level3">
 <h3>4.7 Fitting a 70B model onto 64 GPUs</h3>
-<p>Let
+<p>Start with 64 data-parallel replicas and ZeRO-1. Each GPU holds all
+70 billion weights and gradients. At 4 B per parameter those two arrays
+alone take 280 GB. What changes if we group the GPUs into eight replicas
+and split each layer eight ways?</p>
+<p>With equally sized partitions, each GPU holds
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>Q</mi><mo>=</mo><mi>P</mi><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mi>t</mi><mi>p</mi><mo>×</mo><mi>p</mi><mi>p</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">Q=P/(tp\times pp)</annotation></semantics></math>
-be the parameter count on a stage after tensor partitioning. With
-ZeRO-1, each GPU needs
+parameters. It needs
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mi>Q</mi></mrow><annotation encoding="application/x-tex">4Q</annotation></semantics></math>
 bytes for weights and gradients and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>12</mn><mi>Q</mi><mi>/</mi><mi>d</mi><mi>p</mi></mrow><annotation encoding="application/x-tex">12Q/dp</annotation></semantics></math>
-for optimizer state. As in <a href="#ch12:p07">the exercise</a>, hold
-activations at 20 GB to isolate the effect of partitioning.</p>
+for its share of the optimizer state. As in <a href="#ch12:p07">the
+exercise</a>, hold activations at 20 GB to isolate the effect of
+partitioning.</p>
 <div class="tablewrap">
 <table>
 <colgroup>
@@ -2014,23 +2047,23 @@ H100. These are projections at equal utilization.</p>
 </section>
 <section id="ch12:the-fifo-model" class="level3">
 <h3>5.2 The FIFO model</h3>
-<p>Backward makes four gradient buckets ready at 10, 20, 30 and 40 ms.
-All transfers share one stream. If a transfer takes 12 ms, the first
-finishes at 22 ms. The second bucket has already been waiting for 2 ms.
-What happens to the queue if each transfer takes only 6 ms?</p>
+<p>As backward runs, four gradient buckets become ready at 10, 20, 30
+and 40 ms. A single stream sends them in order of arrival (first in,
+first out, or FIFO). If each transfer takes 12 ms, the first finishes at
+22 ms. The second bucket has already waited 2 ms. What happens to the
+queue if each transfer takes only 6 ms?</p>
 <p>A transfer can start once its data is ready and the preceding
 transfer has finished. Take the later of those times, then add the
 duration of the transfer.</p>
 <div class="formula">
-<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">finish</mtext><mi>i</mi></msub><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">ready</mtext><mi>i</mi></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mtext mathvariant="normal">finish</mtext><mrow><mi>i</mi><mo>−</mo><mn>1</mn></mrow></msub><mo stretchy="false" form="postfix">)</mo><mo>+</mo><msub><mtext mathvariant="normal">comm</mtext><mi>i</mi></msub></mrow><annotation encoding="application/x-tex">\text{finish}_{i} = \max(\text{ready}_{i},\, \text{finish}_{i-1}) + \text{comm}_{i}</annotation></semantics></math>
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo stretchy="false" form="prefix">|</mo><annotation encoding="application/x-tex">|</annotation></semantics></math>
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">total time (overlapped)</mtext><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>T</mi><mtext mathvariant="normal">comp</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mtext mathvariant="normal">finish</mtext><mtext mathvariant="normal">last</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\text{total time (overlapped)} = \max(T_{\text{comp}},\, \text{finish}_{\text{last}})</annotation></semantics></math>
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo stretchy="false" form="prefix">|</mo><annotation encoding="application/x-tex">|</annotation></semantics></math>
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">serial</mtext><mo>=</mo><msub><mi>T</mi><mtext mathvariant="normal">comp</mtext></msub><mo>+</mo><msub><mi>T</mi><mtext mathvariant="normal">comm</mtext></msub></mrow><annotation encoding="application/x-tex">\text{serial} = T_{\text{comp}} + T_{\text{comm}}</annotation></semantics></math></p>
+<p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">finish</mtext><mi>i</mi></msub><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">ready</mtext><mi>i</mi></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mtext mathvariant="normal">finish</mtext><mrow><mi>i</mi><mo>−</mo><mn>1</mn></mrow></msub><mo stretchy="false" form="postfix">)</mo><mo>+</mo><msub><mtext mathvariant="normal">comm</mtext><mi>i</mi></msub></mrow><annotation encoding="application/x-tex">\text{finish}_{i} = \max(\text{ready}_{i},\, \text{finish}_{i-1}) + \text{comm}_{i}</annotation></semantics></math></p>
 </div>
-<p>When every transfer lasts longer than the interval until the next
-bucket is ready, the stream stays busy from the first launch to the last
-completion.</p>
+<p>Start with
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">finish</mtext><mn>0</mn></msub><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">\text{finish}_0=0</annotation></semantics></math>.
+With overlap, the step ends at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>T</mi><mtext mathvariant="normal">comp</mtext></msub><mo>,</mo><msub><mtext mathvariant="normal">finish</mtext><mtext mathvariant="normal">last</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\max(T_{\text{comp}},\text{finish}_{\text{last}})</annotation></semantics></math>.
+Without overlap, we pay the sum
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>T</mi><mtext mathvariant="normal">comp</mtext></msub><mo>+</mo><msub><mi>T</mi><mtext mathvariant="normal">comm</mtext></msub></mrow><annotation encoding="application/x-tex">T_{\text{comp}}+T_{\text{comm}}</annotation></semantics></math>.</p>
 <div class="callout callout-info">
 <div class="callout-title">
 <p><strong>Tracing the two-stream FIFO recurrence</strong></p>
@@ -2114,18 +2147,18 @@ the next layer’s parameters during the current layer’s computation.</p>
 <p>overlap_fifo.py · overlap time calculation (plain Python, runs on any
 CPU)</p>
 </div>
-<div class="sourceCode" id="cb369"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb369-1"><a href="#cb369-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> overlap_times(compute, comm):</span>
-<span id="cb369-2"><a href="#cb369-2" aria-hidden="true" tabindex="-1"></a>    <span class="co">&quot;&quot;&quot;compute[i], comm[i]: backward compute and communication time of bucket i. The communication stream is a FIFO.&quot;&quot;&quot;</span></span>
-<span id="cb369-3"><a href="#cb369-3" aria-hidden="true" tabindex="-1"></a>    ready <span class="op">=</span> finish <span class="op">=</span> <span class="fl">0.0</span></span>
-<span id="cb369-4"><a href="#cb369-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> c, k <span class="kw">in</span> <span class="bu">zip</span>(compute, comm):</span>
-<span id="cb369-5"><a href="#cb369-5" aria-hidden="true" tabindex="-1"></a>        ready <span class="op">+=</span> c                              <span class="co"># time when gradient i is ready</span></span>
-<span id="cb369-6"><a href="#cb369-6" aria-hidden="true" tabindex="-1"></a>        finish <span class="op">=</span> <span class="bu">max</span>(ready, finish) <span class="op">+</span> k         <span class="co"># starts only after the earlier transfer ends</span></span>
-<span id="cb369-7"><a href="#cb369-7" aria-hidden="true" tabindex="-1"></a>    serial <span class="op">=</span> <span class="bu">sum</span>(compute) <span class="op">+</span> <span class="bu">sum</span>(comm)</span>
-<span id="cb369-8"><a href="#cb369-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> serial, <span class="bu">max</span>(<span class="bu">sum</span>(compute), finish)    <span class="co"># (serial, overlapped)</span></span>
-<span id="cb369-9"><a href="#cb369-9" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb369-10"><a href="#cb369-10" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(overlap_times([<span class="dv">10</span>] <span class="op">*</span> <span class="dv">4</span>, [<span class="dv">12</span>] <span class="op">*</span> <span class="dv">4</span>))        <span class="co"># (88, 58.0)  communication is longer</span></span>
-<span id="cb369-11"><a href="#cb369-11" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(overlap_times([<span class="dv">10</span>] <span class="op">*</span> <span class="dv">4</span>, [<span class="dv">6</span>] <span class="op">*</span> <span class="dv">4</span>))         <span class="co"># (64, 46.0)  only the last bucket&#39;s communication is exposed</span></span></code></pre></div>
+<div class="sourceCode" id="cb384"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb384-1"><a href="#cb384-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> overlap_times(compute, comm):</span>
+<span id="cb384-2"><a href="#cb384-2" aria-hidden="true" tabindex="-1"></a>    <span class="co">&quot;&quot;&quot;compute[i], comm[i]: backward compute and communication time of bucket i. The communication stream is a FIFO.&quot;&quot;&quot;</span></span>
+<span id="cb384-3"><a href="#cb384-3" aria-hidden="true" tabindex="-1"></a>    ready <span class="op">=</span> finish <span class="op">=</span> <span class="fl">0.0</span></span>
+<span id="cb384-4"><a href="#cb384-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> c, k <span class="kw">in</span> <span class="bu">zip</span>(compute, comm):</span>
+<span id="cb384-5"><a href="#cb384-5" aria-hidden="true" tabindex="-1"></a>        ready <span class="op">+=</span> c                              <span class="co"># time when gradient i is ready</span></span>
+<span id="cb384-6"><a href="#cb384-6" aria-hidden="true" tabindex="-1"></a>        finish <span class="op">=</span> <span class="bu">max</span>(ready, finish) <span class="op">+</span> k         <span class="co"># starts only after the earlier transfer ends</span></span>
+<span id="cb384-7"><a href="#cb384-7" aria-hidden="true" tabindex="-1"></a>    serial <span class="op">=</span> <span class="bu">sum</span>(compute) <span class="op">+</span> <span class="bu">sum</span>(comm)</span>
+<span id="cb384-8"><a href="#cb384-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> serial, <span class="bu">max</span>(<span class="bu">sum</span>(compute), finish)    <span class="co"># (serial, overlapped)</span></span>
+<span id="cb384-9"><a href="#cb384-9" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb384-10"><a href="#cb384-10" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(overlap_times([<span class="dv">10</span>] <span class="op">*</span> <span class="dv">4</span>, [<span class="dv">12</span>] <span class="op">*</span> <span class="dv">4</span>))        <span class="co"># (88, 58.0)  communication is longer</span></span>
+<span id="cb384-11"><a href="#cb384-11" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(overlap_times([<span class="dv">10</span>] <span class="op">*</span> <span class="dv">4</span>, [<span class="dv">6</span>] <span class="op">*</span> <span class="dv">4</span>))         <span class="co"># (64, 46.0)  only the last bucket&#39;s communication is exposed</span></span></code></pre></div>
 </div>
 <figure id="c14-fifo-tail" class="visual">
 <img src="../figures/c14-fifo-tail.png"
@@ -2172,21 +2205,21 @@ blocks stay resident.</p>
 <p>sm_contention_cute.py · instrumenting SM stealing on a high-priority
 stream · full program: labs/ch12_sm_contention_cute_b300.py</p>
 </div>
-<div class="sourceCode" id="cb370"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb370-1"><a href="#cb370-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb370-2"><a href="#cb370-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> persistent_comm_cute_kernel(gSmid: cute.Tensor, gReady: cute.Tensor, gCycles: cute.Tensor, ...):</span>
-<span id="cb370-3"><a href="#cb370-3" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb370-4"><a href="#cb370-4" aria-hidden="true" tabindex="-1"></a>    cta, _, _  <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb370-5"><a href="#cb370-5" aria-hidden="true" tabindex="-1"></a>    <span class="co"># Allocate 118.0 KiB dynamic SMEM (&gt;50% of 228 KiB/SM) -&gt; pins at most 1 CTA per physical SM</span></span>
-<span id="cb370-6"><a href="#cb370-6" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb370-7"><a href="#cb370-7" aria-hidden="true" tabindex="-1"></a>        gSmid[cta] <span class="op">=</span> cute.arch.smid()                       <span class="co"># verify K distinct physical SMs</span></span>
-<span id="cb370-8"><a href="#cb370-8" aria-hidden="true" tabindex="-1"></a>        cute.arch.fence_acq_rel_gpu()</span>
-<span id="cb370-9"><a href="#cb370-9" aria-hidden="true" tabindex="-1"></a>        cute.arch.atomic_add(gReady.iterator, cutlass.Int32(<span class="dv">1</span>))</span>
-<span id="cb370-10"><a href="#cb370-10" aria-hidden="true" tabindex="-1"></a>    t0 <span class="op">=</span> cute.arch.clock64()                                <span class="co"># 64-bit hardware cycle timestamp</span></span>
-<span id="cb370-11"><a href="#cb370-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> keep_spinning(...):                               <span class="co"># runs on torch.cuda.Stream(priority=-1)</span></span>
-<span id="cb370-12"><a href="#cb370-12" aria-hidden="true" tabindex="-1"></a>        ...</span>
-<span id="cb370-13"><a href="#cb370-13" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb370-14"><a href="#cb370-14" aria-hidden="true" tabindex="-1"></a>        gCycles[cta] <span class="op">=</span> cute.arch.clock64() <span class="op">-</span> t0</span></code></pre></div>
+<div class="sourceCode" id="cb385"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb385-1"><a href="#cb385-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb385-2"><a href="#cb385-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> persistent_comm_cute_kernel(gSmid: cute.Tensor, gReady: cute.Tensor, gCycles: cute.Tensor, ...):</span>
+<span id="cb385-3"><a href="#cb385-3" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb385-4"><a href="#cb385-4" aria-hidden="true" tabindex="-1"></a>    cta, _, _  <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb385-5"><a href="#cb385-5" aria-hidden="true" tabindex="-1"></a>    <span class="co"># Allocate 118.0 KiB dynamic SMEM (&gt;50% of 228 KiB/SM) -&gt; pins at most 1 CTA per physical SM</span></span>
+<span id="cb385-6"><a href="#cb385-6" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb385-7"><a href="#cb385-7" aria-hidden="true" tabindex="-1"></a>        gSmid[cta] <span class="op">=</span> cute.arch.smid()                       <span class="co"># verify K distinct physical SMs</span></span>
+<span id="cb385-8"><a href="#cb385-8" aria-hidden="true" tabindex="-1"></a>        cute.arch.fence_acq_rel_gpu()</span>
+<span id="cb385-9"><a href="#cb385-9" aria-hidden="true" tabindex="-1"></a>        cute.arch.atomic_add(gReady.iterator, cutlass.Int32(<span class="dv">1</span>))</span>
+<span id="cb385-10"><a href="#cb385-10" aria-hidden="true" tabindex="-1"></a>    t0 <span class="op">=</span> cute.arch.clock64()                                <span class="co"># 64-bit hardware cycle timestamp</span></span>
+<span id="cb385-11"><a href="#cb385-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> keep_spinning(...):                               <span class="co"># runs on torch.cuda.Stream(priority=-1)</span></span>
+<span id="cb385-12"><a href="#cb385-12" aria-hidden="true" tabindex="-1"></a>        ...</span>
+<span id="cb385-13"><a href="#cb385-13" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb385-14"><a href="#cb385-14" aria-hidden="true" tabindex="-1"></a>        gCycles[cta] <span class="op">=</span> cute.arch.clock64() <span class="op">-</span> t0</span></code></pre></div>
 </div>
 <p>In the <a href="#ch12:b300-measured">CuTe run</a>, concurrent host
 transfers on copy engines changed BF16 <code>torch.mm</code> time by
@@ -2307,10 +2340,11 @@ budget fits 80 BF16 or 160 FP8 caches.</figcaption>
 after a short request. Allocating buffers of many different sizes can
 also leave gaps too small for the next request.</p>
 <p><strong>PagedAttention</strong> allocates fixed-size blocks as a
-sequence grows. For 16-token blocks, token 37 (counting from zero)
-belongs to logical block 2, offset 5. The request’s block table gives
-the physical block ID. Neighboring table entries can point to widely
-separated locations in HBM.</p>
+sequence grows. Suppose each block holds 16 tokens and we need token 37,
+counting from zero. The first two blocks cover tokens 0 through 31.
+Token 37 is at offset 5 in logical block 2. If entry 2 in this request’s
+block table contains 91, we read offset 5 in physical block 91. The next
+block can be anywhere in HBM.</p>
 <figure id="ch12-fig03">
 <img src="../web/color/ch12-fig03.svg" class="colorfig"
 alt="Figure 3. A request uses the block table to locate each group of tokens. Within a block the token offset stays unchanged." />
@@ -2331,39 +2365,36 @@ identical.</p>
 <p>kv_budget.py · KV cache size and decode floor on B300 (plain Python,
 runs on any CPU)</p>
 </div>
-<div class="sourceCode" id="cb371"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb371-1"><a href="#cb371-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> kv_bytes_per_token(layers, kv_heads, head_dim, bpe<span class="op">=</span><span class="dv">2</span>):</span>
-<span id="cb371-2"><a href="#cb371-2" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="dv">2</span> <span class="op">*</span> bpe <span class="op">*</span> kv_heads <span class="op">*</span> head_dim <span class="op">*</span> layers           <span class="co"># K and V: two tensors</span></span>
-<span id="cb371-3"><a href="#cb371-3" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb371-4"><a href="#cb371-4" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> decode_floor_ms(weight_bytes, kv_bytes_total, bw_tbs<span class="op">=</span><span class="fl">6.7207</span>):</span>
-<span id="cb371-5"><a href="#cb371-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> (weight_bytes <span class="op">+</span> kv_bytes_total) <span class="op">/</span> (bw_tbs <span class="op">*</span> <span class="fl">1e12</span>) <span class="op">*</span> <span class="fl">1e3</span>   <span class="co"># one step reads the weights and the KV once; 6.7207 TB/s = measured B300 HBM peak</span></span>
-<span id="cb371-6"><a href="#cb371-6" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb371-7"><a href="#cb371-7" aria-hidden="true" tabindex="-1"></a>tok <span class="op">=</span> kv_bytes_per_token(layers<span class="op">=</span><span class="dv">40</span>, kv_heads<span class="op">=</span><span class="dv">40</span>, head_dim<span class="op">=</span><span class="dv">128</span>)      <span class="co"># OPT-13B like: 2*2*40*128*40 = 819,200</span></span>
-<span id="cb371-8"><a href="#cb371-8" aria-hidden="true" tabindex="-1"></a>seq <span class="op">=</span> <span class="dv">2048</span> <span class="op">*</span> tok                                                     <span class="co"># 1,677,721,600 B = 1.56 GiB (1.68 GB)</span></span>
-<span id="cb371-9"><a href="#cb371-9" aria-hidden="true" tabindex="-1"></a>free <span class="op">=</span> <span class="fl">288.4e9</span> <span class="op">-</span> <span class="fl">26e9</span>                                                <span class="co"># B300 device 275040 MiB = 288.4 GB, minus 13B bf16 weights (26 GB)</span></span>
-<span id="cb371-10"><a href="#cb371-10" aria-hidden="true" tabindex="-1"></a>n <span class="op">=</span> <span class="bu">int</span>(free <span class="op">//</span> seq)                                                 <span class="co"># 156</span></span>
-<span id="cb371-11"><a href="#cb371-11" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(tok, seq, n, decode_floor_ms(<span class="fl">26e9</span>, n <span class="op">*</span> seq))                   <span class="co"># 819200 1677721600 156 42.81... ms</span></span></code></pre></div>
+<div class="sourceCode" id="cb386"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb386-1"><a href="#cb386-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> kv_bytes_per_token(layers, kv_heads, head_dim, bpe<span class="op">=</span><span class="dv">2</span>):</span>
+<span id="cb386-2"><a href="#cb386-2" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="dv">2</span> <span class="op">*</span> bpe <span class="op">*</span> kv_heads <span class="op">*</span> head_dim <span class="op">*</span> layers           <span class="co"># K and V: two tensors</span></span>
+<span id="cb386-3"><a href="#cb386-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb386-4"><a href="#cb386-4" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> decode_floor_ms(weight_bytes, kv_bytes_total, bw_tbs<span class="op">=</span><span class="fl">6.7207</span>):</span>
+<span id="cb386-5"><a href="#cb386-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> (weight_bytes <span class="op">+</span> kv_bytes_total) <span class="op">/</span> (bw_tbs <span class="op">*</span> <span class="fl">1e12</span>) <span class="op">*</span> <span class="fl">1e3</span>   <span class="co"># one step reads the weights and the KV once; 6.7207 TB/s = measured B300 HBM peak</span></span>
+<span id="cb386-6"><a href="#cb386-6" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb386-7"><a href="#cb386-7" aria-hidden="true" tabindex="-1"></a>tok <span class="op">=</span> kv_bytes_per_token(layers<span class="op">=</span><span class="dv">40</span>, kv_heads<span class="op">=</span><span class="dv">40</span>, head_dim<span class="op">=</span><span class="dv">128</span>)      <span class="co"># OPT-13B like: 2*2*40*128*40 = 819,200</span></span>
+<span id="cb386-8"><a href="#cb386-8" aria-hidden="true" tabindex="-1"></a>seq <span class="op">=</span> <span class="dv">2048</span> <span class="op">*</span> tok                                                     <span class="co"># 1,677,721,600 B = 1.56 GiB (1.68 GB)</span></span>
+<span id="cb386-9"><a href="#cb386-9" aria-hidden="true" tabindex="-1"></a>free <span class="op">=</span> <span class="fl">288.4e9</span> <span class="op">-</span> <span class="fl">26e9</span>                                                <span class="co"># B300 device 275040 MiB = 288.4 GB, minus 13B bf16 weights (26 GB)</span></span>
+<span id="cb386-10"><a href="#cb386-10" aria-hidden="true" tabindex="-1"></a>n <span class="op">=</span> <span class="bu">int</span>(free <span class="op">//</span> seq)                                                 <span class="co"># 156</span></span>
+<span id="cb386-11"><a href="#cb386-11" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(tok, seq, n, decode_floor_ms(<span class="fl">26e9</span>, n <span class="op">*</span> seq))                   <span class="co"># 819200 1677721600 156 42.81... ms</span></span></code></pre></div>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
 <p><strong>How many slots does a 40-token request waste?</strong></p>
 </div>
 <p>With 40 cached tokens, a 2,048-slot reservation leaves 2,008 empty
-slots, or 1.53 GiB. Three 16-token blocks hold 48 tokens. Only eight
-slots (6.25 MiB) are empty. Appending token 49 will allocate a fourth
-block. To adapt <code>kv_budget.py</code>, round each request’s length
-up to a whole number of blocks before multiplying by
+slots, or 1.53 GiB. Three 16-token blocks leave only eight slots empty
+(6.25 MiB). We can append eight more tokens before the 49th token needs
+a fourth block. In <code>kv_budget.py</code>, round each request’s
+length up to a whole number of blocks before multiplying by
 <code>tok</code>.</p>
 </div>
 <figure>
 <img src="../web/ch12-paged-kv.gif"
-alt="A request’s logical KV blocks map through a block table to scattered physical blocks (block placement is schematic). At 40 tokens, 3 blocks of 16 slots hold the cache and 8 slots are wasted (6.25 MiB on OPT-13B), against 2008 wasted slots (1.53 GiB) for a 2048-slot static reservation. The HTML edition animates the growth." />
-<figcaption aria-hidden="true">A request’s logical KV blocks map through
-a block table to scattered physical blocks (block placement is
-schematic). At 40 tokens, 3 blocks of 16 slots hold the cache and 8
-slots are wasted (6.25 MiB on OPT-13B), against 2008 wasted slots (1.53
-GiB) for a 2048-slot static reservation. The HTML edition animates the
-growth.</figcaption>
+alt="Watch the block table grow in the HTML animation. Consecutive logical blocks can occupy widely separated locations in memory." />
+<figcaption aria-hidden="true">Watch the block table grow in the HTML
+animation. Consecutive logical blocks can occupy widely separated
+locations in memory.</figcaption>
 </figure>
 </section>
 <section id="ch12:continuous-batching-and-splitting-pr" class="level3">
@@ -2431,11 +2462,10 @@ iterations.</figcaption>
 </figure>
 <p>A new prompt can still delay active requests. Inserting an 80 ms
 prefill between 10 ms decode steps raises one inter-token interval to 90
-ms. <strong>Chunked prefill</strong> can spread the work over four
-steps. With four equal chunks run sequentially alongside decode, each
-interval would be about 30 ms. Each chunk attends to cached K/V from
-earlier chunks. Smaller chunks may also reduce GEMM efficiency and delay
-the first token of the new request.</p>
+ms. <strong>Chunked prefill</strong> spreads the delay. If we run one 20
+ms chunk before each of four decode steps, each interval lasts 30 ms.
+Each chunk attends to cached K/V from earlier chunks. Smaller chunks may
+reduce GEMM efficiency and delay the new request’s first token.</p>
 </section>
 <section id="ch12:cuda-graphs-the-fix-when-many-small-" class="level3">
 <h3>6.4 CUDA Graphs for short decode kernels</h3>
@@ -2458,29 +2488,29 @@ matching collective in the same order.</p>
 all_reduce) in a CUDAGraph · full program:
 labs/ch12_symm_mem_and_graph_cute_b300.py</p>
 </div>
-<div class="sourceCode" id="cb372"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb372-1"><a href="#cb372-1" aria-hidden="true" tabindex="-1"></a>capture_stream <span class="op">=</span> torch.cuda.Stream(device<span class="op">=</span>dev)              <span class="co"># explicit non-default stream required for capture</span></span>
-<span id="cb372-2"><a href="#cb372-2" aria-hidden="true" tabindex="-1"></a>cu_stream <span class="op">=</span> cuda_drv.CUstream(capture_stream.cuda_stream)</span>
-<span id="cb372-3"><a href="#cb372-3" aria-hidden="true" tabindex="-1"></a>compiled_norm <span class="op">=</span> cute.<span class="bu">compile</span>(launch_decode_rmsnorm, mx, mw, my, cutlass.Int32(B), cutlass.Int32(H), cu_stream)</span>
-<span id="cb372-4"><a href="#cb372-4" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb372-5"><a href="#cb372-5" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> decode_step():</span>
-<span id="cb372-6"><a href="#cb372-6" aria-hidden="true" tabindex="-1"></a>    compiled_norm(mx, mw, my, cutlass.Int32(B), cutlass.Int32(H), cu_stream)  <span class="co"># CuTe Python RMSNorm</span></span>
-<span id="cb372-7"><a href="#cb372-7" aria-hidden="true" tabindex="-1"></a>    torch.mm(norm_y, proj_w, out<span class="op">=</span>out_buf)                                     <span class="co"># BF16 projection</span></span>
-<span id="cb372-8"><a href="#cb372-8" aria-hidden="true" tabindex="-1"></a>    dist.all_reduce(out_buf, op<span class="op">=</span>dist.ReduceOp.SUM)                            <span class="co"># NCCL 2.9+ graph-capturable TP sum</span></span>
-<span id="cb372-9"><a href="#cb372-9" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb372-10"><a href="#cb372-10" aria-hidden="true" tabindex="-1"></a><span class="co"># Warm up JIT caches &amp; NCCL communicator buffers on capture_stream before recording</span></span>
-<span id="cb372-11"><a href="#cb372-11" aria-hidden="true" tabindex="-1"></a><span class="cf">with</span> torch.cuda.stream(capture_stream):</span>
-<span id="cb372-12"><a href="#cb372-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">3</span>):</span>
-<span id="cb372-13"><a href="#cb372-13" aria-hidden="true" tabindex="-1"></a>        decode_step()</span>
-<span id="cb372-14"><a href="#cb372-14" aria-hidden="true" tabindex="-1"></a>torch.cuda.synchronize(dev)</span>
-<span id="cb372-15"><a href="#cb372-15" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb372-16"><a href="#cb372-16" aria-hidden="true" tabindex="-1"></a>graph <span class="op">=</span> torch.cuda.CUDAGraph()</span>
-<span id="cb372-17"><a href="#cb372-17" aria-hidden="true" tabindex="-1"></a><span class="cf">with</span> torch.cuda.graph(graph, stream<span class="op">=</span>capture_stream):        <span class="co"># records kernels + NCCL collective without executing</span></span>
-<span id="cb372-18"><a href="#cb372-18" aria-hidden="true" tabindex="-1"></a>    decode_step()</span>
-<span id="cb372-19"><a href="#cb372-19" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb372-20"><a href="#cb372-20" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> step <span class="kw">in</span> <span class="bu">range</span>(num_steps):</span>
-<span id="cb372-21"><a href="#cb372-21" aria-hidden="true" tabindex="-1"></a>    static_x.copy_(next_tokens[step])                       <span class="co"># mutate fixed-address input buffer in place</span></span>
-<span id="cb372-22"><a href="#cb372-22" aria-hidden="true" tabindex="-1"></a>    graph.replay()                                          <span class="co"># replays entire multi-kernel + collective DAG in 1 launch</span></span></code></pre></div>
+<div class="sourceCode" id="cb387"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb387-1"><a href="#cb387-1" aria-hidden="true" tabindex="-1"></a>capture_stream <span class="op">=</span> torch.cuda.Stream(device<span class="op">=</span>dev)              <span class="co"># explicit non-default stream required for capture</span></span>
+<span id="cb387-2"><a href="#cb387-2" aria-hidden="true" tabindex="-1"></a>cu_stream <span class="op">=</span> cuda_drv.CUstream(capture_stream.cuda_stream)</span>
+<span id="cb387-3"><a href="#cb387-3" aria-hidden="true" tabindex="-1"></a>compiled_norm <span class="op">=</span> cute.<span class="bu">compile</span>(launch_decode_rmsnorm, mx, mw, my, cutlass.Int32(B), cutlass.Int32(H), cu_stream)</span>
+<span id="cb387-4"><a href="#cb387-4" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb387-5"><a href="#cb387-5" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> decode_step():</span>
+<span id="cb387-6"><a href="#cb387-6" aria-hidden="true" tabindex="-1"></a>    compiled_norm(mx, mw, my, cutlass.Int32(B), cutlass.Int32(H), cu_stream)  <span class="co"># CuTe Python RMSNorm</span></span>
+<span id="cb387-7"><a href="#cb387-7" aria-hidden="true" tabindex="-1"></a>    torch.mm(norm_y, proj_w, out<span class="op">=</span>out_buf)                                     <span class="co"># BF16 projection</span></span>
+<span id="cb387-8"><a href="#cb387-8" aria-hidden="true" tabindex="-1"></a>    dist.all_reduce(out_buf, op<span class="op">=</span>dist.ReduceOp.SUM)                            <span class="co"># NCCL 2.9+ graph-capturable TP sum</span></span>
+<span id="cb387-9"><a href="#cb387-9" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb387-10"><a href="#cb387-10" aria-hidden="true" tabindex="-1"></a><span class="co"># Warm up JIT caches &amp; NCCL communicator buffers on capture_stream before recording</span></span>
+<span id="cb387-11"><a href="#cb387-11" aria-hidden="true" tabindex="-1"></a><span class="cf">with</span> torch.cuda.stream(capture_stream):</span>
+<span id="cb387-12"><a href="#cb387-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">3</span>):</span>
+<span id="cb387-13"><a href="#cb387-13" aria-hidden="true" tabindex="-1"></a>        decode_step()</span>
+<span id="cb387-14"><a href="#cb387-14" aria-hidden="true" tabindex="-1"></a>torch.cuda.synchronize(dev)</span>
+<span id="cb387-15"><a href="#cb387-15" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb387-16"><a href="#cb387-16" aria-hidden="true" tabindex="-1"></a>graph <span class="op">=</span> torch.cuda.CUDAGraph()</span>
+<span id="cb387-17"><a href="#cb387-17" aria-hidden="true" tabindex="-1"></a><span class="cf">with</span> torch.cuda.graph(graph, stream<span class="op">=</span>capture_stream):        <span class="co"># records kernels + NCCL collective without executing</span></span>
+<span id="cb387-18"><a href="#cb387-18" aria-hidden="true" tabindex="-1"></a>    decode_step()</span>
+<span id="cb387-19"><a href="#cb387-19" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb387-20"><a href="#cb387-20" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> step <span class="kw">in</span> <span class="bu">range</span>(num_steps):</span>
+<span id="cb387-21"><a href="#cb387-21" aria-hidden="true" tabindex="-1"></a>    static_x.copy_(next_tokens[step])                       <span class="co"># mutate fixed-address input buffer in place</span></span>
+<span id="cb387-22"><a href="#cb387-22" aria-hidden="true" tabindex="-1"></a>    graph.replay()                                          <span class="co"># replays entire multi-kernel + collective DAG in 1 launch</span></span></code></pre></div>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
@@ -2553,31 +2583,46 @@ decode batches and piecewise capture elsewhere.</td>
 <section id="ch12:speculative-chunked-fp8kv" class="level3">
 <h3>6.5 Speculative decoding and KV cache precision</h3>
 <p>At batch one, a single pass over 70 GB of FP8 weights takes 8.75 ms
-at 8 TB/s. Can the same read produce several tokens? <strong>Speculative
-decoding</strong> uses a small draft model or a multi-token head to
-propose
+at 8 TB/s. Can the same read produce several tokens?</p>
+<p><strong>Speculative decoding</strong> uses a small draft model or a
+multi-token head to propose
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math>
-tokens. The target scores the proposals and a possible next token in one
-pass. Accept each proposal in order with probability
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mo>,</mo><mi>p</mi><mo stretchy="false" form="prefix">(</mo><mi>x</mi><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mi>q</mi><mo stretchy="false" form="prefix">(</mo><mi>x</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\min(1,p(x)/q(x))</annotation></semantics></math>,
-where
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>p</mi><annotation encoding="application/x-tex">p</annotation></semantics></math>
-and
+tokens. The target scores all the proposals and a possible next token in
+one pass. We check the proposals in order because each score assumes the
+preceding tokens were accepted.</p>
+<p>For a given prefix, let
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>q</mi><annotation encoding="application/x-tex">q</annotation></semantics></math>
-are the target and draft distributions for that prefix. At the first
-rejection, discard the remaining draft and sample a correction from the
-normalized positive part of
+be the draft distribution and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>p</mi><annotation encoding="application/x-tex">p</annotation></semantics></math>
+the target distribution. Accept a proposed token
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>x</mi><annotation encoding="application/x-tex">x</annotation></semantics></math>
+with probability
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mo>,</mo><mi>p</mi><mo stretchy="false" form="prefix">(</mo><mi>x</mi><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mi>q</mi><mo stretchy="false" form="prefix">(</mo><mi>x</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\min(1,p(x)/q(x))</annotation></semantics></math>.
+For example, if the draft proposes
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>x</mi><annotation encoding="application/x-tex">x</annotation></semantics></math>
+twice as often as the target would, we keep it half the time.</p>
+<p>The probability of proposing and accepting
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>x</mi><annotation encoding="application/x-tex">x</annotation></semantics></math>
+is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>p</mi><mo stretchy="false" form="prefix">(</mo><mi>x</mi><mo stretchy="false" form="postfix">)</mo><mo>,</mo><mi>q</mi><mo stretchy="false" form="prefix">(</mo><mi>x</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\min(p(x),q(x))</annotation></semantics></math>.
+For tokens with
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>p</mi><mo stretchy="false" form="prefix">(</mo><mi>x</mi><mo stretchy="false" form="postfix">)</mo><mo>&gt;</mo><mi>q</mi><mo stretchy="false" form="prefix">(</mo><mi>x</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">p(x)&gt;q(x)</annotation></semantics></math>,
+this leaves a shortfall of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>p</mi><mo stretchy="false" form="prefix">(</mo><mi>x</mi><mo stretchy="false" form="postfix">)</mo><mo>−</mo><mi>q</mi><mo stretchy="false" form="prefix">(</mo><mi>x</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">p(x)-q(x)</annotation></semantics></math>.
+At the first rejection, draw a correction in proportion to these
+shortfalls, using the normalized positive part of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>p</mi><mo>−</mo><mi>q</mi></mrow><annotation encoding="application/x-tex">p-q</annotation></semantics></math>.
-If all proposals pass, sample a bonus token from the target. This rule
-preserves the target distribution.</p>
-<p>Assume the next proposal is accepted with probability
+Discard the rest of the draft because its scores used the rejected
+token. If all proposals pass, sample a bonus token from the target.
+Either way we preserve the target distribution.</p>
+<p>Suppose the next proposal has probability
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>α</mi><annotation encoding="application/x-tex">\alpha</annotation></semantics></math>
-conditional on accepting the prefix so far. The probability of keeping
-at least
+of acceptance given that we kept the prefix so far. We keep at least
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>j</mi><annotation encoding="application/x-tex">j</annotation></semantics></math>
-draft tokens is
+draft tokens with probability
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>α</mi><mi>j</mi></msup><annotation encoding="application/x-tex">\alpha^j</annotation></semantics></math>.
-Summing those probabilities counts the expected accepted prefix.</p>
+Summing those probabilities gives the expected number we keep. Add one
+for the correction or bonus token.</p>
 <div class="formula">
 <p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>E</mi><mo stretchy="false" form="prefix">[</mo><mtext mathvariant="normal">tokens emitted</mtext><mo stretchy="false" form="postfix">]</mo><mo>=</mo><mn>1</mn><mo>+</mo><mi>α</mi><mo>+</mo><mi>⋯</mi><mo>+</mo><msup><mi>α</mi><mi>k</mi></msup><mo>=</mo><mstyle displaystyle="true"><mfrac><mrow><mn>1</mn><mo>−</mo><msup><mi>α</mi><mrow><mi>k</mi><mo>+</mo><mn>1</mn></mrow></msup></mrow><mrow><mn>1</mn><mo>−</mo><mi>α</mi></mrow></mfrac></mstyle><mspace width="1.0em"></mspace><mo stretchy="false" form="prefix">(</mo><mn>0</mn><mo>≤</mo><mi>α</mi><mo>&lt;</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">E[\text{tokens emitted}]=1+\alpha+\cdots+\alpha^k
 =\dfrac{1-\alpha^{k+1}}{1-\alpha}\quad(0\le\alpha&lt;1)</annotation></semantics></math></p>
@@ -2648,9 +2693,11 @@ The target adds one, giving 3.3616 emitted tokens per step (about
 3.36).</p>
 <p>The step takes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.80</mn><mo>+</mo><mn>9.50</mn><mo>=</mo><mn>11.30</mn></mrow><annotation encoding="application/x-tex">1.80+9.50=11.30</annotation></semantics></math>
-ms. Dividing by 3.3616 gives <strong>3.36 ms per token</strong> (297
-tokens/s), a <strong>2.60×</strong> speedup over the assumed
-baseline.</p>
+ms. Divide the time by the average output,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>11.30</mn><mi>/</mi><mn>3.3616</mn></mrow><annotation encoding="application/x-tex">11.30/3.3616</annotation></semantics></math>,
+to get <strong>3.36 ms per token</strong> (297 tokens/s). The speedup is
+<strong>2.60×</strong>. The two numbers that round to 3.36 have
+different units, tokens per step and milliseconds per token.</p>
 </details>
 </div>
 </section>
@@ -2738,8 +2785,8 @@ InfiniBand is 40 GB/s/GPU.)</strong></p>
 </div>
 <div class="quiz-option wrong">
 <p>(a) Communication happens only once, so the delay is large</p>
-<p><em>Not correct.</em> TP communicates 4 all-reduces in every layer
-across all 80 layers and microbatches.</p>
+<p><em>Not correct.</em> Every microbatch triggers four all-reduces in
+each of the 80 layers.</p>
 </div>
 <div class="quiz-option correct">
 <p>(b) Communication in every layer runs on a link 18 times slower</p>
@@ -2749,8 +2796,9 @@ about 0.94 s on InfiniBand.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(c) A larger TP makes memory grow</p>
-<p><em>Not correct.</em> Higher TP shrinks per-GPU shards; communication
-latency/bandwidth, not memory, is the bottleneck.</p>
+<p><em>Not correct.</em> Splitting a layer across more GPUs shrinks each
+shard. Here the delay comes from sending the same activations over a
+slower link.</p>
 </div>
 </div>
 <div class="quiz">
@@ -2804,10 +2852,10 @@ slots. Total time also includes the seven idle slots.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(c) 7</p>
-<p><em>Not correct.</em>
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>p</mi><mo>−</mo><mn>1</mn><mo>=</mo><mn>7</mn></mrow><annotation encoding="application/x-tex">p - 1 = 7</annotation></semantics></math>
-is the unnormalized bubble slot count, missing denominator
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>m</mi><mo>+</mo><mi>p</mi><mo>−</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">m + p - 1</annotation></semantics></math>.</p>
+<p><em>Not correct.</em> Seven counts the idle slots. Divide by the
+total number of slots,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>m</mi><mo>+</mo><mi>p</mi><mo>−</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">m+p-1</annotation></semantics></math>,
+to get the idle fraction.</p>
 </div>
 </div>
 <div class="quiz">
@@ -2818,8 +2866,8 @@ final transfer finish?</strong></p>
 </div>
 <div class="quiz-option wrong">
 <p>(a) 88 ms</p>
-<p><em>Not correct.</em> 88 ms is the unoverlapped serial sum (40 +
-48).</p>
+<p><em>Not correct.</em> You get 88 ms by waiting for all 40 ms of
+backward work to finish before starting the 48 ms of transfers.</p>
 </div>
 <div class="quiz-option correct">
 <p>(b) 58 ms</p>
@@ -2856,9 +2904,9 @@ leaves no room for weights.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(c) At least 200 requests</p>
-<p><em>Not correct.</em> 200 to 500 requests would limit each to
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>≤</mo><mn>244.4</mn><mi>/</mi><mn>200</mn><mo>=</mo><mn>1.22</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> GiB</mtext></mrow></mrow><annotation encoding="application/x-tex">\le 244.4 / 200 = 1.22\text{ GiB}</annotation></semantics></math>,
-below 1.5625 GiB.</p>
+<p><em>Not correct.</em> Even at 200 requests, each cache could use only
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>244.4</mn><mi>/</mi><mn>200</mn><mo>≈</mo><mn>1.22</mn></mrow><annotation encoding="application/x-tex">244.4/200\approx1.22</annotation></semantics></math>
+GiB. Each needs 1.5625 GiB.</p>
 </div>
 </div>
 <div class="quiz">
@@ -2900,12 +2948,12 @@ the sizing table for <a href="ch17.html#ch12:capstone">Capstone 3</a>.</li>
 <div class="code-title">
 <p>Commands, from the book root</p>
 </div>
-<div class="sourceCode" id="cb373"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb373-1"><a href="#cb373-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Lab (pure Python, runs on a CPU)</span></span>
-<span id="cb373-2"><a href="#cb373-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch12_parallelism_estimator.py</span>
-<span id="cb373-3"><a href="#cb373-3" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb373-4"><a href="#cb373-4" aria-hidden="true" tabindex="-1"></a><span class="co"># Exercise tests (check the hand-calculated answers)</span></span>
-<span id="cb373-5"><a href="#cb373-5" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-m</span> pytest <span class="at">-q</span> exercises/test_part2.py <span class="at">-k</span> ex12</span></code></pre></div>
+<div class="sourceCode" id="cb388"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb388-1"><a href="#cb388-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Lab (pure Python, runs on a CPU)</span></span>
+<span id="cb388-2"><a href="#cb388-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch12_parallelism_estimator.py</span>
+<span id="cb388-3"><a href="#cb388-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb388-4"><a href="#cb388-4" aria-hidden="true" tabindex="-1"></a><span class="co"># Exercise tests (check the hand-calculated answers)</span></span>
+<span id="cb388-5"><a href="#cb388-5" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-m</span> pytest <span class="at">-q</span> exercises/test_part2.py <span class="at">-k</span> ex12</span></code></pre></div>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
@@ -2923,7 +2971,8 @@ and 18.6 GiB. Both use the same sharding rules.</p>
 <code>ex12_parallelism_sizing.md</code> check the calculations
 independently.</p>
 <section id="ch12:b300-measured" class="level3 unnumbered">
-<h3 class="unnumbered">What one GPU can check</h3>
+<h3 class="unnumbered">What one GPU can check and where we need
+four</h3>
 <div class="callout callout-tip">
 <div class="callout-title">
 <p><strong>B300 verification environment</strong></p>
@@ -3092,39 +3141,39 @@ ranks than visible GPUs before initializing communication.</p>
 <div class="code-title">
 <p>Build and run commands (B300, sm_103a)</p>
 </div>
-<div class="sourceCode" id="cb374"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb374-1"><a href="#cb374-1" aria-hidden="true" tabindex="-1"></a><span class="fu">mkdir</span> <span class="at">-p</span> build</span>
-<span id="cb374-2"><a href="#cb374-2" aria-hidden="true" tabindex="-1"></a><span class="co"># Primary CuTe Python labs: collectives + _symmetric_memory ring-put + CUDAGraph decode, and SM contention</span></span>
-<span id="cb374-3"><a href="#cb374-3" aria-hidden="true" tabindex="-1"></a><span class="ex">torchrun</span> <span class="at">--standalone</span> <span class="at">--nproc_per_node</span><span class="op">=</span>1 labs/ch12_symm_mem_and_graph_cute_b300.py</span>
-<span id="cb374-4"><a href="#cb374-4" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch12_sm_contention_cute_b300.py</span>
-<span id="cb374-5"><a href="#cb374-5" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb374-6"><a href="#cb374-6" aria-hidden="true" tabindex="-1"></a><span class="co"># NCCL C program (one rank per GPU; a multi-rank NCCL run needs one GPU per rank)</span></span>
-<span id="cb374-7"><a href="#cb374-7" aria-hidden="true" tabindex="-1"></a><span class="ex">nvcc</span> <span class="at">-O2</span> <span class="at">-arch</span><span class="op">=</span>sm_103a <span class="at">-I</span><span class="va">$NCCL</span>/include labs/ch12_nccl_allreduce_b300.cu <span class="at">-o</span> build/ch12_nccl_allreduce <span class="at">-L</span><span class="va">$NCCL</span>/lib <span class="at">-l:libnccl.so.2</span></span>
-<span id="cb374-8"><a href="#cb374-8" aria-hidden="true" tabindex="-1"></a><span class="ex">./build/ch12_nccl_allreduce</span> 0 1 <span class="va">$T</span>/u1.bin</span>
-<span id="cb374-9"><a href="#cb374-9" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb374-10"><a href="#cb374-10" aria-hidden="true" tabindex="-1"></a><span class="co"># NVSHMEM ring program</span></span>
-<span id="cb374-11"><a href="#cb374-11" aria-hidden="true" tabindex="-1"></a><span class="ex">nvcc</span> <span class="at">-O2</span> <span class="at">-rdc</span><span class="op">=</span>true <span class="at">-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK</span> <span class="at">-arch</span><span class="op">=</span>sm_103a <span class="at">-I</span><span class="va">$NV</span>/include labs/ch12_nvshmem_ring_b300.cu <span class="at">-o</span> build/ch12_nvshmem_ring <span class="at">-L</span><span class="va">$NV</span>/lib <span class="at">-l:libnvshmem_host.so.3</span> <span class="at">-lnvshmem_device</span> <span class="at">-lcuda</span></span>
-<span id="cb374-12"><a href="#cb374-12" aria-hidden="true" tabindex="-1"></a><span class="va">NVSHMEM_BOOTSTRAP</span><span class="op">=</span>UID <span class="ex">./build/ch12_nvshmem_ring</span> 0 1 <span class="va">$T</span>/n1.bin</span>
-<span id="cb374-13"><a href="#cb374-13" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb374-14"><a href="#cb374-14" aria-hidden="true" tabindex="-1"></a><span class="co"># PyTorch lab: DDP, FSDP, all-reduce benchmark (NCCL by default, gloo with DIST_BACKEND=gloo)</span></span>
-<span id="cb374-15"><a href="#cb374-15" aria-hidden="true" tabindex="-1"></a><span class="ex">torchrun</span> <span class="at">--standalone</span> <span class="at">--nproc_per_node</span><span class="op">=</span>1 labs/ch12_ddp_fsdp_b300.py ddp</span>
-<span id="cb374-16"><a href="#cb374-16" aria-hidden="true" tabindex="-1"></a><span class="fu">env</span> DIST_BACKEND=gloo torchrun <span class="at">--standalone</span> <span class="at">--nproc_per_node</span><span class="op">=</span>4 labs/ch12_ddp_fsdp_b300.py allreduce</span>
-<span id="cb374-17"><a href="#cb374-17" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb374-18"><a href="#cb374-18" aria-hidden="true" tabindex="-1"></a><span class="co"># With four visible GPUs, run the following separately from the one-device tests.</span></span>
-<span id="cb374-19"><a href="#cb374-19" aria-hidden="true" tabindex="-1"></a><span class="ex">torchrun</span> <span class="at">--standalone</span> <span class="at">--nproc_per_node</span><span class="op">=</span>4 labs/ch12_symm_mem_and_graph_cute_b300.py</span>
-<span id="cb374-20"><a href="#cb374-20" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> mode <span class="kw">in</span> ddp fsdp allreduce<span class="kw">;</span> <span class="cf">do</span></span>
-<span id="cb374-21"><a href="#cb374-21" aria-hidden="true" tabindex="-1"></a>    <span class="ex">torchrun</span> <span class="at">--standalone</span> <span class="at">--nproc_per_node</span><span class="op">=</span>4 labs/ch12_ddp_fsdp_b300.py <span class="st">&quot;</span><span class="va">$mode</span><span class="st">&quot;</span></span>
-<span id="cb374-22"><a href="#cb374-22" aria-hidden="true" tabindex="-1"></a><span class="cf">done</span></span>
-<span id="cb374-23"><a href="#cb374-23" aria-hidden="true" tabindex="-1"></a><span class="bu">export</span> <span class="va">NVSHMEM_BOOTSTRAP</span><span class="op">=</span>UID</span>
-<span id="cb374-24"><a href="#cb374-24" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> program <span class="kw">in</span> ch12_nccl_allreduce ch12_nvshmem_ring<span class="kw">;</span> <span class="cf">do</span></span>
-<span id="cb374-25"><a href="#cb374-25" aria-hidden="true" tabindex="-1"></a>    <span class="va">uid_dir</span><span class="op">=</span><span class="va">$(</span><span class="fu">mktemp</span> <span class="at">-d</span><span class="va">)</span></span>
-<span id="cb374-26"><a href="#cb374-26" aria-hidden="true" tabindex="-1"></a>    <span class="va">pids</span><span class="op">=</span><span class="va">()</span></span>
-<span id="cb374-27"><a href="#cb374-27" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> r <span class="kw">in</span> 0 1 2 3<span class="kw">;</span> <span class="cf">do</span></span>
-<span id="cb374-28"><a href="#cb374-28" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot;./build/</span><span class="va">$program</span><span class="st">&quot;</span> <span class="st">&quot;</span><span class="va">$r</span><span class="st">&quot;</span> 4 <span class="st">&quot;</span><span class="va">$uid_dir</span><span class="st">/uid&quot;</span> <span class="kw">&amp;</span></span>
-<span id="cb374-29"><a href="#cb374-29" aria-hidden="true" tabindex="-1"></a>        <span class="va">pids</span><span class="op">+=</span><span class="va">(</span><span class="st">&quot;</span><span class="va">$!</span><span class="st">&quot;</span><span class="va">)</span></span>
-<span id="cb374-30"><a href="#cb374-30" aria-hidden="true" tabindex="-1"></a>    <span class="cf">done</span></span>
-<span id="cb374-31"><a href="#cb374-31" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> pid <span class="kw">in</span> <span class="st">&quot;</span><span class="va">${pids</span><span class="op">[@]</span><span class="va">}</span><span class="st">&quot;</span><span class="kw">;</span> <span class="cf">do</span> <span class="bu">wait</span> <span class="st">&quot;</span><span class="va">$pid</span><span class="st">&quot;</span> <span class="kw">||</span> <span class="bu">exit</span> 1<span class="kw">;</span> <span class="cf">done</span></span>
-<span id="cb374-32"><a href="#cb374-32" aria-hidden="true" tabindex="-1"></a><span class="cf">done</span></span></code></pre></div>
+<div class="sourceCode" id="cb389"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb389-1"><a href="#cb389-1" aria-hidden="true" tabindex="-1"></a><span class="fu">mkdir</span> <span class="at">-p</span> build</span>
+<span id="cb389-2"><a href="#cb389-2" aria-hidden="true" tabindex="-1"></a><span class="co"># Primary CuTe Python labs: collectives + _symmetric_memory ring-put + CUDAGraph decode, and SM contention</span></span>
+<span id="cb389-3"><a href="#cb389-3" aria-hidden="true" tabindex="-1"></a><span class="ex">torchrun</span> <span class="at">--standalone</span> <span class="at">--nproc_per_node</span><span class="op">=</span>1 labs/ch12_symm_mem_and_graph_cute_b300.py</span>
+<span id="cb389-4"><a href="#cb389-4" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch12_sm_contention_cute_b300.py</span>
+<span id="cb389-5"><a href="#cb389-5" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb389-6"><a href="#cb389-6" aria-hidden="true" tabindex="-1"></a><span class="co"># NCCL C program (one rank per GPU; a multi-rank NCCL run needs one GPU per rank)</span></span>
+<span id="cb389-7"><a href="#cb389-7" aria-hidden="true" tabindex="-1"></a><span class="ex">nvcc</span> <span class="at">-O2</span> <span class="at">-arch</span><span class="op">=</span>sm_103a <span class="at">-I</span><span class="va">$NCCL</span>/include labs/ch12_nccl_allreduce_b300.cu <span class="at">-o</span> build/ch12_nccl_allreduce <span class="at">-L</span><span class="va">$NCCL</span>/lib <span class="at">-l:libnccl.so.2</span></span>
+<span id="cb389-8"><a href="#cb389-8" aria-hidden="true" tabindex="-1"></a><span class="ex">./build/ch12_nccl_allreduce</span> 0 1 <span class="va">$T</span>/u1.bin</span>
+<span id="cb389-9"><a href="#cb389-9" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb389-10"><a href="#cb389-10" aria-hidden="true" tabindex="-1"></a><span class="co"># NVSHMEM ring program</span></span>
+<span id="cb389-11"><a href="#cb389-11" aria-hidden="true" tabindex="-1"></a><span class="ex">nvcc</span> <span class="at">-O2</span> <span class="at">-rdc</span><span class="op">=</span>true <span class="at">-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK</span> <span class="at">-arch</span><span class="op">=</span>sm_103a <span class="at">-I</span><span class="va">$NV</span>/include labs/ch12_nvshmem_ring_b300.cu <span class="at">-o</span> build/ch12_nvshmem_ring <span class="at">-L</span><span class="va">$NV</span>/lib <span class="at">-l:libnvshmem_host.so.3</span> <span class="at">-lnvshmem_device</span> <span class="at">-lcuda</span></span>
+<span id="cb389-12"><a href="#cb389-12" aria-hidden="true" tabindex="-1"></a><span class="va">NVSHMEM_BOOTSTRAP</span><span class="op">=</span>UID <span class="ex">./build/ch12_nvshmem_ring</span> 0 1 <span class="va">$T</span>/n1.bin</span>
+<span id="cb389-13"><a href="#cb389-13" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb389-14"><a href="#cb389-14" aria-hidden="true" tabindex="-1"></a><span class="co"># PyTorch lab: DDP, FSDP, all-reduce benchmark (NCCL by default, gloo with DIST_BACKEND=gloo)</span></span>
+<span id="cb389-15"><a href="#cb389-15" aria-hidden="true" tabindex="-1"></a><span class="ex">torchrun</span> <span class="at">--standalone</span> <span class="at">--nproc_per_node</span><span class="op">=</span>1 labs/ch12_ddp_fsdp_b300.py ddp</span>
+<span id="cb389-16"><a href="#cb389-16" aria-hidden="true" tabindex="-1"></a><span class="fu">env</span> DIST_BACKEND=gloo torchrun <span class="at">--standalone</span> <span class="at">--nproc_per_node</span><span class="op">=</span>4 labs/ch12_ddp_fsdp_b300.py allreduce</span>
+<span id="cb389-17"><a href="#cb389-17" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb389-18"><a href="#cb389-18" aria-hidden="true" tabindex="-1"></a><span class="co"># With four visible GPUs, run the following separately from the one-device tests.</span></span>
+<span id="cb389-19"><a href="#cb389-19" aria-hidden="true" tabindex="-1"></a><span class="ex">torchrun</span> <span class="at">--standalone</span> <span class="at">--nproc_per_node</span><span class="op">=</span>4 labs/ch12_symm_mem_and_graph_cute_b300.py</span>
+<span id="cb389-20"><a href="#cb389-20" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> mode <span class="kw">in</span> ddp fsdp allreduce<span class="kw">;</span> <span class="cf">do</span></span>
+<span id="cb389-21"><a href="#cb389-21" aria-hidden="true" tabindex="-1"></a>    <span class="ex">torchrun</span> <span class="at">--standalone</span> <span class="at">--nproc_per_node</span><span class="op">=</span>4 labs/ch12_ddp_fsdp_b300.py <span class="st">&quot;</span><span class="va">$mode</span><span class="st">&quot;</span></span>
+<span id="cb389-22"><a href="#cb389-22" aria-hidden="true" tabindex="-1"></a><span class="cf">done</span></span>
+<span id="cb389-23"><a href="#cb389-23" aria-hidden="true" tabindex="-1"></a><span class="bu">export</span> <span class="va">NVSHMEM_BOOTSTRAP</span><span class="op">=</span>UID</span>
+<span id="cb389-24"><a href="#cb389-24" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> program <span class="kw">in</span> ch12_nccl_allreduce ch12_nvshmem_ring<span class="kw">;</span> <span class="cf">do</span></span>
+<span id="cb389-25"><a href="#cb389-25" aria-hidden="true" tabindex="-1"></a>    <span class="va">uid_dir</span><span class="op">=</span><span class="va">$(</span><span class="fu">mktemp</span> <span class="at">-d</span><span class="va">)</span></span>
+<span id="cb389-26"><a href="#cb389-26" aria-hidden="true" tabindex="-1"></a>    <span class="va">pids</span><span class="op">=</span><span class="va">()</span></span>
+<span id="cb389-27"><a href="#cb389-27" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> r <span class="kw">in</span> 0 1 2 3<span class="kw">;</span> <span class="cf">do</span></span>
+<span id="cb389-28"><a href="#cb389-28" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot;./build/</span><span class="va">$program</span><span class="st">&quot;</span> <span class="st">&quot;</span><span class="va">$r</span><span class="st">&quot;</span> 4 <span class="st">&quot;</span><span class="va">$uid_dir</span><span class="st">/uid&quot;</span> <span class="kw">&amp;</span></span>
+<span id="cb389-29"><a href="#cb389-29" aria-hidden="true" tabindex="-1"></a>        <span class="va">pids</span><span class="op">+=</span><span class="va">(</span><span class="st">&quot;</span><span class="va">$!</span><span class="st">&quot;</span><span class="va">)</span></span>
+<span id="cb389-30"><a href="#cb389-30" aria-hidden="true" tabindex="-1"></a>    <span class="cf">done</span></span>
+<span id="cb389-31"><a href="#cb389-31" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> pid <span class="kw">in</span> <span class="st">&quot;</span><span class="va">${pids</span><span class="op">[@]</span><span class="va">}</span><span class="st">&quot;</span><span class="kw">;</span> <span class="cf">do</span> <span class="bu">wait</span> <span class="st">&quot;</span><span class="va">$pid</span><span class="st">&quot;</span> <span class="kw">||</span> <span class="bu">exit</span> 1<span class="kw">;</span> <span class="cf">done</span></span>
+<span id="cb389-32"><a href="#cb389-32" aria-hidden="true" tabindex="-1"></a><span class="cf">done</span></span></code></pre></div>
 </div>
 <div class="code-block">
 <div class="code-title">
@@ -3233,10 +3282,10 @@ class="level4 unnumbered">
 <h4 class="unnumbered">Graph replay, paged attention and SM
 contention</h4>
 <p><code>labs/ch12_inference_and_overlap_b300.py</code> measures graph
-replay and paged GQA decode. The logs in
-<code>labs/ch12_evidence/raw/</code> include the first replay, which
-costs more than later replays. The break-even count below includes that
-difference.</p>
+replay and paged GQA decode. The replay column shows steady-state time,
+with time per kernel in parentheses. The first replay in
+<code>labs/ch12_evidence/raw/</code> takes longer. We include that extra
+cost when counting how many replays pay for capture.</p>
 <div class="tablewrap" data-widths="28,0,0,0,0,0">
 <table style="width:99%;">
 <colgroup>
@@ -3795,10 +3844,10 @@ ms. Sending it takes
 ms. The stream just keeps up when these times match, at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>b</mi><mo>=</mo><mn>0.300</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>0.2</mn><mo>−</mo><mn>0.046875</mn><mo stretchy="false" form="postfix">)</mo><mo>≈</mo></mrow><annotation encoding="application/x-tex">b=0.300/(0.2-0.046875)\approx</annotation></semantics></math>
 <strong>1.96 MB</strong>.</p>
-<p>Below this size the queue grows because of repeated startup. Above it
-the last transfer gets longer as the bucket grows. That explains the U
-shape. Of the six choices, 5 MB has the shortest tail. The 25 MB case
-adds just 0.94 ms to a 400 ms backward pass.</p>
+<p>Below this size, repeated startup costs make the queue grow. Above
+it, the last transfer gets longer as the bucket grows. Of the six
+choices, 5 MB has the shortest tail. At 25 MB, the tail is 1.47 ms, just
+0.94 ms longer than at 5 MB.</p>
 <p><strong>(d)</strong> Round the bucket count up and divide the
 gradient evenly among the buckets for this model. A framework may use a
 shorter final bucket. The <a href="#ch12:the-fifo-model">FIFO
@@ -3808,24 +3857,24 @@ actual ready time and byte count.</p>
 <div class="code-title">
 <p>Bucket sweep (plain Python, CPU)</p>
 </div>
-<div class="sourceCode" id="cb384"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb384-1"><a href="#cb384-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> math</span>
-<span id="cb384-2"><a href="#cb384-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb384-3"><a href="#cb384-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> bucket_overlap(total, bucket, n, bw, alpha, backward):</span>
-<span id="cb384-4"><a href="#cb384-4" aria-hidden="true" tabindex="-1"></a>    nb <span class="op">=</span> math.ceil(total <span class="op">/</span> bucket)                      <span class="co"># number of buckets</span></span>
-<span id="cb384-5"><a href="#cb384-5" aria-hidden="true" tabindex="-1"></a>    b <span class="op">=</span> total <span class="op">/</span> nb                                      <span class="co"># real size of one bucket</span></span>
-<span id="cb384-6"><a href="#cb384-6" aria-hidden="true" tabindex="-1"></a>    comm <span class="op">=</span> <span class="dv">2</span> <span class="op">*</span> (n <span class="op">-</span> <span class="dv">1</span>) <span class="op">*</span> alpha <span class="op">+</span> <span class="dv">2</span> <span class="op">*</span> (n <span class="op">-</span> <span class="dv">1</span>) <span class="op">/</span> n <span class="op">*</span> b <span class="op">/</span> bw   <span class="co"># latency + transfer (formula t(b))</span></span>
-<span id="cb384-7"><a href="#cb384-7" aria-hidden="true" tabindex="-1"></a>    slice_ <span class="op">=</span> backward <span class="op">/</span> nb                              <span class="co"># backward time that makes one bucket</span></span>
-<span id="cb384-8"><a href="#cb384-8" aria-hidden="true" tabindex="-1"></a>    ready <span class="op">=</span> finish <span class="op">=</span> <span class="fl">0.0</span></span>
-<span id="cb384-9"><a href="#cb384-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(nb):</span>
-<span id="cb384-10"><a href="#cb384-10" aria-hidden="true" tabindex="-1"></a>        ready <span class="op">+=</span> slice_                                 <span class="co"># time when the i-th gradient is ready</span></span>
-<span id="cb384-11"><a href="#cb384-11" aria-hidden="true" tabindex="-1"></a>        finish <span class="op">=</span> <span class="bu">max</span>(ready, finish) <span class="op">+</span> comm              <span class="co"># waits for the earlier communication (FIFO)</span></span>
-<span id="cb384-12"><a href="#cb384-12" aria-hidden="true" tabindex="-1"></a>    total_time <span class="op">=</span> <span class="bu">max</span>(backward, finish)</span>
-<span id="cb384-13"><a href="#cb384-13" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> nb, comm, total_time <span class="op">-</span> backward              <span class="co"># (number of buckets, comm per bucket, exposed time)</span></span>
-<span id="cb384-14"><a href="#cb384-14" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb384-15"><a href="#cb384-15" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> mb <span class="kw">in</span> (<span class="dv">1</span>, <span class="dv">5</span>, <span class="dv">25</span>, <span class="dv">100</span>, <span class="dv">500</span>, <span class="dv">2000</span>):</span>
-<span id="cb384-16"><a href="#cb384-16" aria-hidden="true" tabindex="-1"></a>    nb, c, exposed <span class="op">=</span> bucket_overlap(<span class="fl">2e9</span>, mb <span class="op">*</span> <span class="fl">1e6</span>, <span class="dv">16</span>, <span class="fl">40e9</span>, <span class="fl">10e-6</span>, <span class="fl">0.4</span>)</span>
-<span id="cb384-17"><a href="#cb384-17" aria-hidden="true" tabindex="-1"></a>    <span class="bu">print</span>(<span class="ss">f&quot;</span><span class="sc">{</span>mb<span class="sc">:5d}</span><span class="ss"> MB  buckets=</span><span class="sc">{</span>nb<span class="sc">:5d}</span><span class="ss">  comm_each=</span><span class="sc">{</span>c<span class="op">*</span><span class="fl">1e3</span><span class="sc">:8.3f}</span><span class="ss"> ms  exposed=</span><span class="sc">{</span>exposed<span class="op">*</span><span class="fl">1e3</span><span class="sc">:8.2f}</span><span class="ss"> ms&quot;</span>)</span></code></pre></div>
+<div class="sourceCode" id="cb399"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb399-1"><a href="#cb399-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> math</span>
+<span id="cb399-2"><a href="#cb399-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb399-3"><a href="#cb399-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> bucket_overlap(total, bucket, n, bw, alpha, backward):</span>
+<span id="cb399-4"><a href="#cb399-4" aria-hidden="true" tabindex="-1"></a>    nb <span class="op">=</span> math.ceil(total <span class="op">/</span> bucket)                      <span class="co"># number of buckets</span></span>
+<span id="cb399-5"><a href="#cb399-5" aria-hidden="true" tabindex="-1"></a>    b <span class="op">=</span> total <span class="op">/</span> nb                                      <span class="co"># real size of one bucket</span></span>
+<span id="cb399-6"><a href="#cb399-6" aria-hidden="true" tabindex="-1"></a>    comm <span class="op">=</span> <span class="dv">2</span> <span class="op">*</span> (n <span class="op">-</span> <span class="dv">1</span>) <span class="op">*</span> alpha <span class="op">+</span> <span class="dv">2</span> <span class="op">*</span> (n <span class="op">-</span> <span class="dv">1</span>) <span class="op">/</span> n <span class="op">*</span> b <span class="op">/</span> bw   <span class="co"># latency + transfer (formula t(b))</span></span>
+<span id="cb399-7"><a href="#cb399-7" aria-hidden="true" tabindex="-1"></a>    slice_ <span class="op">=</span> backward <span class="op">/</span> nb                              <span class="co"># backward time that makes one bucket</span></span>
+<span id="cb399-8"><a href="#cb399-8" aria-hidden="true" tabindex="-1"></a>    ready <span class="op">=</span> finish <span class="op">=</span> <span class="fl">0.0</span></span>
+<span id="cb399-9"><a href="#cb399-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(nb):</span>
+<span id="cb399-10"><a href="#cb399-10" aria-hidden="true" tabindex="-1"></a>        ready <span class="op">+=</span> slice_                                 <span class="co"># time when the i-th gradient is ready</span></span>
+<span id="cb399-11"><a href="#cb399-11" aria-hidden="true" tabindex="-1"></a>        finish <span class="op">=</span> <span class="bu">max</span>(ready, finish) <span class="op">+</span> comm              <span class="co"># waits for the earlier communication (FIFO)</span></span>
+<span id="cb399-12"><a href="#cb399-12" aria-hidden="true" tabindex="-1"></a>    total_time <span class="op">=</span> <span class="bu">max</span>(backward, finish)</span>
+<span id="cb399-13"><a href="#cb399-13" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> nb, comm, total_time <span class="op">-</span> backward              <span class="co"># (number of buckets, comm per bucket, exposed time)</span></span>
+<span id="cb399-14"><a href="#cb399-14" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb399-15"><a href="#cb399-15" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> mb <span class="kw">in</span> (<span class="dv">1</span>, <span class="dv">5</span>, <span class="dv">25</span>, <span class="dv">100</span>, <span class="dv">500</span>, <span class="dv">2000</span>):</span>
+<span id="cb399-16"><a href="#cb399-16" aria-hidden="true" tabindex="-1"></a>    nb, c, exposed <span class="op">=</span> bucket_overlap(<span class="fl">2e9</span>, mb <span class="op">*</span> <span class="fl">1e6</span>, <span class="dv">16</span>, <span class="fl">40e9</span>, <span class="fl">10e-6</span>, <span class="fl">0.4</span>)</span>
+<span id="cb399-17"><a href="#cb399-17" aria-hidden="true" tabindex="-1"></a>    <span class="bu">print</span>(<span class="ss">f&quot;</span><span class="sc">{</span>mb<span class="sc">:5d}</span><span class="ss"> MB  buckets=</span><span class="sc">{</span>nb<span class="sc">:5d}</span><span class="ss">  comm_each=</span><span class="sc">{</span>c<span class="op">*</span><span class="fl">1e3</span><span class="sc">:8.3f}</span><span class="ss"> ms  exposed=</span><span class="sc">{</span>exposed<span class="op">*</span><span class="fl">1e3</span><span class="sc">:8.2f}</span><span class="ss"> ms&quot;</span>)</span></code></pre></div>
 </div>
 <p><strong>(e)</strong> At 100 µs per step the startup term rises to 3
 ms and the crossover to <strong>19.6 MB</strong>. The preferred size
@@ -3989,10 +4038,10 @@ estimate omits attention arithmetic, all-reduces and launches.</p>
 <p><strong>(e)</strong> With 64 KV heads each token costs eight times as
 much. The same budget holds <strong>180</strong> fixed reservations or
 <strong>491</strong> paged requests.</p>
-<p>For a mixed batch, sum
+<p>These 3,929 requests have room for four more tokens each. At token
+1,505 each request needs another block. For a mixed batch, sum
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌈</mo><msub><mi>T</mi><mi>i</mi></msub><mi>/</mi><mn>16</mn><mo stretchy="false" form="postfix">⌉</mo></mrow><annotation encoding="application/x-tex">\lceil T_i/16\rceil</annotation></semantics></math>
-over requests and reserve blocks for growth. A batch that fits this step
-can run out of space at the next block boundary.</p>
+over requests and reserve extra blocks for growth.</p>
 </details>
 </div>
 <div id="ch12:p06" class="practice">
@@ -4079,9 +4128,10 @@ steps.</p>
 types. They can complete even though rank 3 has advanced to a different
 batch. After 16 calls rank 3 leaves the loop. Rank 0 then waits for a
 seventeenth call that never comes.</p>
-<p><strong>(d)</strong> Two sets of gradients have already mixed
-different batches. The ranks may even agree on the resulting parameters.
-Comparing replicas alone would miss this error.</p>
+<p><strong>(d)</strong> Calls 9–12 used rank 3’s gradients from step 3 a
+step early. Calls 13–16 did the same with step 4. Every rank received
+the same sums, so even a check that all replicas agree could miss the
+error.</p>
 <p><strong>(e)</strong> The function below checks whatever metadata you
 record. With only <code>(operation, bytes)</code> it detects the missing
 call. Include the step and bucket index to find the earlier
@@ -4090,15 +4140,15 @@ mismatch.</p>
 <div class="code-title">
 <p>Collective check (plain Python, CPU)</p>
 </div>
-<div class="sourceCode" id="cb386"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb386-1"><a href="#cb386-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> first_collective_mismatch(seqs):</span>
-<span id="cb386-2"><a href="#cb386-2" aria-hidden="true" tabindex="-1"></a>    <span class="co"># seqs: rank -&gt; [(op, bytes), ...]. Returns the first position where the ranks&#39; calls differ, as (position, call of each rank).</span></span>
-<span id="cb386-3"><a href="#cb386-3" aria-hidden="true" tabindex="-1"></a>    longest <span class="op">=</span> <span class="bu">max</span>(<span class="bu">len</span>(v) <span class="cf">for</span> v <span class="kw">in</span> seqs.values())</span>
-<span id="cb386-4"><a href="#cb386-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> i <span class="kw">in</span> <span class="bu">range</span>(longest):</span>
-<span id="cb386-5"><a href="#cb386-5" aria-hidden="true" tabindex="-1"></a>        row <span class="op">=</span> {r: (v[i] <span class="cf">if</span> i <span class="op">&lt;</span> <span class="bu">len</span>(v) <span class="cf">else</span> <span class="st">&quot;MISSING&quot;</span>) <span class="cf">for</span> r, v <span class="kw">in</span> seqs.items()}</span>
-<span id="cb386-6"><a href="#cb386-6" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> <span class="bu">len</span>(<span class="bu">set</span>(row.values())) <span class="op">&gt;</span> <span class="dv">1</span>:               <span class="co"># the calls differ between ranks</span></span>
-<span id="cb386-7"><a href="#cb386-7" aria-hidden="true" tabindex="-1"></a>            <span class="cf">return</span> i, row</span>
-<span id="cb386-8"><a href="#cb386-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="va">None</span></span></code></pre></div>
+<div class="sourceCode" id="cb401"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb401-1"><a href="#cb401-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> first_collective_mismatch(seqs):</span>
+<span id="cb401-2"><a href="#cb401-2" aria-hidden="true" tabindex="-1"></a>    <span class="co"># seqs: rank -&gt; [(op, bytes), ...]. Returns the first position where the ranks&#39; calls differ, as (position, call of each rank).</span></span>
+<span id="cb401-3"><a href="#cb401-3" aria-hidden="true" tabindex="-1"></a>    longest <span class="op">=</span> <span class="bu">max</span>(<span class="bu">len</span>(v) <span class="cf">for</span> v <span class="kw">in</span> seqs.values())</span>
+<span id="cb401-4"><a href="#cb401-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> i <span class="kw">in</span> <span class="bu">range</span>(longest):</span>
+<span id="cb401-5"><a href="#cb401-5" aria-hidden="true" tabindex="-1"></a>        row <span class="op">=</span> {r: (v[i] <span class="cf">if</span> i <span class="op">&lt;</span> <span class="bu">len</span>(v) <span class="cf">else</span> <span class="st">&quot;MISSING&quot;</span>) <span class="cf">for</span> r, v <span class="kw">in</span> seqs.items()}</span>
+<span id="cb401-6"><a href="#cb401-6" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> <span class="bu">len</span>(<span class="bu">set</span>(row.values())) <span class="op">&gt;</span> <span class="dv">1</span>:               <span class="co"># the calls differ between ranks</span></span>
+<span id="cb401-7"><a href="#cb401-7" aria-hidden="true" tabindex="-1"></a>            <span class="cf">return</span> i, row</span>
+<span id="cb401-8"><a href="#cb401-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="va">None</span></span></code></pre></div>
 </div>
 <p>With only operation and size, the function returns zero-based
 position 16 with <code>"MISSING"</code> for rank 3. Adding the step and
@@ -4181,8 +4231,8 @@ fastest.</p></li>
 <li><p>(e) How far can you trust the result?</p></li>
 </ul>
 <details class="solution"><summary>Solution</summary>
-<p>Add four times per step. Start with the pipeline, including the
-bubble, then add the exposed reduce-scatter tail, the parameter
+<p>Count the time each step spends in the pipeline, including the
+bubble. Then add the exposed reduce-scatter tail, the parameter
 all-gather and the TP transfers.</p>
 <p><strong>(a) Baseline
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>8</mn><mo>,</mo><mn>1</mn><mo>,</mo><mn>8</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(8,1,8)</annotation></semantics></math>.</strong>
@@ -4378,10 +4428,10 @@ tokens.</p>
 <section id="ch12:bridge" class="level2">
 <h2>12. What if each rank gets a different amount of work?</h2>
 <p>Two ranks can receive the same number of tokens and finish at
-different times. One might receive a large batch for one expert, the
-other a handful of rows for each of many experts. <a
-href="ch15.html#ch15:three-counts">Chapter 15</a> shows how those rows turn into
-matrix tiles.</p>
+different times. One rank might process a large batch for a single
+expert. Its neighbor might split the same batch across many experts,
+leaving just a few rows for each. <a href="ch15.html#ch15:three-counts">Chapter
+15</a> shows how those rows turn into matrix tiles.</p>
 </section>
 <section id="ch12:further" class="level2">
 <h2>13. Further reading</h2>
@@ -4389,13 +4439,13 @@ matrix tiles.</p>
 <div class="refentry">
 <p><a
 href="https://huggingface.co/spaces/nanotron/ultrascale-playbook"><strong>The
-Ultra-Scale Playbook (Hugging Face)</strong></a> (Hugging Face)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-huggingface-co-spaces-nanotron-ultra-a02a8c">In References &rarr;</a></p>
+Ultra-Scale Playbook</strong></a> (Hugging Face)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-huggingface-co-spaces-nanotron-ultra-a02a8c">In References &rarr;</a></p>
 <p>Compare layouts after accounting for the memory and traffic each
 parallel dimension adds.</p>
 </div>
 <div class="refentry">
 <p><a href="https://jax-ml.github.io/scaling-book/"><strong>How to Scale
-Your Model</strong></a> (Google DeepMind (JAX team))<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-jax-ml-github-io-scaling-book">In References &rarr;</a></p>
+Your Model</strong></a> (Google DeepMind, JAX team)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-jax-ml-github-io-scaling-book">In References &rarr;</a></p>
 <p>Derives batch-size thresholds from the <a
 href="#ch12:network-roofline">network roofline</a> for DP, FSDP and
 TP.</p>
@@ -4442,8 +4492,9 @@ Graph capture.</p>
 <p><a
 href="https://docs.nvidia.com/nvshmem/api/index.html"><strong>NVSHMEM
 API documentation</strong></a> (NVIDIA)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-docs-nvidia-com-nvshmem-api-index-html">In References &rarr;</a></p>
-<p>Device-side PGAS API, symmetric heap rules, and ordering primitives
-(section <a href="#ch12:nccl-nvshmem">3</a>).</p>
+<p>Look up the device-side PGAS calls, symmetric heap rules and <a
+href="#ch12:nccl-nvshmem">ordering operations used before a peer reads a
+buffer</a>.</p>
 </div>
 <div class="refentry">
 <p><a href="https://arxiv.org/abs/2309.06180"><strong>Efficient Memory
@@ -4458,9 +4509,9 @@ href="#ch12:pagedattention-kv-cache-as-operating">6.2</a>).</p>
 href="https://developer.nvidia.com/blog/cuda-graphs/"><strong>NVIDIA
 Technical Blog — Getting Started with CUDA Graphs</strong></a>
 (NVIDIA)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-developer-nvidia-com-blog-cuda-graphs">In References &rarr;</a></p>
-<p>Benchmarks microsecond kernel launch overhead and walks through
-stream capture and replay (section <a
-href="#ch12:cuda-graphs-the-fix-when-many-small-">6.4</a>).</p>
+<p>Measures kernel launch overhead in microseconds and walks through <a
+href="#ch12:cuda-graphs-the-fix-when-many-small-">stream capture and
+replay</a>.</p>
 </div>
 </div>
 </section>

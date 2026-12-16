@@ -113,9 +113,10 @@ it, the compute bound is tighter.</p></li>
 <li><p><strong>Little’s law</strong> gives the average bytes in flight
 as bandwidth × latency. At 8 TB/s and 500 ns that is 4,000,000 B (3.81
 MiB) across the GPU.</p></li>
-<li><p><strong>Occupancy.</strong> Compute how many blocks fit within
-each SM’s thread, register and shared memory budgets. Take the smallest
-count, capped at 32 blocks per SM.</p></li>
+<li><p><strong>Occupancy.</strong> Take the smallest block count allowed
+by threads, registers and shared memory, capped at 32 blocks per SM.
+Multiply by warps per block and divide by 64 to get the theoretical
+occupancy for these limits.</p></li>
 <li><p><strong>Allocation.</strong> Round register use up to a multiple
 of 256 per warp. Allow 1 KiB of reserved shared memory per block,
 leaving 227 KiB with opt-in.</p></li>
@@ -129,9 +130,9 @@ leaving 227 KiB with opt-in.</p></li>
 <ul>
 <li><p><strong>Offset.</strong> Pair the shape and stride modes, then
 evaluate <code>dot(coord, stride)</code>.</p></li>
-<li><p><strong>Scalar index.</strong> CuTe decodes it in colexicographic
-order, with the leftmost mode changing fastest. The strides then
-determine the storage order.</p></li>
+<li><p><strong>Scalar index.</strong> CuTe converts it to coordinates
+with the leftmost mode changing fastest (colexicographic order). The
+strides then determine the storage order.</p></li>
 <li><p><strong>Size.</strong> <code>size(L)</code> counts logical
 positions. For a nonnegative, zero-based layout, <code>cosize(L)</code>
 is one plus the largest offset. Gaps count toward that span.</p></li>
@@ -160,9 +161,9 @@ thread can fit one <code>LDG.E.128</code> if the address is 16-byte
 aligned. Verify the caller's alignment before setting
 <code>assumed_align=16</code>. Check the <a
 href="chapters/ch17.html#ch17:three-stacks">generated load</a>.</p></li>
-<li><p><strong>Warp reduction.</strong> For a full warp, butterfly
-shuffles at distances 16, 8, 4, 2 and 1 put the sum in every
-lane.</p></li>
+<li><p><strong>Warp reduction.</strong> In a full warp, use butterfly
+shuffles at distances 16, 8, 4, 2 and 1. Add the received value at each
+step and every lane ends up with the sum.</p></li>
 <li><p><strong>Block reduction.</strong> Store one partial per warp in
 shared memory and synchronize the CTA. Warp 0 loads the partials, fills
 unused lanes with zero and repeats the shuffle reduction.</p></li>
@@ -237,9 +238,9 @@ cancellation.</p></li>
 different words in the same bank conflict. Reads of the same word can
 broadcast.</p></li>
 <li><p><strong>Swizzle.</strong> For positive <code>S</code>,
-<code>make_swizzle(B, M, S)</code> XORs a field of <code>B</code> higher
-bits into the field starting at bit <code>M</code>. The lowest
-<code>M</code> bits stay unchanged.</p></li>
+<code>make_swizzle(B, M, S)</code> XORs the <code>B</code> bits starting
+at bit <code>M + S</code> into the <code>B</code> bits starting at bit
+<code>M</code>. The lowest <code>M</code> bits stay unchanged.</p></li>
 <li><p><strong>128-byte rows.</strong> In 16-bit element units,
 <code>make_swizzle(3, 3, 3)</code> permutes eight 16-byte chunks per
 row. The first chunks of eight successive rows now occupy disjoint bank
@@ -313,10 +314,10 @@ footprint.</p></li>
 <li><p><strong>Warp specialization.</strong> Producer warps issue copies
 and consumer warps issue MMA. If their register needs differ, budget
 both groups before using <code>setmaxnreg</code>.</p></li>
-<li><p><strong>Ring buffer.</strong> A producer waits for an empty stage
-and signals the full barrier with the expected byte count. Consumers
-wait for data and release the stage only after the last asynchronous
-read completes.</p></li>
+<li><p><strong>Ring buffer.</strong> The producer waits for an empty
+stage and sets the expected byte count on its full barrier. Consumers
+wait for the transfer to complete and release the stage only after the
+last asynchronous read finishes.</p></li>
 </ul>
 </section>
 <section id="blackwell-tcgen05-tmem-cute-dsl" class="level3">
@@ -337,9 +338,10 @@ operand tiles the CTAs share.</p></li>
 <li><p><strong>Block scaling.</strong> MXFP8 uses one E8M0 scale per 32
 values. NVFP4 uses one UE4M3 scale per 16 values and a tensor-wide FP32
 scale.</p></li>
-<li><p><strong>Allocation.</strong> Request a power of two from 32 to
-512 columns. Free the allocation after the final use and relinquish the
-allocation permit.</p></li>
+<li><p><strong>Allocation.</strong> For standard non-exclusive TMEM
+allocation, request a power of two from 32 to 512 columns. Relinquish
+the permit after the last request. Free the columns after the last
+use.</p></li>
 </ul>
 </section>
 </section>
@@ -391,10 +393,14 @@ across warpgroups. The FP8 path uses block quantization and a Hadamard
 transform.</p></li>
 <li><p><strong>FA4.</strong> Blackwell keeps accumulators in TMEM and
 can shift part of the exponential work onto FMA pipelines.</p></li>
-<li><p><strong>Bottom-right causal mask.</strong> Allow
+<li><p><strong>Bottom-right causal mask.</strong> Query row
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>i</mi><annotation encoding="application/x-tex">i</annotation></semantics></math>
+may attend to key column
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>j</mi><annotation encoding="application/x-tex">j</annotation></semantics></math>
+if
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>j</mi><mo>≤</mo><mi>i</mi><mo>+</mo><msub><mi>n</mi><mi>k</mi></msub><mo>−</mo><msub><mi>n</mi><mi>q</mi></msub></mrow><annotation encoding="application/x-tex">j\le i+n_k-n_q</annotation></semantics></math>.
-Skip blocks wholly above the boundary. Mask individual entries where a
-block crosses it.</p></li>
+Skip a block if all its columns are too far right for every row. Mask
+individual entries in blocks that cross the boundary.</p></li>
 </ul>
 </section>
 </section>
@@ -487,19 +493,21 @@ traffic grows with their context lengths.</p></li>
 <p>Ch15 · Part VII · Multi-GPU Serving &amp; MoE</p>
 </div>
 <ul>
-<li><p><strong>Routing.</strong> For
+<li><p><strong>Routing.</strong> Routing
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>
-tokens,
-top-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
-routing and
+tokens to
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
+experts each gives
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mi>K</mi></mrow><annotation encoding="application/x-tex">TK</annotation></semantics></math>
+assignments. Rounding each of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>E</mi><annotation encoding="application/x-tex">E</annotation></semantics></math>
-experts, rounding each expert to a multiple of
+experts up to a multiple of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>b</mi><annotation encoding="application/x-tex">b</annotation></semantics></math>
 rows adds at most
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>E</mi><mo stretchy="false" form="prefix">(</mo><mi>b</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">E(b-1)</annotation></semantics></math>
-rows. Reserve
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>b</mi><mo>−</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">b-1</annotation></semantics></math>
+rows per expert. Reserve
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mi>K</mi><mo>+</mo><mi>E</mi><mo stretchy="false" form="prefix">(</mo><mi>b</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">TK+E(b-1)</annotation></semantics></math>
-before graph capture.</p></li>
+rows before graph capture.</p></li>
 <li><p><strong>NVFP4 storage.</strong> Sixteen E2M1 values plus one
 UE4M3 scale take nine bytes. Count the tensor-wide FP32 scale and any
 layout padding separately.</p></li>
@@ -507,9 +515,10 @@ layout padding separately.</p></li>
 768. The <a href="chapters/ch09.html#ch08">NVFP4 measurement</a> reached 7,293.7 TFLOP/s
 on B300.</p></li>
 <li><p><strong>Grouped GEMM.</strong> For small expert batches, try
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mi>B</mi><mi>𝖳</mi></msup><msup><mi>A</mi><mi>𝖳</mi></msup></mrow><annotation encoding="application/x-tex">B^\mathsf{T} A^\mathsf{T}</annotation></semantics></math>
-to put tokens on the N axis. Check the padded tile count before and
-after the swap.</p></li>
+computing
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>A</mi><mi>B</mi><msup><mo stretchy="false" form="postfix">)</mo><mi>𝖳</mi></msup><mo>=</mo><msup><mi>B</mi><mi>𝖳</mi></msup><msup><mi>A</mi><mi>𝖳</mi></msup></mrow><annotation encoding="application/x-tex">(AB)^\mathsf{T}=B^\mathsf{T} A^\mathsf{T}</annotation></semantics></math>
+to move tokens from the M axis to N. Compare the padded tile counts
+before and after the swap.</p></li>
 <li><p><strong>SwiGLU.</strong> Fusing activation and requantization
 into the FC1 epilogue can avoid storing and reloading the two
 projections. Include routing and packing when reporting layer
@@ -525,10 +534,10 @@ time.</p></li>
 <p>Ch16 · Part VIII · Megakernels, Compilers &amp; Capstones</p>
 </div>
 <ul>
-<li><p><strong>CLC.</strong> Launch the logical grid. A successful
-cancellation gives the worker another cluster's work. Read its ID only
-on success. After failure, stop issuing queries. Fence shared memory
-before reusing the response buffer.</p></li>
+<li><p><strong>CLC.</strong> Launch the logical grid. On successful
+cancellation, read the canceled cluster’s ID and take over its work. On
+failure, stop issuing queries. Fence shared memory before reusing the
+response buffer.</p></li>
 <li><p><strong>Stream-K.</strong> CLC assigns whole tiles. Stream-K can
 split the K loop of a tail tile across workers at the cost of combining
 partial results.</p></li>
@@ -540,9 +549,10 @@ polls reduces contention but provides no ordering.</p></li>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>64</mn><mo>+</mo><mn>512</mn><mo>×</mo><mn>104</mn><mo>=</mo><mn>61</mn><mo>,</mo><mn>440</mn></mrow><annotation encoding="application/x-tex">128\times64+512\times104=61{,}440</annotation></semantics></math>
 registers fit the CTA allocation. Check the initial allocation before
 redistributing registers.</p></li>
-<li><p><strong>Batch crossover.</strong> Measure the launch savings and
-the difference in per-token times. A crossover requires an advantage at
-small batches that reverses as the batch grows.</p></li>
+<li><p><strong>Batch crossover.</strong> If a kernel saves launch time
+but costs more per token, divide the time saved by the extra time per
+token to estimate the break-even batch size. Check that estimate with
+measured batches.</p></li>
 </ul>
 </section>
 <section id="gpu-compiler-internals-sass-scoreboards" class="level3">
@@ -570,10 +580,10 @@ the final register count. A fixed <code>.x128</code> load failed
 assembly at <code>.maxnreg 64</code>. Recompiling from Triton allowed
 four <code>.x32</code> loads.</p></li>
 <li><p><strong>Scoreboards.</strong> In <code>word1</code>, bits 46–48
-assign a write barrier, 49–51 a read barrier and 52–57 a wait mask. A
-wait can cost zero cycles. Check the <a
-href="chapters/ch17.html#ch17:sass-scoreboards">producer and register</a> before
-attributing a stall.</p></li>
+assign a write barrier, 49–51 a read barrier and 52–57 a wait mask. If
+the producer finishes before the wait, the wait costs no stall cycles.
+Check the <a href="chapters/ch17.html#ch17:sass-scoreboards">producer and register</a>
+when tracing a stall.</p></li>
 </ul>
 </section>
 </section>

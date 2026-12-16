@@ -36,16 +36,17 @@ the output is repeatable.</p></li>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
-<p><strong>Baseline values in this chapter</strong></p>
+<p><strong>Which thresholds should I use?</strong></p>
 </div>
-<p>The triage thresholds here—40% and 60% SM/DRAM throughput, 4.5
-sectors per request, and 10 µs duration—are starting heuristics; verify
-raw metric names per <code>ncu</code> version and GPU architecture with
-<code>ncu --query-metrics</code>. Section <a href="#ch11:tools">2</a>
-and section <a href="#ch11:b300">11.1</a> profile CuTe Python
-coalescing, strided AoS-vs.-SoA, and tree-reduction kernels
-(<code>labs/ch11_cute_python_b300.py</code>) on B300 alongside
-<code>ncu</code> and <code>compute-sanitizer</code> captures.</p>
+<p>Start with the <a href="#ch11:b300">B300 profiles</a> from
+<code>labs/ch11_cute_python_b300.py</code>. The lab changes how a warp
+reads a field and how a block sums its values. The <a
+href="#ch11:tools">trace</a> shows how much time each change could
+save.</p>
+<p>The cutoffs used below (40% and 60% of peak throughput, 4.5 sectors
+per request and 10 µs duration) help decide what to inspect next. They
+depend on the workload. Run <code>ncu --query-metrics</code> to check
+counter names on your GPU.</p>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
@@ -75,11 +76,10 @@ work, and the GPU still had most of it to do.</p>
 <div class="callout-title">
 <p><strong>The host call and the stream timeline</strong></p>
 </div>
-<p>A wall timer started just before dispatch reads 0.1 ms when the host
-call returns. If the device finishes at 8 ms, waiting for completion
-before stopping the timer gives about 8 ms, including dispatch.
-<code>torch.cuda.synchronize()</code> waits for all streams on the
-device, so unrelated work can extend that interval.</p>
+<p>To include the GPU work, wait for completion before stopping the
+timer. The elapsed time is then about 8 ms, including dispatch. Be
+careful with <code>torch.cuda.synchronize()</code> on a busy device. It
+waits for unrelated streams too.</p>
 <p>Two CUDA events measure the interval between the points where their
 stream reaches them. A gap can appear between kernels if the host cannot
 queue the next launch in time. Use a timeline to tell that gap from time
@@ -96,72 +96,66 @@ destroy the overlap you want to measure.</p>
 <p>bench_cute_torch.py · stream-ordered Event timing with optional L2
 flush (Construct C12)</p>
 </div>
-<div class="sourceCode" id="cb82"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb82-1"><a href="#cb82-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> torch</span>
-<span id="cb82-2"><a href="#cb82-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb82-3"><a href="#cb82-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> bench(fn, warmup<span class="op">=</span><span class="dv">10</span>, iters<span class="op">=</span><span class="dv">100</span>, flush_l2<span class="op">=</span><span class="va">False</span>):</span>
-<span id="cb82-4"><a href="#cb82-4" aria-hidden="true" tabindex="-1"></a>    l2_buf <span class="op">=</span> torch.empty(<span class="dv">256</span> <span class="op">*</span> <span class="dv">1024</span> <span class="op">*</span> <span class="dv">1024</span>, dtype<span class="op">=</span>torch.uint8, device<span class="op">=</span><span class="st">&quot;cuda&quot;</span>) <span class="cf">if</span> flush_l2 <span class="cf">else</span> <span class="va">None</span>  <span class="co"># 256 MiB &gt;= 2x B300&#39;s 126 MiB L2</span></span>
-<span id="cb82-5"><a href="#cb82-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(warmup):</span>
-<span id="cb82-6"><a href="#cb82-6" aria-hidden="true" tabindex="-1"></a>        fn()                         <span class="co"># Keep first-call cute.compile / allocator / autotune cost out of timing</span></span>
-<span id="cb82-7"><a href="#cb82-7" aria-hidden="true" tabindex="-1"></a>    torch.cuda.synchronize()         <span class="co"># Start from a GPU state after warm-up</span></span>
-<span id="cb82-8"><a href="#cb82-8" aria-hidden="true" tabindex="-1"></a>    start, end <span class="op">=</span> torch.cuda.Event(enable_timing<span class="op">=</span><span class="va">True</span>), torch.cuda.Event(enable_timing<span class="op">=</span><span class="va">True</span>)</span>
-<span id="cb82-9"><a href="#cb82-9" aria-hidden="true" tabindex="-1"></a>    times <span class="op">=</span> []</span>
-<span id="cb82-10"><a href="#cb82-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(iters):           <span class="co"># Keep the time of each run, not one long average, so the spread shows</span></span>
-<span id="cb82-11"><a href="#cb82-11" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> l2_buf <span class="kw">is</span> <span class="kw">not</span> <span class="va">None</span>:</span>
-<span id="cb82-12"><a href="#cb82-12" aria-hidden="true" tabindex="-1"></a>            l2_buf.zero_()           <span class="co"># Optional cold-L2 sweep (outside the [start, end] event pair)</span></span>
-<span id="cb82-13"><a href="#cb82-13" aria-hidden="true" tabindex="-1"></a>        start.record()<span class="op">;</span> fn()<span class="op">;</span> end.record()</span>
-<span id="cb82-14"><a href="#cb82-14" aria-hidden="true" tabindex="-1"></a>        end.synchronize()            <span class="co"># Wait until the event is recorded (so the host stays in step)</span></span>
-<span id="cb82-15"><a href="#cb82-15" aria-hidden="true" tabindex="-1"></a>        times.append(start.elapsed_time(end))   <span class="co"># ms</span></span>
-<span id="cb82-16"><a href="#cb82-16" aria-hidden="true" tabindex="-1"></a>    times.sort()</span>
-<span id="cb82-17"><a href="#cb82-17" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> {<span class="st">&quot;median&quot;</span>: times[<span class="bu">len</span>(times)<span class="op">//</span><span class="dv">2</span>], <span class="st">&quot;p90&quot;</span>: times[<span class="bu">int</span>(<span class="bu">len</span>(times)<span class="op">*</span><span class="fl">0.9</span>)], <span class="st">&quot;min&quot;</span>: times[<span class="dv">0</span>], <span class="st">&quot;max&quot;</span>: times[<span class="op">-</span><span class="dv">1</span>]}</span>
-<span id="cb82-18"><a href="#cb82-18" aria-hidden="true" tabindex="-1"></a><span class="co"># Note: a synchronize in every loop breaks the overlap between operations. Use this code to time one operation.</span></span>
-<span id="cb82-19"><a href="#cb82-19" aria-hidden="true" tabindex="-1"></a><span class="co">#       A real step with overlap must be timed as one whole region.</span></span></code></pre></div>
+<div class="sourceCode" id="cb96"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb96-1"><a href="#cb96-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> torch</span>
+<span id="cb96-2"><a href="#cb96-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb96-3"><a href="#cb96-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> bench(fn, warmup<span class="op">=</span><span class="dv">10</span>, iters<span class="op">=</span><span class="dv">100</span>, flush_l2<span class="op">=</span><span class="va">False</span>):</span>
+<span id="cb96-4"><a href="#cb96-4" aria-hidden="true" tabindex="-1"></a>    l2_buf <span class="op">=</span> torch.empty(<span class="dv">256</span> <span class="op">*</span> <span class="dv">1024</span> <span class="op">*</span> <span class="dv">1024</span>, dtype<span class="op">=</span>torch.uint8, device<span class="op">=</span><span class="st">&quot;cuda&quot;</span>) <span class="cf">if</span> flush_l2 <span class="cf">else</span> <span class="va">None</span>  <span class="co"># 256 MiB &gt;= 2x B300&#39;s 126 MiB L2</span></span>
+<span id="cb96-5"><a href="#cb96-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(warmup):</span>
+<span id="cb96-6"><a href="#cb96-6" aria-hidden="true" tabindex="-1"></a>        fn()                         <span class="co"># Keep first-call cute.compile / allocator / autotune cost out of timing</span></span>
+<span id="cb96-7"><a href="#cb96-7" aria-hidden="true" tabindex="-1"></a>    torch.cuda.synchronize()         <span class="co"># Start from a GPU state after warm-up</span></span>
+<span id="cb96-8"><a href="#cb96-8" aria-hidden="true" tabindex="-1"></a>    start, end <span class="op">=</span> torch.cuda.Event(enable_timing<span class="op">=</span><span class="va">True</span>), torch.cuda.Event(enable_timing<span class="op">=</span><span class="va">True</span>)</span>
+<span id="cb96-9"><a href="#cb96-9" aria-hidden="true" tabindex="-1"></a>    times <span class="op">=</span> []</span>
+<span id="cb96-10"><a href="#cb96-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(iters):           <span class="co"># Keep the time of each run, not one long average, so the spread shows</span></span>
+<span id="cb96-11"><a href="#cb96-11" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> l2_buf <span class="kw">is</span> <span class="kw">not</span> <span class="va">None</span>:</span>
+<span id="cb96-12"><a href="#cb96-12" aria-hidden="true" tabindex="-1"></a>            l2_buf.zero_()           <span class="co"># Optional cold-L2 sweep (outside the [start, end] event pair)</span></span>
+<span id="cb96-13"><a href="#cb96-13" aria-hidden="true" tabindex="-1"></a>        start.record()<span class="op">;</span> fn()<span class="op">;</span> end.record()</span>
+<span id="cb96-14"><a href="#cb96-14" aria-hidden="true" tabindex="-1"></a>        end.synchronize()            <span class="co"># Wait until the event is recorded (so the host stays in step)</span></span>
+<span id="cb96-15"><a href="#cb96-15" aria-hidden="true" tabindex="-1"></a>        times.append(start.elapsed_time(end))   <span class="co"># ms</span></span>
+<span id="cb96-16"><a href="#cb96-16" aria-hidden="true" tabindex="-1"></a>    times.sort()</span>
+<span id="cb96-17"><a href="#cb96-17" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> {<span class="st">&quot;median&quot;</span>: times[<span class="bu">len</span>(times)<span class="op">//</span><span class="dv">2</span>], <span class="st">&quot;p90&quot;</span>: times[<span class="bu">int</span>(<span class="bu">len</span>(times)<span class="op">*</span><span class="fl">0.9</span>)], <span class="st">&quot;min&quot;</span>: times[<span class="dv">0</span>], <span class="st">&quot;max&quot;</span>: times[<span class="op">-</span><span class="dv">1</span>]}</span>
+<span id="cb96-18"><a href="#cb96-18" aria-hidden="true" tabindex="-1"></a><span class="co"># Note: a synchronize in every loop breaks the overlap between operations. Use this code to time one operation.</span></span>
+<span id="cb96-19"><a href="#cb96-19" aria-hidden="true" tabindex="-1"></a><span class="co">#       A real step with overlap must be timed as one whole region.</span></span></code></pre></div>
 </div>
 <div class="code-block">
 <div class="code-title">
 <p>bench_triton.py · triton.testing.do_bench (warmup and rep are time
 budgets in ms, not counts of runs. quantiles are percentiles)</p>
 </div>
-<div class="sourceCode" id="cb83"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb83-1"><a href="#cb83-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> triton</span>
-<span id="cb83-2"><a href="#cb83-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb83-3"><a href="#cb83-3" aria-hidden="true" tabindex="-1"></a><span class="co"># In do_bench, warmup and rep are time budgets in ms, not counts of runs. quantiles are percentiles. Check the exact signature and defaults for your version.</span></span>
-<span id="cb83-4"><a href="#cb83-4" aria-hidden="true" tabindex="-1"></a>ms_median, ms_p20, ms_p80 <span class="op">=</span> triton.testing.do_bench(</span>
-<span id="cb83-5"><a href="#cb83-5" aria-hidden="true" tabindex="-1"></a>    <span class="kw">lambda</span>: fused_add_rmsnorm(x, r, w, <span class="fl">1e-6</span>),</span>
-<span id="cb83-6"><a href="#cb83-6" aria-hidden="true" tabindex="-1"></a>    quantiles<span class="op">=</span>[<span class="fl">0.5</span>, <span class="fl">0.2</span>, <span class="fl">0.8</span>],</span>
-<span id="cb83-7"><a href="#cb83-7" aria-hidden="true" tabindex="-1"></a>)</span>
-<span id="cb83-8"><a href="#cb83-8" aria-hidden="true" tabindex="-1"></a><span class="co"># When you report: the median, the quantiles, the run count, and the same input and timed region. Do not compare A to B only once.</span></span>
-<span id="cb83-9"><a href="#cb83-9" aria-hidden="true" tabindex="-1"></a><span class="co"># Run A, B, then A again, to check drift in clocks and shared load.</span></span></code></pre></div>
+<div class="sourceCode" id="cb97"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb97-1"><a href="#cb97-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> triton</span>
+<span id="cb97-2"><a href="#cb97-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb97-3"><a href="#cb97-3" aria-hidden="true" tabindex="-1"></a><span class="co"># In do_bench, warmup and rep are time budgets in ms, not counts of runs. quantiles are percentiles. Check the exact signature and defaults for your version.</span></span>
+<span id="cb97-4"><a href="#cb97-4" aria-hidden="true" tabindex="-1"></a>ms_median, ms_p20, ms_p80 <span class="op">=</span> triton.testing.do_bench(</span>
+<span id="cb97-5"><a href="#cb97-5" aria-hidden="true" tabindex="-1"></a>    <span class="kw">lambda</span>: fused_add_rmsnorm(x, r, w, <span class="fl">1e-6</span>),</span>
+<span id="cb97-6"><a href="#cb97-6" aria-hidden="true" tabindex="-1"></a>    quantiles<span class="op">=</span>[<span class="fl">0.5</span>, <span class="fl">0.2</span>, <span class="fl">0.8</span>],</span>
+<span id="cb97-7"><a href="#cb97-7" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb97-8"><a href="#cb97-8" aria-hidden="true" tabindex="-1"></a><span class="co"># When you report: the median, the quantiles, the run count, and the same input and timed region. Do not compare A to B only once.</span></span>
+<span id="cb97-9"><a href="#cb97-9" aria-hidden="true" tabindex="-1"></a><span class="co"># Run A, B, then A again, to check drift in clocks and shared load.</span></span></code></pre></div>
 </div>
-<p>Three details in <code>bench</code> prevent systematic error:</p>
+<p>Three choices in <code>bench</code> affect how you read the
+result.</p>
 <ul>
-<li><p><strong>Warm-up:</strong> The first call pays one-time CUDA
-context init, module load, cuBLAS handle creation, allocator setup, and
-autotuning. If call 1 takes 450 ms and steady-state calls take 1.8 ms, a
-100-call un-warmed mean
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mover><mi>t</mi><mo accent="true">‾</mo></mover><mo>=</mo><mfrac><mrow><msub><mi>t</mi><mn>1</mn></msub><mo>+</mo><mo stretchy="false" form="prefix">(</mo><mi>N</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><msub><mi>t</mi><mtext mathvariant="normal">steady</mtext></msub></mrow><mi>N</mi></mfrac></mrow><annotation encoding="application/x-tex">\bar{t} = \frac{t_1 + (N - 1) t_{\text{steady}}}{N}</annotation></semantics></math>)
-is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>450</mn><mo>+</mo><mn>99</mn><mo>×</mo><mn>1.8</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mn>100</mn><mo>=</mo><mn>6.28</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">(450 + 99 \times 1.8) / 100 = 6.28\text{ ms}</annotation></semantics></math>—<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3.5</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">3.5\times</annotation></semantics></math>
-the true 1.8 ms steady state.</p></li>
-<li><p><strong>Per-iteration distribution:</strong> One OS/GPU
-preemption spike skews a mean: across 1.8, 1.8, 1.9, 1.8, and 9.5 ms,
-the mean
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mover><mi>t</mi><mo accent="true">‾</mo></mover><mo>=</mo><mfrac><mn>1</mn><mi>n</mi></mfrac><msubsup><mo>∑</mo><mrow><mi>i</mi><mo>=</mo><mn>0</mn></mrow><mrow><mi>n</mi><mo>−</mo><mn>1</mn></mrow></msubsup><msub><mi>t</mi><mi>i</mi></msub></mrow><annotation encoding="application/x-tex">\bar{t} = \frac{1}{n}\sum_{i=0}^{n-1} t_i</annotation></semantics></math>)
-is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>1.8</mn><mo>+</mo><mn>1.8</mn><mo>+</mo><mn>1.9</mn><mo>+</mo><mn>1.8</mn><mo>+</mo><mn>9.5</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mn>5</mn><mo>=</mo><mn>3.36</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">(1.8 + 1.8 + 1.9 + 1.8 + 9.5) / 5 = 3.36\text{ ms}</annotation></semantics></math>,
-whereas sorting yields median 1.8 ms and p90 tail bound. Indexing
-<code>n//2</code>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>t</mi><mrow><mo stretchy="false" form="prefix">(</mo><mo stretchy="false" form="prefix">⌊</mo><mi>n</mi><mi>/</mi><mn>2</mn><mo stretchy="false" form="postfix">⌋</mo><mo stretchy="false" form="postfix">)</mo></mrow></msub><annotation encoding="application/x-tex">t_{(\lfloor n / 2 \rfloor)}</annotation></semantics></math>)
-and <code>int(n * 0.9)</code>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>t</mi><mrow><mo stretchy="false" form="prefix">(</mo><mo stretchy="false" form="prefix">⌊</mo><mn>0.9</mn><mi>n</mi><mo stretchy="false" form="postfix">⌋</mo><mo stretchy="false" form="postfix">)</mo></mrow></msub><annotation encoding="application/x-tex">t_{(\lfloor 0.9 n \rfloor)}</annotation></semantics></math>)
-selects indices 50 and 90 (51st and 91st elements, upper middle for even
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>n</mi><annotation encoding="application/x-tex">n</annotation></semantics></math>)
-at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>n</mi><mo>=</mo><mn>100</mn></mrow><annotation encoding="application/x-tex">n = 100</annotation></semantics></math>.</p></li>
-<li><p><strong>Event synchronization:</strong> <code>end.record()</code>
-only enqueues a timestamp op on the CUDA stream; querying
-<code>elapsed_time</code> before <code>end.synchronize()</code> fails or
-reads an unstamped event.</p></li>
+<li><p><strong>Warm-up.</strong> A first call may initialize the CUDA
+context, load modules, create a cuBLAS handle, set up the allocator or
+run autotuning. Suppose that call takes 450 ms and later calls take 1.8
+ms. Including the first call in a 100-call mean gives
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mover><mi>t</mi><mo accent="true">‾</mo></mover><mo>=</mo><mfrac><mrow><msub><mi>t</mi><mn>1</mn></msub><mo>+</mo><mo stretchy="false" form="prefix">(</mo><mi>N</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><msub><mi>t</mi><mtext mathvariant="normal">steady</mtext></msub></mrow><mi>N</mi></mfrac><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mn>450</mn><mo>+</mo><mn>99</mn><mo>×</mo><mn>1.8</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mn>100</mn><mo>=</mo><mn>6.28</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">\bar{t} = \frac{t_1 + (N - 1) t_{\text{steady}}}{N} = (450 + 99 \times 1.8) / 100 = 6.28\text{ ms}</annotation></semantics></math>.
+Even after 100 calls, the mean is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3.5</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">3.5\times</annotation></semantics></math>
+the steady-state time.</p></li>
+<li><p><strong>Individual timings.</strong> Suppose a preemption delays
+the last of five runs. The mean is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mover><mi>t</mi><mo accent="true">‾</mo></mover><mo>=</mo><mfrac><mn>1</mn><mi>n</mi></mfrac><msubsup><mo>∑</mo><mrow><mi>i</mi><mo>=</mo><mn>0</mn></mrow><mrow><mi>n</mi><mo>−</mo><mn>1</mn></mrow></msubsup><msub><mi>t</mi><mi>i</mi></msub><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mn>1.8</mn><mo>+</mo><mn>1.8</mn><mo>+</mo><mn>1.9</mn><mo>+</mo><mn>1.8</mn><mo>+</mo><mn>9.5</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mn>5</mn><mo>=</mo><mn>3.36</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">\bar{t} = \frac{1}{n}\sum_{i=0}^{n-1} t_i = (1.8 + 1.8 + 1.9 + 1.8 + 9.5) / 5 = 3.36\text{ ms}</annotation></semantics></math>.
+Sorting gives a median of 1.8 ms. Keep the slow runs too. With 100
+timings, <code>bench</code> reports the median and p90 at zero-based
+indices <code>n//2</code> and <code>int(n * 0.9)</code>, or 50 and 90.
+These select the 51st and 91st values, so the median here is the upper
+of the two middle values.</p></li>
+<li><p><strong>Event synchronization.</strong> <code>end.record()</code>
+queues the event. The stream may still be busy when the call returns.
+Wait for <code>end.synchronize()</code> before asking
+<code>elapsed_time</code> for the interval.</p></li>
 </ul>
 <section id="ch11:check-the-spread-first-the-minimum-e" class="level3">
 <h3>1.1 Check the spread first: the minimum evidence for “faster”</h3>
@@ -186,13 +180,11 @@ alt="Across three sets of 20 timings, B has a 2% lower median than A. The change
 2% lower median than A. The change matches the baseline drift and falls
 within the 4% timing spread.</figcaption>
 </figure>
-<p>Microbenchmarks that repeat one buffer keep L2 warm, whereas training
-streams distinct layer weights overlapped with communication, and CUDA
-Graph replay eliminates per-op eager dispatch. Profilers also perturb
-execution—<code>ncu</code> serializes launches, flushes caches, and
-locks clocks across replay passes—so treat profiler durations strictly
-as diagnostic counters and measure speedup separately without a profiler
-attached.</p>
+<p>A microbenchmark that reuses one buffer can keep it warm in L2. A
+training step may stream different weights for every layer while
+communication runs in parallel. CUDA Graph replay can also remove the
+cost of dispatching each operation from Python. Match the execution mode
+of the application and time it again with the profiler detached.</p>
 <div class="callout callout-warn">
 <div class="callout-title">
 <p><strong>What a microbenchmark misses</strong></p>
@@ -349,15 +341,16 @@ Compute may replay the kernel, restore modified memory, flush caches or
 change clocks. Limit collection to the launch of interest and remeasure
 without the profiler. <code>labs/ch11_ncu_profile_playbook.sh</code>
 prints the commands when the tools are absent.</p>
-<p>Tracing four CuTe Python kernels at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><msup><mn>2</mn><mn>24</mn></msup></mrow><annotation encoding="application/x-tex">N = 2^{24}</annotation></semantics></math>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><mo>,</mo><mn>777</mn><mo>,</mo><mn>216</mn></mrow><annotation encoding="application/x-tex">16{,}777{,}216</annotation></semantics></math>
-elements) on B300
-(<code>python labs/ch11_cute_python_b300.py --mode trace</code>, logged
-in <code>labs/ch11_evidence/ch11_cute_nsys_ncu_b300.log</code>;
-equivalent CLI:
-<code>nsys profile --stats=true python labs/ch11_cute_python_b300.py --mode profile</code>)
-ranks total CUDA kernel time across 4 launches each:</p>
+<p>In the B300 trace below, each of four CuTe Python kernels runs four
+times on
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mn>2</mn><mn>24</mn></msup><mo>=</mo><mn>16</mn><mo>,</mo><mn>777</mn><mo>,</mo><mn>216</mn></mrow><annotation encoding="application/x-tex">2^{24}=16{,}777{,}216</annotation></semantics></math>
+elements. Read the total time column first. If you could eliminate one
+kernel entirely, how much time would you recover?</p>
+<p>Run <code>python labs/ch11_cute_python_b300.py --mode trace</code> or
+capture the profile with
+<code>nsys profile --stats=true python labs/ch11_cute_python_b300.py --mode profile</code>.
+The recorded trace is in
+<code>labs/ch11_evidence/ch11_cute_nsys_ncu_b300.log</code>.</p>
 <div class="code-block">
 <div class="code-title">
 <p>B300 kernel ranking on CuTe Python suite
@@ -415,14 +408,13 @@ This is a projection. The trace omits the final reduction.</p></li>
 of the
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi>max</mi></msub><mo>=</mo><mn>1</mn><mi>/</mi><mn>0.351</mn><mo>=</mo><mrow><mn mathvariant="bold">2.85</mn><mo mathvariant="bold">×</mo></mrow></mrow><annotation encoding="application/x-tex">S_{\max} = 1 / 0.351 = \mathbf{2.85\times}</annotation></semantics></math>
 ceiling).</p></li>
-<li><p><strong>Cold-kernel trap
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>p</mi><mo>=</mo><mn>0.05</mn></mrow><annotation encoding="application/x-tex">p = 0.05</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>s</mi><mo>=</mo><mn>10</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">s = 10\times</annotation></semantics></math>)</strong>:
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>0.95</mn><mo>+</mo><mn>0.05</mn><mi>/</mi><mn>10</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>1</mn><mi>/</mi><mn>0.955</mn><mo>=</mo><mrow><mn mathvariant="bold">1.05</mn><mo mathvariant="bold">×</mo></mrow></mrow><annotation encoding="application/x-tex">1 / (0.95 + 0.05 / 10) = 1 / 0.955 = \mathbf{1.05\times}</annotation></semantics></math>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4.5</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">4.5\%</annotation></semantics></math>
-step reduction despite a
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>10</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">10\times</annotation></semantics></math>
-kernel speedup).</p></li>
+<li><p><strong>A kernel that takes 5% of the step.</strong> Even if the
+kernel runs ten times faster, the rest of the step still takes 95% of
+the original time. The overall speedup is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>0.95</mn><mo>+</mo><mn>0.05</mn><mi>/</mi><mn>10</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>1</mn><mi>/</mi><mn>0.955</mn><mo>=</mo><mrow><mn mathvariant="bold">1.05</mn><mo mathvariant="bold">×</mo></mrow></mrow><annotation encoding="application/x-tex">1 / (0.95 + 0.05 / 10) = 1 / 0.955 = \mathbf{1.05\times}</annotation></semantics></math>,
+a
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4.5</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">4.5\%</annotation></semantics></math>
+reduction in step time.</p></li>
 </ul>
 </div>
 </section>
@@ -559,13 +551,14 @@ kernel (<a href="ch06.html#ch06">Chapter 6</a>)</td>
 </div>
 <div class="workedexample callout-tip">
 <div class="callout-title">
-<p><strong>Worked example: Active vs. elapsed throughput
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>u</mi><mtext mathvariant="normal">elapsed</mtext></msub><mo>=</mo><msub><mi>u</mi><mtext mathvariant="normal">active</mtext></msub><mo>⋅</mo><mfrac><msub><mi>C</mi><mtext mathvariant="normal">active</mtext></msub><msub><mi>C</mi><mtext mathvariant="normal">elapsed</mtext></msub></mfrac></mrow><annotation encoding="application/x-tex">u_{\text{elapsed}} = u_{\text{active}} \cdot \frac{C_{\text{active}}}{C_{\text{elapsed}}}</annotation></semantics></math>
-on 148 B300 SMs
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> CTA/SM</mtext></mrow></mrow><annotation encoding="application/x-tex">1\text{ CTA/SM}</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>,</mo><mn>000</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> cycles/CTA</mtext></mrow></mrow><annotation encoding="application/x-tex">1{,}000\text{ cycles/CTA}</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>u</mi><mtext mathvariant="normal">active</mtext></msub><mo>=</mo><mn>80</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">u_{\text{active}} = 80\%</annotation></semantics></math>)</strong></p>
+<p><strong>Worked example: Why one extra CTA can halve elapsed
+throughput</strong></p>
 </div>
+<p>Suppose each of 148 B300 SMs can run one CTA at a time. Each CTA runs
+for 1,000 cycles at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>u</mi><mtext mathvariant="normal">active</mtext></msub><mo>=</mo><mn>80</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">u_{\text{active}}=80\%</annotation></semantics></math>.
+Average the active cycles across all SMs, including idle ones, then use
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>u</mi><mtext mathvariant="normal">elapsed</mtext></msub><mo>=</mo><msub><mi>u</mi><mtext mathvariant="normal">active</mtext></msub><mo>⋅</mo><mfrac><msub><mi>C</mi><mtext mathvariant="normal">active</mtext></msub><msub><mi>C</mi><mtext mathvariant="normal">elapsed</mtext></msub></mfrac></mrow><annotation encoding="application/x-tex">u_{\text{elapsed}} = u_{\text{active}} \cdot \frac{C_{\text{active}}}{C_{\text{elapsed}}}</annotation></semantics></math>.</p>
 <ul>
 <li><p><strong>Full wave
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>148</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> CTAs</mtext></mrow><mo>=</mo><mn>1.00</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> wave</mtext></mrow></mrow><annotation encoding="application/x-tex">148\text{ CTAs} = 1.00\text{ wave}</annotation></semantics></math>)</strong>:
@@ -677,19 +670,23 @@ separately.</p>
 </details>
 </div>
 <p>To interpret <em>sectors per request</em>, first establish the access
-width, the number of active lanes and the starting alignment. Assume a
-sector-aligned base below. Contiguous 4 B floats span
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo>×</mo><mn>4</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>=</mo><mn>128</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow></mrow><annotation encoding="application/x-tex">32 \times 4\text{ B} = 128\text{ B}</annotation></semantics></math>
-across 4 ideal 32 B sectors; for <code>gA[tidx * stride]</code>
-(<code>tidx = cute.arch.thread_idx()[0]</code>), lane
+width, the number of active lanes and the starting alignment.</p>
+<p>Take a full warp loading FP32 from a 32-byte-aligned base. At stride
+one the lanes read
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo>×</mo><mn>4</mn><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">32\times4=128</annotation></semantics></math>
+consecutive bytes, so four sectors suffice. What changes if we double
+the stride?</p>
+<p>For <code>gA[tidx * stride]</code>, let lane
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>t</mi><annotation encoding="application/x-tex">t</annotation></semantics></math>
-accesses byte
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">addr</mtext><mo stretchy="false" form="prefix">(</mo><mi>t</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>4</mn><mi>t</mi><mo>⋅</mo><mtext mathvariant="normal">stride</mtext></mrow><annotation encoding="application/x-tex">\text{addr}(t) = 4 t \cdot \text{stride}</annotation></semantics></math>
-in sector
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">sector</mtext><mo stretchy="false" form="prefix">(</mo><mi>t</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mtext mathvariant="normal">addr</mtext><mo stretchy="false" form="prefix">(</mo><mi>t</mi><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">\text{sector}(t) = \lfloor \text{addr}(t) / 32 \rfloor</annotation></semantics></math>
-(efficiency
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>η</mi><mtext mathvariant="normal">sector</mtext></msub><mo>=</mo><msub><mi>S</mi><mi>min</mi></msub><mi>/</mi><msub><mi>S</mi><mtext mathvariant="normal">touched</mtext></msub></mrow><annotation encoding="application/x-tex">\eta_{\text{sector}} = S_{\min} / S_{\text{touched}}</annotation></semantics></math>),
-touching 4, 8, 12, 16, and 32 sectors at strides 1, 2, 3, 4, and 32:</p>
+have <code>tidx = cute.arch.thread_idx()[0]</code> in the first warp.
+Its byte offset is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mi>t</mi><mo>⋅</mo><mrow><mi mathvariant="normal">s</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">r</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">d</mi><mi mathvariant="normal">e</mi></mrow></mrow><annotation encoding="application/x-tex">4t\cdot\mathrm{stride}</annotation></semantics></math>.
+Divide by 32 and round down to find the sector. Count distinct sectors
+across the warp. Efficiency is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>η</mi><mtext mathvariant="normal">sector</mtext></msub><mo>=</mo><msub><mi>S</mi><mi>min</mi></msub><mi>/</mi><msub><mi>S</mi><mtext mathvariant="normal">touched</mtext></msub></mrow><annotation encoding="application/x-tex">\eta_{\text{sector}}=S_{\min}/S_{\text{touched}}</annotation></semantics></math>.
+Here
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi>min</mi></msub><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">S_{\min}=4</annotation></semantics></math>
+for every stride.</p>
 <figure id="ch11-fig03">
 <img src="../web/ch11-fig03.gif"
 alt="Figure 3. ncu MemoryWorkloadAnalysis sectors per request for 4 B CuTe Python loads against the 4.5 triage cutoff: SoA stride 1 (gPx[i]) touches 4 sectors (128 B moved, 100% efficiency), AoS stride 3 (gP[i, 0]) touches 12 sectors (384 B moved, 33.3%), and column stride 32 (gA[tidx, c]) touches 32 sectors (1,024 B moved, 12.5%)." />
@@ -724,51 +721,48 @@ typical of reading one field from a 3-float AoS struct).</p></li>
 <li><p><strong>Stride 32:</strong> 128 B spacing puts each lane in a
 distinct sector (<strong>32</strong> sectors, 12.5%).</p></li>
 </ul>
-<p>For 4 B scalar loads, triage flags
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>&gt;</mo><mn>4.5</mn></mrow><annotation encoding="application/x-tex">&gt; 4.5</annotation></semantics></math>
-sectors/request as uncoalesced (remap <code>cute.Layout</code> strides
-or transpose through SMEM, <a href="ch03.html#ch02:transactions">Chapter 3,
-section 2</a>) and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>≤</mo><mn>4.5</mn></mrow><annotation encoding="application/x-tex">\le 4.5</annotation></semantics></math>
-at saturated DRAM as true bandwidth saturation (cut bytes via fusion or
-lower precision, <a href="ch10.html#ch10">Chapter 10</a>). Ideal sectors/request
-equals per-lane access byte width—8 for 8 B loads and 16 for 16 B
-vectorized <code>CopyUniversalOp</code> loads (as in lab panel A).</p>
-<p>Shared memory maps 4 B word
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>w</mi><annotation encoding="application/x-tex">w</annotation></semantics></math>
-to bank
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>w</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow></mrow><annotation encoding="application/x-tex">w \bmod 32</annotation></semantics></math>,
-so <code>s[tidx * stride]</code> maps lane
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>t</mi><annotation encoding="application/x-tex">t</annotation></semantics></math>
-to
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>t</mi><mo>⋅</mo><mtext mathvariant="normal">stride</mtext><mo stretchy="false" form="postfix">)</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn></mrow></mrow><annotation encoding="application/x-tex">(t \cdot \text{stride}) \bmod 32</annotation></semantics></math>
-and collides whenever
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mn>1</mn></msub><mo>−</mo><msub><mi>t</mi><mn>2</mn></msub><mo stretchy="false" form="postfix">)</mo><mo>⋅</mo><mtext mathvariant="normal">stride</mtext><mo>≡</mo><mn>0</mn><mrow><mspace width="0.222em"></mspace><mo stretchy="false" form="prefix">(</mo><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn><mo stretchy="false" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">(t_1 - t_2) \cdot \text{stride} \equiv 0 \pmod{32}</annotation></semantics></math>—first
-repeating every
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mi>/</mi><mrow><mi>gcd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">stride</mtext><mo>,</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">32 / \gcd(\text{stride}, 32)</annotation></semantics></math>
-lanes for an
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>n</mi><mo>=</mo><mrow><mi>gcd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">stride</mtext><mo>,</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">n = \gcd(\text{stride}, 32)</annotation></semantics></math>-way
-conflict serialized into
+<p>For full-warp scalar FP32 loads, the triage rule flags an average
+above 4.5 sectors per request. Look for misalignment or a <a
+href="ch03.html#ch02:transactions">strided layout</a>. If the count is close to
+four and DRAM is busy, try <a href="ch10.html#ch10">reducing the bytes
+transferred</a>.</p>
+<p>Recalculate the ideal count for wider loads. A warp reading eight
+contiguous bytes per lane needs eight sectors. A 16-byte
+<code>CopyUniversalOp</code> needs sixteen, even with perfect
+alignment.</p>
+<p><strong>What if the same addresses were in shared memory?</strong>
+Now count distinct words per bank. At stride four, starting at word
+zero, the bank indices run
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mo>,</mo><mn>4</mn><mo>,</mo><mn>8</mn><mo>,</mo><mi>…</mi><mo>,</mo><mn>28</mn></mrow><annotation encoding="application/x-tex">0,4,8,\ldots,28</annotation></semantics></math>
+and wrap back to zero at lane 8. Lanes 0, 8, 16 and 24 need four
+different words from bank zero. That bank needs four wavefronts.</p>
+<p>For a positive stride in 4-byte words, lanes
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>t</mi><mn>1</mn></msub><annotation encoding="application/x-tex">t_1</annotation></semantics></math>
+and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>t</mi><mn>2</mn></msub><annotation encoding="application/x-tex">t_2</annotation></semantics></math>
+share a bank when
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mn>1</mn></msub><mo>−</mo><msub><mi>t</mi><mn>2</mn></msub><mo stretchy="false" form="postfix">)</mo><mo>⋅</mo><mrow><mi mathvariant="normal">s</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">r</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">d</mi><mi mathvariant="normal">e</mi></mrow><mo>≡</mo><mn>0</mn><mrow><mspace width="0.222em"></mspace><mo stretchy="false" form="prefix">(</mo><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>32</mn><mo stretchy="false" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">(t_1-t_2)\cdot\mathrm{stride}\equiv0\pmod{32}</annotation></semantics></math>.
+The bank sequence repeats every
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mi>/</mi><mi>n</mi></mrow><annotation encoding="application/x-tex">32/n</annotation></semantics></math>
+lanes, where
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>n</mi><mo>=</mo><mrow><mi>gcd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mrow><mi mathvariant="normal">s</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">r</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">d</mi><mi mathvariant="normal">e</mi></mrow><mo>,</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">n=\gcd(\mathrm{stride},32)</annotation></semantics></math>.
+A full warp needs
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>n</mi><annotation encoding="application/x-tex">n</annotation></semantics></math>
-wavefronts (<a href="ch06.html#ch06">Chapter 6</a> covers
-<code>make_swizzle</code> XOR swizzling and padding). Strides 1, 2, 3,
-4, and 32 yield 1-, 2-, 1-, 4-, and 32-way conflicts: stride 4 cycles
-through 8 banks
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mo>,</mo><mn>4</mn><mo>,</mo><mn>8</mn><mo>,</mo><mi>…</mi><mo>,</mo><mn>28</mn></mrow><annotation encoding="application/x-tex">0, 4, 8, \dots, 28</annotation></semantics></math>,
-wrapping at lane 8 for
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mi>/</mi><mn>8</mn><mo>=</mo><mrow><mi>gcd</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>4</mn><mo>,</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">32 / 8 = \gcd(4, 32) = 4</annotation></semantics></math>-way),
-whereas odd strides like 3 are coprime to 32 (conflict-free 1-way).
-Wider elements split each warp request into smaller phases—16 lanes for
-8 B and 8 lanes for 16 B—so stride 32 produces 16-way and 8-way
-conflicts respectively (matching lab panel B).</p>
+wavefronts. Strides 1, 2, 3, 4 and 32 give 1, 2, 1, 4 and 32
+respectively. Notice that stride three wastes global sectors yet visits
+every shared bank once.</p>
+<p>For 8-byte and 16-byte accesses, count conflicts within each phase of
+16 or 8 lanes. At stride 32, lab panel B gives 16-way and 8-way
+conflicts respectively. <a href="ch06.html#ch06">Chapter 6</a> shows how padding
+and <code>make_swizzle</code> change the bank sequence.</p>
 </section>
 <section id="ch11:stalls" class="level3">
 <h3>3.3 Warp stall: why do warps wait?</h3>
-<p>In latency- or compute-bound kernels, <code>WarpStateStats</code>
-attributes stalled cycles by reason (defined per version in the Nsight
-Compute Profiling Guide); each cycle a warp scheduler issues from one
-eligible warp, wasting the cycle only when every resident warp is
-stalled waiting on an operand or queue slot.</p>
+<p>A warp waiting for a load can leave the scheduler free to issue
+another warp’s instruction. First check how often the scheduler has no
+eligible warp. Then use <code>WarpStateStats</code> to find out what the
+waiting warps need. The Nsight Compute Profiling Guide defines the
+counters for each version.</p>
 <div class="tablewrap" data-widths="0,25,25">
 <table style="width:70%;">
 <colgroup>
@@ -833,20 +827,19 @@ precision, remove unneeded work</td>
 </tr>
 <tr>
 <td style="text-align: left;"><code>wait</code></td>
-<td style="text-align: left;">Dependency on a fixed-latency
-instruction</td>
-<td style="text-align: left;">More ILP, unroll (loop unrolling: copy the
-loop body several times so that more independent instructions
-exist)</td>
+<td style="text-align: left;">A previous instruction has a fixed latency
+and its result is still pending.</td>
+<td style="text-align: left;">Look for independent work to do in the
+meantime. Unrolling a loop may expose such work in the next
+iteration.</td>
 </tr>
 <tr>
 <td style="text-align: left;"><code>no_instructions</code></td>
-<td style="text-align: left;">Waiting for an instruction fetch, or an
-instruction cache miss. Causes: a very short kernel that does not fill
-even one wave (the CTAs that fill all SMs once), or a jump that skips a
-large block of code</td>
-<td style="text-align: left;">Check the code size and too much
-unrolling. Merge very short kernels or raise the grid size.</td>
+<td style="text-align: left;">The warp is waiting for an instruction
+fetch. This can happen on startup or after a long jump in the code.</td>
+<td style="text-align: left;">Check whether unrolling made the code too
+large for the instruction cache. For a short kernel that leaves SMs
+idle, try merging launches or increasing the grid size.</td>
 </tr>
 <tr>
 <td style="text-align: left;"><code>branch_resolving</code></td>
@@ -876,79 +869,82 @@ already busy, which is a healthy sign.</td>
 </tbody>
 </table>
 </div>
-<p>Hardware scoreboards halt in-order warp issue only at the consuming
-instruction: <code>L1TEX</code> (L1/texture path for global and local
-memory) sets <code>long_scoreboard</code>—mitigated by prefetching,
-tiling reuse, or asynchronous copies—while <code>MIO</code> (shared
-memory, special math such as <code>sin</code>/<code>exp</code>, and
-certain branches) sets <code>short_scoreboard</code>.
-<code>not_selected</code> means the warp was eligible while another
-ready warp won issue, indicating healthy occupancy rather than a
-bottleneck, so triage ignores both <code>selected</code> and
-<code>not_selected</code>.</p>
-<p><code>smsp__average_warps_issue_stalled_reason_per_issue_active</code>
-measures stalled warps per issue-active cycle (distinct from warp cycles
-per issued instruction): with 20 stalled warps per issue-active cycle
-and 55% <code>long_scoreboard</code>, 11 warps wait on global memory
-while the scheduler hides their latency by issuing independent
-instructions (ILP) or switching among other eligible warps (occupancy,
-section <a
-href="#ch11:occupancy-compare-the-theoretical-va">3.4</a>)—stalling the
-SM only when all resident warps wait simultaneously. In a warp-stall
-breakdown of <code>long_scoreboard</code> 55%, <code>barrier</code> 20%,
-<code>short_scoreboard</code> 10%, <code>not_selected</code> 12%, and
-<code>wait</code> 3%, ignoring <code>not_selected</code> selects
-<code>long_scoreboard</code> (55%: prefetch, <code>cp.async</code>,
-reuse) ahead of <code>barrier</code> (20%); in
-<code>math_pipe_throttle</code> 62%, <code>not_selected</code> 25%,
-<code>wait</code> 13%, math pipes are saturated, pointing to Tensor
-Cores or lower precision.</p>
+<p>A warp can issue a load and keep working until an instruction needs
+the result. The scoreboard tracks that dependency. When a stall appears
+on an arithmetic instruction, look back for the instruction that
+supplied its operands. A global or local load through L1TEX can lead to
+<code>long_scoreboard</code>. Shared memory and special math operations
+such as <code>sin</code> and <code>exp</code> can lead to
+<code>short_scoreboard</code>.</p>
+<p>Suppose
+<code>smsp__average_warps_issue_stalled_reason_per_issue_active</code>
+reports 20 stalled warps per issue-active cycle and 55% of those stalls
+are <code>long_scoreboard</code>. That gives eleven waiting warps on
+average <strong>during cycles when instructions issued</strong>. The SM
+can still issue instructions from other <a
+href="#ch11:occupancy-compare-the-theoretical-va">resident warps</a>, so
+55% tells us how the stalls break down, not how much time the SM spent
+idle.</p>
+<p>For example, consider a report with 55% <code>long_scoreboard</code>,
+20% <code>barrier</code>, 10% <code>short_scoreboard</code>, 12%
+<code>not_selected</code> and 3% <code>wait</code>. Exclude
+<code>selected</code> and <code>not_selected</code> when looking for a
+dependency. If the scheduler often runs out of work, test earlier loads,
+<code>cp.async</code> or more reuse before changing the barriers.</p>
+<p>A different report shows 62% <code>math_pipe_throttle</code>, 25%
+<code>not_selected</code> and 13% <code>wait</code>. Check which
+arithmetic pipe is busy and whether Tensor Cores or lower precision
+could handle some of that work.</p>
 </section>
 <section id="ch11:occupancy-compare-the-theoretical-va" class="level3">
 <h3>3.4 Occupancy: compare the theoretical value with the achieved
 value</h3>
-<p><code>ncu</code> contrasts <em>theoretical occupancy</em>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mtext mathvariant="normal">SM</mtext></msub><mo>=</mo><mrow><mi>min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>C</mi><mtext mathvariant="normal">reg</mtext></msub><mo>,</mo><msub><mi>C</mi><mtext mathvariant="normal">smem</mtext></msub><mo>,</mo><msub><mi>C</mi><mtext mathvariant="normal">thr</mtext></msub><mo>,</mo><msub><mi>C</mi><mi>max</mi></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">C_{\text{SM}} = \min(C_{\text{reg}}, C_{\text{smem}}, C_{\text{thr}}, C_{\max})</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>O</mi><mtext mathvariant="normal">theo</mtext></msub><mo>=</mo><mfrac><mrow><msub><mi>C</mi><mtext mathvariant="normal">SM</mtext></msub><mo>⋅</mo><msub><mi>W</mi><mtext mathvariant="normal">CTA</mtext></msub></mrow><msub><mi>W</mi><mi>max</mi></msub></mfrac></mrow><annotation encoding="application/x-tex">O_{\text{theo}} = \frac{C_{\text{SM}} \cdot W_{\text{CTA}}}{W_{\max}}</annotation></semantics></math>,
-<a href="ch01.html#ch01:occupancy">Chapter 1, section 4</a>) with <em>achieved
-occupancy</em> (average resident warps during execution). Low
-theoretical occupancy points to per-CTA register or SMEM limits, whereas
-high theoretical but low achieved occupancy points to partial tail waves
-or CTA duration imbalance (<code>cute.arch.sync_threads()</code> waits
-keep warps resident, appearing as <code>barrier</code> stalls instead).
-For 256-thread CTAs using 128 registers per thread and 48 KiB of shared
+<p>Start with the <a href="ch01.html#ch01:occupancy">resource limits</a>. The
+tightest one sets the number of blocks that can reside on an SM,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mtext mathvariant="normal">SM</mtext></msub><mo>=</mo><mrow><mi>min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>C</mi><mtext mathvariant="normal">reg</mtext></msub><mo>,</mo><msub><mi>C</mi><mtext mathvariant="normal">smem</mtext></msub><mo>,</mo><msub><mi>C</mi><mtext mathvariant="normal">thr</mtext></msub><mo>,</mo><msub><mi>C</mi><mi>max</mi></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">C_{\text{SM}} = \min(C_{\text{reg}}, C_{\text{smem}}, C_{\text{thr}}, C_{\max})</annotation></semantics></math>.
+Multiply by the warps per block and divide by the maximum warps per SM
+to get <em>theoretical occupancy</em>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>O</mi><mtext mathvariant="normal">theo</mtext></msub><mo>=</mo><mfrac><mrow><msub><mi>C</mi><mtext mathvariant="normal">SM</mtext></msub><mo>⋅</mo><msub><mi>W</mi><mtext mathvariant="normal">CTA</mtext></msub></mrow><msub><mi>W</mi><mi>max</mi></msub></mfrac></mrow><annotation encoding="application/x-tex">O_{\text{theo}} = \frac{C_{\text{SM}} \cdot W_{\text{CTA}}}{W_{\max}}</annotation></semantics></math>.
+For <em>achieved occupancy</em>, <code>ncu</code> uses the average
+number of resident warps during execution.</p>
+<p>If the theoretical limit is low, check registers and shared memory
+per block. If the limit is high but the measured occupancy is low, look
+for a partial final wave or blocks that take much longer than their
+neighbors. Warps waiting at <code>cute.arch.sync_threads()</code> still
+count as resident. Look for those waits under <code>barrier</code>. For
+256-thread CTAs using 128 registers per thread and 48 KiB of shared
 memory, a B300 SM can accommodate eight blocks by thread count and four
 by shared memory. The registers allow just two, giving 16 resident warps
 out of 64, or 25% occupancy. Before trying to raise it, check how often
 a scheduler runs out of eligible warps and what those warps are waiting
 for.</p>
-<p>At 2 CTAs/SM across B300’s 148 SMs, one wave holds
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mtext mathvariant="normal">wave</mtext></msub><mo>=</mo><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><mo>⋅</mo><msub><mi>C</mi><mtext mathvariant="normal">SM</mtext></msub><mo>=</mo><mn>2</mn><mo>×</mo><mn>148</mn><mo>=</mo><mn>296</mn></mrow><annotation encoding="application/x-tex">C_{\text{wave}} = N_{\text{SM}} \cdot C_{\text{SM}} = 2 \times 148 = 296</annotation></semantics></math>
-CTAs, so 1000 CTAs span
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>N</mi><mtext mathvariant="normal">waves</mtext></msub><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><msub><mi>N</mi><mtext mathvariant="normal">CTA</mtext></msub><mi>/</mi><msub><mi>C</mi><mtext mathvariant="normal">wave</mtext></msub><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><mn>1000</mn><mi>/</mi><mn>296</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><mn>3.38</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">N_{\text{waves}} = \lceil N_{\text{CTA}} / C_{\text{wave}} \rceil = \lceil 1000 / 296 \rceil = \lceil 3.38 \rceil = 4</annotation></semantics></math>
-waves. Three full waves execute 888 CTAs and wave 4 runs 112 tail
-CTAs—filling 37.8% of the 296 slots (62.2% empty; 112 SMs run 1 CTA
-while
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>148</mn><mo>−</mo><mn>112</mn><mo>=</mo><mn>36</mn></mrow><annotation encoding="application/x-tex">148 - 112 = 36</annotation></semantics></math>
-SMs = 24.3% idle) for overall utilization
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>η</mi><mtext mathvariant="normal">wave</mtext></msub><mo>=</mo><mfrac><msub><mi>N</mi><mtext mathvariant="normal">CTA</mtext></msub><mrow><msub><mi>N</mi><mtext mathvariant="normal">waves</mtext></msub><mo>⋅</mo><msub><mi>C</mi><mtext mathvariant="normal">wave</mtext></msub></mrow></mfrac><mo>=</mo><mn>1000</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>4</mn><mo>×</mo><mn>296</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>84.5</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">\eta_{\text{wave}} = \frac{N_{\text{CTA}}}{N_{\text{waves}} \cdot C_{\text{wave}}} = 1000 / (4 \times 296) = 84.5\%</annotation></semantics></math>.
-Grids just past a wave boundary lose more—1190 CTAs spill 6 CTAs into
-wave 5 (2.0% of 296 slots,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1190</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>5</mn><mo>×</mo><mn>296</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>80.4</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">1190 / (5 \times 296) = 80.4\%</annotation></semantics></math>),
-whereas 1332 CTAs span 4.5 waves (148 tail CTAs = 50% full, assuming
-uniform CTA runtime; Quick Drill <a href="#ch11:p04">3</a>). In CuTe
-Python, register pressure is shaped primarily by per-thread fragment
-sizes (or warp-specialized
-<code>warpgroup_reg_alloc</code>/<code>dealloc</code> in <a
-href="ch08.html#ch07:warp-spec">Chapter 8, section 7</a>) and checked for
-<code>LDL</code>/<code>STL</code> spills in
-<code>CUTE_DSL_KEEP=ptx,sass</code> dumps; at the <code>ptxas</code>/C++
-level (kept here because <code>ncu</code> <code>LaunchStats</code>
-reports <code>ptxas</code> physical register limits),
-<code>--maxrregcount</code> or per-kernel
-<code>__launch_bounds__(maxThreads, minBlocks)</code> targets
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><msub><mi>R</mi><mtext mathvariant="normal">SM</mtext></msub><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">minBlocks</mtext><mo>⋅</mo><msub><mi>N</mi><mi>T</mi></msub><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mn>65</mn><mo>,</mo><mn>536</mn><mo>÷</mo><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">minBlocks</mtext><mo>×</mo><mtext mathvariant="normal">threads</mtext><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\lfloor R_{\text{SM}} / (\text{minBlocks} \cdot N_T) \rfloor = 65,536 \div (\text{minBlocks} \times \text{threads})</annotation></semantics></math>
-registers/thread, verified spill-free via <code>-Xptxas -v</code>.</p>
+<p>At two CTAs per SM, a full wave on 148 SMs holds
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mtext mathvariant="normal">wave</mtext></msub><mo>=</mo><mn>2</mn><mo>×</mo><mn>148</mn><mo>=</mo><mn>296</mn></mrow><annotation encoding="application/x-tex">C_{\text{wave}}=2\times148=296</annotation></semantics></math>
+CTAs. How many slots will a grid of 1,000 CTAs leave empty? Three waves
+finish 888 CTAs. That leaves 112 for wave four, filling 37.8% of its
+slots. Even spread across as many SMs as possible, those CTAs leave 36
+SMs idle.</p>
+<p>For equal-duration CTAs, divide the grid size by the slots in
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>N</mi><mtext mathvariant="normal">waves</mtext></msub><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><msub><mi>N</mi><mtext mathvariant="normal">CTA</mtext></msub><mi>/</mi><msub><mi>C</mi><mtext mathvariant="normal">wave</mtext></msub><mo stretchy="false" form="postfix">⌉</mo></mrow><annotation encoding="application/x-tex">N_{\text{waves}}=\lceil N_{\text{CTA}}/C_{\text{wave}}\rceil</annotation></semantics></math>
+waves. Here
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>η</mi><mtext mathvariant="normal">wave</mtext></msub><mo>=</mo><mn>1000</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>4</mn><mo>×</mo><mn>296</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>84.5</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">\eta_{\text{wave}}=1000/(4\times296)=84.5\%</annotation></semantics></math>.
+Moving just past a boundary can lower this fraction. At 1,190 CTAs only
+six enter wave five, giving 80.4% overall. At 1,332 CTAs the last wave
+is half full (Quick Drill <a href="#ch11:p04">3</a>).</p>
+<p>If registers limit residency, inspect the per-thread fragments in
+CuTe Python. <a href="ch08.html#ch07:warp-spec">Specialized warps</a> can also
+redistribute registers. In CUDA C++, a target of <code>minBlocks</code>
+blocks of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>N</mi><mi>T</mi></msub><annotation encoding="application/x-tex">N_T</annotation></semantics></math>
+threads gives a raw budget of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>65</mn><mo>,</mo><mn>536</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mrow><mi mathvariant="normal">m</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">n</mi><mi mathvariant="normal">B</mi><mi mathvariant="normal">l</mi><mi mathvariant="normal">o</mi><mi mathvariant="normal">c</mi><mi mathvariant="normal">k</mi><mi mathvariant="normal">s</mi></mrow><mo>×</mo><msub><mi>N</mi><mi>T</mi></msub><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">\lfloor65{,}536/(\mathrm{minBlocks}\times N_T)\rfloor</annotation></semantics></math>
+registers per thread before allocation rounding.</p>
+<p>You can express the target with
+<code>__launch_bounds__(maxThreads, minBlocks)</code> or experiment with
+a register cap. Check the actual count in <code>LaunchStats</code> and
+the spill report from <code>-Xptxas -v</code>. For CuTe, set
+<code>CUTE_DSL_KEEP=ptx,sass</code> and inspect local loads and stores
+(<code>LDL</code> and <code>STL</code>) in the hot loop.</p>
 <div id="ch11:p04" class="practice quickdrill">
 <div class="practice-title">
 <p><strong>Quick Drill 3 · ★★★</strong> “Raise occupancy from 25% to
@@ -1191,27 +1187,32 @@ alt="Dispatching a 3.2-microsecond kernel every 5 microseconds leaves a 1.8-micr
 every 5 microseconds leaves a 1.8-microsecond gap. The modeled idle
 share is 35.9% over 300 kernels.</figcaption>
 </figure>
-<p>Assuming 5 µs eager CPU launch dispatch (leaving the GPU idle 1.8 µs
-after each 3.2 µs kernel) versus 1.5 µs per-node overhead inside a CUDA
-Graph,
+<p>A 3.2 µs kernel finishes 1.8 µs before the next launch if the host
+dispatches every 5 µs. Suppose graph replay reduces the per-node cost to
+1.5 µs. The GPU then takes longer to run a kernel than to receive the
+next one, so the gap disappears.</p>
+<p>For
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>N</mi><annotation encoding="application/x-tex">N</annotation></semantics></math>
-identical kernels launch at period
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mi>k</mi></msub><mo>,</mo><msub><mi>t</mi><mtext mathvariant="normal">launch</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">P = \max(t_k, t_{\text{launch}})</annotation></semantics></math>
-for total time
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>T</mi><mtext mathvariant="normal">step</mtext></msub><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mi>N</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mi>P</mi><mo>+</mo><msub><mi>t</mi><mi>k</mi></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">graph</mtext></msub></mrow><annotation encoding="application/x-tex">T_{\text{step}} = (N - 1) P + t_k + t_{\text{graph}}</annotation></semantics></math>
-and GPU idle fraction
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>f</mi><mtext mathvariant="normal">idle</mtext></msub><mo>=</mo><mn>1</mn><mo>−</mo><mfrac><mrow><mi>N</mi><msub><mi>t</mi><mi>k</mi></msub></mrow><msub><mi>T</mi><mtext mathvariant="normal">step</mtext></msub></mfrac></mrow><annotation encoding="application/x-tex">f_{\text{idle}} = 1 - \frac{N t_k}{T_{\text{step}}}</annotation></semantics></math>,
-while fusion cuts
+identical kernels the slower of dispatch and execution sets the period
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mi>k</mi></msub><mo>,</mo><msub><mi>t</mi><mtext mathvariant="normal">launch</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">P = \max(t_k, t_{\text{launch}})</annotation></semantics></math>.
+There are
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>−</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">N-1</annotation></semantics></math>
+intervals between starts. The last kernel then has to finish. Including
+the graph launch cost gives
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>T</mi><mtext mathvariant="normal">step</mtext></msub><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mi>N</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mi>P</mi><mo>+</mo><msub><mi>t</mi><mi>k</mi></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">graph</mtext></msub></mrow><annotation encoding="application/x-tex">T_{\text{step}} = (N - 1) P + t_k + t_{\text{graph}}</annotation></semantics></math>.
+The GPU works for
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><msub><mi>t</mi><mi>k</mi></msub></mrow><annotation encoding="application/x-tex">N t_k</annotation></semantics></math>,
+leaving an idle fraction
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>f</mi><mtext mathvariant="normal">idle</mtext></msub><mo>=</mo><mn>1</mn><mo>−</mo><mfrac><mrow><mi>N</mi><msub><mi>t</mi><mi>k</mi></msub></mrow><msub><mi>T</mi><mtext mathvariant="normal">step</mtext></msub></mfrac></mrow><annotation encoding="application/x-tex">f_{\text{idle}} = 1 - \frac{N t_k}{T_{\text{step}}}</annotation></semantics></math>.
+Fusion changes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>N</mi><annotation encoding="application/x-tex">N</annotation></semantics></math>
-directly (Practice <a href="#ch11:p02">5</a>). For kernel F (SM 9%, DRAM
-74%, 250 µs, 4.0 sectors/req, top stall <code>long_scoreboard</code>),
-duration
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>&gt;</mo><mn>10</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs</mtext></mrow></mrow><annotation encoding="application/x-tex">&gt; 10\text{ µs}</annotation></semantics></math>
-skips step 1,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">DRAM</mtext><mo>=</mo><mn>74</mn><mi>%</mi><mo>≥</mo><mn>60</mn><mi>%</mi><mo>&gt;</mo><mn>9</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">\text{DRAM} = 74\% \ge 60\% &gt; 9\%</annotation></semantics></math>
-classifies it as memory-bound, and ideal 4.0 sectors/req points to byte
-reduction (fusion, compression, lower precision) rather than index
-remapping:</p>
+itself (Practice <a href="#ch11:p02">5</a>).</p>
+<p>For a longer kernel, try F with 9% SM throughput, 74% DRAM throughput
+and <code>long_scoreboard</code> as its top stall. At 250 µs it skips
+step 1. Its high DRAM use points to memory traffic, and its four sectors
+per request already pack the scalar FP32 loads perfectly. Try reducing
+the bytes transferred through fusion, compression or lower
+precision.</p>
 <div class="tablewrap" data-widths="0,0,0,0,0,0,0,34">
 <table>
 <colgroup>
@@ -1292,35 +1293,33 @@ mapping)</td>
 </tbody>
 </table>
 </div>
-<p>Secondary metrics separate same-quadrant kernels: memory-bound A
-(ideal 4.0 sectors/req) needs fewer bytes whereas D (16 sectors/req =
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">4\times</annotation></semantics></math>
-excess traffic) needs coalesced indexing, and low-throughput B (900 µs,
-latency-bound) separates from C (3.2 µs, launch-bound) by duration. On
-section <a href="#ch11:b300">11.1</a>’s B300 <code>ncu</code> captures
-at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><msup><mn>2</mn><mn>24</mn></msup></mrow><annotation encoding="application/x-tex">N = 2^{24}</annotation></semantics></math>
-(<code>labs/ch11_evidence/ch11_cute_nsys_ncu_b300.log</code>),
-<code>get_x_aos_kernel</code> reports <code>12</code> load
-sectors/request
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3.54</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> TB/s</mtext></mrow></mrow><annotation encoding="application/x-tex">3.54\text{ TB/s}</annotation></semantics></math>
-DRAM,
+<p>Compare A and D. Both keep DRAM busy. A already packs a warp’s FP32
+loads into four sectors. D requests sixteen, so changing the lane
+mapping could cut its sector count by a factor of four. Now compare B
+and C. At 900 µs, B is worth inspecting for load dependencies. For C,
+check the timeline for gaps around its 3.2 µs launch.</p>
+<p>Here is a <a href="#ch11:b300">B300 example</a> where the faster
+kernel uses less bandwidth. At
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><msup><mn>2</mn><mn>24</mn></msup></mrow><annotation encoding="application/x-tex">N = 2^{24}</annotation></semantics></math>,
+<code>get_x_aos_kernel</code> requests 12 sectors per load, reaches
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3.54</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> TB/s</mtext></mrow></mrow><annotation encoding="application/x-tex">3.54\text{ TB/s}</annotation></semantics></math>
+and spends
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>70.37</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs</mtext></mrow></mrow><annotation encoding="application/x-tex">70.37\text{ µs}</annotation></semantics></math>
+in the profile. <code>long_scoreboard</code> accounts for
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>74.2</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">74.2\%</annotation></semantics></math>
-<code>long_scoreboard</code> stall) whereas
-<code>get_x_soa_kernel</code> drops to the ideal <code>4</code> load
-sectors/request
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.54</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> TB/s</mtext></mrow></mrow><annotation encoding="application/x-tex">1.54\text{ TB/s}</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>60.70</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs</mtext></mrow></mrow><annotation encoding="application/x-tex">60.70\text{ µs}</annotation></semantics></math>
-vs. <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>70.37</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs</mtext></mrow></mrow><annotation encoding="application/x-tex">70.37\text{ µs}</annotation></semantics></math>),
-while <code>sum_block_tree_kernel</code> hits
+of stalls. The same field in <code>get_x_soa_kernel</code> needs just
+four sectors. Bandwidth falls to
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.54</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> TB/s</mtext></mrow></mrow><annotation encoding="application/x-tex">1.54\text{ TB/s}</annotation></semantics></math>
+and the kernel finishes in
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>60.70</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs</mtext></mrow></mrow><annotation encoding="application/x-tex">60.70\text{ µs}</annotation></semantics></math>.</p>
+<p>For <code>sum_block_tree_kernel</code> the same capture
+(<code>labs/ch11_evidence/ch11_cute_nsys_ncu_b300.log</code>) reports
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>82.56</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">82.56\%</annotation></semantics></math>
-Memory Throughput
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>86.03</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">86.03\%</annotation></semantics></math>
-L1/TEX) and
+Memory Throughput and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>76.03</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">76.03\%</annotation></semantics></math>
-SM Throughput—showing how <code>MemoryWorkloadAnalysis</code> and
-<code>L1/TEX</code> refine the two-number <code>SpeedOfLight</code>
-screen.</p>
+SM Throughput. Open <code>MemoryWorkloadAnalysis</code> to see which
+level is busy. L1/TEX reaches
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>86.03</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">86.03\%</annotation></semantics></math>.</p>
 <div class="callout callout-info">
 <div class="callout-title">
 <p><strong>Testing a diagnosis</strong></p>
@@ -1392,43 +1391,48 @@ such as a barrier inside a branch or a wrong warp mask</td>
 </tbody>
 </table>
 </div>
-<p><code>racecheck</code> instruments access ordering rather than output
-values—because lucky warp schedules often pass visual output
-checks—flagging unordered shared-memory pairs: <strong>RAW</strong>
-(read-after-write, reading before the producer writes, as in sketch 2),
-<strong>WAR</strong> (write-after-read, overwriting before a consumer
-reads), and <strong>WAW</strong> (write-after-write, two racing
-writes):</p>
+<p>The second example can produce correct output whenever the
+neighboring thread happens to write first. <code>racecheck</code> checks
+the ordering of shared-memory accesses, so it can expose the missing
+barrier even on a lucky run.</p>
+<ul>
+<li><strong>RAW</strong> (read after write). The reader needs a value
+the producer may still be writing.</li>
+<li><strong>WAR</strong> (write after read). A writer may overwrite a
+value before the reader has used it.</li>
+<li><strong>WAW</strong> (write after write). Two writers race to update
+the same location.</li>
+</ul>
 <div class="code-block">
 <div class="code-title">
 <p>sanitizer_cases.py · CuTe Python concept sketch (fixed versions
 verified on B300 in labs/ch11_cute_python_b300.py)</p>
 </div>
-<div class="sourceCode" id="cb86"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb86-1"><a href="#cb86-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass, cutlass.cute <span class="im">as</span> cute, cutlass.memory <span class="im">as</span> cmem</span>
-<span id="cb86-2"><a href="#cb86-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb86-3"><a href="#cb86-3" aria-hidden="true" tabindex="-1"></a><span class="co"># (1) memcheck: the guard is missing. With n=1000 and 256 threads per CTA, 24 threads read/write past the end (trapping on the load first).</span></span>
-<span id="cb86-4"><a href="#cb86-4" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb86-5"><a href="#cb86-5" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> scale_kernel(gX: cute.Tensor, n: cutlass.Int32):</span>
-<span id="cb86-6"><a href="#cb86-6" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb86-7"><a href="#cb86-7" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb86-8"><a href="#cb86-8" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
-<span id="cb86-9"><a href="#cb86-9" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
-<span id="cb86-10"><a href="#cb86-10" aria-hidden="true" tabindex="-1"></a>    <span class="co"># if i &lt; n:                                    # &lt;- guard is missing</span></span>
-<span id="cb86-11"><a href="#cb86-11" aria-hidden="true" tabindex="-1"></a>    gX[i] <span class="op">=</span> gX[i] <span class="op">*</span> cutlass.Float32(<span class="fl">2.0</span>)</span>
-<span id="cb86-12"><a href="#cb86-12" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb86-13"><a href="#cb86-13" aria-hidden="true" tabindex="-1"></a><span class="co"># (2) racecheck: no barrier between the write and the read (RAW hazard)</span></span>
-<span id="cb86-14"><a href="#cb86-14" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb86-15"><a href="#cb86-15" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> shift_kernel(gIn: cute.Tensor, gOut: cute.Tensor):</span>
-<span id="cb86-16"><a href="#cb86-16" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb86-17"><a href="#cb86-17" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cmem.SmemAllocator()</span>
-<span id="cb86-18"><a href="#cb86-18" aria-hidden="true" tabindex="-1"></a>    s <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout(<span class="dv">256</span>), byte_alignment<span class="op">=</span><span class="dv">16</span>)</span>
-<span id="cb86-19"><a href="#cb86-19" aria-hidden="true" tabindex="-1"></a>    s[tidx] <span class="op">=</span> gIn[tidx]                            <span class="co"># write</span></span>
-<span id="cb86-20"><a href="#cb86-20" aria-hidden="true" tabindex="-1"></a>    <span class="co"># cute.arch.sync_threads()                     # &lt;- missing: reads a slot written by another thread</span></span>
-<span id="cb86-21"><a href="#cb86-21" aria-hidden="true" tabindex="-1"></a>    gOut[tidx] <span class="op">=</span> s[(tidx <span class="op">+</span> <span class="dv">1</span>) <span class="op">%</span> <span class="dv">256</span>]               <span class="co"># read: depends on neighbor thread&#39;s write</span></span>
-<span id="cb86-22"><a href="#cb86-22" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb86-23"><a href="#cb86-23" aria-hidden="true" tabindex="-1"></a><span class="co"># (3) initcheck: an uninitialized torch.empty buffer is accumulated with += without being cleared first</span></span>
-<span id="cb86-24"><a href="#cb86-24" aria-hidden="true" tabindex="-1"></a><span class="co">#     acc = torch.empty((rows,), dtype=torch.float32, device=&quot;cuda&quot;)   # acc.zero_() is missing</span></span></code></pre></div>
+<div class="sourceCode" id="cb100"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb100-1"><a href="#cb100-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass, cutlass.cute <span class="im">as</span> cute, cutlass.memory <span class="im">as</span> cmem</span>
+<span id="cb100-2"><a href="#cb100-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb100-3"><a href="#cb100-3" aria-hidden="true" tabindex="-1"></a><span class="co"># (1) memcheck: the guard is missing. With n=1000 and 256 threads per CTA, 24 threads read/write past the end (trapping on the load first).</span></span>
+<span id="cb100-4"><a href="#cb100-4" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb100-5"><a href="#cb100-5" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> scale_kernel(gX: cute.Tensor, n: cutlass.Int32):</span>
+<span id="cb100-6"><a href="#cb100-6" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb100-7"><a href="#cb100-7" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb100-8"><a href="#cb100-8" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
+<span id="cb100-9"><a href="#cb100-9" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
+<span id="cb100-10"><a href="#cb100-10" aria-hidden="true" tabindex="-1"></a>    <span class="co"># if i &lt; n:                                    # &lt;- guard is missing</span></span>
+<span id="cb100-11"><a href="#cb100-11" aria-hidden="true" tabindex="-1"></a>    gX[i] <span class="op">=</span> gX[i] <span class="op">*</span> cutlass.Float32(<span class="fl">2.0</span>)</span>
+<span id="cb100-12"><a href="#cb100-12" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb100-13"><a href="#cb100-13" aria-hidden="true" tabindex="-1"></a><span class="co"># (2) racecheck: no barrier between the write and the read (RAW hazard)</span></span>
+<span id="cb100-14"><a href="#cb100-14" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb100-15"><a href="#cb100-15" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> shift_kernel(gIn: cute.Tensor, gOut: cute.Tensor):</span>
+<span id="cb100-16"><a href="#cb100-16" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb100-17"><a href="#cb100-17" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cmem.SmemAllocator()</span>
+<span id="cb100-18"><a href="#cb100-18" aria-hidden="true" tabindex="-1"></a>    s <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout(<span class="dv">256</span>), byte_alignment<span class="op">=</span><span class="dv">16</span>)</span>
+<span id="cb100-19"><a href="#cb100-19" aria-hidden="true" tabindex="-1"></a>    s[tidx] <span class="op">=</span> gIn[tidx]                            <span class="co"># write</span></span>
+<span id="cb100-20"><a href="#cb100-20" aria-hidden="true" tabindex="-1"></a>    <span class="co"># cute.arch.sync_threads()                     # &lt;- missing: reads a slot written by another thread</span></span>
+<span id="cb100-21"><a href="#cb100-21" aria-hidden="true" tabindex="-1"></a>    gOut[tidx] <span class="op">=</span> s[(tidx <span class="op">+</span> <span class="dv">1</span>) <span class="op">%</span> <span class="dv">256</span>]               <span class="co"># read: depends on neighbor thread&#39;s write</span></span>
+<span id="cb100-22"><a href="#cb100-22" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb100-23"><a href="#cb100-23" aria-hidden="true" tabindex="-1"></a><span class="co"># (3) initcheck: an uninitialized torch.empty buffer is accumulated with += without being cleared first</span></span>
+<span id="cb100-24"><a href="#cb100-24" aria-hidden="true" tabindex="-1"></a><span class="co">#     acc = torch.empty((rows,), dtype=torch.float32, device=&quot;cuda&quot;)   # acc.zero_() is missing</span></span></code></pre></div>
 </div>
 <p>For PyTorch, use <code>--target-processes all</code> to include child
 processes and set <code>PYTORCH_NO_CUDA_MEMORY_CACHING=1</code>. With
@@ -1462,23 +1466,26 @@ $ PYTORCH_NO_CUDA_MEMORY_CACHING=1 compute-sanitizer --target-processes all \
 scale_fixed n=1000: 0 of 1000 elements != 2.0 -&gt; PASS
 ========= ERROR SUMMARY: 0 errors</code></pre>
 </div>
-<p>Without <code>memcheck</code> (or without
-<code>PYTORCH_NO_CUDA_MEMORY_CACHING=1</code>), <code>scale_bug</code>
-prints <code>PASS</code>; mismatched checkers also report 0
-(<code>racecheck</code> on <code>scale_bug</code>). Follow three
-operational rules (implemented in
-<code>labs/ch11_ncu_profile_playbook.sh sanitize</code>):</p>
+<p>The first bad thread is 232 in block 3. Its index is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mo>×</mo><mn>256</mn><mo>+</mo><mn>232</mn><mo>=</mo><mn>1</mn><mo>,</mo><mn>000</mn></mrow><annotation encoding="application/x-tex">3\times256+232=1{,}000</annotation></semantics></math>,
+one past the last valid index. The output check only inspects elements 0
+through 999, so <code>scale_bug</code> can print <code>PASS</code> even
+with all 24 invalid reads. In this run, omitting
+<code>PYTORCH_NO_CUDA_MEMORY_CACHING=1</code> hid the error. Using
+<code>racecheck</code> also gave zero reports because the invalid read
+was in global memory.</p>
+<p>The script <code>labs/ch11_ncu_profile_playbook.sh sanitize</code>
+uses three checks.</p>
 <ol type="1">
-<li><p>Triage <code>memcheck</code> before <code>racecheck</code> or
-<code>synccheck</code>, since OOB writes corrupt downstream
-reports.</p></li>
-<li><p>Exercise production template instantiations and partial tail
-tiles, not only aligned power-of-two shapes.</p></li>
-<li><p>Pass <code>--error-exitcode 1</code> (default is 0, letting CI
-pass despite detected errors) and archive the summary; treat a clean run
-as path-specific evidence rather than a schedule-universal proof, and
-log GPU-less CI runs as <em>skipped</em>, never
-<em>passed</em>.</p></li>
+<li><p>Run <code>memcheck</code> first. An out-of-bounds write can make
+later reports from <code>racecheck</code> or <code>synccheck</code> hard
+to interpret.</p></li>
+<li><p>Test the template configurations you ship. Include sizes that
+leave the final tile partly full.</p></li>
+<li><p>Set <code>--error-exitcode 1</code> so CI fails when the tool
+finds an error. The default is 0. Save the summary, and mark GPU tests
+as <em>skipped</em> if no GPU was available. A clean run covers only the
+paths and schedules it exercised.</p></li>
 </ol>
 </section>
 <section id="ch11:numerics" class="level2">
@@ -1624,39 +1631,41 @@ distinguishes a known bad accumulator from the intended one.</p>
 </section>
 <section id="ch11:ulp-measuring-error-as-a-distance-in" class="level3">
 <h3>6.2 ULP: Measuring error as a distance in bits</h3>
-<p>One <strong>ULP</strong> (unit in the last place) is the spacing
-between adjacent representable floats, measured as the integer distance
-between IEEE 754 bit patterns after mapping signed-magnitude negatives
-onto a monotonic line (so
+<p>Starting at FP32
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>1.0</mn><annotation encoding="application/x-tex">1.0</annotation></semantics></math>
+(<code>0x3F800000</code>), step to the next larger float
+(<code>0x3F800001</code>). The gap is one <strong>ULP</strong>, or unit
+in the last place. Four steps take you to <code>0x3F800004</code>. To
+count steps across negative and positive numbers, first map the IEEE 754
+bit patterns to integers in numerical order, assigning
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>−</mi><mn>0.0</mn></mrow><annotation encoding="application/x-tex">-0.0</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>+</mi><mn>0.0</mn></mrow><annotation encoding="application/x-tex">+0.0</annotation></semantics></math>
-are 0 ULP apart): in FP32, <code>0x3F800001</code> and
-<code>0x3F800004</code> sit 1 and 4 ULP above
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>1.0</mn><annotation encoding="application/x-tex">1.0</annotation></semantics></math>
-(<code>0x3F800000</code>). Because 1 ULP stays fixed at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mn>2</mn><mrow><mi>−</mi><mn>23</mn></mrow></msup><mo>≈</mo><mn>1.2</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>7</mn></mrow></msup></mrow><annotation encoding="application/x-tex">2^{-23} \approx 1.2 \times 10^{-7}</annotation></semantics></math>
-across
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>1</mn><mo>,</mo><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">[1, 2)</annotation></semantics></math>,
-its relative size halves from
+the same integer.</p>
+<p>Across
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>1</mn><mo>,</mo><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">[1,2)</annotation></semantics></math>
+each FP32 step is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mn>2</mn><mrow><mi>−</mi><mn>23</mn></mrow></msup><mo>≈</mo><mn>1.2</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>7</mn></mrow></msup></mrow><annotation encoding="application/x-tex">2^{-23} \approx 1.2 \times 10^{-7}</annotation></semantics></math>.
+Relative to the number itself, the step shrinks from
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.2</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>7</mn></mrow></msup></mrow><annotation encoding="application/x-tex">1.2 \times 10^{-7}</annotation></semantics></math>
 at 1.0 to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>6</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>8</mn></mrow></msup></mrow><annotation encoding="application/x-tex">6 \times 10^{-8}</annotation></semantics></math>
-just below 2.0 before doubling back to
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.2</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>7</mn></mrow></msup></mrow><annotation encoding="application/x-tex">1.2 \times 10^{-7}</annotation></semantics></math>
-at 2.0.</p>
-<p>Benign FMA grouping or warp-shuffle reordering without cancellation
-typically shifts results by 1–2 ULP, whereas catastrophic cancellation
-on <code>[1e8, 1, -1e8]</code>—where FP32 spacing near <code>1e8</code>
-is 8, rounding <code>1e8 + 1</code> to <code>1e8</code> so
-<code>(1e8 + 1) - 1e8</code> yields 0 instead of 1—separates the two
-orders by 1,065,353,216 ULP, and permuting 20,000 terms in section <a
-href="#ch11:reproduce-it-yourself">7.1</a> spans 97 ULP. Gate long
-reductions with section <a
-href="#ch11:where-the-tolerance-for-each-dtype-c">6.1</a>’s relative
-tolerance (never a fixed ULP cap), investigate every NaN/Inf mismatch,
-and treat run-to-run bit drift on identical inputs as a determinism
-issue (section <a href="#ch11:determinism">7</a>).</p>
+just below 2.0. At 2.0 the spacing doubles, bringing the relative step
+back to
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.2</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>7</mn></mrow></msup></mrow><annotation encoding="application/x-tex">1.2 \times 10^{-7}</annotation></semantics></math>.</p>
+<p>A change in FMA grouping or warp-shuffle order may move the answer by
+just 1–2 ULP when there is little cancellation. Try summing
+<code>[1e8, 1, -1e8]</code> in FP32. The spacing at <code>1e8</code> is
+8, so adding 1 leaves the first term unchanged. Subtracting
+<code>1e8</code> then gives zero. Cancel the large terms first and you
+get 1. The distance between 0 and 1 is 1,065,353,216 ULP.</p>
+<p>Even the <a href="#ch11:reproduce-it-yourself">20,000-term
+experiment</a> spans 97 ULP. For long reductions choose a <a
+href="#ch11:where-the-tolerance-for-each-dtype-c">tolerance based on the
+accumulation</a> and investigate any mismatch in NaNs or infinities. If
+identical runs give different bits, check <a
+href="#ch11:determinism">determinism</a> even when both results pass the
+tolerance test.</p>
 <div id="ch11:p05" class="practice quickdrill">
 <div class="practice-title">
 <p><strong>Quick Drill 4 · ★★★</strong> The passing test hid a bug:
@@ -1760,13 +1769,13 @@ applies to the relative L2 norm of a nonzero reference. An elementwise
 <div class="code-title">
 <p>Tolerance check (concept sketch)</p>
 </div>
-<div class="sourceCode" id="cb88"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb88-1"><a href="#cb88-1" aria-hidden="true" tabindex="-1"></a>K <span class="op">=</span> <span class="dv">4096</span></span>
-<span id="cb88-2"><a href="#cb88-2" aria-hidden="true" tabindex="-1"></a>U_BF16, U_FP32 <span class="op">=</span> <span class="fl">2.0</span> <span class="op">**</span> <span class="op">-</span><span class="dv">8</span>, <span class="fl">2.0</span> <span class="op">**</span> <span class="op">-</span><span class="dv">24</span></span>
-<span id="cb88-3"><a href="#cb88-3" aria-hidden="true" tabindex="-1"></a>rtol <span class="op">=</span> <span class="dv">2</span> <span class="op">*</span> (U_BF16 <span class="op">+</span> K <span class="op">**</span> <span class="fl">0.5</span> <span class="op">*</span> U_FP32)          <span class="co"># = 0.00782: output rounding + typical FP32 accumulation error</span></span>
-<span id="cb88-4"><a href="#cb88-4" aria-hidden="true" tabindex="-1"></a>rel_l2 <span class="op">=</span> np.linalg.norm(out.astype(np.float64) <span class="op">-</span> ref) <span class="op">/</span> np.linalg.norm(ref)</span>
-<span id="cb88-5"><a href="#cb88-5" aria-hidden="true" tabindex="-1"></a><span class="cf">assert</span> rel_l2 <span class="op">&lt;</span> rtol, <span class="ss">f&quot;relative_L2 </span><span class="sc">{</span>rel_l2<span class="sc">:.4g}</span><span class="ss"> &gt; </span><span class="sc">{</span>rtol<span class="sc">:.4g}</span><span class="ss">&quot;</span></span>
-<span id="cb88-6"><a href="#cb88-6" aria-hidden="true" tabindex="-1"></a><span class="cf">assert</span> np.isfinite(out.astype(np.float32)).<span class="bu">all</span>()       <span class="co"># check NaN and Inf separately from the error</span></span></code></pre></div>
+<div class="sourceCode" id="cb102"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb102-1"><a href="#cb102-1" aria-hidden="true" tabindex="-1"></a>K <span class="op">=</span> <span class="dv">4096</span></span>
+<span id="cb102-2"><a href="#cb102-2" aria-hidden="true" tabindex="-1"></a>U_BF16, U_FP32 <span class="op">=</span> <span class="fl">2.0</span> <span class="op">**</span> <span class="op">-</span><span class="dv">8</span>, <span class="fl">2.0</span> <span class="op">**</span> <span class="op">-</span><span class="dv">24</span></span>
+<span id="cb102-3"><a href="#cb102-3" aria-hidden="true" tabindex="-1"></a>rtol <span class="op">=</span> <span class="dv">2</span> <span class="op">*</span> (U_BF16 <span class="op">+</span> K <span class="op">**</span> <span class="fl">0.5</span> <span class="op">*</span> U_FP32)          <span class="co"># = 0.00782: output rounding + typical FP32 accumulation error</span></span>
+<span id="cb102-4"><a href="#cb102-4" aria-hidden="true" tabindex="-1"></a>rel_l2 <span class="op">=</span> np.linalg.norm(out.astype(np.float64) <span class="op">-</span> ref) <span class="op">/</span> np.linalg.norm(ref)</span>
+<span id="cb102-5"><a href="#cb102-5" aria-hidden="true" tabindex="-1"></a><span class="cf">assert</span> rel_l2 <span class="op">&lt;</span> rtol, <span class="ss">f&quot;relative_L2 </span><span class="sc">{</span>rel_l2<span class="sc">:.4g}</span><span class="ss"> &gt; </span><span class="sc">{</span>rtol<span class="sc">:.4g}</span><span class="ss">&quot;</span></span>
+<span id="cb102-6"><a href="#cb102-6" aria-hidden="true" tabindex="-1"></a><span class="cf">assert</span> np.isfinite(out.astype(np.float32)).<span class="bu">all</span>()       <span class="co"># check NaN and Inf separately from the error</span></span></code></pre></div>
 </div>
 <p><strong>(e)</strong> The exponent of 1.0 is 0, so one ULP is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mrow><mi>−</mi><mn>23</mn></mrow></msup><annotation encoding="application/x-tex">2^{-23}</annotation></semantics></math>
@@ -1821,28 +1830,33 @@ meets a tie and rounds back to 16,777,216; in
 is a float and the sum is exact, 16,777,218. The HTML edition animates
 the steps.</figcaption>
 </figure>
-<p>Five sources account for most GPU nondeterminism: (1) arrival-ordered
-float atomics (<code>cute.arch.atomic_add</code>, PyTorch
-<code>scatter_add_</code>, <code>index_add_</code>); (2) cross-CTA
-reductions such as
+<p>If a repeat run changes the result, first replay the same inputs and
+random generator states. Then trace the order in which partial sums
+meet.</p>
+<ul>
+<li>Within one GPU, inspect floating-point atomics such as
+<code>scatter_add_</code> and <code>index_add_</code>,
 split-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
-GEMM or attention backward
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mi>Q</mi></mrow><annotation encoding="application/x-tex">dQ</annotation></semantics></math>
-accumulation (<a href="ch11.html#ch09">Chapter 11</a>); (3) runtime library
-algorithm/workspace selection in cuBLAS and cuDNN (especially
-<code>cudnn.benchmark = True</code>); (4) NCCL ring versus tree
-reduction topologies (<a href="ch14.html#ch12">Chapter 14</a>); and (5) unseeded
-RNGs. Record the hardware, driver and build with each bitwise test.
-Recheck after changing any of them.</p>
+GEMM and <a href="ch11.html#ch09">attention backward</a> updates to
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mi>Q</mi></mrow><annotation encoding="application/x-tex">dQ</annotation></semantics></math>.</li>
+<li>Across GPUs, a <a href="ch14.html#ch12">ring and a tree</a> can add the same
+terms in different orders.</li>
+<li>If results change between program launches, check workspace
+availability and algorithm selection in cuBLAS and cuDNN, especially
+when <code>cudnn.benchmark = True</code>.</li>
+</ul>
+<p>Record the hardware, driver and build with each bitwise test. Recheck
+after changing any of them.</p>
 <section id="ch11:reproduce-it-yourself" class="level3">
 <h3>7.1 Reproduce it yourself</h3>
-<p>Summing 20,000 log-scaled random FP32 values (seed 0) across 30
-random permutations—modeling <code>cute.arch.atomic_add</code> arrival
-order—produced 25 distinct results spanning 97 ULP
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>≈</mo><mn>7.8</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>6</mn></mrow></msup></mrow><annotation encoding="application/x-tex">\approx 7.8 \times 10^{-6}</annotation></semantics></math>
-relative error vs. <code>float64</code>), whereas a fixed pairwise tree
-returned identical bits every call at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>≈</mo><mn>8.2</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>8</mn></mrow></msup></mrow><annotation encoding="application/x-tex">\approx 8.2 \times 10^{-8}</annotation></semantics></math>
+<p>To model different arrival orders for
+<code>cute.arch.atomic_add</code>, generate 20,000 log-scaled random
+FP32 values with seed 0. Keep those values fixed and sum them in 30
+random orders. We got 25 distinct results spanning 97 ULP, with about
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>7.8</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>6</mn></mrow></msup></mrow><annotation encoding="application/x-tex">7.8 \times 10^{-6}</annotation></semantics></math>
+relative error against <code>float64</code>. Repeating the same pairwise
+tree gave identical bits on every call and about
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8.2</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>8</mn></mrow></msup></mrow><annotation encoding="application/x-tex">8.2 \times 10^{-8}</annotation></semantics></math>
 relative error. The tree fixes the grouping within a block. Its second
 stage must also combine block results in a fixed order.</p>
 <div class="code-block">
@@ -1850,40 +1864,40 @@ stage must also combine block results in a fixed order.</p>
 <p>reduce_det.py · CuTe Python (verified on B300 in
 labs/ch11_cute_python_b300.py)</p>
 </div>
-<div class="sourceCode" id="cb89"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb89-1"><a href="#cb89-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass, cutlass.cute <span class="im">as</span> cute, cutlass.memory <span class="im">as</span> cmem</span>
-<span id="cb89-2"><a href="#cb89-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb89-3"><a href="#cb89-3" aria-hidden="true" tabindex="-1"></a><span class="co"># (A) Non-deterministic: every thread calls float atomic_add on the same address. Arrival order varies per run.</span></span>
-<span id="cb89-4"><a href="#cb89-4" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb89-5"><a href="#cb89-5" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> sum_atomic_kernel(gX: cute.Tensor, gOut: cute.Tensor, n: cutlass.Int32):</span>
-<span id="cb89-6"><a href="#cb89-6" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb89-7"><a href="#cb89-7" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb89-8"><a href="#cb89-8" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
-<span id="cb89-9"><a href="#cb89-9" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
-<span id="cb89-10"><a href="#cb89-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
-<span id="cb89-11"><a href="#cb89-11" aria-hidden="true" tabindex="-1"></a>        cute.arch.atomic_add(gOut.iterator, gX[i])</span>
-<span id="cb89-12"><a href="#cb89-12" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb89-13"><a href="#cb89-13" aria-hidden="true" tabindex="-1"></a><span class="co"># (B) Deterministic: each CTA reduces in a fixed tree order and writes its result to gPartial[bidx].</span></span>
-<span id="cb89-14"><a href="#cb89-14" aria-hidden="true" tabindex="-1"></a><span class="co">#     Stage 2 sums gPartial in the same fixed order, so identical inputs always produce identical bits.</span></span>
-<span id="cb89-15"><a href="#cb89-15" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb89-16"><a href="#cb89-16" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> sum_block_tree_kernel(gX: cute.Tensor, gPartial: cute.Tensor, n: cutlass.Int32):</span>
-<span id="cb89-17"><a href="#cb89-17" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb89-18"><a href="#cb89-18" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb89-19"><a href="#cb89-19" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cmem.SmemAllocator()</span>
-<span id="cb89-20"><a href="#cb89-20" aria-hidden="true" tabindex="-1"></a>    s <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout(<span class="dv">256</span>), byte_alignment<span class="op">=</span><span class="dv">16</span>)</span>
-<span id="cb89-21"><a href="#cb89-21" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> <span class="dv">256</span> <span class="op">+</span> tidx</span>
-<span id="cb89-22"><a href="#cb89-22" aria-hidden="true" tabindex="-1"></a>    s[tidx] <span class="op">=</span> gX[i] <span class="cf">if</span> i <span class="op">&lt;</span> n <span class="cf">else</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
-<span id="cb89-23"><a href="#cb89-23" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
-<span id="cb89-24"><a href="#cb89-24" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> step <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):             <span class="co"># fixed pairwise order: 128, 64, ..., 1</span></span>
-<span id="cb89-25"><a href="#cb89-25" aria-hidden="true" tabindex="-1"></a>        off <span class="op">=</span> <span class="dv">128</span> <span class="op">&gt;&gt;</span> step</span>
-<span id="cb89-26"><a href="#cb89-26" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> tidx <span class="op">&lt;</span> off:</span>
-<span id="cb89-27"><a href="#cb89-27" aria-hidden="true" tabindex="-1"></a>            s[tidx] <span class="op">=</span> s[tidx] <span class="op">+</span> s[tidx <span class="op">+</span> off]</span>
-<span id="cb89-28"><a href="#cb89-28" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()</span>
-<span id="cb89-29"><a href="#cb89-29" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb89-30"><a href="#cb89-30" aria-hidden="true" tabindex="-1"></a>        gPartial[bidx] <span class="op">=</span> s[<span class="dv">0</span>]                           <span class="co"># no atomic: each CTA writes its own slot</span></span>
-<span id="cb89-31"><a href="#cb89-31" aria-hidden="true" tabindex="-1"></a><span class="co"># Run stage 2 (on the host or in a second kernel) in a fixed order too.</span></span>
-<span id="cb89-32"><a href="#cb89-32" aria-hidden="true" tabindex="-1"></a><span class="co"># Note: forcing an order with a semaphore can hang when it conflicts with the CTA schedule.</span></span>
-<span id="cb89-33"><a href="#cb89-33" aria-hidden="true" tabindex="-1"></a><span class="co">#       Do not invent a global spin order without a forward progress argument.</span></span></code></pre></div>
+<div class="sourceCode" id="cb103"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb103-1"><a href="#cb103-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass, cutlass.cute <span class="im">as</span> cute, cutlass.memory <span class="im">as</span> cmem</span>
+<span id="cb103-2"><a href="#cb103-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb103-3"><a href="#cb103-3" aria-hidden="true" tabindex="-1"></a><span class="co"># (A) Non-deterministic: every thread calls float atomic_add on the same address. Arrival order varies per run.</span></span>
+<span id="cb103-4"><a href="#cb103-4" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb103-5"><a href="#cb103-5" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> sum_atomic_kernel(gX: cute.Tensor, gOut: cute.Tensor, n: cutlass.Int32):</span>
+<span id="cb103-6"><a href="#cb103-6" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb103-7"><a href="#cb103-7" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb103-8"><a href="#cb103-8" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
+<span id="cb103-9"><a href="#cb103-9" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
+<span id="cb103-10"><a href="#cb103-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
+<span id="cb103-11"><a href="#cb103-11" aria-hidden="true" tabindex="-1"></a>        cute.arch.atomic_add(gOut.iterator, gX[i])</span>
+<span id="cb103-12"><a href="#cb103-12" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb103-13"><a href="#cb103-13" aria-hidden="true" tabindex="-1"></a><span class="co"># (B) Deterministic: each CTA reduces in a fixed tree order and writes its result to gPartial[bidx].</span></span>
+<span id="cb103-14"><a href="#cb103-14" aria-hidden="true" tabindex="-1"></a><span class="co">#     Stage 2 sums gPartial in the same fixed order, so identical inputs always produce identical bits.</span></span>
+<span id="cb103-15"><a href="#cb103-15" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb103-16"><a href="#cb103-16" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> sum_block_tree_kernel(gX: cute.Tensor, gPartial: cute.Tensor, n: cutlass.Int32):</span>
+<span id="cb103-17"><a href="#cb103-17" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb103-18"><a href="#cb103-18" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb103-19"><a href="#cb103-19" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cmem.SmemAllocator()</span>
+<span id="cb103-20"><a href="#cb103-20" aria-hidden="true" tabindex="-1"></a>    s <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout(<span class="dv">256</span>), byte_alignment<span class="op">=</span><span class="dv">16</span>)</span>
+<span id="cb103-21"><a href="#cb103-21" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> <span class="dv">256</span> <span class="op">+</span> tidx</span>
+<span id="cb103-22"><a href="#cb103-22" aria-hidden="true" tabindex="-1"></a>    s[tidx] <span class="op">=</span> gX[i] <span class="cf">if</span> i <span class="op">&lt;</span> n <span class="cf">else</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
+<span id="cb103-23"><a href="#cb103-23" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
+<span id="cb103-24"><a href="#cb103-24" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> step <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):             <span class="co"># fixed pairwise order: 128, 64, ..., 1</span></span>
+<span id="cb103-25"><a href="#cb103-25" aria-hidden="true" tabindex="-1"></a>        off <span class="op">=</span> <span class="dv">128</span> <span class="op">&gt;&gt;</span> step</span>
+<span id="cb103-26"><a href="#cb103-26" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> tidx <span class="op">&lt;</span> off:</span>
+<span id="cb103-27"><a href="#cb103-27" aria-hidden="true" tabindex="-1"></a>            s[tidx] <span class="op">=</span> s[tidx] <span class="op">+</span> s[tidx <span class="op">+</span> off]</span>
+<span id="cb103-28"><a href="#cb103-28" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()</span>
+<span id="cb103-29"><a href="#cb103-29" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb103-30"><a href="#cb103-30" aria-hidden="true" tabindex="-1"></a>        gPartial[bidx] <span class="op">=</span> s[<span class="dv">0</span>]                           <span class="co"># no atomic: each CTA writes its own slot</span></span>
+<span id="cb103-31"><a href="#cb103-31" aria-hidden="true" tabindex="-1"></a><span class="co"># Run stage 2 (on the host or in a second kernel) in a fixed order too.</span></span>
+<span id="cb103-32"><a href="#cb103-32" aria-hidden="true" tabindex="-1"></a><span class="co"># Note: forcing an order with a semaphore can hang when it conflicts with the CTA schedule.</span></span>
+<span id="cb103-33"><a href="#cb103-33" aria-hidden="true" tabindex="-1"></a><span class="co">#       Do not invent a global spin order without a forward progress argument.</span></span></code></pre></div>
 </div>
 <p>For a million inputs over 30 B300 runs, the atomic kernel produced
 <strong>29 distinct bit patterns</strong>. The block tree followed by
@@ -1900,24 +1914,24 @@ sum. Those tree timings cover only the first stage.</p>
 <div class="code-title">
 <p>determinism_flags.py · PyTorch settings</p>
 </div>
-<div class="sourceCode" id="cb90"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb90-1"><a href="#cb90-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> os, torch</span>
-<span id="cb90-2"><a href="#cb90-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb90-3"><a href="#cb90-3" aria-hidden="true" tabindex="-1"></a><span class="co"># Set environment variables before the CUDA context is created, so cuBLAS uses only fixed per-stream workspaces.</span></span>
-<span id="cb90-4"><a href="#cb90-4" aria-hidden="true" tabindex="-1"></a>os.environ[<span class="st">&quot;CUBLAS_WORKSPACE_CONFIG&quot;</span>] <span class="op">=</span> <span class="st">&quot;:4096:8&quot;</span>      <span class="co"># From the cuBLAS docs (&quot;Results reproducibility&quot;): :16:8 or :4096:8. labs/ch11 .sh uses the same value.</span></span>
-<span id="cb90-5"><a href="#cb90-5" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb90-6"><a href="#cb90-6" aria-hidden="true" tabindex="-1"></a>torch.manual_seed(<span class="dv">0</span>)                                    <span class="co"># Seed every RNG: Python, NumPy and torch each need a seed.</span></span>
-<span id="cb90-7"><a href="#cb90-7" aria-hidden="true" tabindex="-1"></a>torch.use_deterministic_algorithms(<span class="va">True</span>)                <span class="co"># Operations with no deterministic implementation raise an error instead of silently giving a different result.</span></span>
-<span id="cb90-8"><a href="#cb90-8" aria-hidden="true" tabindex="-1"></a>torch.backends.cudnn.deterministic <span class="op">=</span> <span class="va">True</span></span>
-<span id="cb90-9"><a href="#cb90-9" aria-hidden="true" tabindex="-1"></a>torch.backends.cudnn.benchmark <span class="op">=</span> <span class="va">False</span>                  <span class="co"># Algorithm search at run time can change the result and speed from run to run.</span></span>
-<span id="cb90-10"><a href="#cb90-10" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb90-11"><a href="#cb90-11" aria-hidden="true" tabindex="-1"></a><span class="co"># Warning signs in code: out.index_add_(0, idx, vals), scatter_add_ (atomic), and float cute.arch.atomic_add kernels.</span></span>
-<span id="cb90-12"><a href="#cb90-12" aria-hidden="true" tabindex="-1"></a><span class="co"># Expected: run the same input twice and check bit_equal(y1, y2). Use a bit comparison, not allclose.</span></span>
-<span id="cb90-13"><a href="#cb90-13" aria-hidden="true" tabindex="-1"></a><span class="co"># torch.equal is not a bit comparison: it returns True for different dtypes when the values match ([1.0, 2.0] and [1, 2]), False for NaN, and True for 0.0 and -0.0.</span></span>
-<span id="cb90-14"><a href="#cb90-14" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> bit_equal(a, b):</span>
-<span id="cb90-15"><a href="#cb90-15" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> (a.shape <span class="op">==</span> b.shape <span class="kw">and</span> a.dtype <span class="op">==</span> b.dtype <span class="kw">and</span></span>
-<span id="cb90-16"><a href="#cb90-16" aria-hidden="true" tabindex="-1"></a>            torch.equal(a.contiguous().view(<span class="op">-</span><span class="dv">1</span>).view(torch.uint8), b.contiguous().view(<span class="op">-</span><span class="dv">1</span>).view(torch.uint8)))</span>
-<span id="cb90-17"><a href="#cb90-17" aria-hidden="true" tabindex="-1"></a><span class="co"># Note: deterministic means the same bits on the same hardware and build. It can cost speed.</span></span></code></pre></div>
+<div class="sourceCode" id="cb104"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb104-1"><a href="#cb104-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> os, torch</span>
+<span id="cb104-2"><a href="#cb104-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb104-3"><a href="#cb104-3" aria-hidden="true" tabindex="-1"></a><span class="co"># Set environment variables before the CUDA context is created, so cuBLAS uses only fixed per-stream workspaces.</span></span>
+<span id="cb104-4"><a href="#cb104-4" aria-hidden="true" tabindex="-1"></a>os.environ[<span class="st">&quot;CUBLAS_WORKSPACE_CONFIG&quot;</span>] <span class="op">=</span> <span class="st">&quot;:4096:8&quot;</span>      <span class="co"># From the cuBLAS docs (&quot;Results reproducibility&quot;): :16:8 or :4096:8. labs/ch11 .sh uses the same value.</span></span>
+<span id="cb104-5"><a href="#cb104-5" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb104-6"><a href="#cb104-6" aria-hidden="true" tabindex="-1"></a>torch.manual_seed(<span class="dv">0</span>)                                    <span class="co"># Seed every RNG: Python, NumPy and torch each need a seed.</span></span>
+<span id="cb104-7"><a href="#cb104-7" aria-hidden="true" tabindex="-1"></a>torch.use_deterministic_algorithms(<span class="va">True</span>)                <span class="co"># Operations with no deterministic implementation raise an error instead of silently giving a different result.</span></span>
+<span id="cb104-8"><a href="#cb104-8" aria-hidden="true" tabindex="-1"></a>torch.backends.cudnn.deterministic <span class="op">=</span> <span class="va">True</span></span>
+<span id="cb104-9"><a href="#cb104-9" aria-hidden="true" tabindex="-1"></a>torch.backends.cudnn.benchmark <span class="op">=</span> <span class="va">False</span>                  <span class="co"># Algorithm search at run time can change the result and speed from run to run.</span></span>
+<span id="cb104-10"><a href="#cb104-10" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb104-11"><a href="#cb104-11" aria-hidden="true" tabindex="-1"></a><span class="co"># Warning signs in code: out.index_add_(0, idx, vals), scatter_add_ (atomic), and float cute.arch.atomic_add kernels.</span></span>
+<span id="cb104-12"><a href="#cb104-12" aria-hidden="true" tabindex="-1"></a><span class="co"># Expected: run the same input twice and check bit_equal(y1, y2). Use a bit comparison, not allclose.</span></span>
+<span id="cb104-13"><a href="#cb104-13" aria-hidden="true" tabindex="-1"></a><span class="co"># torch.equal is not a bit comparison: it returns True for different dtypes when the values match ([1.0, 2.0] and [1, 2]), False for NaN, and True for 0.0 and -0.0.</span></span>
+<span id="cb104-14"><a href="#cb104-14" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> bit_equal(a, b):</span>
+<span id="cb104-15"><a href="#cb104-15" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> (a.shape <span class="op">==</span> b.shape <span class="kw">and</span> a.dtype <span class="op">==</span> b.dtype <span class="kw">and</span></span>
+<span id="cb104-16"><a href="#cb104-16" aria-hidden="true" tabindex="-1"></a>            torch.equal(a.contiguous().view(<span class="op">-</span><span class="dv">1</span>).view(torch.uint8), b.contiguous().view(<span class="op">-</span><span class="dv">1</span>).view(torch.uint8)))</span>
+<span id="cb104-17"><a href="#cb104-17" aria-hidden="true" tabindex="-1"></a><span class="co"># Note: deterministic means the same bits on the same hardware and build. It can cost speed.</span></span></code></pre></div>
 </div>
 <p>Set <code>CUBLAS_WORKSPACE_CONFIG</code> before creating the CUDA
 context. PyTorch’s deterministic mode selects supported deterministic
@@ -1948,70 +1962,76 @@ scheduling order and <a href="ch11.html#ch09:nsa-learn-which-blocks-to-pick">hea
 mapping</a>. A global spin loop can deadlock if all resident CTAs wait
 for a predecessor that has no free slot. A working schedule must let
 that predecessor run.</p>
-<p>Specify ownership for zeroing backward scratch buffers and semaphores
-before every call; omitting zeroing inflates microbenchmarks while
-leaking stale state, so test repeated shapes after pre-filling scratch
-buffers with NaN. Verify forward and backward determinism per
-architecture path (raising explicit errors when unsupported), and keep
-<code>bit_equal</code> determinism tests separate from
-reference-accuracy checks, since <code>torch.equal</code> equates
-<code>0.0</code>/<code>-0.0</code> and cross-dtype values while
-rejecting <code>NaN</code>.</p>
+<p>Decide who clears the backward scratch buffers and semaphores before
+each call. Skipping that step can make a benchmark look faster by
+reusing stale state. Fill the scratch buffers with NaNs, then run the
+same shape twice and check for surviving NaNs.</p>
+<p>Test forward and backward separately on each architecture path.
+Report an error if the path cannot provide the requested determinism.
+Compare each result with a trusted reference for accuracy, then use
+<code>bit_equal</code> across runs for repeatability. Ordinary
+<code>torch.equal</code> treats signed zeros and matching values of
+different dtypes as equal, and reports a mismatch for identical
+NaNs.</p>
 <div class="workedexample callout-tip">
 <div class="callout-title">
 <p><strong>Worked example: Deterministic
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mi>Q</mi></mrow><annotation encoding="application/x-tex">dQ</annotation></semantics></math>
 semaphore and scratch-zeroing budget on B300</strong></p>
 </div>
-<p>For BF16 FlashAttention-4 backward at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>B</mi><mo>=</mo><mn>4</mn><mo>,</mo><mi>H</mi><mo>=</mo><mn>32</mn><mo>,</mo><mi>N</mi><mo>=</mo><mn>8192</mn><mo>,</mo><mi>d</mi><mo>=</mo><mn>128</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(B = 4, H = 32, N = 8192, d = 128)</annotation></semantics></math>
-with
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>B</mi><mi>M</mi></msub><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">B_M = 128</annotation></semantics></math>
-query-tile rows
-(<code>labs/ch09_evidence/raw/ch09_fa4_fwd_bwd_b300.log</code>),
-serializing cross-CTA
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mi>Q</mi></mrow><annotation encoding="application/x-tex">dQ</annotation></semantics></math>
-updates requires
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><mn>32</mn><mo>×</mo><mo stretchy="false" form="prefix">(</mo><mn>8192</mn><mi>/</mi><mn>128</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>8</mn><mo>,</mo><mn>192</mn></mrow><annotation encoding="application/x-tex">4 \times 32 \times (8192 / 128) = 8{,}192</annotation></semantics></math>
-<code>int32</code> tile semaphores
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo>,</mo><mn>768</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>=</mo><mn>32</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> KiB</mtext></mrow></mrow><annotation encoding="application/x-tex">32{,}768\text{ B} = 32\text{ KiB}</annotation></semantics></math>),
-while the FP32
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mi>Q</mi></mrow><annotation encoding="application/x-tex">dQ</annotation></semantics></math>
-accumulation scratch buffer spans
+<p>How much do we have to clear before each backward pass? In the <a
+href="ch11.html#ch09">FlashAttention</a>-4 BF16 run,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>B</mi><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">B=4</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>H</mi><mo>=</mo><mn>32</mn></mrow><annotation encoding="application/x-tex">H=32</annotation></semantics></math>,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>8192</mn></mrow><annotation encoding="application/x-tex">N=8192</annotation></semantics></math>
+and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">d=128</annotation></semantics></math>.
+Each head has
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8192</mn><mi>/</mi><mn>128</mn><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">8192/128=64</annotation></semantics></math>
+query tiles of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>B</mi><mi>M</mi></msub><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">B_M=128</annotation></semantics></math>
+rows. One <code>int32</code> semaphore per tile gives
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><mn>32</mn><mo>×</mo><mn>64</mn><mo>=</mo><mn>8</mn><mo>,</mo><mn>192</mn></mrow><annotation encoding="application/x-tex">4\times32\times64=8{,}192</annotation></semantics></math>
+semaphores, just
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo>,</mo><mn>768</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>=</mo><mn>32</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> KiB</mtext></mrow></mrow><annotation encoding="application/x-tex">32{,}768\text{ B}=32\text{ KiB}</annotation></semantics></math>.</p>
+<p>The FP32 scratch buffer needs one entry per element of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mi>Q</mi></mrow><annotation encoding="application/x-tex">dQ</annotation></semantics></math>.
+That takes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><mn>32</mn><mo>×</mo><mn>8192</mn><mo>×</mo><mn>128</mn><mo>×</mo><mn>4</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>=</mo><mn>536</mn><mo>,</mo><mn>870</mn><mo>,</mo><mn>912</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mo>=</mo><mn>512</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> MiB</mtext></mrow></mrow><annotation encoding="application/x-tex">4 \times 32 \times 8192 \times 128 \times 4\text{ B} = 536{,}870{,}912\text{ B} = 512\text{ MiB}</annotation></semantics></math>.
-Clearing
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>512</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> MiB</mtext></mrow></mrow><annotation encoding="application/x-tex">512\text{ MiB}</annotation></semantics></math>
-before each backward call takes at least
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>536</mn><mo>,</mo><mn>870</mn><mo>,</mo><mn>912</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mi>/</mi><mn>6</mn><mo>,</mo><mn>720.7</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> GB/s</mtext></mrow><mo>=</mo><mn>79.9</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs</mtext></mrow></mrow><annotation encoding="application/x-tex">536{,}870{,}912\text{ B} / 6{,}720.7\text{ GB/s} = 79.9\text{ µs}</annotation></semantics></math>
-at B300’s measured HBM peak (<code>labs/README.md</code>); end to end on
-B300, 2-CTA deterministic backward runs in
+At B300’s measured HBM peak (<code>labs/README.md</code>), writing those
+bytes takes
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>536</mn><mo>,</mo><mn>870</mn><mo>,</mo><mn>912</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> B</mtext></mrow><mi>/</mi><mn>6</mn><mo>,</mo><mn>720.7</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> GB/s</mtext></mrow><mo>=</mo><mn>79.9</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs</mtext></mrow></mrow><annotation encoding="application/x-tex">536{,}870{,}912\text{ B} / 6{,}720.7\text{ GB/s} = 79.9\text{ µs}</annotation></semantics></math>.</p>
+<p>The full two-CTA deterministic backward pass took
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>9.748</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">9.748\text{ ms}</annotation></semantics></math>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>,</mo><mn>127.9</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> TFLOP/s</mtext></mrow></mrow><annotation encoding="application/x-tex">1{,}127.9\text{ TFLOP/s}</annotation></semantics></math>)
-versus
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>,</mo><mn>127.9</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> TFLOP/s</mtext></mrow></mrow><annotation encoding="application/x-tex">1{,}127.9\text{ TFLOP/s}</annotation></semantics></math>).
+Unordered updates took
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>9.207</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">9.207\text{ ms}</annotation></semantics></math>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>,</mo><mn>194.2</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> TFLOP/s</mtext></mrow></mrow><annotation encoding="application/x-tex">1{,}194.2\text{ TFLOP/s}</annotation></semantics></math>)
-unordered—retaining
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>,</mo><mn>194.2</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> TFLOP/s</mtext></mrow></mrow><annotation encoding="application/x-tex">1{,}194.2\text{ TFLOP/s}</annotation></semantics></math>).
+The deterministic version added
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.541</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">0.541\text{ ms}</annotation></semantics></math>
+overall, retained
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>94.4</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">94.4\%</annotation></semantics></math>
-of unordered throughput
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>+</mi><mn>0.541</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">+0.541\text{ ms}</annotation></semantics></math>)
-with bitwise-identical
+of the throughput and gave bitwise-identical
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mi>Q</mi></mrow><annotation encoding="application/x-tex">dQ</annotation></semantics></math>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">|</mo><mi>d</mi><msub><mi>Q</mi><mn>1</mn></msub><mo>−</mo><mi>d</mi><msub><mi>Q</mi><mn>2</mn></msub><mo stretchy="false" form="prefix">|</mo><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">|dQ_1 - dQ_2| = 0</annotation></semantics></math>).</p>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">|</mo><mi>d</mi><msub><mi>Q</mi><mn>1</mn></msub><mo>−</mo><mi>d</mi><msub><mi>Q</mi><mn>2</mn></msub><mo stretchy="false" form="prefix">|</mo><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">|dQ_1-dQ_2|=0</annotation></semantics></math>).
+See <code>labs/ch09_evidence/raw/ch09_fa4_fwd_bwd_b300.log</code>.</p>
 </div>
 </section>
 </section>
 <section id="ch11:lab" class="level2">
 <h2>8. Interactive lab · Coalescing and repeatability</h2>
-<p>Given a 900 µs kernel, the interactive lab diagnoses compute, memory,
-latency, or launch bottlenecks (40%/60% throughput, 4.5 sectors/req, and
-10 µs thresholds matching
-<code>exercises/problems/ex11_ncu_triage.md</code> and presets A–E from
-section <a href="#ch11:triage">4</a>): Panel A maps SM/DRAM throughput,
-duration, sectors/request, and B300 SM occupancy to a verdict and CuTe
-Python remedy; Panel B computes sectors/request and SMEM bank conflicts
-per stride; and Panel C simulates <code>Math.fround</code> FP32
-<code>cute.arch.atomic_add</code> permutation variance against
-<code>sum_block_tree</code>.</p>
+<p>Start with the 900 µs kernel in panel A. Use SM and DRAM throughput,
+sectors per request, duration, and B300 occupancy to decide what to
+change in the CuTe Python kernel. Compare your diagnosis with <a
+href="#ch11:triage">presets A–E</a>. The lab uses the same thresholds as
+<code>exercises/problems/ex11_ncu_triage.md</code> (40% and 60%
+throughput, 4.5 sectors per request, and 10 µs).</p>
+<p>In panel B, change the stride and watch how many global memory
+sectors and shared memory bank conflicts the warp incurs. In panel C,
+keep the numbers fixed and change the order of addition. The simulation
+uses <code>Math.fround</code> to round each FP32 addition so you can
+compare different arrival orders for <code>cute.arch.atomic_add</code>
+with the fixed order of <code>sum_block_tree</code>.</p>
 <figure id="ch11-fig04" class="lab">
 <iframe class="lab-frame" data-lab="ch11-fig04" src="../web/ch11-fig04.html" title="Figure 4. Nsight Compute Bottleneck &amp; Warp Stall Triage · Determinism Lab" scrolling="no"></iframe>
 <figcaption><strong>Figure 4.</strong> Nsight Compute Bottleneck &amp;
@@ -2113,9 +2133,10 @@ why?</strong></p>
 <div class="quiz-option correct">
 <p>(a) long_scoreboard: waiting for global memory results, so use
 prefetch, reuse, and coalescing</p>
-<p><em>Correct.</em> Ignoring healthy <code>not_selected</code>,
-<code>long_scoreboard</code> dominates at 55% (GMEM latency:
-prefetch/<code>cp.async</code>, tiling, coalescing).</p>
+<p><em>Correct.</em> At 55%, <code>long_scoreboard</code> is the largest
+share. Find the load whose result the warp needs. Can you issue it
+earlier with <code>cp.async</code>, reuse the data in a tile or reduce
+the number of sectors it touches?</p>
 </div>
 <div class="quiz-option wrong">
 <p>(b) not_selected: 12% is the biggest problem</p>
@@ -2142,10 +2163,11 @@ fixes differ?</strong></p>
 </div>
 <div class="quiz-option correct">
 <p>(a) A: reduce the bytes (fusion, compression). D: fix coalescing.</p>
-<p><em>Correct.</em> A is already at the 4.0-sector minimum (cut bytes
-via fusion/precision); D fetches
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><mi>/</mi><mn>4</mn><mo>=</mo><mn>4</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">16 / 4 = 4\times</annotation></semantics></math>
-excess bytes (fix index coalescing).</p>
+<p><em>Correct.</em> A already uses the minimum four sectors for a full
+warp of distinct FP32 values. D requests
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><mi>/</mi><mn>4</mn><mo>=</mo><mn>4</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">16/4=4\times</annotation></semantics></math>
+as many sectors for the same useful data. Check the lane mapping in
+D.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(b) Both: the same fix, switch to Tensor Cores</p>
@@ -2230,9 +2252,9 @@ reading?</strong></p>
 <div class="quiz-option correct">
 <p>(a) Normal behavior: the arrival order changed the rounding order. A
 fixed-order reduction makes it deterministic.</p>
-<p><em>Correct.</em> Atomics prevent lost updates without fixing arrival
-order; non-associative float rounding shifts LSBs unless replaced by a
-fixed-order tree.</p>
+<p><em>Correct.</em> Every atomic update takes effect. If two warps
+arrive in a different order, the running sum can round at a different
+point. A fixed tree reproduces the same sequence of additions.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(b) atomic_add lost an update: this is a bug</p>
@@ -2254,45 +2276,44 @@ proximity; determinism requires byte-exact shape, dtype, and
 </section>
 <section id="ch11:drills" class="level2">
 <h2>11. Labs and exercises</h2>
-<p><strong>Primary CuTe Python Lab
-(<code>labs/ch11_cute_python_b300.py</code>):</strong> runs
-<code>scale_kernel</code> / <code>scale_oob_kernel</code>,
-<code>shift_kernel</code>, <code>sum_atomic_kernel</code>
-vs. <code>sum_block_tree_kernel</code>, and
-<code>get_x_aos_kernel</code> vs. <code>get_x_soa_kernel</code> across
-five modes (<code>all</code>, <code>trace</code>, <code>profile</code>,
-<code>scale_bug</code>, <code>scale_fixed</code>) for <code>Event</code>
-timing, <code>nsys</code>/<code>ncu</code> counter capture, and
-<code>compute-sanitizer</code> verification on B300:</p>
+<p>Start with <code>labs/ch11_cute_python_b300.py</code> in its default
+<code>all</code> mode for CUDA event timings and repeatability checks.
+Use <code>trace</code> to compare the atomic and block-tree sums, then
+<code>profile</code> to inspect the two layouts in
+<code>get_x_aos_kernel</code> and <code>get_x_soa_kernel</code>. The lab
+also includes <code>shift_kernel</code> and two sanitizer cases. Run
+<code>scale_bug</code> to see the out-of-bounds access in
+<code>scale_oob_kernel</code> and <code>scale_fixed</code> to check the
+guard in <code>scale_kernel</code>.</p>
 <div class="code-block">
 <div class="code-title">
 <p>shell (B300 GPU machine, primary CuTe Python lab)</p>
 </div>
-<div class="sourceCode" id="cb91"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb91-1"><a href="#cb91-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch11_cute_python_b300.py                                <span class="co"># Event benchmarks + 30-run determinism check</span></span>
-<span id="cb91-2"><a href="#cb91-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch11_cute_python_b300.py <span class="at">--mode</span> trace                   <span class="co"># CUDA kernel time ranking</span></span>
-<span id="cb91-3"><a href="#cb91-3" aria-hidden="true" tabindex="-1"></a><span class="ex">ncu</span> <span class="at">--target-processes</span> all <span class="at">-k</span> regex:get_x_aos <span class="at">-s</span> 1 <span class="at">-c</span> 1 <span class="at">--set</span> basic <span class="dt">\</span></span>
-<span id="cb91-4"><a href="#cb91-4" aria-hidden="true" tabindex="-1"></a>    python labs/ch11_cute_python_b300.py <span class="at">--mode</span> profile             <span class="co"># single-kernel ncu replay</span></span>
-<span id="cb91-5"><a href="#cb91-5" aria-hidden="true" tabindex="-1"></a><span class="va">PYTORCH_NO_CUDA_MEMORY_CACHING</span><span class="op">=</span>1 <span class="ex">compute-sanitizer</span> <span class="at">--target-processes</span> all <span class="dt">\</span></span>
-<span id="cb91-6"><a href="#cb91-6" aria-hidden="true" tabindex="-1"></a>    <span class="at">--tool</span> memcheck <span class="at">--error-exitcode</span> 1 python labs/ch11_cute_python_b300.py <span class="at">--mode</span> scale_fixed</span></code></pre></div>
+<div class="sourceCode" id="cb105"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb105-1"><a href="#cb105-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch11_cute_python_b300.py                                <span class="co"># Event benchmarks + 30-run determinism check</span></span>
+<span id="cb105-2"><a href="#cb105-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch11_cute_python_b300.py <span class="at">--mode</span> trace                   <span class="co"># CUDA kernel time ranking</span></span>
+<span id="cb105-3"><a href="#cb105-3" aria-hidden="true" tabindex="-1"></a><span class="ex">ncu</span> <span class="at">--target-processes</span> all <span class="at">-k</span> regex:get_x_aos <span class="at">-s</span> 1 <span class="at">-c</span> 1 <span class="at">--set</span> basic <span class="dt">\</span></span>
+<span id="cb105-4"><a href="#cb105-4" aria-hidden="true" tabindex="-1"></a>    python labs/ch11_cute_python_b300.py <span class="at">--mode</span> profile             <span class="co"># single-kernel ncu replay</span></span>
+<span id="cb105-5"><a href="#cb105-5" aria-hidden="true" tabindex="-1"></a><span class="va">PYTORCH_NO_CUDA_MEMORY_CACHING</span><span class="op">=</span>1 <span class="ex">compute-sanitizer</span> <span class="at">--target-processes</span> all <span class="dt">\</span></span>
+<span id="cb105-6"><a href="#cb105-6" aria-hidden="true" tabindex="-1"></a>    <span class="at">--tool</span> memcheck <span class="at">--error-exitcode</span> 1 python labs/ch11_cute_python_b300.py <span class="at">--mode</span> scale_fixed</span></code></pre></div>
 </div>
-<p><strong>Lab: <code>labs/ch11_ncu_profile_playbook.sh</code></strong>
-packages <code>ncu</code> (sections, kernel filters, launch skip/count,
-source correlation), <code>nsys</code> stats, all four
-<code>compute-sanitizer</code> tools, and stdout determinism
-checks—defaulting to dry-run command printing (exit 0) without GPU tools
-and executing live under <code>--run</code>:</p>
+<p>Run <code>labs/ch11_ncu_profile_playbook.sh</code> without
+<code>--run</code> to preview the commands, even on a machine without
+GPU tools. A dry run exits with status 0. Add <code>--run</code> to
+collect <code>ncu</code> sections, filter launches, correlate
+instructions with source, get <code>nsys</code> statistics, run the four
+sanitizer tools or compare standard output across repeated runs.</p>
 <div class="code-block">
 <div class="code-title">
 <p>shell</p>
 </div>
-<div class="sourceCode" id="cb92"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb92-1"><a href="#cb92-1" aria-hidden="true" tabindex="-1"></a><span class="fu">bash</span> labs/ch11_ncu_profile_playbook.sh help</span>
-<span id="cb92-2"><a href="#cb92-2" aria-hidden="true" tabindex="-1"></a><span class="fu">bash</span> labs/ch11_ncu_profile_playbook.sh ncu-memory <span class="at">-k</span> get_x_aos <span class="at">-s</span> 1 <span class="at">-c</span> 1 <span class="at">--</span> python labs/ch11_cute_python_b300.py <span class="at">--mode</span> profile   <span class="co"># dry run</span></span>
-<span id="cb92-3"><a href="#cb92-3" aria-hidden="true" tabindex="-1"></a><span class="fu">bash</span> labs/ch11_ncu_profile_playbook.sh determinism <span class="at">--run</span> <span class="at">-n</span> 3 <span class="at">--</span> python labs/ch11_cute_python_b300.py <span class="at">--mode</span> scale_fixed   <span class="co"># PASS: 3 runs identical</span></span>
-<span id="cb92-4"><a href="#cb92-4" aria-hidden="true" tabindex="-1"></a><span class="fu">bash</span> labs/ch11_ncu_profile_playbook.sh determinism <span class="at">--run</span> <span class="at">-n</span> 3 <span class="at">--</span> ./ch11_determinism   <span class="co"># FAIL: non-deterministic output (build C++ companion below)</span></span>
-<span id="cb92-5"><a href="#cb92-5" aria-hidden="true" tabindex="-1"></a><span class="co"># This check compares only the stdout text, so remove timing lines from stdout before you compare runs.</span></span>
-<span id="cb92-6"><a href="#cb92-6" aria-hidden="true" tabindex="-1"></a><span class="co"># A PASS does not prove that tensor output is bitwise identical unless the app prints the result bits.</span></span></code></pre></div>
+<div class="sourceCode" id="cb106"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb106-1"><a href="#cb106-1" aria-hidden="true" tabindex="-1"></a><span class="fu">bash</span> labs/ch11_ncu_profile_playbook.sh help</span>
+<span id="cb106-2"><a href="#cb106-2" aria-hidden="true" tabindex="-1"></a><span class="fu">bash</span> labs/ch11_ncu_profile_playbook.sh ncu-memory <span class="at">-k</span> get_x_aos <span class="at">-s</span> 1 <span class="at">-c</span> 1 <span class="at">--</span> python labs/ch11_cute_python_b300.py <span class="at">--mode</span> profile   <span class="co"># dry run</span></span>
+<span id="cb106-3"><a href="#cb106-3" aria-hidden="true" tabindex="-1"></a><span class="fu">bash</span> labs/ch11_ncu_profile_playbook.sh determinism <span class="at">--run</span> <span class="at">-n</span> 3 <span class="at">--</span> python labs/ch11_cute_python_b300.py <span class="at">--mode</span> scale_fixed   <span class="co"># PASS: 3 runs identical</span></span>
+<span id="cb106-4"><a href="#cb106-4" aria-hidden="true" tabindex="-1"></a><span class="fu">bash</span> labs/ch11_ncu_profile_playbook.sh determinism <span class="at">--run</span> <span class="at">-n</span> 3 <span class="at">--</span> ./ch11_determinism   <span class="co"># FAIL: non-deterministic output (build C++ companion below)</span></span>
+<span id="cb106-5"><a href="#cb106-5" aria-hidden="true" tabindex="-1"></a><span class="co"># This check compares only the stdout text, so remove timing lines from stdout before you compare runs.</span></span>
+<span id="cb106-6"><a href="#cb106-6" aria-hidden="true" tabindex="-1"></a><span class="co"># A PASS does not prove that tensor output is bitwise identical unless the app prints the result bits.</span></span></code></pre></div>
 </div>
 <p><a href="../exercises.html#ex11-ncu-metric-triage-and-a-determinism-audit">Exercise
 11</a> covers occupancy limits, stalls, sector and bank arithmetic, five
@@ -2432,26 +2453,27 @@ kernel_cutlass_get_x_soa_kernel_... (65536, 1, 1)x(256, 1, 1), CC 10.3
   l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_ld.ratio  sector   4
   l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_st.ratio  sector   4</code></pre>
 </div>
-<p>Switching from AoS (<code>gP[i, 0]</code>) to SoA
-(<code>gPx[i]</code>) cuts measured global load sectors/request from
-<strong>12 to 4</strong> (exactly matching Practice <a
-href="#ch11:p03">6</a>’s hand arithmetic) and reduces DRAM bandwidth
-pressure from
+<p>Read the load and store rows together. Switching from AoS
+(<code>gP[i, 0]</code>) to SoA (<code>gPx[i]</code>) cuts the load count
+from <strong>12 to 4</strong> sectors per request, as <a
+href="#ch11:p03">predicted by hand</a>. Stores stay at four. The
+profiler shows DRAM bandwidth falling from
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3.54</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> TB/s</mtext></mrow></mrow><annotation encoding="application/x-tex">3.54\text{ TB/s}</annotation></semantics></math>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>46.25</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">46.25\%</annotation></semantics></math>)
 to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.54</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> TB/s</mtext></mrow></mrow><annotation encoding="application/x-tex">1.54\text{ TB/s}</annotation></semantics></math>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>20.10</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">20.10\%</annotation></semantics></math>);
-without the profiler at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><msup><mn>2</mn><mn>26</mn></msup></mrow><annotation encoding="application/x-tex">N = 2^{26}</annotation></semantics></math>,
-SoA runs in
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>20.10</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">20.10\%</annotation></semantics></math>).</p>
+<p>For the speed comparison, use the separate run at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><msup><mn>2</mn><mn>26</mn></msup></mrow><annotation encoding="application/x-tex">N = 2^{26}</annotation></semantics></math>
+without the profiler. SoA takes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>190.0</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs</mtext></mrow></mrow><annotation encoding="application/x-tex">190.0\text{ µs}</annotation></semantics></math>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>185.1</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs</mtext></mrow></mrow><annotation encoding="application/x-tex">185.1\text{ µs}</annotation></semantics></math>
-L2-flushed =
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>,</mo><mn>900</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> GB/s</mtext></mrow></mrow><annotation encoding="application/x-tex">2{,}900\text{ GB/s}</annotation></semantics></math>)
-vs. <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>224.2</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs</mtext></mrow></mrow><annotation encoding="application/x-tex">224.2\text{ µs}</annotation></semantics></math>
-for AoS
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.18</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">1.18\times</annotation></semantics></math>).</p>
+against
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>224.2</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs</mtext></mrow></mrow><annotation encoding="application/x-tex">224.2\text{ µs}</annotation></semantics></math>
+for AoS, a
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.18</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">1.18\times</annotation></semantics></math>
+speedup. After flushing L2, SoA takes
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>185.1</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs</mtext></mrow></mrow><annotation encoding="application/x-tex">185.1\text{ µs}</annotation></semantics></math>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>,</mo><mn>900</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> GB/s</mtext></mrow></mrow><annotation encoding="application/x-tex">2{,}900\text{ GB/s}</annotation></semantics></math>).</p>
 <p>Two replay launches of the <a href="ch03.html#ch02:vector">scalar copy</a>
 used 1,184 CTAs of 256 threads at 1.08 and 1.09 GHz. Watch the DRAM
 percentage as it crosses the screening threshold.</p>
@@ -2538,48 +2560,53 @@ PASS</code></pre>
 complete reductions first. Then check whether the framework selects a
 different algorithm when determinism is enabled.</p>
 <ul>
-<li><p><strong>Fair FP32 reduction determinism
-(<code>labs/ch11_det_overhead_fair_b300.cu</code>, log
-<code>labs/pass_c1_evidence/ch11_det_overhead_fair_b300.log</code>):</strong>
-On
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><msup><mn>2</mn><mn>26</mn></msup></mrow><annotation encoding="application/x-tex">N = 2^{26}</annotation></semantics></math>
-floats (256 MiB, grid 1,184), non-deterministic 16 B vectorized atomic
-reduction runs in
+<li><p><strong>FP32 reduction.</strong> The test sums
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>26</mn></msup><annotation encoding="application/x-tex">2^{26}</annotation></semantics></math>
+floats (256 MiB) with 1,184 blocks. The atomic kernel uses 16 B vector
+loads and takes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.0494</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">0.0494\text{ ms}</annotation></semantics></math>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mo>,</mo><mn>433.0</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> GB/s</mtext></mrow></mrow><annotation encoding="application/x-tex">5{,}433.0\text{ GB/s}</annotation></semantics></math>)
-with 7/10 runs differing in low bits; a deterministic 2-kernel tree
-costs
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>+</mi><mn>6.0</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">+6.0\%</annotation></semantics></math>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.0524</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">0.0524\text{ ms}</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mo>,</mo><mn>124.4</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> GB/s</mtext></mrow></mrow><annotation encoding="application/x-tex">5{,}124.4\text{ GB/s}</annotation></semantics></math>,
-0 diffs), whereas a deterministic single-pass fence reduction costs only
-<strong>+0.6%</strong>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.0497</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">0.0497\text{ ms}</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mo>,</mo><mn>398.1</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> GB/s</mtext></mrow></mrow><annotation encoding="application/x-tex">5{,}398.1\text{ GB/s}</annotation></semantics></math>,
-0 diffs).</p></li>
-<li><p><strong>PyTorch determinism overhead
-(<code>labs/ch11_det_pytorch_b300.py</code>, log
-<code>labs/pass_c1_evidence/ch11_det_pytorch_b300.log</code>):</strong>
-Enabling <code>use_deterministic_algorithms(True)</code> adds only
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>+</mi><mn>0.3</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">+0.3\%</annotation></semantics></math>
-on
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mo>,</mo><mn>433.0</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> GB/s</mtext></mrow></mrow><annotation encoding="application/x-tex">5{,}433.0\text{ GB/s}</annotation></semantics></math>).
+Seven of ten runs differ in the low bits. Both fixed-order versions give
+identical bits across runs. The two-kernel tree takes
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.0524</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">0.0524\text{ ms}</annotation></semantics></math>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mo>,</mo><mn>124.4</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> GB/s</mtext></mrow></mrow><annotation encoding="application/x-tex">5{,}124.4\text{ GB/s}</annotation></semantics></math>),
+a
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>6.0</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">6.0\%</annotation></semantics></math>
+increase. A single pass with a fence takes
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.0497</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">0.0497\text{ ms}</annotation></semantics></math>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mo>,</mo><mn>398.1</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> GB/s</mtext></mrow></mrow><annotation encoding="application/x-tex">5{,}398.1\text{ GB/s}</annotation></semantics></math>),
+just <strong>0.6%</strong> longer. See
+<code>labs/ch11_det_overhead_fair_b300.cu</code> and
+<code>labs/pass_c1_evidence/ch11_det_overhead_fair_b300.log</code>.</p></li>
+<li><p><strong>PyTorch operations.</strong> Enabling
+<code>use_deterministic_algorithms(True)</code> added
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.3</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">0.3\%</annotation></semantics></math>
+to the
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>4096</mn><mn>3</mn></msup><annotation encoding="application/x-tex">4096^{3}</annotation></semantics></math>
 BF16 <code>mm</code>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.090</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">0.090\text{ ms}</annotation></semantics></math>)
 and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>+</mi><mn>0.6</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">+0.6\%</annotation></semantics></math>
-on skinny <code>mm</code>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mo>×</mo><mn>8192</mn><mo>×</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">256 \times 8192 \times 256</annotation></semantics></math>),
-actually <em>speeds up</em> contended <code>index_add_</code> by
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.6</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">0.6\%</annotation></semantics></math>
+to the skinny <code>mm</code>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mo>×</mo><mn>8192</mn><mo>×</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">256 \times 8192 \times 256</annotation></semantics></math>).
+With contention, <code>index_add_</code> finished in
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.034</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">1.034\text{ ms}</annotation></semantics></math>
+instead of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.665</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">1.665\text{ ms}</annotation></semantics></math>,
+or
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.62</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">0.62\times</annotation></semantics></math>
+the time (a
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>37.9</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">37.9\%</annotation></semantics></math>
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.665</mn><mo>→</mo><mn>1.034</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">1.665 \to 1.034\text{ ms}</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.62</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">0.62\times</annotation></semantics></math>),
-but slows BF16 SDPA fwd+bwd
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>4</mn><mo>,</mo><mn>16</mn><mo>,</mo><mn>4096</mn><mo>,</mo><mn>128</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(4, 16, 4096, 128)</annotation></semantics></math>
-by
-<strong>5.17<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>×</mi><annotation encoding="application/x-tex">\times</annotation></semantics></math>
-(+416.9%,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.895</mn><mo>→</mo><mn>4.628</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">0.895 \to 4.628\text{ ms}</annotation></semantics></math>)</strong>.</p></li>
+reduction). BF16 scaled dot-product attention at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>4</mn><mo>,</mo><mn>16</mn><mo>,</mo><mn>4096</mn><mo>,</mo><mn>128</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(4,16,4096,128)</annotation></semantics></math>
+went the other way. Forward and backward together took <strong>5.17
+times as long</strong>, rising from
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>0.895</mn><annotation encoding="application/x-tex">0.895</annotation></semantics></math>
+to
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4.628</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">4.628\text{ ms}</annotation></semantics></math>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>+</mi><mn>416.9</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">+416.9\%</annotation></semantics></math>).
+See <code>labs/ch11_det_pytorch_b300.py</code> and
+<code>labs/pass_c1_evidence/ch11_det_pytorch_b300.log</code>.</p></li>
 <li><p><strong>Clock control changes the comparison.</strong> On B300,
 <code>--clock-control base</code> held the SMs at 1.08–1.09 GHz. With
 <code>none</code> they reached 1.90–2.03 GHz. The HBM-bound
@@ -2697,18 +2724,18 @@ peak:</p>
 <div class="code-title">
 <p>get_x_aos.py · CuTe Python AoS kernel (12 B stride per particle)</p>
 </div>
-<div class="sourceCode" id="cb96"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb96-1"><a href="#cb96-1" aria-hidden="true" tabindex="-1"></a><span class="co"># gP has shape (n, 3) row-major float32 (12 B per particle: x, y, z)</span></span>
-<span id="cb96-2"><a href="#cb96-2" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb96-3"><a href="#cb96-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> get_x_aos_kernel(gP: cute.Tensor, gOut: cute.Tensor, n: cutlass.Int32):</span>
-<span id="cb96-4"><a href="#cb96-4" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb96-5"><a href="#cb96-5" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb96-6"><a href="#cb96-6" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
-<span id="cb96-7"><a href="#cb96-7" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
-<span id="cb96-8"><a href="#cb96-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
-<span id="cb96-9"><a href="#cb96-9" aria-hidden="true" tabindex="-1"></a>        gOut[i] <span class="op">=</span> gP[i, <span class="dv">0</span>]                    <span class="co"># reads column 0 (x) at 12 B stride; writes contiguous out</span></span>
-<span id="cb96-10"><a href="#cb96-10" aria-hidden="true" tabindex="-1"></a><span class="co"># ncu: SM 14 %, DRAM 83 %, duration 380 us</span></span>
-<span id="cb96-11"><a href="#cb96-11" aria-hidden="true" tabindex="-1"></a><span class="co">#      stall: long_scoreboard 61, lg_throttle 18, wait 12, not_selected 9</span></span></code></pre></div>
+<div class="sourceCode" id="cb110"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb110-1"><a href="#cb110-1" aria-hidden="true" tabindex="-1"></a><span class="co"># gP has shape (n, 3) row-major float32 (12 B per particle: x, y, z)</span></span>
+<span id="cb110-2"><a href="#cb110-2" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb110-3"><a href="#cb110-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> get_x_aos_kernel(gP: cute.Tensor, gOut: cute.Tensor, n: cutlass.Int32):</span>
+<span id="cb110-4"><a href="#cb110-4" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb110-5"><a href="#cb110-5" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb110-6"><a href="#cb110-6" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
+<span id="cb110-7"><a href="#cb110-7" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
+<span id="cb110-8"><a href="#cb110-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
+<span id="cb110-9"><a href="#cb110-9" aria-hidden="true" tabindex="-1"></a>        gOut[i] <span class="op">=</span> gP[i, <span class="dv">0</span>]                    <span class="co"># reads column 0 (x) at 12 B stride; writes contiguous out</span></span>
+<span id="cb110-10"><a href="#cb110-10" aria-hidden="true" tabindex="-1"></a><span class="co"># ncu: SM 14 %, DRAM 83 %, duration 380 us</span></span>
+<span id="cb110-11"><a href="#cb110-11" aria-hidden="true" tabindex="-1"></a><span class="co">#      stall: long_scoreboard 61, lg_throttle 18, wait 12, not_selected 9</span></span></code></pre></div>
 </div>
 <p><strong>(a)</strong> Triage the report following section <a
 href="#ch11:triage">4</a>.</p>
@@ -2749,16 +2776,16 @@ coordinates. Taking a strided view of the first column of
 <p>get_x_soa.py · CuTe Python SoA kernel (4 B stride, verified on B300
 in labs/ch11_cute_python_b300.py)</p>
 </div>
-<div class="sourceCode" id="cb97"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb97-1"><a href="#cb97-1" aria-hidden="true" tabindex="-1"></a><span class="co"># one contiguous 1D array per field: gPx[i] sits 4 B after gPx[i-1], so a warp reads 128 B in 4 sectors</span></span>
-<span id="cb97-2"><a href="#cb97-2" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb97-3"><a href="#cb97-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> get_x_soa_kernel(gPx: cute.Tensor, gOut: cute.Tensor, n: cutlass.Int32):</span>
-<span id="cb97-4"><a href="#cb97-4" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb97-5"><a href="#cb97-5" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb97-6"><a href="#cb97-6" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
-<span id="cb97-7"><a href="#cb97-7" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
-<span id="cb97-8"><a href="#cb97-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
-<span id="cb97-9"><a href="#cb97-9" aria-hidden="true" tabindex="-1"></a>        gOut[i] <span class="op">=</span> gPx[i]</span></code></pre></div>
+<div class="sourceCode" id="cb111"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb111-1"><a href="#cb111-1" aria-hidden="true" tabindex="-1"></a><span class="co"># one contiguous 1D array per field: gPx[i] sits 4 B after gPx[i-1], so a warp reads 128 B in 4 sectors</span></span>
+<span id="cb111-2"><a href="#cb111-2" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb111-3"><a href="#cb111-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> get_x_soa_kernel(gPx: cute.Tensor, gOut: cute.Tensor, n: cutlass.Int32):</span>
+<span id="cb111-4"><a href="#cb111-4" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb111-5"><a href="#cb111-5" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb111-6"><a href="#cb111-6" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
+<span id="cb111-7"><a href="#cb111-7" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
+<span id="cb111-8"><a href="#cb111-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
+<span id="cb111-9"><a href="#cb111-9" aria-hidden="true" tabindex="-1"></a>        gOut[i] <span class="op">=</span> gPx[i]</span></code></pre></div>
 </div>
 <p>If the input must stay in AoS, staging whole records in shared memory
 still fetches the unused fields. Look for a pass that already consumes
@@ -2827,32 +2854,30 @@ at step 200. Here is the relevant excerpt.</p>
 <div class="code-title">
 <p>train.py excerpt (GPU script)</p>
 </div>
-<div class="sourceCode" id="cb98"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb98-1"><a href="#cb98-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> torch</span>
-<span id="cb98-2"><a href="#cb98-2" aria-hidden="true" tabindex="-1"></a>torch.backends.cudnn.benchmark <span class="op">=</span> <span class="va">True</span></span>
-<span id="cb98-3"><a href="#cb98-3" aria-hidden="true" tabindex="-1"></a>model <span class="op">=</span> Net().cuda()</span>
-<span id="cb98-4"><a href="#cb98-4" aria-hidden="true" tabindex="-1"></a>y <span class="op">=</span> model(x) <span class="op">@</span> w</span>
-<span id="cb98-5"><a href="#cb98-5" aria-hidden="true" tabindex="-1"></a>loss <span class="op">=</span> crit(y, t)</span>
-<span id="cb98-6"><a href="#cb98-6" aria-hidden="true" tabindex="-1"></a>out.index_add_(<span class="dv">0</span>, idx, vals)</span></code></pre></div>
+<div class="sourceCode" id="cb112"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb112-1"><a href="#cb112-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> torch</span>
+<span id="cb112-2"><a href="#cb112-2" aria-hidden="true" tabindex="-1"></a>torch.backends.cudnn.benchmark <span class="op">=</span> <span class="va">True</span></span>
+<span id="cb112-3"><a href="#cb112-3" aria-hidden="true" tabindex="-1"></a>model <span class="op">=</span> Net().cuda()</span>
+<span id="cb112-4"><a href="#cb112-4" aria-hidden="true" tabindex="-1"></a>y <span class="op">=</span> model(x) <span class="op">@</span> w</span>
+<span id="cb112-5"><a href="#cb112-5" aria-hidden="true" tabindex="-1"></a>loss <span class="op">=</span> crit(y, t)</span>
+<span id="cb112-6"><a href="#cb112-6" aria-hidden="true" tabindex="-1"></a>out.index_add_(<span class="dv">0</span>, idx, vals)</span></code></pre></div>
 </div>
 <p><strong>(a)</strong> Identify five reproducibility risks. Which line
 cannot change the loss already computed in this excerpt?</p>
 <p><strong>(b)</strong> Give the diagnostic procedure separating
 memory/race bugs from algorithmic nondeterminism.</p>
-<p><strong>(c)</strong> Model <code>cute.arch.atomic_add</code> arrival
-order over 17 FP32 inputs—one
+<p><strong>(c)</strong> Model the arrival order for
+<code>cute.arch.atomic_add</code> with one FP32 value of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>24</mn></msup><annotation encoding="application/x-tex">2^{24}</annotation></semantics></math>
-term and sixteen
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>1.0</mn><annotation encoding="application/x-tex">1.0</annotation></semantics></math>
-terms—indexed by the count
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>∈</mo><mo stretchy="false" form="prefix">{</mo><mn>0</mn><mo>,</mo><mi>…</mi><mo>,</mo><mn>16</mn><mo stretchy="false" form="postfix">}</mo></mrow><annotation encoding="application/x-tex">k \in \{0, \dots, 16\}</annotation></semantics></math>
-of
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>1.0</mn><annotation encoding="application/x-tex">1.0</annotation></semantics></math>s
-arriving before
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>24</mn></msup><annotation encoding="application/x-tex">2^{24}</annotation></semantics></math>:
-evaluate every
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math>,
-count distinct sums, and compare with the exact sum.</p>
+and sixteen values of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>1.0</mn><annotation encoding="application/x-tex">1.0</annotation></semantics></math>.
+Let
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math>
+count the ones that arrive before the large term. Compute the result for
+each
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>∈</mo><mo stretchy="false" form="prefix">{</mo><mn>0</mn><mo>,</mo><mi>…</mi><mo>,</mo><mn>16</mn><mo stretchy="false" form="postfix">}</mo></mrow><annotation encoding="application/x-tex">k\in\{0,\ldots,16\}</annotation></semantics></math>.
+How many distinct sums do you get? How do they compare with the exact
+sum?</p>
 <p><strong>(d)</strong> Evaluate a fixed pairwise tree reduction on the
 same 17 values.</p>
 <p><strong>(e)</strong> Rewrite the excerpt for bitwise
@@ -2931,9 +2956,9 @@ value</strong></th>
 <p>The five sums range from 16 below the exact value to the exact value
 itself,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mn>2</mn><mn>24</mn></msup><mo>+</mo><mn>16</mn><mo>=</mo><mn>16</mn><mo>,</mo><mn>777</mn><mo>,</mo><mn>232</mn></mrow><annotation encoding="application/x-tex">2^{24}+16=16{,}777{,}232</annotation></semantics></math>.</p>
-<p><strong>(d)</strong> A fixed order gives the same result on each run.
-The pairwise tree adds the same pairs in the same order each time, and
-an unpaired value moves up unchanged.</p>
+<p><strong>(d)</strong> Put the large term first and the sixteen ones
+after it. At each level, add adjacent pairs and carry any unpaired value
+to the next level unchanged.</p>
 <ol type="1">
 <li><p>Pair (0, 1) gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>24</mn></msup><annotation encoding="application/x-tex">2^{24}</annotation></semantics></math>
@@ -2977,20 +3002,20 @@ final comparison.</p>
 <div class="code-title">
 <p>train_fixed.py (GPU script)</p>
 </div>
-<div class="sourceCode" id="cb99"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb99-1"><a href="#cb99-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> os, torch</span>
-<span id="cb99-2"><a href="#cb99-2" aria-hidden="true" tabindex="-1"></a>os.environ[<span class="st">&quot;CUBLAS_WORKSPACE_CONFIG&quot;</span>] <span class="op">=</span> <span class="st">&quot;:4096:8&quot;</span>       <span class="co"># set before the CUDA context is created</span></span>
-<span id="cb99-3"><a href="#cb99-3" aria-hidden="true" tabindex="-1"></a>torch.manual_seed(<span class="dv">0</span>)                                    <span class="co"># the python and numpy seeds must be set separately</span></span>
-<span id="cb99-4"><a href="#cb99-4" aria-hidden="true" tabindex="-1"></a>torch.use_deterministic_algorithms(<span class="va">True</span>)                <span class="co"># operations without a deterministic version raise an error</span></span>
-<span id="cb99-5"><a href="#cb99-5" aria-hidden="true" tabindex="-1"></a>torch.backends.cudnn.deterministic <span class="op">=</span> <span class="va">True</span></span>
-<span id="cb99-6"><a href="#cb99-6" aria-hidden="true" tabindex="-1"></a>torch.backends.cudnn.benchmark <span class="op">=</span> <span class="va">False</span></span>
-<span id="cb99-7"><a href="#cb99-7" aria-hidden="true" tabindex="-1"></a>...</span>
-<span id="cb99-8"><a href="#cb99-8" aria-hidden="true" tabindex="-1"></a><span class="co"># index_add_ keeps its deterministic version if one exists. If it raises an error, replace it with a fixed-order reduction over sorted indices.</span></span>
-<span id="cb99-9"><a href="#cb99-9" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb99-10"><a href="#cb99-10" aria-hidden="true" tabindex="-1"></a><span class="co"># If run() includes an optimizer step or dropout, the two calls start from different states.</span></span>
-<span id="cb99-11"><a href="#cb99-11" aria-hidden="true" tabindex="-1"></a><span class="co"># Before the two runs, restore the same checkpoint and RNG state, or limit run() to model.eval() + torch.no_grad() inference.</span></span>
-<span id="cb99-12"><a href="#cb99-12" aria-hidden="true" tabindex="-1"></a>y1 <span class="op">=</span> run()<span class="op">;</span> y2 <span class="op">=</span> run()</span>
-<span id="cb99-13"><a href="#cb99-13" aria-hidden="true" tabindex="-1"></a><span class="cf">assert</span> bit_equal(y1, y2)                                <span class="co"># not torch.equal or allclose: it checks shape, dtype and bytes</span></span></code></pre></div>
+<div class="sourceCode" id="cb113"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb113-1"><a href="#cb113-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> os, torch</span>
+<span id="cb113-2"><a href="#cb113-2" aria-hidden="true" tabindex="-1"></a>os.environ[<span class="st">&quot;CUBLAS_WORKSPACE_CONFIG&quot;</span>] <span class="op">=</span> <span class="st">&quot;:4096:8&quot;</span>       <span class="co"># set before the CUDA context is created</span></span>
+<span id="cb113-3"><a href="#cb113-3" aria-hidden="true" tabindex="-1"></a>torch.manual_seed(<span class="dv">0</span>)                                    <span class="co"># the python and numpy seeds must be set separately</span></span>
+<span id="cb113-4"><a href="#cb113-4" aria-hidden="true" tabindex="-1"></a>torch.use_deterministic_algorithms(<span class="va">True</span>)                <span class="co"># operations without a deterministic version raise an error</span></span>
+<span id="cb113-5"><a href="#cb113-5" aria-hidden="true" tabindex="-1"></a>torch.backends.cudnn.deterministic <span class="op">=</span> <span class="va">True</span></span>
+<span id="cb113-6"><a href="#cb113-6" aria-hidden="true" tabindex="-1"></a>torch.backends.cudnn.benchmark <span class="op">=</span> <span class="va">False</span></span>
+<span id="cb113-7"><a href="#cb113-7" aria-hidden="true" tabindex="-1"></a>...</span>
+<span id="cb113-8"><a href="#cb113-8" aria-hidden="true" tabindex="-1"></a><span class="co"># index_add_ keeps its deterministic version if one exists. If it raises an error, replace it with a fixed-order reduction over sorted indices.</span></span>
+<span id="cb113-9"><a href="#cb113-9" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb113-10"><a href="#cb113-10" aria-hidden="true" tabindex="-1"></a><span class="co"># If run() includes an optimizer step or dropout, the two calls start from different states.</span></span>
+<span id="cb113-11"><a href="#cb113-11" aria-hidden="true" tabindex="-1"></a><span class="co"># Before the two runs, restore the same checkpoint and RNG state, or limit run() to model.eval() + torch.no_grad() inference.</span></span>
+<span id="cb113-12"><a href="#cb113-12" aria-hidden="true" tabindex="-1"></a>y1 <span class="op">=</span> run()<span class="op">;</span> y2 <span class="op">=</span> run()</span>
+<span id="cb113-13"><a href="#cb113-13" aria-hidden="true" tabindex="-1"></a><span class="cf">assert</span> bit_equal(y1, y2)                                <span class="co"># not torch.equal or allclose: it checks shape, dtype and bytes</span></span></code></pre></div>
 </div>
 <p>A seed initializes a sequence once. For two training calls, restore
 weights, optimizer state and RNG state before the second call. Otherwise
@@ -3023,12 +3048,12 @@ with <code>--target-processes all</code>.</p>
 $ echo $?
 0</code></pre>
 </div>
-<p><strong>(a)</strong> For
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>n</mi><mo>=</mo><mn>1</mn><mo>,</mo><mn>000</mn></mrow><annotation encoding="application/x-tex">n = 1,000</annotation></semantics></math>
-with 256-thread CTAs, derive the CTA count, out-of-bounds thread count,
-<code>thread (232,0,0) in block (3,0,0)</code>, <code>25 errors</code>,
-error-free sizes, and OOB count at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>n</mi><mo>=</mo><mn>1</mn><mo>,</mo><mn>025</mn></mrow><annotation encoding="application/x-tex">n = 1,025</annotation></semantics></math>.</p>
+<p><strong>(a)</strong> At
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>n</mi><mo>=</mo><mn>1</mn><mo>,</mo><mn>000</mn></mrow><annotation encoding="application/x-tex">n=1{,}000</annotation></semantics></math>,
+how many 256-thread blocks launch? Find the first thread that writes
+past the end and explain why the log reports 25 errors. Which positive
+sizes fill every block exactly? How many writes go out of bounds at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>n</mi><mo>=</mo><mn>1</mn><mo>,</mo><mn>025</mn></mrow><annotation encoding="application/x-tex">n=1{,}025</annotation></semantics></math>?</p>
 <p><strong>(b)</strong> Explain why CI stayed green and give the exact
 command fix.</p>
 <p><strong>(c)</strong> A second kernel executes
@@ -3046,8 +3071,9 @@ is the first to exceed the bound. That is lane 8 of warp 7. Lanes 8
 through 31 account for <strong>24 invalid writes</strong>. The 25th
 report comes from <code>cudaDeviceSynchronize</code> reporting the
 launch failure.</p>
-<p>At 1,024 every block is full. At 1,025 a fifth block launches for a
-single element, leaving 255 threads out of bounds.</p>
+<p>Any positive multiple of 256 fills every block, including 1,024. At
+1,025 a fifth block launches for a single element, leaving 255 threads
+out of bounds.</p>
 <p><strong>(b)</strong> The application returned zero, and the default
 <code>--error-exitcode 0</code> passed that status through. Run
 <code>compute-sanitizer --tool memcheck --error-exitcode 1 ./scale_test 1000</code>
@@ -3074,19 +3100,19 @@ error from part (c).</p>
 <p>scale_fixed.py · CuTe Python (verified on B300 in
 labs/ch11_cute_python_b300.py)</p>
 </div>
-<div class="sourceCode" id="cb101"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb101-1"><a href="#cb101-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb101-2"><a href="#cb101-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> scale_kernel(gX: cute.Tensor, n: cutlass.Int32):</span>
-<span id="cb101-3"><a href="#cb101-3" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb101-4"><a href="#cb101-4" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb101-5"><a href="#cb101-5" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
-<span id="cb101-6"><a href="#cb101-6" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
-<span id="cb101-7"><a href="#cb101-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
-<span id="cb101-8"><a href="#cb101-8" aria-hidden="true" tabindex="-1"></a>        gX[i] <span class="op">=</span> gX[i] <span class="op">*</span> cutlass.Float32(<span class="fl">2.0</span>)       <span class="co"># blocks the 24 threads that memcheck caught</span></span>
-<span id="cb101-9"><a href="#cb101-9" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb101-10"><a href="#cb101-10" aria-hidden="true" tabindex="-1"></a><span class="co"># host: clear the accumulation buffer before each call (do not delete this to make a benchmark faster)</span></span>
-<span id="cb101-11"><a href="#cb101-11" aria-hidden="true" tabindex="-1"></a>acc.zero_()</span>
-<span id="cb101-12"><a href="#cb101-12" aria-hidden="true" tabindex="-1"></a>accumulate_fn(from_dlpack(acc), from_dlpack(x), cutlass.Int32(rows), cutlass.Int32(cols))</span></code></pre></div>
+<div class="sourceCode" id="cb115"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb115-1"><a href="#cb115-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb115-2"><a href="#cb115-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> scale_kernel(gX: cute.Tensor, n: cutlass.Int32):</span>
+<span id="cb115-3"><a href="#cb115-3" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb115-4"><a href="#cb115-4" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb115-5"><a href="#cb115-5" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
+<span id="cb115-6"><a href="#cb115-6" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
+<span id="cb115-7"><a href="#cb115-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
+<span id="cb115-8"><a href="#cb115-8" aria-hidden="true" tabindex="-1"></a>        gX[i] <span class="op">=</span> gX[i] <span class="op">*</span> cutlass.Float32(<span class="fl">2.0</span>)       <span class="co"># blocks the 24 threads that memcheck caught</span></span>
+<span id="cb115-9"><a href="#cb115-9" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb115-10"><a href="#cb115-10" aria-hidden="true" tabindex="-1"></a><span class="co"># host: clear the accumulation buffer before each call (do not delete this to make a benchmark faster)</span></span>
+<span id="cb115-11"><a href="#cb115-11" aria-hidden="true" tabindex="-1"></a>acc.zero_()</span>
+<span id="cb115-12"><a href="#cb115-12" aria-hidden="true" tabindex="-1"></a>accumulate_fn(from_dlpack(acc), from_dlpack(x), cutlass.Int32(rows), cutlass.Int32(cols))</span></code></pre></div>
 </div>
 <p><code>initcheck</code> can flag a read of memory that has never been
 initialized. A previous result or a deliberately stored NaN counts as
@@ -3103,7 +3129,8 @@ the new layout puts consecutive words in adjacent lanes, the sector
 count should fall. If it does, time the operation again without the
 profiler and check its output. A lower sector count may leave the
 runtime unchanged if those loads were hitting in cache.</p>
-<p>Here are three comparisons you can make before the next run.</p>
+<p>Assume a full warp, a sector-aligned base and a positive stride in 4
+B words for the two memory comparisons.</p>
 <ul>
 <li><p><strong>Global coalescing (4 B loads):</strong> Stride 1 touches
 4 sectors/request (100% efficiency); strides 2, 4, and 32 touch 8, 16,
@@ -3144,9 +3171,9 @@ check the diagnosis flow and the metric names in this chapter.</p>
 <p><a
 href="https://docs.nvidia.com/nsight-compute/NsightComputeCli/index.html"><strong>Nsight
 Compute CLI</strong></a> (NVIDIA)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-docs-nvidia-com-nsight-compute-nsigh-2ba97d">In References &rarr;</a></p>
-<p>Gives the exact syntax of the command-line options, such as
-<code>--section</code>, <code>--kernel-name</code>, and
-<code>--launch-skip</code> and <code>--launch-count</code>.</p>
+<p>Gives the syntax of <code>--section</code>,
+<code>--kernel-name</code>, <code>--launch-skip</code> and
+<code>--launch-count</code>.</p>
 </div>
 <div class="refentry">
 <p><a
@@ -3174,9 +3201,8 @@ reproducibility.</p>
 <p><a
 href="https://docs.pytorch.org/docs/stable/notes/cuda.html"><strong>CUDA
 semantics</strong></a> (PyTorch)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-docs-pytorch-org-docs-stable-notes-cuda-html">In References &rarr;</a></p>
-<p>Explains CUDA stream semantics and asynchronous execution. It
-supports the timing rule of this chapter: why synchronization is
-needed.</p>
+<p>Explains how streams order CUDA work and why a host timer can stop
+before that work finishes.</p>
 </div>
 <div class="refentry">
 <p><a
@@ -3195,8 +3221,8 @@ launch overhead dominates.</p>
 <div class="refentry">
 <p><a href="https://horace.io/brrr_intro.html"><strong>Making Deep
 Learning Go Brrrr From First Principles</strong></a> (Horace He)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-horace-io-brrr-intro-html">In References &rarr;</a></p>
-<p>A way of thinking that separates compute-bound, memory-bound, and
-overhead-bound work. It is the starting point for reading a profile.</p>
+<p>Shows how to tell whether arithmetic, memory traffic or dispatch
+overhead limits an operation.</p>
 </div>
 <div class="refentry">
 <p><a href="https://github.com/NVIDIA/cuda-samples"><strong>CUDA
