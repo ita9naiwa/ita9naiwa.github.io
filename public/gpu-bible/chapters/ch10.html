@@ -11,27 +11,28 @@
 <nav class="pager"><a rel="prev" href="ch09.html"><span class="dir">&larr; Previous</span><span class="t">Programming Blackwell Tensor Cores</span></a><span class="pager-center"><a href="../parts/part-5.html">Part V</a><span>&middot;</span><a class="contents" href="../index.html">Contents</a></span><a rel="next" href="ch11.html"><span class="dir">Next &rarr;</span><span class="t">FlashAttention and Block Sparsity</span></a></nav><section id="ch10" class="level1">
 <h1><span class="chapter-number"><a class="part-crumb" href="../parts/part-5.html">Part V · Fusion, Triton &amp; FlashAttention</a><span aria-hidden="true">&middot;</span><span>Chapter 10</span></span> <span
 class="chapter-title">Kernel Fusion with PyTorch and Triton</span></h1>
-<p><em>Following a residual through a CuTe kernel, a Triton program and
-PyTorch’s compiler</em></p>
+<p><em>Residual addition and RMSNorm in CuTe Python, Triton and
+TorchInductor</em></p>
 <div class="chapterlead">
-<p>A decoder block has just finished a matrix multiply. Add the result
-<code>x</code> to the input <code>r</code> that skipped over the block.
-The next layer wants the sum <code>h</code> twice. It sends
-<code>h</code> down the residual connection and a normalized copy
-<code>y</code> into the next projection.</p>
-<p>You can write the whole operation in a few lines of PyTorch. In the
-first row, suppose <code>x[0, 0]</code> holds 1 and <code>r[0, 0]</code>
-holds 2. We can write 3 to <code>h</code> right away. <strong>How long
-do we have to keep that 3 around to compute <code>y</code>?</strong> The
-answer will tell us which loads we can save.</p>
+<p>A residual connection adds the output <code>x</code> of a decoder
+block’s matrix multiply to the input <code>r</code> that bypassed it.
+RMSNorm needs the sum <code>h = x + r</code> twice, first to compute the
+row’s mean square and again to scale each element. The next layer uses
+both <code>h</code> for the residual stream and the normalized result
+<code>y</code> for the next projection.</p>
+<p>In PyTorch the two operations take only a few lines. If
+<code>x[0, 0]</code> is 1 and <code>r[0, 0]</code> is 2, the thread that
+adds them can write 3 to <code>h</code> immediately. To compute
+<code>y[0, 0]</code> it needs the mean square of the entire row. A fused
+kernel that keeps the 3 in a register until the reduction finishes saves
+a read of <code>h</code>.</p>
 </div>
 <div class="objectives">
 <p><strong>After this chapter you can</strong></p>
 <ul>
-<li>Trace a value through a chain of operators and count the transfers
-that fusion saves.</li>
-<li>Write a Triton reduction that handles the last few columns of a
-row.</li>
+<li>Count which loads and stores disappear when a chain of operators
+shares a kernel.</li>
+<li>Write a row reduction in Triton and handle a partial tile.</li>
 <li>Read TorchInductor’s generated kernel and locate a break in the
 graph.</li>
 <li>Test both outputs of a custom operator and the gradients of all its
@@ -42,114 +43,112 @@ inputs.</li>
 <div class="callout-title">
 <p><strong>Why the first column waits for the last</strong></p>
 </div>
-<p>Take a row five columns wide. Set all the learned weights to one for
-now.</p>
+<p>In this five-column row, all the learned weights are one.</p>
 <pre class="text"><code>column     0    1    2    3    4
 x          1    4    2   -1    0
 r          2    0   -2    1    0
 h          3    4    0    0    0
 h squared  9   16    0    0    0</code></pre>
-<p>The squares add up to 25. Divide by five columns to get a mean square
-of 5. Every column uses the same divisor,
+<p>The squares sum to 25, so the mean square is 5. Every column uses the
+same divisor,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msqrt><mn>5</mn></msqrt><annotation encoding="application/x-tex">\sqrt{5}</annotation></semantics></math>,
-so the first normalized value is
+and the first normalized value is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mi>/</mi><msqrt><mn>5</mn></msqrt><mo>≈</mo><mn>1.342</mn></mrow><annotation encoding="application/x-tex">3/\sqrt{5}\approx1.342</annotation></semantics></math>.
-If the last sum had been 5 instead of 0, the divisor would have grown to
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msqrt><mn>10</mn></msqrt><annotation encoding="application/x-tex">\sqrt{10}</annotation></semantics></math>.
-Even the <strong>first</strong> output would change.</p>
-<p>This is <strong>RMSNorm</strong>. In the kernel we add a small
+If the last sum were 5 instead of 0, the divisor would increase to
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msqrt><mn>10</mn></msqrt><annotation encoding="application/x-tex">\sqrt{10}</annotation></semantics></math>,
+changing even the <strong>first</strong> output.</p>
+<p>In <strong>RMSNorm</strong> the kernel adds a small
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>ε</mi><annotation encoding="application/x-tex">\varepsilon</annotation></semantics></math>
-to the mean square before taking the root, so a row of zeros is safe. We
-multiply each normalized value by its own learned weight.</p>
+to the mean square before taking the square root to avoid division by
+zero on an all-zero row. It then multiplies each normalized value by its
+own learned weight.</p>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
-<p><strong>Where can we keep the 3?</strong></p>
+<p><strong>Which results have to leave the kernel?</strong></p>
 </div>
-<p>Recall the <a href="ch09.html#ch08">epilogue</a> of a matrix multiply. A
-thread holding a finished sum can add a bias before it stores the
-result. Doing both operations in one kernel is called
-<strong>fusion</strong>. Here it saves a write and a read of the matrix
-before the bias.</p>
-<p>For RMSNorm we can give one row to one thread block. Each thread
-keeps its sums, contributes their squares to a reduction and waits for
-the block to share the scale. The thread that computed 3 can now use it
-again. Split the row across blocks and we need a way to combine their
-partial sums first.</p>
-<p>There’s one write we still owe the caller. The next layer needs the
-original 3 on the residual path, even though our thread has finished
-using it.</p>
+<p>At the end of a matrix multiply, the <a href="ch09.html#ch08">epilogue</a>
+prepares the output. If the next operation adds a bias, the thread
+holding each sum can add the bias before it stores the result. Combining
+the two operations in one kernel is called <strong>fusion</strong>. Here
+it saves one write and one read of the unmodified matrix.</p>
+<p>RMSNorm adds a dependency. If a thread block owns the row, each
+thread can keep its sums while the block reduces their squares and
+shares the scale. The thread that computed 3 can then use it again. If
+the row spans blocks, the blocks must first combine their partial
+sums.</p>
+<p>In either case, the kernel still has to write the original 3 to
+<code>h</code> for the next layer.</p>
 </div>
 <section id="ch10:fusion" class="level2">
 <h2>1. Counting the HBM transfers that fusion removes</h2>
-<p>Take a moment to follow that 3 if addition and normalization run as
-separate kernels in the same stream. The add stores it. A later kernel
-issues a load to get it back. We can count both transfers from the code.
-As with <a href="ch07.html#ch04:intuition">the loads in GEMM</a>, a cache hit can
-save a trip to HBM.</p>
+<p>If addition and normalization run in separate kernels in the same
+stream, the first kernel stores the 3 and a later kernel loads it. We
+can count both operations in the code. Whether both reach HBM depends on
+the cache, just as it did for <a href="ch07.html#ch04:intuition">the loads in
+GEMM</a>.</p>
 <p>The CPU model in <code>labs/ch10_fused_rmsnorm_triton.py</code>
-charges every counted byte to HBM at 80% of B300’s nominal 8 TB/s, or
-6.4 TB/s. We’ll compare its predictions with <a
-href="#ch10:b300-measured">timings on B300</a>.</p>
+charges each counted byte to HBM at 80% of the B300’s nominal 8 TB/s, or
+6.4 TB/s. The <a href="#ch10:b300-measured">timings on B300</a> give a
+point of comparison.</p>
 <div class="callout callout-danger">
 <div class="callout-title">
 <p><strong>What changes when we return a second result?</strong></p>
 </div>
-<p>Try an operation that needs no reduction. For four BF16 elements,
-compute <code>t = x + r</code> followed by <code>y = 2 * t</code>.</p>
+<p>With four BF16 values in each of <code>x</code> and <code>r</code>,
+the operations <code>t = x + r</code> and <code>y = 2 * t</code> need no
+reduction.</p>
 <ul>
 <li>Separate kernels read eight values and write four for the add, then
-read four and write four for the multiply. That’s 20 transfers, or
+read four and write four for the multiply. That makes 20 transfers, or
 <strong>40 bytes</strong>.</li>
-<li>Fuse the two and return only <code>y</code>. Eight reads and four
-writes cost <strong>24 bytes</strong>.</li>
-<li>Return <code>t</code> as well. Put back four writes, bringing the
-cost to <strong>32 bytes</strong>. We still save the four reads.</li>
+<li>If the caller needs only <code>y</code>, a fused kernel reads eight
+values and writes four, for <strong>24 bytes</strong>.</li>
+<li>If the caller also needs <code>t</code>, the four extra writes bring
+the cost to <strong>32 bytes</strong>. Fusion still saves the four
+reads.</li>
 </ul>
 <p>The last case matches the two outputs of <a
 href="#ch10:rmsnorm-residual-count-the-operators">residual add and
 RMSNorm</a>.</p>
 </div>
 <p>At one FLOP per byte, even 8 TB/s can sustain only 8 TFLOP/s, about
-11% of B300’s FP32 peak. For such a bandwidth-limited kernel, divide the
-bytes by sustained bandwidth to get the <a
-href="ch01.html#ch01:roofline">Roofline time estimate</a>. Write the sustained
-rate as a fraction
+11% of the B300’s FP32 peak. For a bandwidth-limited kernel, the <a
+href="ch01.html#ch01:roofline">Roofline time estimate</a> is the bytes
+transferred divided by the sustained bandwidth. Let
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>η</mi><annotation encoding="application/x-tex">\eta</annotation></semantics></math>
-of peak.</p>
-<p>For separate kernels, add up each kernel’s reads and writes. For
-ideal fusion, count one read per external input and one write per
-external output. Finally add the time spent waiting for launches.</p>
+be the fraction of peak bandwidth the kernels sustain.</p>
+<p>Before fusion, the byte count includes each kernel’s reads and
+writes. The ideal fused kernel reads each external input once, keeps its
+temporaries on chip and writes each external output once. The time
+estimate also includes the cost of launching the kernels.</p>
 <div class="formula">
 <p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">unfused bytes</mtext><mo>=</mo><msub><mo>∑</mo><mi>k</mi></msub><mo stretchy="false" form="prefix">(</mo><msub><mi>B</mi><mrow><mtext mathvariant="normal">read</mtext><mo>,</mo><mi>k</mi></mrow></msub><mo>+</mo><msub><mi>B</mi><mrow><mtext mathvariant="normal">write</mtext><mo>,</mo><mi>k</mi></mrow></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\text{unfused bytes}=\sum_k (B_{\text{read},k}+B_{\text{write},k})</annotation></semantics></math><br />
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">ideal fused bytes</mtext><mo>=</mo><mo>∑</mo><msub><mi>B</mi><mtext mathvariant="normal">in,ext</mtext></msub><mo>+</mo><mo>∑</mo><msub><mi>B</mi><mtext mathvariant="normal">out,ext</mtext></msub></mrow><annotation encoding="application/x-tex">\text{ideal fused bytes}=\sum B_{\text{in,ext}}+\sum B_{\text{out,ext}}</annotation></semantics></math><br />
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>t</mi><mo>≈</mo><msub><mi>N</mi><mtext mathvariant="normal">kernels</mtext></msub><mo>⋅</mo><msub><mi>t</mi><mtext mathvariant="normal">launch</mtext></msub><mo>+</mo><mstyle displaystyle="true"><mfrac><mtext mathvariant="normal">bytes</mtext><mrow><mi>η</mi><mo>⋅</mo><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub></mrow></mfrac></mstyle></mrow><annotation encoding="application/x-tex">t\approx N_{\text{kernels}}\cdot t_{\text{launch}}+\dfrac{\text{bytes}}{\eta\cdot B_{\text{peak}}}</annotation></semantics></math><br />
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">estimated speedup</mtext><mo>=</mo><msub><mi>t</mi><mtext mathvariant="normal">unfused</mtext></msub><mi>/</mi><msub><mi>t</mi><mtext mathvariant="normal">fused</mtext></msub></mrow><annotation encoding="application/x-tex">\text{estimated speedup}=t_{\text{unfused}}/t_{\text{fused}}</annotation></semantics></math></p>
 </div>
-<p>Count only the <a
-href="#ch10:three-cases-where-the-gain-differs-f">launch time</a> that
-remains after overlap. If it’s negligible and both versions sustain the
-same bandwidth, saving half the bytes halves the estimated time. The
-word <em>ideal</em> matters here. A wide reduction after a large GEMM
-can leave so many values live that the compiler spills some to local
-memory, adding transfers we haven’t counted.</p>
+<p>Only the <a href="#ch10:three-cases-where-the-gain-differs-f">launch
+time</a> that remains visible after overlap contributes to the estimate.
+If that term is negligible and both versions sustain the same bandwidth,
+halving the bytes halves the estimated time. A wide reduction after a
+large GEMM may keep so many values live that the compiler spills some to
+local memory. Those transfers raise the byte count above the ideal.</p>
 <section id="ch10:rmsnorm-residual-count-the-operators" class="level3">
 <h3>1.1 Residual add followed by RMSNorm</h3>
-<p>Return to the row that starts with 3. A separate kernel can read 3 to
-contribute 9 to the sum of squares, but another kernel still needs 3 to
-divide by the root. That’s <strong>two reads of the same
-value</strong>.</p>
-<p>Give each of
+<p>In the five-column example, one kernel reads 3 to contribute 9 to the
+sum of squares. Another reads 3 to divide it by the root mean square.
+That makes <strong>two reads of the same value</strong>.</p>
+<p>For
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>M</mi><annotation encoding="application/x-tex">M</annotation></semantics></math>
-tokens a row of width
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>D</mi><annotation encoding="application/x-tex">D</annotation></semantics></math>.
-In the table, a trip through a whole matrix costs
+tokens of width
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>D</mi><annotation encoding="application/x-tex">D</annotation></semantics></math>,
+each pass over a matrix transfers
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>M</mi><mi>D</mi></mrow><annotation encoding="application/x-tex">MD</annotation></semantics></math>
-elements. A row statistic costs just
+elements. A row statistic takes just
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>M</mi><annotation encoding="application/x-tex">M</annotation></semantics></math>
-elements across the batch. We count the shared weight vector once,
-assuming reuse across rows. Follow column zero through the four
-stages.</p>
+elements across the batch. The table counts the shared weight vector
+once, assuming reuse across rows.</p>
 <div class="tablewrap">
 <table>
 <colgroup>
@@ -212,26 +211,25 @@ operators)</strong></th>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>m</mi><mi>s</mi><mo>=</mo><msub><mo>∑</mo><mi>j</mi></msub><msubsup><mi>h</mi><mi>j</mi><mn>2</mn></msubsup><mi>/</mi><mi>D</mi></mrow><annotation encoding="application/x-tex">ms=\sum_jh_j^2/D</annotation></semantics></math>.
 Once the block shares the scale
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>m</mi><mi>s</mi><mo>+</mo><mi>ε</mi><msup><mo stretchy="false" form="postfix">)</mo><mrow><mi>−</mi><mn>1</mn><mi>/</mi><mn>2</mn></mrow></msup></mrow><annotation encoding="application/x-tex">(ms+\varepsilon)^{-1/2}</annotation></semantics></math>,
-the thread with the 3 can do stages ③ and ④ together. If its weight is
-2, the thread multiplies
+the thread holding the 3 can combine stages ③ and ④. If its weight is 2,
+the thread multiplies
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mi>/</mi><msqrt><mrow><mn>5</mn><mo>+</mo><mi>ε</mi></mrow></msqrt></mrow><annotation encoding="application/x-tex">3/\sqrt{5+\varepsilon}</annotation></semantics></math>
 by 2 and stores the result directly in <code>y</code>.</p>
-<p>Keeping <code>h</code> in registers saves both reads. Passing the
-normalized value <code>n</code> straight to the multiply saves a write
-and another read. The small <code>ms</code> vector also stays on chip.
-The store to <code>h</code> remains.</p>
+<p>Keeping <code>h</code> in registers saves both reads, though the
+residual path still needs the write. Passing the normalized value
+<code>n</code> directly to the multiply saves another write and read.
+The small <code>ms</code> vector also stays on chip.</p>
 <p>At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>M</mi><mo>=</mo><mi>D</mi><mo>=</mo><mn>8192</mn></mrow><annotation encoding="application/x-tex">M=D=8192</annotation></semantics></math>,
 one BF16 matrix holds
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>26</mn></msup><annotation encoding="application/x-tex">2^{26}</annotation></semantics></math>
-elements, or 128 MiB. The four full transfers we removed cost 512 MiB
-together.</p>
+elements, or 128 MiB. The four saved transfers account for 512 MiB.</p>
 <figure id="c10-sweeps" class="visual">
 <img src="../figures/c10-sweeps.png"
-alt="Follow h from the add to its two readers. Both loads disappear, along with the store and load of n. The diagram omits row statistics and weights." />
-<figcaption aria-hidden="true">Follow h from the add to its two readers.
-Both loads disappear, along with the store and load of n. The diagram
-omits row statistics and weights.</figcaption>
+alt="Fusion eliminates both reads of h and the write and read of n. Returning h still costs a write. Counts omit row statistics and weights." />
+<figcaption aria-hidden="true">Fusion eliminates both reads of h and the
+write and read of n. Returning h still costs a write. Counts omit row
+statistics and weights.</figcaption>
 </figure>
 <figure id="ch10-fig01">
 <img src="../web/color/ch10-fig01.svg" class="colorfig"
@@ -240,30 +238,30 @@ alt="Figure 1. Blue arrows mark reads and red arrows mark writes for 8,192 rows 
 mark reads and red arrows mark writes for 8,192 rows of width 8,192. One
 CTA per row can keep h until the scale is ready.</figcaption>
 </figure>
-<p>Include the small vectors and count two bytes per element. The totals
-are 1,073,790,976 B and 536,887,296 B. At 6.4 TB/s we get <strong>167.8
-µs and 83.9 µs</strong>. The rate is close to our <a
-href="ch01.html#ch01:b300-measured">6,221.7 GB/s BF16 copy measurement</a>. Check
-the actual DRAM rate with <a href="ch05.html#ch11:ncu">Nsight Compute</a>. At
-2.68 TB/s on H100 the times rise to 400.7 µs and 200.3 µs, still a ratio
-near two.</p>
-<p>Before applying that ratio to a PyTorch trace, look at which
-operations really run together. The <a href="#ch10:p01">next problem</a>
-separates the square from the mean and changes the precision halfway
-through.</p>
+<p>Charging two bytes per element including the small vectors gives
+1,073,790,976 B unfused and 536,887,296 B fused. At 6.4 TB/s the model
+predicts <strong>167.8 µs and 83.9 µs</strong>. The assumed rate is
+close to the <a href="ch01.html#ch01:b300-measured">6,221.7 GB/s BF16 copy
+measurement</a>. <a href="ch05.html#ch11:ncu">Nsight Compute</a> reports the
+actual DRAM rate.</p>
+<p>At 2.68 TB/s on H100 the same calculation gives 400.7 µs and 200.3
+µs. The ratio stays near two because the bandwidth cancels.</p>
+<p>These four stages group operations by purpose. The <a
+href="#ch10:p01">next problem</a> counts the large tensors in an eager
+PyTorch implementation that also writes out the squares and casts
+between BF16 and FP32.</p>
 <div id="ch10:p01" class="practice quickdrill">
 <div class="practice-title">
 <p><strong>Quick Drill 1 · ★★</strong> What does <code>.float()</code>
 cost in eager RMSNorm?</p>
 </div>
-<p>A teammate times this eager reference at <strong>130 µs</strong> in
-Nsight Systems on a B300 with
+<p>Suppose Nsight Systems reports <strong>130 µs</strong> for this eager
+reference on a B300 at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>M</mi><mo>=</mo><mi>D</mi><mo>=</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">M=D=4096</annotation></semantics></math>.
-They predict 65 µs after fusion using the <a
+Inputs and outputs are BF16. The reduction and scaling use FP32. A
+teammate expects fusion to halve the time to 65 µs, based on the <a
 href="#ch10:rmsnorm-residual-count-the-operators">four-stage
-estimate</a>. The inputs and outputs are BF16. Follow the first value of
-<code>h</code> into <code>hf</code> and see what the estimate
-missed.</p>
+estimate</a>.</p>
 <div class="code-block">
 <div class="code-title">
 <p>add_norm_ref.py · reference implementation</p>
@@ -291,12 +289,13 @@ versions?</p>
 <p>(d) What bandwidth would explain 130 µs? Can we justify predicting 65
 µs from that measurement?</p>
 <details class="solution"><summary>Solution</summary>
-<p><strong>(a)</strong> The 3 in <code>h</code> occupies two bytes. The
-same 3 in <code>hf</code> occupies four. The conversion alone costs a
-two-byte read and a four-byte write. Now charge four bytes each time a
-later kernel reads <code>hf</code>. We can omit <code>ms + eps</code>,
-<code>rsqrt</code> and <code>w.float()</code> because they operate on
-the small vectors.</p>
+<p><strong>(a)</strong> In eager mode <code>h.float()</code> reads a
+BF16 tensor and writes a new FP32 tensor. Converting the first 3 costs a
+two-byte read from <code>h</code> and a four-byte write to
+<code>hf</code>. Each later read of <code>hf</code> costs four bytes per
+element. The table omits vector operations such as
+<code>ms + eps</code>, <code>rsqrt</code> and
+<code>w.float()</code>.</p>
 <div class="tablewrap">
 <table>
 <colgroup>
@@ -375,53 +374,56 @@ href="ch01.html#ch01:p05">plain RMSNorm</a>. That’s 128 MiB. At 6.4 TB/s the
 transfer times are <strong>20.97 µs</strong> fused and <strong>120.59
 µs</strong> eager, a ratio of 5.75.</p>
 <p><strong>(c)</strong> The <a
-href="#ch10:rmsnorm-residual-count-the-operators">four-stage model</a>
-costs 16 B per element. The ratio
+href="#ch10:rmsnorm-residual-count-the-operators">four-stage BF16
+calculation</a> combines squaring with reduction. It moves 16 B per
+element, so the reference moves
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>46</mn><mi>/</mi><mn>16</mn><mo>=</mo><mn>2.875</mn></mrow><annotation encoding="application/x-tex">46/16=2.875</annotation></semantics></math>
-includes two changes. To isolate the effect of FP32, let BF16 write the
-squares out too. Add, square, mean, normalize and weight then cost
+times as much. To isolate the effect of precision, keep the square and
+mean separate in BF16. Add, square, mean, normalize and weight then cost
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>6</mn><mo>+</mo><mn>4</mn><mo>+</mo><mn>2</mn><mo>+</mo><mn>4</mn><mo>+</mo><mn>4</mn><mo>=</mo><mn>20</mn></mrow><annotation encoding="application/x-tex">6+4+2+4+4=20</annotation></semantics></math>
-B per element. Now the ratio is
+B per element. The ratio falls to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>46</mn><mi>/</mi><mn>20</mn><mo>=</mo></mrow><annotation encoding="application/x-tex">46/20=</annotation></semantics></math>
 <strong>2.3×</strong>.</p>
 <p><strong>(d)</strong> Moving 736 MiB in 130 µs requires 5.94 TB/s,
-about 74% of peak. That’s plausible. Try charging seven full 5 µs launch
-delays as well. Only 95 µs remain, requiring 8.12 TB/s if every byte
-went to HBM. That exceeds peak. Look for overlapping launches, shorter
-launch delays and cache hits in the timeline and DRAM counters.</p>
-<p>The 65 µs prediction uses the byte ratio for a different chain. Nor
-can we claim a
+about 74% of peak. Memory traffic could plausibly account for this time.
+Subtracting seven full 5 µs launch delays would leave just 95 µs,
+implying 8.12 TB/s if every byte reached HBM. That exceeds peak. The
+timeline and DRAM counters can reveal overlapping launches, shorter
+delays or cache hits.</p>
+<p>The proposed 65 µs uses the byte ratio for a different
+implementation. Even
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>130</mn><mi>/</mi><mn>20.97</mn><mo>≈</mo><mn>6.2</mn></mrow><annotation encoding="application/x-tex">130/20.97\approx6.2</annotation></semantics></math>
-speedup from a measured baseline and an estimated fused time. Time the
-fused kernel too.</p>
+compares a measured baseline with a model. A speedup requires a timing
+of the fused kernel as well.</p>
 </details>
 </div>
 </section>
 <section id="ch10:cute-fusion" class="level3">
 <h3>1.2 Single-pass fused Add + RMSNorm in CuTe Python</h3>
-<p>Open <code>labs/ch10_cute_fusion_b300.py</code> and follow thread 0
-of the first block. The launcher gives a row to 256 threads. With
-<code>CopyUniversalOp</code> and <code>make_tiled_copy_tv</code> each
-thread moves eight BF16 values (16 B) per full tile. That puts
+<p>In <code>labs/ch10_cute_fusion_b300.py</code> a 256-thread CTA
+processes one row. Each thread moves eight BF16 elements (16 B) per full
+tile with <code>CopyUniversalOp</code> and
+<code>make_tiled_copy_tv</code>. The <code>local_tile</code> partition
+from Chapter 2 therefore covers
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mo>×</mo><mn>8</mn><mo>=</mo><mn>2048</mn></mrow><annotation encoding="application/x-tex">256\times8=2048</annotation></semantics></math>
-columns in the <code>local_tile</code> partition from Chapter 2.</p>
-<p>Take a row of width 4096 that begins with the five values from our
-example. Thread 0 gets columns 0–7 and then 2048–2055. Its first sum is
-still 3. Where does the kernel put it?</p>
+columns.</p>
+<p>For a row of width 4096 beginning with the five values above, thread
+0 handles columns 0–7 and then 2048–2055. Its first sum, 3, has three
+uses.</p>
 <pre class="text"><code>hq = 3     -&gt; rH_tmp[0]      -&gt; mH[0, 0] for the caller
            -&gt; rH_cache[0, 0] -&gt; used again after the reduction
            -&gt; hf * hf = 9    -&gt; local_sq</code></pre>
-<p>Look for the assignment to <code>hq</code> in the first loop.
-Rounding the sum to BF16 <strong>before</strong> squaring makes the
-statistics describe exactly the values we return. Each thread
-accumulates its squares in FP32. On a partial tile, <code>pred</code>
-keeps invalid positions out of the sum and guards the copies.</p>
-<p>Now follow <code>sWarp[0]</code> through the two barriers. At the
-first, each warp has written one partial sum. Warp 0 loads all eight,
-filling its remaining 24 lanes with zeros. Lane 0 replaces that first
-partial sum with the inverse RMS and saves a copy in <code>mRstd</code>
-for backward, one FP32 value per row. After the second barrier all eight
-warps can use the scale.</p>
+<p>In the first loop the assignment to <code>hq</code> rounds the sum to
+BF16 <strong>before</strong> squaring it. The statistics therefore
+describe exactly the values the kernel returns. Each thread accumulates
+its squares in FP32. On a partial tile, <code>pred</code> guards the
+copies and excludes invalid positions from the sum.</p>
+<p>Each warp writes one partial sum to <code>sWarp</code>. After the
+first barrier, warp 0 loads all eight partials, fills its remaining 24
+lanes with zeros and reduces the row. Lane 0 replaces the partial sum in
+<code>sWarp[0]</code> with the inverse RMS and saves one FP32 value per
+row in <code>mRstd</code> for backward. The second barrier lets all
+eight warps use the scale.</p>
 <div class="code-block">
 <div class="code-title">
 <p>fused_add_rmsnorm_cute.py · CuTe Python single-pass kernel
@@ -509,11 +511,11 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb312-1"><a 
 <span id="cb312-79"><a href="#cb312-79" aria-hidden="true" tabindex="-1"></a>                    rY[j] <span class="op">=</span> cutlass.BFloat16(cutlass.Float32(rH_cache[t, j]) <span class="op">*</span> rstd <span class="op">*</span> cutlass.Float32(rW[j]))</span>
 <span id="cb312-80"><a href="#cb312-80" aria-hidden="true" tabindex="-1"></a>            cute.copy(tiled_copy, rY, tYgY, pred<span class="op">=</span>pred)</span></code></pre></div>
 </div>
-<p>Find <code>rH_cache[t, j]</code> in the second loop. Thread 0 gets
-its 3 back from a register. This is why we call the kernel
-<strong>single-pass</strong> even though you see two loops. It reads
-each element of <code>x</code> and <code>r</code> from global memory
-just once and never reloads <code>h</code>.</p>
+<p>In the second loop, thread 0 gets the 3 from its register fragment
+<code>rH_cache[t, j]</code>. The kernel is <strong>single-pass</strong>
+despite the two loops because it reads each element of <code>x</code>
+and <code>r</code> from global memory just once and never reloads
+<code>h</code>.</p>
 <p>On B300 at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4096</mn><mo>×</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">4096\times4096</annotation></semantics></math>
 the kernel took <strong>27.56 µs</strong> (4,870.3 GB/s effective)
@@ -527,14 +529,14 @@ used the <a href="#ch10:b300-measured">same CUDA-event harness</a>, with
 </section>
 <section id="ch10:rope-swiglu-adaln" class="level3">
 <h3>1.3 RoPE, SwiGLU, AdaLN</h3>
-<p>In RMSNorm a thread needed a result from the entire row. Try a case
-where it needs just one neighbor. A rotary position embedding
-(<strong>RoPE</strong>) rotates pairs of coordinates in a query or key
-according to token position.</p>
-<p>Take the vector <code>[3, -4, 4, 3]</code>. In the half-split
-convention, coordinate 0 pairs with coordinate 2. Rotate that pair
+<p>RMSNorm needs a result from the entire row. A rotary position
+embedding (<strong>RoPE</strong>) rotates pairs of query or key
+coordinates according to token position, so each coordinate depends on
+just one other coordinate.</p>
+<p>In the half-split convention, coordinates 0 and 2 of
+<code>[3, -4, 4, 3]</code> form a pair. A 90-degree rotation maps
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>3</mn><mo>,</mo><mn>4</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(3,4)</annotation></semantics></math>
-by 90 degrees. We get
+to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>−</mi><mn>4</mn><mo>,</mo><mn>3</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(-4,3)</annotation></semantics></math>.
 A thread that loaded both values can write <strong>both
 outputs</strong>. A thread that loaded just the first value still needs
@@ -552,23 +554,24 @@ At an angle
 proportional to position, the first pair becomes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>a</mi><mrow><mi>cos</mi><mo>&#8289;</mo></mrow><mi>θ</mi><mo>−</mo><mi>c</mi><mrow><mi>sin</mi><mo>&#8289;</mo></mrow><mi>θ</mi><mo>,</mo><mspace width="0.222em"></mspace><mi>c</mi><mrow><mi>cos</mi><mo>&#8289;</mo></mrow><mi>θ</mi><mo>+</mo><mi>a</mi><mrow><mi>sin</mi><mo>&#8289;</mo></mrow><mi>θ</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(a\cos\theta-c\sin\theta,\ c\cos\theta+a\sin\theta)</annotation></semantics></math>.
 The minus sign belongs to the first half.</p>
-<p>To do this with tensor operations, put each partner in the right slot
-with the sign already attached. <code>rotate_half(x)</code> gives
-<code>[−c, −d, a, b]</code>. For a wider head, pair
+<p>The same calculation works on all pairs at once if we swap the two
+halves and negate the new first half. For this example,
+<code>rotate_half(x)</code> gives <code>[−c, −d, a, b]</code>. For a
+wider head, coordinate
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>i</mi><annotation encoding="application/x-tex">i</annotation></semantics></math>
-with
+pairs with
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>i</mi><mo>+</mo><mi>h</mi></mrow><annotation encoding="application/x-tex">i+h</annotation></semantics></math>
 for
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>i</mi><mo>&lt;</mo><mi>h</mi><mo>=</mo><mtext mathvariant="normal">head_dim</mtext><mi>/</mi><mn>2</mn></mrow><annotation encoding="application/x-tex">i&lt;h=\text{head\_dim}/2</annotation></semantics></math>.
-Then evaluate
+The vector result is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>x</mi><mo>⊙</mo><mrow><mi>cos</mi><mo>&#8289;</mo></mrow><mi>θ</mi><mo>+</mo><mrow><mi>rotate_half</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>x</mi><mo stretchy="false" form="postfix">)</mo><mo>⊙</mo><mrow><mi>sin</mi><mo>&#8289;</mo></mrow><mi>θ</mi></mrow><annotation encoding="application/x-tex">x\odot\cos\theta+\operatorname{rotate\_half}(x)\odot\sin\theta</annotation></semantics></math>.</p>
-<p>With full-size sine and cosine tensors, writing out
-<code>rotate_half</code> costs one read and one write. Each multiply and
-the final addition cost two reads and one write apiece. That’s
+<p>Writing out <code>rotate_half</code> costs one read and one write.
+With full-size sine and cosine tensors, each of the two products and the
+final addition reads two matrices and writes one, bringing the total to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>+</mo><mn>3</mn><mo>+</mo><mn>3</mn><mo>+</mo><mn>3</mn><mo>=</mo><mn>11</mn></mrow><annotation encoding="application/x-tex">2+3+3+3=11</annotation></semantics></math>
-trips through a matrix. A fused kernel that owns each pair needs just
-four, one read each of <code>x</code>, <code>cos</code> and
-<code>sin</code> and a write of the result.</p>
+matrix transfers. A fused kernel that owns both coordinates needs just
+four. It reads <code>x</code>, <code>cos</code> and <code>sin</code>
+once each and writes the result once.</p>
 </div>
 <figure id="c10-rope-pairs" class="visual">
 <img src="../figures/c10-rope-pairs.png"
@@ -577,13 +580,13 @@ alt="Coordinates 0 and 2 form a pair of length 5. Rotating through 90 degrees ch
 5. Rotating through 90 degrees changes both values and preserves that
 length.</figcaption>
 </figure>
-<p>Before reusing the <a
-href="#ch10:rmsnorm-residual-count-the-operators">same counting
-method</a> elsewhere in a decoder, check the actual inputs and
-outputs.</p>
+<p>Three implementation choices change the <a
+href="#ch10:rmsnorm-residual-count-the-operators">traffic count</a> even
+when the mathematical expression stays the same.</p>
 <ul>
-<li><strong>RoPE.</strong> Can all heads <a href="#ch10:p02">share a
-table</a>? The table below assumes expanded coefficients.</li>
+<li><strong>RoPE</strong> can read full-size cosine and sine tensors as
+in the table below or <a href="#ch10:p02">broadcast a smaller table</a>
+over the heads.</li>
 <li><strong>SwiGLU.</strong> In a feed-forward layer of width
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>F</mi><annotation encoding="application/x-tex">F</annotation></semantics></math>,
 the gate computes
@@ -603,9 +606,9 @@ reads. Giving each token its own pair costs
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mi>M</mi><mi>D</mi></mrow><annotation encoding="application/x-tex">2MD</annotation></semantics></math>,
 cutting the expected gain from about 2.5× to 1.75×.</li>
 </ul>
-<p>In the last row, normalize <strong>before</strong> adding the
-residual. Only <code>SiLU(RMSNorm(x) + r)</code> leaves the kernel, so
-both intermediate matrices can stay local. That saves four of seven
+<p>The last row normalizes <strong>before</strong> adding the residual.
+It returns only the activation <code>SiLU(RMSNorm(x) + r)</code>.
+Keeping both intermediates local removes four of seven full matrix
 transfers.</p>
 <div class="tablewrap" data-widths="19,21,0,0,27">
 <table style="width:92%;">
@@ -671,13 +674,11 @@ GB/call)</strong></th>
 </table>
 </div>
 <div class="mininote">
-<p>The times include transfers at 6.4 TB/s. Add launch costs
-separately.</p>
+<p>Times assume 6.4 TB/s and omit launch overhead.</p>
 </div>
 <div class="mininote">
-<p>Check which stages the library already combines. For example,
-replacing an explicit reduction with <code>F.rms_norm</code> can change
-the baseline.</p>
+<p>A built-in operation such as <code>F.rms_norm</code> may already
+combine several of these steps, changing the baseline.</p>
 </div>
 <figure id="ch10-fig02">
 <img src="../web/ch10-fig02.gif"
@@ -693,10 +694,10 @@ when those ratios predict actual speedups.</figcaption>
 <p><strong>Quick Drill 2 · ★★</strong> Can all 32 heads share one RoPE
 table?</p>
 </div>
-<p>Take eight sequences of 2,048 tokens. Each BF16 query has 32 heads of
-width 128. Flattening the batch and sequence gives
+<p>Eight sequences of 2,048 tokens each give
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>M</mi><mo>=</mo><mn>16</mn><mo>,</mo><mn>384</mn></mrow><annotation encoding="application/x-tex">M=16{,}384</annotation></semantics></math>
-rows. Putting the heads side by side gives
+rows after flattening the batch and sequence dimensions. Each BF16 query
+has 32 heads of width 128, or
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">D=4096</annotation></semantics></math>
 columns.</p>
 <p>Compare the <a href="#ch10:rope-swiglu-adaln">eleven-sweep
@@ -768,18 +769,19 @@ two small tables. Multiply the element counts by two bytes and divide by
 <p>Relative to eager, A saves about 146.80 µs of transfer time and B
 saves 188.58 µs.</p>
 <p><strong>(c)</strong> Row 2049 is position 1 of the second sequence.
-The tables have only 2048 rows, so use <code>pos = row % seq</code>.
-Column 133 is coordinate 5 of the second head, since
-<code>133 % 128 = 5</code>. Read <code>cos[1, 5]</code> and
-<code>sin[1, 5]</code>.</p>
+Using <code>row</code> directly would run past the 2048-row table, so
+the kernel uses <code>pos = row % seq</code>. Column 133 is coordinate 5
+of the second head, since <code>133 % 128 = 5</code>. The entries are
+<code>cos[1, 5]</code> and <code>sin[1, 5]</code>.</p>
 <p>The partner is coordinate
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mo>+</mo><mn>64</mn><mo>=</mo><mn>69</mn></mrow><annotation encoding="application/x-tex">5+64=69</annotation></semantics></math>
 <strong>in the same head</strong>, or column
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>+</mo><mn>69</mn><mo>=</mo><mn>197</mn></mrow><annotation encoding="application/x-tex">128+69=197</annotation></semantics></math>.
-Multiply <code>x[2049, 133]</code> by its cosine and subtract the
-partner times the sine. In column 197, the partner wraps back to 133 and
-the sign becomes positive. Follow <code>d_in</code>,
-<code>partner</code> and <code>sign</code> through the kernel.</p>
+For column 133 the kernel multiplies <code>x[2049, 133]</code> by its
+cosine and subtracts the partner times the sine. For column 197 the
+partner wraps back to 133 and the sign becomes positive. The coordinate
+<code>d_in</code> determines both <code>partner</code> and
+<code>sign</code>.</p>
 <div class="code-block">
 <div class="code-title">
 <p>rope_fused_cute.py · design B in CuTe Python
@@ -821,37 +823,39 @@ dimension lets adjacent threads coalesce their accesses. At a
 4096, head dimension 128), the B300 run took <strong>77.20 µs</strong>
 (1,741.9 GB/s effective). The maximum absolute error against FP64 was
 0.01562.</p>
-<p><strong>(d)</strong> Look at <code>mX</code> in the loop. The thread
-writing column 133 reads both 133 and 197. So does the thread writing
-197. Our 5.48× traffic ratio assumes the second reads hit in cache. It
-also assumes eager reads expanded tables, which broadcasting may avoid.
-Measure <a href="ch05.html#ch11:ncu">DRAM bytes</a> and elapsed time for all
-three versions at the <strong>same shape</strong>. The 77.20 µs run
-alone cannot settle the comparison.</p>
+<p><strong>(d)</strong> The threads writing columns 133 and 197 both
+read columns 133 and 197 of <code>mX</code>. The 5.48× estimate assumes
+the second reads hit in cache. It also assumes eager reads expanded
+tables, which broadcasting may avoid. Comparing <a href="ch05.html#ch11:ncu">DRAM
+bytes</a> and elapsed time for all three versions requires the
+<strong>same shape</strong>. The 77.20 µs run alone cannot settle the
+comparison.</p>
 </details>
 </div>
 </section>
 <section id="ch10:three-cases-where-the-gain-differs-f" class="level3">
 <h3>1.4 Three cases where the gain differs from the byte ratio</h3>
-<p><strong>(a) One token at a time.</strong> For a <a
-href="ch14.html#ch12:inference">single decode row</a> of width 4096, the four
-BF16 stages move 73,732 B. At 6.4 TB/s that takes just 0.0115 µs. Fusing
-the stages cuts the count to 40,960 B. Now put a 5 µs gap before each
-kernel. Four gaps take 20 µs and one takes 5 µs. The time ratio is close
-to <strong>four</strong>, even though the byte ratio is 1.8.</p>
-<p>Try a second experiment. Keep eight fused kernels and change only how
-the host launches them. A <strong>CUDA Graph</strong>
-(<code>torch.cuda.CUDAGraph</code>) records all eight launches for
-replay with one submission. <a
+<p><strong>(a) Small decode batches.</strong> For a <a
+href="ch14.html#ch12:inference">single decode row</a> of width 4096, the
+four-stage BF16 model moves 73,732 B, only 0.0115 µs at 6.4 TB/s. Fusion
+reduces this to 40,960 B. With 5 µs of exposed launch overhead per
+kernel, the four stages spend 20 µs on launches and the fused kernel
+spends 5 µs. The time ratio is close to <strong>four</strong>, even
+though the byte ratio is 1.8.</p>
+<p>Fusion reduces the number of kernels. A <strong>CUDA Graph</strong>
+(<code>torch.cuda.CUDAGraph</code>) can also replay a fixed sequence
+with one host submission. The following experiment keeps the same eight
+fused kernels and changes only how the host launches them. <a
 href="ch14.html#ch12:cuda-graphs-the-fix-when-many-small-">Chapter 14, section
-6.4</a> uses this technique in multi-GPU serving.</p>
-<p>The CuTe launcher needs the stream PyTorch is recording. Look at
-where <code>run_cute_decode</code> obtains <code>st</code>. Because it
-asks for the current stream <strong>inside</strong> the function, it
+6.4</a> applies replay to multi-GPU serving.</p>
+<p>A CuTe Python launcher must submit work to the stream PyTorch is
+capturing. Because <code>run_cute_decode</code> obtains the current
+stream handle <code>st</code> <strong>inside</strong> the function, it
 gets the warmup stream on the first five calls and the capture stream
 inside <code>torch.cuda.graph(g_dec)</code>. The <code>@cute.jit</code>
-launcher passes that handle to <code>.launch(..., stream=stream)</code>.
-A hard-coded stream 0 would miss the capture stream.</p>
+launcher forwards the handle to
+<code>.launch(..., stream=stream)</code>. Leaving the launch on stream 0
+would miss the capture stream.</p>
 <div class="code-block">
 <div class="code-title">
 <p>cudagraph_decode_cute.py · single-GPU CUDAGraph capture of CuTe
@@ -885,16 +889,16 @@ Launching the eight CuTe Python kernels individually took <strong>134.47
 [18.55, 18.62] µs</strong>. That additional <strong>7.23×</strong> came
 with no change in arithmetic or tensor traffic. Together the changes
 gave <strong>26.9×</strong> over eager.</p>
-<p><strong>(b) Wide rows.</strong> Go back to thread 0 waiting for the
-row scale. How many values can we ask it to keep? Suppose we reserve 64
-KiB of the SM’s 256 KiB register file for one CTA to leave room for
-other CTAs. That’s 16,384 FP32 values shared among 256 threads, or
-<strong>64 registers per thread</strong>.</p>
-<p>For this estimate keep <code>h</code> in FP32, twice the storage of
-the BF16 cache in our CuTe kernel. An even split costs
+<p><strong>(b) Wide rows.</strong> The first sum has to stay live until
+the row scale is ready. Reserving 64 KiB of the SM’s 256 KiB register
+file for one CTA leaves room for other CTAs. That budget holds 16,384
+FP32 values spread over 256 threads, or <strong>64 registers per
+thread</strong>.</p>
+<p>This estimate keeps <code>h</code> in FP32, twice the storage of the
+CuTe kernel’s BF16 cache. An even split costs
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mi>/</mi><mn>256</mn></mrow><annotation encoding="application/x-tex">D/256</annotation></semantics></math>
 registers per thread for each live vector. At width 8192, four vectors
-exceed our chosen budget. At width 16,384 they need 256 registers per
+exceed the chosen budget. At width 16,384 they need 256 registers per
 thread, one more than the hardware limit of 255.</p>
 <div class="tablewrap" data-widths="0,0,34">
 <table style="width:84%;">
@@ -931,20 +935,20 @@ thread)</strong></th>
 </tbody>
 </table>
 </div>
-<p>Check for spills in <a href="ch05.html#ch11:ncu">Nsight Compute</a>. If space
-is tight, we already have a copy of <code>h</code> in memory. A <a
-href="#ch10:p07">two-pass kernel</a> writes it while summing the squares
-and reloads it once the scale is ready. We’ve bought a smaller register
-footprint for one extra read. The count rises from
+<p><a href="ch05.html#ch11:ncu">Nsight Compute</a> can reveal spills. A <a
+href="#ch10:p07">two-pass kernel</a> reduces register use by taking
+advantage of the copy of <code>h</code> the caller needs anyway. It
+writes <code>h</code> while accumulating the sum of squares and reloads
+it once the scale is ready. The extra read raises traffic from
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mi>M</mi><mi>D</mi><mo>+</mo><mi>D</mi></mrow><annotation encoding="application/x-tex">4MD+D</annotation></semantics></math>
 to
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mi>M</mi><mi>D</mi><mo>+</mo><mi>D</mi></mrow><annotation encoding="application/x-tex">5MD+D</annotation></semantics></math>
-and the expected gain falls to about
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mi>M</mi><mi>D</mi><mo>+</mo><mi>D</mi></mrow><annotation encoding="application/x-tex">5MD+D</annotation></semantics></math>,
+reducing the expected gain to about
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mi>/</mi><mn>5</mn><mo>=</mo><mn>1.6</mn></mrow><annotation encoding="application/x-tex">8/5=1.6</annotation></semantics></math>.</p>
-<p><strong>(c) A compute-bound GEMM.</strong> Add a bias to an
+<p><strong>(c) A compute-bound GEMM.</strong> For an
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>8192</mn><mn>3</mn></msup><annotation encoding="application/x-tex">8192^3</annotation></semantics></math>
-BF16 GEMM. The extra kernel reads and writes 256 MiB in total, costing
-41.9 µs at 6.4 TB/s. How much of the whole operation is that?</p>
+BF16 GEMM, a separate bias add reads and writes 256 MiB in total, or
+41.9 µs at 6.4 TB/s.</p>
 <p>The GEMM’s <a href="ch01.html#ch01:roofline">arithmetic intensity</a> is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8192</mn><mi>/</mi><mn>3</mn><mo>≈</mo><mn>2731</mn></mrow><annotation encoding="application/x-tex">8192/3\approx2731</annotation></semantics></math>
 FLOP/B, far above B300’s nominal ridge of 281.25 FLOP/B. At 1,800
@@ -954,7 +958,7 @@ href="ch07.html#ch04">epilogue</a> can save at most
 <strong>6.4%</strong> if GEMM throughput holds.</p>
 <div class="callout callout-info">
 <div class="callout-title">
-<p><strong>What happens to the next pass?</strong></p>
+<p><strong>What does backward need?</strong></p>
 </div>
 <p>The CuTe kernel stores one FP32 <code>rstd</code> per row. That small
 write lets backward skip the sum of squares. Saving the entire matrix of
@@ -967,9 +971,9 @@ training, time forward and backward together.</p>
 <p><strong>Quick Drill 3 · ★★★</strong> When do the transfers take as
 long as the launch?</p>
 </div>
-<p>Before attention and again before the feed-forward network, each of
-80 layers adds a residual and runs RMSNorm. One decode step therefore
-runs the chain 160 times. Use BF16,
+<p>Each of 80 layers runs residual add and RMSNorm twice per decode
+step, before attention and before the feed-forward network. One step
+therefore runs the chain 160 times. Use BF16,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mn>8192</mn></mrow><annotation encoding="application/x-tex">D=8192</annotation></semantics></math>,
 6.4 TB/s and 5 µs of exposed overhead per launch.</p>
 <p>(a) For one token
@@ -983,13 +987,13 @@ does the fused transfer take as long as one launch?</p>
 <p>(d) Revisit (b) if graph replay leaves just 1 µs of exposed overhead
 per kernel.</p>
 <details class="solution"><summary>Solution</summary>
-<p><strong>(a)</strong> At 6.4 TB/s we can move 6,400,000 bytes per
+<p><strong>(a)</strong> At 6.4 TB/s the GPU can move 6,400,000 bytes per
 microsecond. The four stages need
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo stretchy="false" form="prefix">(</mo><mn>8</mn><mi>M</mi><mi>D</mi><mo>+</mo><mn>2</mn><mi>M</mi><mo>+</mo><mi>D</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>147</mn><mo>,</mo><mn>460</mn></mrow><annotation encoding="application/x-tex">2(8MD+2M+D)=147{,}460</annotation></semantics></math>
 B and the fused kernel needs
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo stretchy="false" form="prefix">(</mo><mn>4</mn><mi>M</mi><mi>D</mi><mo>+</mo><mi>D</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>81</mn><mo>,</mo><mn>920</mn></mrow><annotation encoding="application/x-tex">2(4MD+D)=81{,}920</annotation></semantics></math>
-B. Add the launch terms from the <a href="#ch10:fusion">time
-model</a>.</p>
+B. Including the launch terms gives the following <a
+href="#ch10:fusion">time estimates</a>.</p>
 <ul>
 <li>Four stages take
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><mn>5</mn><mo>+</mo><mn>147</mn><mo>,</mo><mn>460</mn><mi>/</mi><mn>6</mn><mo>,</mo><mn>400</mn><mo>,</mo><mn>000</mn><mo>=</mo><mn>20.023</mn></mrow><annotation encoding="application/x-tex">4\times5+147{,}460/6{,}400{,}000=20.023</annotation></semantics></math>
@@ -1000,12 +1004,13 @@ model</a>.</p>
 </ul>
 <p>The ratio is 3.99×. Skipping three launches accounts for 15 µs of the
 saving.</p>
-<p><strong>(b)</strong> Multiply the unrounded times by 160 to get
-3,203.69 and 802.05 µs per token. Saving <strong>2.40 ms</strong> would
-cut a 30 ms decode step by 8% if everything else stayed fixed.</p>
-<p><strong>(c)</strong> At 64 rows we move 8,405,248 and 4,210,688 B.
-The transfers now take 1.313 and 0.658 µs. The launch terms are still 20
-and 5 µs.</p>
+<p><strong>(b)</strong> Across 160 chains the estimate falls from
+3,203.69 to 802.05 µs per token, using the unrounded times. The
+difference is <strong>2.40 ms</strong>, or 8% of a hypothetical 30 ms
+decode step if everything else stays fixed.</p>
+<p><strong>(c)</strong> For 64 rows the same formulas give 8,405,248 and
+4,210,688 B. The transfer terms grow to 1.313 and 0.658 µs while the
+launch terms stay fixed at 20 and 5 µs.</p>
 <div class="tablewrap">
 <table>
 <colgroup>
@@ -1056,19 +1061,20 @@ and 5 µs.</p>
 </tbody>
 </table>
 </div>
-<p>A single 5 µs gap is enough time to transfer 32 MB, or 16 million
-BF16 elements. Set the fused count
+<p>In 5 µs the GPU can transfer 32 MB, or 16 million BF16 elements.
+Equating this with the fused count
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mi>M</mi><mi>D</mi><mo>+</mo><mi>D</mi></mrow><annotation encoding="application/x-tex">4MD+D</annotation></semantics></math>
-equal to 16 million. That gives
+gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>M</mi><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mn>16</mn><mo>,</mo><mn>000</mn><mo>,</mo><mn>000</mn><mo>−</mo><mn>8192</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mn>32768</mn><mo>≈</mo><mn>488</mn></mrow><annotation encoding="application/x-tex">M=(16{,}000{,}000-8192)/32768\approx488</annotation></semantics></math>.
-Only the fused kernel reaches its crossover here. The other version
-still pays for four launches. At large
+This crossover applies to the fused kernel. The unfused chain has four
+launch costs. At large
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>M</mi><annotation encoding="application/x-tex">M</annotation></semantics></math>
 the ratio approaches two.</p>
-<p><strong>(d)</strong> Keep the transfers and change the launch terms
-to 4 µs and 1 µs. One chain takes 4.023 or 1.0128 µs. Across 160 chains
-the totals are 643.69 and 162.05 µs. Fusion now saves <strong>0.482
-ms</strong> per token on top of replay. Measure <a
+<p><strong>(d)</strong> At 1 µs per kernel the launch terms fall to 4 µs
+and 1 µs, with no change in transfers. One chain takes 4.023 µs unfused
+or 1.0128 µs fused. Across 160 chains the totals are 643.69 and 162.05
+µs. Fusion saves a further <strong>0.482 ms</strong> per token after
+graph capture. Measure <a
 href="ch14.html#ch12:cuda-graphs-the-fix-when-many-small-">replay overhead on the
 serving system</a> to choose a realistic launch term.</p>
 </details>
@@ -1077,56 +1083,55 @@ serving system</a> to choose a realistic launch term.</p>
 </section>
 <section id="ch10:triton" class="level2">
 <h2>2. How Triton distributes a tile</h2>
-<p>Put the five values <code>[3, 4, 0, 0, 0]</code> in <strong>row
-1</strong> of a contiguous matrix, after another five values in row 0.
-The 3 now lives at offset 5. Let’s write a Triton kernel that picks it
-up there.</p>
-<p>A launch of <code>kernel[grid](...)</code> starts one <strong>program
-instance</strong> at each grid coordinate. Here we give a whole row to
-one program, which runs as a CUDA block. In program 1,
-<code>row = tl.program_id(0)</code> gives 1. Multiplying by the row
-stride
+<p>In a contiguous matrix with five columns, a residual row
+<code>[3, 4, 0, 0, 0]</code> in <strong>row 1</strong> starts at offset
+5, just after the five elements of row 0.</p>
+<p><code>kernel[grid](...)</code> launches one <strong>program
+instance</strong> per grid coordinate. Here that means one CUDA block
+per row. In program 1, <code>row = tl.program_id(0)</code> gives 1.
+Multiplying by the row stride
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">D=5</annotation></semantics></math>
-gives the starting offset. So far, so good.</p>
+gives the offset of the 3.</p>
 <div class="callout callout-info">
 <div class="callout-title">
 <p><strong>Eight positions for five inputs</strong></p>
 </div>
-<p>Our launcher rounds the width up to a power of two. For
+<p>The launcher rounds the width up to a power of two. For
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">D=5</annotation></semantics></math>
 it passes <code>BLOCK=8</code>, a compile-time constant
-(<code>tl.constexpr</code>). A different <code>BLOCK</code> specializes
-another kernel. The expression <code>cols = tl.arange(0, BLOCK)</code>
-names eight positions in parallel.</p>
+(<code>tl.constexpr</code>). Each distinct value of <code>BLOCK</code>
+specializes a new kernel. The expression
+<code>cols = tl.arange(0, BLOCK)</code> names eight positions in
+parallel.</p>
 <pre class="text"><code>cols                 0  1  2  3  4   5   6   7
 row * D + cols       5  6  7  8  9  10  11  12
 cols &lt; D             Y  Y  Y  Y  Y   N   N   N
 h after masked add   3  4  0  0  0   0   0   0</code></pre>
-<p>The last three zeros came from
-<code>tl.load(..., mask=m, other=0.0)</code>. They cost no reads from
-the next row. The preceding three zeros came from real data. We must
-include those three positions in the divisor and exclude the padded
-ones.</p>
+<p>The last three zeros come from
+<code>tl.load(..., mask=m, other=0.0)</code> without reading the next
+row. The preceding three zeros come from real data. Only the real zeros
+count toward the divisor.</p>
 </div>
-<p>A <strong>stride</strong> is the step in elements for a step of one
-in an index. The code assumes row stride
+<p>A <strong>stride</strong> gives the number of elements to advance
+when an index increases by one. This kernel assumes row stride
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>D</mi><annotation encoding="application/x-tex">D</annotation></semantics></math>
-and column stride 1. If the rows have padding in memory, change the row
-stride in the address calculation. The divisor stays
+and column stride 1. Padding between rows changes the row stride in the
+address calculation. The divisor stays
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>D</mi><annotation encoding="application/x-tex">D</annotation></semantics></math>.</p>
-<p>Those eight positions needn’t belong to eight different threads. Try
-<code>2 * tl.arange(0, 8)</code>. It gives offsets 0, 2, …, 14
-regardless of who loads them. In the <a href="#ch10:cute-fusion">CuTe
-version</a>, <code>cute.arch.thread_idx()</code>,
-<code>local_tile</code> and <code>TiledCopy</code> let us inspect thread
-0’s share with <code>tiled_copy.get_slice(tid)</code>. Here Triton
-assigns positions to threads, groups loads and decides when to use
-shared memory. A few hundred threads can handle thousands of
-positions.</p>
-<p>Read the two <code>tl.store</code> calls for <code>H</code> and
-<code>Y</code> with the diagram in view. Both need <code>mask=m</code>.
-The last store, to <code>RSTD</code>, has just one destination per
-row.</p>
+<p>The eight positions need not belong to eight different threads. For
+example, <code>2 * tl.arange(0, 8)</code> gives offsets 0, 2, …, 14
+regardless of the thread assignment. In the <a
+href="#ch10:cute-fusion">CuTe version</a>,
+<code>cute.arch.thread_idx()</code>, <code>local_tile</code> and
+<code>TiledCopy</code> specify which values each thread moves. The call
+<code>tiled_copy.get_slice(tid)</code> gives thread 0’s share when
+<code>tid</code> is 0. Triton assigns positions to threads, groups loads
+and decides when to use shared memory. A few hundred threads can handle
+thousands of positions.</p>
+<p>Both <code>tl.store</code> calls for <code>H</code> and
+<code>Y</code> need <code>mask=m</code> to skip the three padded
+positions. The last store, to <code>RSTD</code>, has just one
+destination per row.</p>
 <div class="code-block">
 <div class="code-title">
 <p>fused_add_rmsnorm.py · the kernel of
@@ -1164,14 +1169,14 @@ too.</figcaption>
 <p><strong>Quick Drill 4 · ★</strong> Can a zero overwrite a valid
 result?</p>
 </div>
-<p>Keep three rows of width five and eight positions per program. Leave
-every load alone and remove the mask from the store of <code>h</code>.
-Which writes can race with another program? Which ones cross the end of
-the allocation?</p>
+<p>There are three rows of width five and eight positions per program.
+Suppose only the store of <code>h</code> loses its mask. Which writes
+can race with another program? Which ones cross the end of the
+allocation?</p>
 <details class="solution"><summary>Solution</summary>
-<p>Start with offset 5. Program 1 writes its 3 there. Program 0 can
-write a padded zero to the same address. Both writes land inside the
-allocation, so an out-of-bounds check can miss this race.</p>
+<p>Program 1 writes its 3 to offset 5. Program 0 can write a padded zero
+to the same address. Both writes land inside the allocation, so an
+out-of-bounds check can miss this race.</p>
 <p>In general program
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>r</mi><annotation encoding="application/x-tex">r</annotation></semantics></math>
 now writes offsets
@@ -1222,29 +1227,28 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb318-1"><a 
 <div class="callout-title">
 <p><strong>Which values contribute to the mean square?</strong></p>
 </div>
-<p>Compare <code>h = [3, 4]</code> with
-<code>h = [3, 4, 0, 0, 0]</code>, using unit weights and negligible
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>ε</mi><annotation encoding="application/x-tex">\varepsilon</annotation></semantics></math>.
-The two rows have the same sum of squares. Their mean squares are 12.5
-and 5. The first row gives
+<p>The rows <code>h = [3, 4]</code> and <code>h = [3, 4, 0, 0, 0]</code>
+have the same sum of squares. Their mean squares are 12.5 and 5. With
+unit weights and negligible
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>ε</mi><annotation encoding="application/x-tex">\varepsilon</annotation></semantics></math>,
+the first row gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>0.8485</mn><mo>,</mo><mn>1.1314</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[0.8485,1.1314]</annotation></semantics></math>,
-with mean square approximately one. The longer row starts with 1.342.
-Real zeros count toward the length.</p>
-<p>Padding zeros leave the sum unchanged. Divide by <a
+whose mean square is approximately one. The longer row starts with 1.342
+because real zeros count toward the length.</p>
+<p>Padding zeros leave the sum unchanged. The divisor is <a
 href="#ch10:p04">the real width</a> of five even though the register
-tile has eight positions. With a maximum reduction on negative inputs, a
-padded zero could win. Use
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>−</mi><mi>∞</mi></mrow><annotation encoding="application/x-tex">-\infty</annotation></semantics></math>
-there instead.</p>
-<p>Rounding can change the numerator too. Try adding 1 to 256 in FP32,
-then casting to BF16. With eight significant bits in BF16, 257 is
-halfway between 256 and 258. The tie rounds back to 256. The Triton
-kernel rounds the residual once, then squares and accumulates in FP32.
-Those casts need no extra global loads.</p>
-<p>Try <code>torch.compile</code> on the eager function above.
-TorchInductor often generates Triton code for chains like the one in
-Figure <a href="#ch10-fig01">1</a>. When we inspect its output, look for
-the point where it rounds the sum.</p>
+tile has eight positions. For a maximum over negative inputs, a padded
+zero could win, so the appropriate padding is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>−</mi><mi>∞</mi></mrow><annotation encoding="application/x-tex">-\infty</annotation></semantics></math>.</p>
+<p>Rounding can change the numerator too. Adding 1 to 256 in FP32 gives
+257, halfway between 256 and 258 in BF16 with its eight significant
+bits. The cast to BF16 rounds the tie back to 256. The Triton kernel
+rounds the residual once, then squares and accumulates in FP32. The
+casts require no extra global loads.</p>
+<p>Applying <code>torch.compile</code> to an eager chain like the one in
+Figure <a href="#ch10-fig01">1</a> often produces Triton code. The point
+at which TorchInductor rounds the sum determines which residual values
+enter the reduction.</p>
 </div>
 <figure>
 <img src="../web/ch10-triton-row.gif"
@@ -1255,27 +1259,27 @@ tile still has eight positions.</figcaption>
 </figure>
 <section id="ch10:what-the-compiler-does-for-you-and-w" class="level3">
 <h3>2.1 Tile size, warp count and autotuning</h3>
-<p>Suppose the real row now has 5,000 columns. The next power of two is
-8,192, so the mask rejects 3,192 positions. Why not benchmark a tile of
-4,096 as well?</p>
-<p>Follow the largest index in <code>cols</code>. It would be 4,095.
-This kernel has no loop that could reach column 4,096. The <a
-href="#ch10:p04">shorter tile</a> could win by skipping 904 required
-outputs. Fix the width first, then choose how many warps share it.</p>
+<p>For a row of 5,000 columns the next power of two is 8,192, leaving
+3,192 masked positions. A tile of 4,096 would stop at column 4,095. This
+kernel has no loop to reach column 4,096.</p>
+<p>The <a href="#ch10:p04">shorter tile</a> could win a timing
+comparison by skipping 904 required outputs. The launcher therefore
+fixes the width before tuning the number of warps that share it.</p>
 <div class="callout callout-danger">
 <div class="callout-title">
 <p><strong>What changes when we double the warp count?</strong></p>
 </div>
 <p>Four warps have 128 threads, so 8,192 positions give each thread 64
-positions on average. With eight warps the average falls to 32. More
-warps also need registers. Check <a href="ch01.html#ch01">occupancy</a>,
-vectorization and coalescing for each candidate.</p>
+positions on average. With eight warps the average falls to 32. Each
+extra warp also needs registers. The resulting <a
+href="ch01.html#ch01">occupancy</a>, vectorization and coalescing can differ
+across configurations.</p>
 <p>Here <code>num_warps</code> sets the number of warps per program. In
 a loop, <code>num_stages</code> controls software pipelining where loads
 can overlap computation. The sketch varies only the warp count.
-<code>@triton.autotune</code> times the configurations and remembers the
-fastest for each key. A new width can trigger another search. Check
-every candidate for correctness first.</p>
+<code>@triton.autotune</code> times candidate configurations and caches
+the fastest for each key. A new width can trigger another search. Each
+candidate needs a correctness check before timing.</p>
 </div>
 <div class="code-block">
 <div class="code-title">
@@ -1309,18 +1313,17 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb319-1"><a 
 <section id="ch10:triton-matmul" class="level3">
 <h3>2.2 The K loop in <code>tl.dot</code> and
 <code>cute.gemm</code></h3>
-<p>Now we do need a loop. Suppose we want
+<p>The last element
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo stretchy="false" form="prefix">[</mo><mn>99</mn><mo>,</mo><mn>69</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">C[99,69]</annotation></semantics></math>
-in a product with
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>M</mi><mo>,</mo><mi>N</mi><mo>,</mo><mi>K</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mn>100</mn><mo>,</mo><mn>70</mn><mo>,</mo><mn>45</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(M,N,K)=(100,70,45)</annotation></semantics></math>.
-That last cell requires 45 products. With <code>BLOCK_K=32</code> the
-first trip through the loop gives us 32 and the second must add exactly
-13.</p>
+of a product with
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>M</mi><mo>,</mo><mi>N</mi><mo>,</mo><mi>K</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mn>100</mn><mo>,</mo><mn>70</mn><mo>,</mo><mn>45</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(M,N,K)=(100,70,45)</annotation></semantics></math>
+requires 45 products. With <code>BLOCK_K=32</code> the first iteration
+accumulates 32 of them and the second adds the remaining 13.</p>
 <p>As in <a href="ch07.html#ch04">CuTe Python GEMM</a>, one block keeps a tile of
 partial sums. In Triton, <code>tl.dot(a, b, acc)</code> adds a tile
-product and can use Tensor Cores when the shapes and types qualify. Look
-at the two pointer updates below it. They advance by a whole tile even
-though the last tile is short.</p>
+product and can use Tensor Cores when the shapes and types qualify. The
+two pointer updates advance by a whole tile even when the last tile is
+short.</p>
 <div class="code-block">
 <div class="code-title">
 <p>Python (Triton) · blocked Tensor Core matmul kernel (tl.load +
@@ -1439,17 +1442,17 @@ TMEM.</p>
 <p>Triton also exposes TMA through
 <code>tl.make_tensor_descriptor</code> and can request warp
 specialization with <code>tl.range(..., warp_specialize=True)</code>.
-Compare the <a href="ch08.html#ch07:ring">CuTe Python pipeline</a> if you need to
-specify multicast masks, barrier phases or <a href="ch09.html#ch08:tmem">TMEM
-allocation</a> directly.</p>
+The <a href="ch08.html#ch07:ring">CuTe Python pipeline</a> gives explicit control
+over multicast masks, barrier phases and <a href="ch09.html#ch08:tmem">TMEM
+allocation</a>.</p>
 </section>
 </section>
 <section id="ch10:compile" class="level2">
 <h2>3. How <code>torch.compile</code> lowers the graph</h2>
-<p>Return to <code>compiled(x, r, w)</code>. On the first call, Python
-executes <code>h = x + r</code>. The very next line needs <code>h</code>
-twice. How can the compiler tell that both uses could share one
-value?</p>
+<p>In <code>compiled(x, r, w)</code> the addition <code>h = x + r</code>
+supplies the same value to two operations. The square needs
+<code>h</code> before the row reduction and the multiply needs it again
+afterward.</p>
 <p>In the <a
 href="https://docs.pytorch.org/docs/stable/torch.compiler.html">default
 compilation path</a>, <strong>TorchDynamo</strong> follows the Python
@@ -1458,14 +1461,14 @@ FX graph. It also records the conditions for reusing that graph, called
 <strong>guards</strong>.</p>
 <div class="callout callout-info">
 <div class="callout-title">
-<p><strong>Follow both uses of h</strong></p>
+<p><strong>Two uses of h in the FX graph</strong></p>
 </div>
 <pre class="text"><code>x, r -&gt; add -&gt; h -&gt; pow(2) -&gt; mean -&gt; add(eps) -&gt; rsqrt
                |                                     |
                +-----------------------------------&gt; mul -&gt; mul(w) -&gt; y</code></pre>
-<p>The upper path has to wait for a whole row. The lower path carries
-each element of <code>h</code> to the multiply. Even when the two paths
-share a kernel, the kernel may need <a
+<p>The upper path reduces a whole row. The lower path carries each
+element of <code>h</code> to the multiply. Inductor can combine the
+operations in one kernel while still making <a
 href="#ch10:what-fuses-and-what-does-not">two passes through the
 row</a>.</p>
 <p><strong>AOTAutograd</strong> prepares the forward graph and, when
@@ -1481,23 +1484,23 @@ run.</figcaption>
 </figure>
 <figure id="ch10-fig03">
 <img src="../web/color/ch10-fig03.svg" class="colorfig"
-alt="Figure 3. Both detours start in Dynamo. A break splits the current capture. A failed guard can trigger another compilation on a later call." />
-<figcaption aria-hidden="true"><strong>Figure 3.</strong> Both detours
-start in Dynamo. A break splits the current capture. A failed guard can
-trigger another compilation on a later call.</figcaption>
+alt="Figure 3. Both slow paths start in TorchDynamo. A graph break splits one call into pieces. A failed guard can trigger another compilation on a later call." />
+<figcaption aria-hidden="true"><strong>Figure 3.</strong> Both slow
+paths start in TorchDynamo. A graph break splits one call into pieces. A
+failed guard can trigger another compilation on a later
+call.</figcaption>
 </figure>
 <section id="ch10:why-speed-suddenly-drops-guards-grap" class="level3">
 <h3>3.1 Why speed suddenly drops: guards, graph breaks, and
 recompilation</h3>
-<p>Call the compiled function twice on BF16 CUDA tensors of shape
+<p>Suppose the first two calls use BF16 CUDA tensors of shape
 <code>(8, 4096)</code>. The first call can take seconds to compile. The
-second can use the cached result if the guards pass. Now change the
-width to 2048.</p>
-<p>Suppose the compiled kernel contains the address calculation
-<code>row * 4096 + col</code>. For the new row 1, column 0, that gives
-offset 4096. We need 2048. A static width guard prevents us from running
-that kernel. If no cached variant fits, Dynamo may compile another. It
-can also guard on dtype, device, Python scalars and
+second can reuse the compiled graph if all guards pass. A third call at
+width 2048 fails the original static width guard.</p>
+<p>A kernel specialized to <code>row * 4096 + col</code> would place row
+1, column 0 at offset 4096 instead of 2048. The guard prevents that
+kernel from running. If no cached variant matches, Dynamo may compile
+another. It can also guard on dtype, device, Python scalars and
 <code>requires_grad</code> (<a
 href="https://docs.pytorch.org/docs/stable/generated/torch.compile.html"><code>torch.compile</code>
 reference</a>).</p>
@@ -1505,13 +1508,16 @@ reference</a>).</p>
 width symbolic. A fourth call at width 1024 can then reuse that version.
 Even <code>dynamic=True</code> can leave a branch that specializes on
 width.</p>
-<p>For a serving workload, check <code>TORCH_LOGS=recompiles</code>. At
+<p>For a serving workload, <code>TORCH_LOGS=recompiles</code> reports
+repeated guard misses. Once the number of compiled variants reaches
 <code>torch._dynamo.config.recompile_limit</code> (default 8), Dynamo
 can fall back to eager execution for new cases (<a
 href="https://docs.pytorch.org/docs/stable/torch.compiler_faq.html">torch.compiler
-FAQ</a>). If lengths keep changing, try <a href="#ch10:p05">shape
-bucketing</a>. Pad requests to a few lengths and measure whether the
-extra work costs less than recompiling.</p>
+FAQ</a>).</p>
+<p>If length changes cause the misses, <a href="#ch10:p05">shape
+bucketing</a> pads requests to a small set of fixed lengths. Its benefit
+depends on whether processing the padding costs less than
+recompiling.</p>
 <figure>
 <img src="../web/ch10-compile-guards.gif"
 alt="Calls 1 and 2 share width 4096. Call 3 at width 2048 needs a new graph. In this example its symbolic width also accepts call 4 at 1024." />
@@ -1519,12 +1525,13 @@ alt="Calls 1 and 2 share width 4096. Call 3 at width 2048 needs a new graph. In 
 width 2048 needs a new graph. In this example its symbolic width also
 accepts call 4 at 1024.</figcaption>
 </figure>
-<p>Now keep the shape fixed and branch on the data. In <code>f</code>
+<p>A <strong>graph break</strong> interrupts capture
+<strong>inside</strong> a call, even at a fixed shape. In <code>f</code>
 below, <code>.item()</code> waits for a GPU sum and brings it back to
-Python. The sign of that sum decides which operation runs next. When
-Dynamo cannot trace the decision, capture stops <strong>inside</strong>
-a call. This is a <strong>graph break</strong>. Python runs between two
-compiled pieces, preventing fusion across the break.</p>
+Python. The sign of that sum determines which branch runs. When Dynamo
+cannot trace the decision, it can compile the operations on either side
+separately and run Python in between. Inductor cannot fuse across the
+break.</p>
 <div class="code-block">
 <div class="code-title">
 <p>graph_break_demo.py · how a break appears · GPU-runnable</p>
@@ -1539,46 +1546,47 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb322-1"><a 
 <span id="cb322-7"><a href="#cb322-7" aria-hidden="true" tabindex="-1"></a><span class="co"># This function compiles as two pieces: the part up to x.sum(), and the branch after .item().</span></span>
 <span id="cb322-8"><a href="#cb322-8" aria-hidden="true" tabindex="-1"></a><span class="co"># Check:  TORCH_LOGS=graph_breaks python demo.py   /   To forbid breaks:  torch.compile(fullgraph=True)</span></span></code></pre></div>
 </div>
-<p>Use <code>TORCH_LOGS=graph_breaks,recompiles</code> to distinguish
-the two cases. To make a break fail visibly, require
-<code>fullgraph=True</code>.</p>
-<p>Imagine inserting a break just before multiplying by <code>w</code>
-in the <a href="#ch10:rmsnorm-residual-count-the-operators">8192-wide
-example</a>. Now <code>n</code> must survive beyond the kernel. Storing
-and loading it again costs 256 MiB, half the traffic we saved. At
-6,221.7 GB/s that takes <strong>43.1 µs</strong> if both transfers reach
-HBM.</p>
-<p>Choose the compile mode to match the <a
-href="#ch10:three-cases-where-the-gain-differs-f">cost you want to
-change</a>. Start at <code>default</code> for a memory-bound chain. If
-decode shows gaps between launches, try <code>reduce-overhead</code>,
-which can use CUDA Graphs for eligible workloads. For large GEMMs,
-<code>max-autotune</code> times candidates such as Triton, CUTLASS and
-cuBLAS and enables CUDA Graphs by default. Compare with
-<code>max-autotune-no-cudagraphs</code> to isolate replay.</p>
+<p>The log setting <code>TORCH_LOGS=graph_breaks,recompiles</code>
+distinguishes the two cases. With <code>fullgraph=True</code> a break
+raises an error.</p>
+<p>If a break separates normalization from multiplication by
+<code>w</code> in the <a
+href="#ch10:rmsnorm-residual-count-the-operators">8192-wide example</a>,
+the kernel must write out <code>n</code>. The extra write and read total
+256 MiB, half the traffic saved by fusion. If both reach HBM at 6,221.7
+GB/s, that costs <strong>43.1 µs</strong>.</p>
+<p>The choice of compile mode depends on <a
+href="#ch10:three-cases-where-the-gain-differs-f">which cost
+dominates</a>. The <code>default</code> mode is a starting point for a
+memory-bound chain. If gaps between decode launches dominate,
+<code>reduce-overhead</code> can use CUDA Graphs for eligible workloads.
+For a large GEMM, <code>max-autotune</code> benchmarks candidates such
+as Triton, CUTLASS and cuBLAS and enables CUDA Graphs by default. A
+comparison with <code>max-autotune-no-cudagraphs</code> isolates the
+effect of replay.</p>
 </section>
 <section id="ch10:what-fuses-and-what-does-not" class="level3">
 <h3>3.2 What fuses and what does not</h3>
-<p>Imagine a single block has just calculated <code>h[0]</code>. It can
-square the value immediately. Multiplying by <code>rstd</code> must wait
-for the reduction. If the row spans blocks, find out how they exchange
-partial sums before you count on one kernel doing everything.</p>
-<p>For a bias after GEMM the wait is simpler. Once a thread has the
-result, it can add the bias in the <a
+<p>A thread can square <code>h[0]</code> as soon as it computes the sum.
+Multiplication by <code>rstd</code> must wait for the reduction. If the
+row spans blocks, a single kernel needs a way to exchange partial sums
+among them.</p>
+<p>For GEMM followed by bias, the thread holding the result can add the
+bias directly in the <a
 href="#ch10:three-cases-where-the-gain-differs-f">library epilogue</a>.
 For <a href="ch11.html#ch09:memory-bound">online softmax</a>, a later tile can
 change the scale of earlier results. Keeping that state across tiles may
-justify writing a custom kernel.</p>
+justify a custom kernel.</p>
 <section id="reading-the-torchinductor-output-a-real-b300-example"
 class="level4 unnumbered">
 <h4 class="unnumbered">Does the compiled kernel reload h?</h4>
-<p>Run <code>add_rmsnorm_eager</code> through <code>torch.compile</code>
-with <code>TORCH_LOGS=output_code</code>. The excerpt below comes from
-the B300 lab at
+<p>The B300 lab ran <code>add_rmsnorm_eager</code> through
+<code>torch.compile</code> on BF16 inputs with
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>M</mi><mo>=</mo><mi>D</mi><mo>=</mo><mn>8192</mn></mrow><annotation encoding="application/x-tex">M=D=8192</annotation></semantics></math>
-in BF16 (PyTorch 2.13.0, Triton 3.7.1). Generated names vary by release.
-To find <code>h</code>, start at the addition of the first two input
-loads. Which pointer receives the sum?</p>
+using PyTorch 2.13.0 and Triton 3.7.1. In this excerpt from
+<code>TORCH_LOGS=output_code</code>, the sum of the first two input
+loads identifies <code>h</code>. Generated names can change between
+releases.</p>
 <div class="code-block">
 <div class="code-title">
 <p>TORCH_LOGS=output_code · B300 · add_rmsnorm_eager, BF16 8192 × 8192 ·
@@ -1633,31 +1641,30 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb323-1"><a 
 two places, <code>tmp3 = tmp2 * tmp2</code> and
 <code>tl.store(out_ptr0, ...)</code>. The store rounds it to BF16.
 Between the loops, <code>tl.sum</code> finishes the reduction.</p>
-<p>Now search for <code>out_ptr0</code> again. The second loop loads the
-stored value into <code>tmp8</code>. So the kernel <strong>does reload
-the residual</strong>. That extra read brings us to
+<p>The second loop loads the stored value from <code>out_ptr0</code>
+into <code>tmp8</code>. The kernel therefore <strong>reloads the
+residual</strong>. Counting that read gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mi>M</mi><mi>D</mi><mo>+</mo><mi>D</mi></mrow><annotation encoding="application/x-tex">5MD+D</annotation></semantics></math>
 transfers versus
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mi>M</mi><mi>D</mi><mo>+</mo><mi>D</mi></mrow><annotation encoding="application/x-tex">4MD+D</annotation></semantics></math>
-for the <a href="#ch10:triton">hand-written single-pass kernel</a>.</p>
-<p>The difference also shows up in the numbers. Try <code>256 + 1</code>
-again. Here the reduction sees
+in the <a href="#ch10:triton">hand-written single-pass kernel</a>.</p>
+<p>For <code>256 + 1</code> the reduction sees
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mn>257</mn><mn>2</mn></msup><mo>=</mo><mn>66</mn><mo>,</mo><mn>049</mn></mrow><annotation encoding="application/x-tex">257^2=66{,}049</annotation></semantics></math>,
-while the second loop reads 256. Our hand-written kernel squares the
+while the second loop reads 256. The hand-written kernel squares the
 rounded value,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mn>256</mn><mn>2</mn></msup><mo>=</mo><mn>65</mn><mo>,</mo><mn>536</mn></mrow><annotation encoding="application/x-tex">256^2=65{,}536</annotation></semantics></math>.
 That one column changes the sum of squares by 513.</p>
 <p>The generated name groups add, mean, multiply, power and reciprocal
-square root. Count launches in the wrapper or timeline. One captured
-graph can still call several kernels.</p>
+square root. The wrapper or timeline gives the actual launch count.
+Several kernels can belong to one captured graph.</p>
 <div class="callout callout-info">
 <div class="callout-title">
 <p><strong>What PyTorch can see</strong></p>
 </div>
 <p>PyTorch can trace the individual operations in
-<code>add_rmsnorm_eager</code>. A raw GPU launch hides the arithmetic
-inside. To use it in a compiled training step, give the compiler a way
-to predict the outputs and autograd a way to compute the <a
+<code>add_rmsnorm_eager</code>. A raw GPU launch hides its arithmetic. A
+compiled training step needs a rule for predicting the outputs and a way
+for autograd to compute the <a
 href="#ch10:custom-op">derivatives</a>.</p>
 </div>
 </section>
@@ -1665,29 +1672,29 @@ href="#ch10:custom-op">derivatives</a>.</p>
 </section>
 <section id="ch10:custom-op" class="level2">
 <h2>4. Custom operators and autograd</h2>
-<p>Suppose the loss uses only the residual, <code>loss = h.sum()</code>.
-Increasing one element of <code>x</code> by one increases the
+<p>For a loss that uses only the residual, <code>loss = h.sum()</code>,
+increasing one element of <code>x</code> by one increases the
 corresponding element of <code>h</code> by one. Every entry of
 <code>dx</code> and <code>dr</code> should therefore be one, even though
-<strong>no gradient comes through the normalized output</strong>. We
-need a way to tell PyTorch about both paths.</p>
-<p>Read the wrapper below from the bottom up. The public function
-returns <code>y, h</code>. During training,
+<strong>no gradient comes through the normalized output</strong>. The
+backward rule has to account for both paths.</p>
+<p>The public function returns <code>y, h</code>. During training,
 <code>FusedAddRMSNorm.apply</code> adds a node to the autograd graph.
 Its <code>forward</code> calls the <a href="#ch10:cute-fusion">CuTe
-Python kernel</a>, which produces a third tensor, <code>rstd</code>.
-Only backward needs that one.</p>
+Python kernel</a>, which produces a third tensor, <code>rstd</code>, for
+backward.</p>
 <p>For an input of shape <code>(7, 5000)</code>, the compiler needs to
 know that the raw operator returns two tensors shaped like the input and
 seven FP32 scales. The <code>register_fake</code> rule describes those
 three outputs without launching a kernel.</p>
-<p>The launcher sends detached views through DLPack on PyTorch’s current
-stream. Check the promise <code>assumed_align=16</code> before making
-the call. Dropping the first element of an aligned BF16 vector gives a
-contiguous slice starting <strong>two bytes</strong> past the aligned
-address. For the complete launchers see
+<p>The launcher exports detached views through DLPack and uses PyTorch’s
+current stream. Passing <code>assumed_align=16</code> promises a
+16-byte-aligned address. Dropping the first element of an aligned BF16
+vector leaves a contiguous slice starting <strong>two bytes</strong>
+past that address, so alignment needs a separate check. See
 <code>labs/ch10_cute_fusion_b300.py</code> and
-<code>labs/ch10_fused_rmsnorm_triton.py</code>.</p>
+<code>labs/ch10_fused_rmsnorm_triton.py</code> for the complete
+launchers.</p>
 <div class="code-block">
 <div class="code-title">
 <p>autograd_bridge_cute.py · CuTe Python custom_op + autograd bridge
@@ -1751,38 +1758,38 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb324-1"><a 
 <span id="cb324-55"><a href="#cb324-55" aria-hidden="true" tabindex="-1"></a>    y, h, _ <span class="op">=</span> fused_add_rmsnorm_cute(x, r, w, eps)    <span class="co"># inference: forward only, no save_for_backward</span></span>
 <span id="cb324-56"><a href="#cb324-56" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> y, h</span></code></pre></div>
 </div>
-<p>For <code>loss = h.sum()</code> we have <code>gy = 0</code> and
-<code>gh = 1</code>. Follow the code down to
-<code>dh = dh + gh.float()</code>. Until that line, <code>dh</code> is
-zero everywhere. That one addition supplies the entire gradient.</p>
-<p>Now let both outputs affect the loss. Take the first row from the
-gradient exercise later in this chapter. Its residual is
+<p>For <code>loss = h.sum()</code> the incoming gradients are
+<code>gy = 0</code> and <code>gh = 1</code>. Every entry of
+<code>dh</code> is zero until <code>dh = dh + gh.float()</code> adds the
+entire residual gradient.</p>
+<p>In the first row of the gradient exercise later in this chapter, both
+outputs affect the loss. The residual is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>h</mi><mo>=</mo><mo stretchy="false" form="prefix">[</mo><mn>1.5</mn><mo>,</mo><mi>−</mi><mn>1.5</mn><mo>,</mo><mn>2</mn><mo>,</mo><mi>−</mi><mn>3</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">h=[1.5,-1.5,2,-3]</annotation></semantics></math>,
 the weights are
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>w</mi><mo>=</mo><mo stretchy="false" form="prefix">[</mo><mn>1</mn><mo>,</mo><mn>2</mn><mo>,</mo><mn>0.5</mn><mo>,</mo><mn>1.5</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">w=[1,2,0.5,1.5]</annotation></semantics></math>,
-and the two incoming gradients are
+and the incoming gradients are
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>g</mi><mi>y</mi></msub><mo>=</mo><mo stretchy="false" form="prefix">[</mo><mn>1</mn><mo>,</mo><mn>0</mn><mo>,</mo><mi>−</mi><mn>1</mn><mo>,</mo><mn>2</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">g_y=[1,0,-1,2]</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>g</mi><mi>h</mi></msub><mo>=</mo><mo stretchy="false" form="prefix">[</mo><mn>0.1</mn><mo>,</mo><mn>0.2</mn><mo>,</mo><mn>0.3</mn><mo>,</mo><mn>0.4</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">g_h=[0.1,0.2,0.3,0.4]</annotation></semantics></math>.</p>
-<p>Trace <code>dh[0]</code>. Increasing
+<p>Three terms contribute to <code>dh[0]</code>. Increasing
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>h</mi><mn>0</mn></msub><annotation encoding="application/x-tex">h_0</annotation></semantics></math>
-changes its own output directly. It also increases the mean square, so
-the scale of <strong>every</strong> output shrinks. The residual path
-contributes another 0.1.</p>
+changes its own normalized output directly. It also increases the mean
+square, reducing the scale of <strong>every</strong> output. The
+residual path contributes another 0.1.</p>
 <p>The mean square is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>17.5</mn><mi>/</mi><mn>4</mn><mo>=</mo><mn>4.375</mn></mrow><annotation encoding="application/x-tex">17.5/4=4.375</annotation></semantics></math>,
 giving <code>rstd</code> about 0.4781. Multiplying
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>g</mi><mi>y</mi></msub><annotation encoding="application/x-tex">g_y</annotation></semantics></math>
 by
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>w</mi><annotation encoding="application/x-tex">w</annotation></semantics></math>
-gives
+elementwise gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>1</mn><mo>,</mo><mn>0</mn><mo>,</mo><mi>−</mi><mn>0.5</mn><mo>,</mo><mn>3</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[1,0,-0.5,3]</annotation></semantics></math>.
 Its dot product with
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>h</mi><annotation encoding="application/x-tex">h</annotation></semantics></math>
 is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.5</mn><mo>−</mo><mn>1</mn><mo>−</mo><mn>9</mn><mo>=</mo><mi>−</mi><mn>8.5</mn></mrow><annotation encoding="application/x-tex">1.5-1-9=-8.5</annotation></semantics></math>.
-A smaller scale increases the loss here because that dot product is
-negative. In the code, the three contributions appear in this order.</p>
+Since the dot product is negative, a smaller scale increases the loss
+and the second term adds to the first.</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mtable><mtr><mtd columnalign="right" style="text-align: right; padding-right: 0"><mtext mathvariant="normal">dh</mtext><mo stretchy="false" form="prefix">[</mo><mn>0</mn><mo stretchy="false" form="postfix">]</mo></mtd><mtd columnalign="left" style="text-align: left; padding-left: 0"><mo>≈</mo><mn>0.4781</mn><mo>×</mo><mn>1</mn><mo>−</mo><msup><mn>0.4781</mn><mn>3</mn></msup><mo>×</mo><mn>1.5</mn><mo>×</mo><mo stretchy="false" form="prefix">(</mo><mi>−</mi><mn>8.5</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mn>4</mn><mo>+</mo><mn>0.1</mn></mtd></mtr><mtr><mtd columnalign="right" style="text-align: right; padding-right: 0"></mtd><mtd columnalign="left" style="text-align: left; padding-left: 0"><mo>≈</mo><mn>0.4781</mn><mo>+</mo><mn>0.3483</mn><mo>+</mo><mn>0.1</mn><mo>=</mo><mn>0.9264</mn><mi>.</mi></mtd></mtr></mtable><annotation encoding="application/x-tex">\begin{aligned}
 \text{dh}[0] &amp;\approx 0.4781 \times 1 - 0.4781^3 \times 1.5 \times (-8.5)/4 + 0.1 \\
 &amp;\approx 0.4781 + 0.3483 + 0.1 = 0.9264.
@@ -1801,20 +1808,20 @@ request with <code>@once_differentiable</code>.</p>
 <div class="callout-title">
 <p><strong>Where the cube of rstd comes from</strong></p>
 </div>
-<p>Call the shared scale
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>s</mi><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mfrac><mn>1</mn><mi>D</mi></mfrac><msubsup><mo>∑</mo><mrow><mi>k</mi><mo>=</mo><mn>0</mn></mrow><mrow><mi>D</mi><mo>−</mo><mn>1</mn></mrow></msubsup><msubsup><mi>h</mi><mi>k</mi><mn>2</mn></msubsup><mo>+</mo><mi>ε</mi><msup><mo stretchy="false" form="postfix">)</mo><mrow><mi>−</mi><mn>1</mn><mi>/</mi><mn>2</mn></mrow></msup></mrow><annotation encoding="application/x-tex">s=(\frac{1}{D}\sum_{k=0}^{D-1}h_k^2+\varepsilon)^{-1/2}</annotation></semantics></math>.
-Then
+<p>The shared scale is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>s</mi><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mfrac><mn>1</mn><mi>D</mi></mfrac><msubsup><mo>∑</mo><mrow><mi>k</mi><mo>=</mo><mn>0</mn></mrow><mrow><mi>D</mi><mo>−</mo><mn>1</mn></mrow></msubsup><msubsup><mi>h</mi><mi>k</mi><mn>2</mn></msubsup><mo>+</mo><mi>ε</mi><msup><mo stretchy="false" form="postfix">)</mo><mrow><mi>−</mi><mn>1</mn><mi>/</mi><mn>2</mn></mrow></msup></mrow><annotation encoding="application/x-tex">s=(\frac{1}{D}\sum_{k=0}^{D-1}h_k^2+\varepsilon)^{-1/2}</annotation></semantics></math>
+and each output is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>y</mi><mi>j</mi></msub><mo>=</mo><msub><mi>w</mi><mi>j</mi></msub><msub><mi>h</mi><mi>j</mi></msub><mi>s</mi></mrow><annotation encoding="application/x-tex">y_j=w_jh_js</annotation></semantics></math>.
-If we could freeze
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>s</mi><annotation encoding="application/x-tex">s</annotation></semantics></math>,
-changing
+Holding
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>s</mi><annotation encoding="application/x-tex">s</annotation></semantics></math>
+fixed, a change in
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>h</mi><mi>i</mi></msub><annotation encoding="application/x-tex">h_i</annotation></semantics></math>
-would change only
+affects only
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>y</mi><mi>i</mi></msub><annotation encoding="application/x-tex">y_i</annotation></semantics></math>,
-at rate
+with derivative
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>w</mi><mi>i</mi></msub><mi>s</mi></mrow><annotation encoding="application/x-tex">w_i s</annotation></semantics></math>.</p>
-<p>To let the scale change too, differentiate the inverse square root.
-Its exponent falls from
+<p>The scale also depends on the input. Differentiating the inverse
+square root lowers the exponent from
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>−</mi><mn>1</mn><mi>/</mi><mn>2</mn></mrow><annotation encoding="application/x-tex">-1/2</annotation></semantics></math>
 to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>−</mi><mn>3</mn><mi>/</mi><mn>2</mn></mrow><annotation encoding="application/x-tex">-3/2</annotation></semantics></math>,
@@ -1827,16 +1834,15 @@ square supplies
 with respect to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>s</mi><annotation encoding="application/x-tex">s</annotation></semantics></math>.
 Weighting these changes by the incoming gradients gives
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>∂</mi><mi>L</mi><mi>/</mi><mi>∂</mi><mi>s</mi><mo>=</mo><msub><mo>∑</mo><mi>j</mi></msub><msub><mi>g</mi><mrow><mi>y</mi><mo>,</mo><mi>j</mi></mrow></msub><msub><mi>w</mi><mi>j</mi></msub><msub><mi>h</mi><mi>j</mi></msub></mrow><annotation encoding="application/x-tex">\partial L/\partial s=\sum_jg_{y,j}w_jh_j</annotation></semantics></math>.
-That is exactly <code>dot</code> in the kernel wrapper. Multiply it by
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>∂</mi><mi>L</mi><mi>/</mi><mi>∂</mi><mi>s</mi><mo>=</mo><msub><mo>∑</mo><mi>j</mi></msub><msub><mi>g</mi><mrow><mi>y</mi><mo>,</mo><mi>j</mi></mrow></msub><msub><mi>w</mi><mi>j</mi></msub><msub><mi>h</mi><mi>j</mi></msub></mrow><annotation encoding="application/x-tex">\partial L/\partial s=\sum_jg_{y,j}w_jh_j</annotation></semantics></math>,
+the value of <code>dot</code> in the wrapper. Its product with
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>∂</mi><mi>s</mi><mi>/</mi><mi>∂</mi><msub><mi>h</mi><mi>i</mi></msub></mrow><annotation encoding="application/x-tex">\partial s/\partial h_i</annotation></semantics></math>
-and add the direct term.</p>
+gives the correction to the direct term.</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mrow><mfrac><mrow><mi>∂</mi><mi>L</mi></mrow><mrow><mi>∂</mi><msub><mi>h</mi><mi>i</mi></msub></mrow></mfrac><mo stretchy="true" form="postfix">|</mo></mrow><mrow><mi>y</mi><mspace width="0.222em"></mspace><mrow><mi mathvariant="normal">p</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">h</mi></mrow></mrow></msub><mo>=</mo><mi>s</mi><msub><mi>g</mi><mrow><mi>y</mi><mo>,</mo><mi>i</mi></mrow></msub><msub><mi>w</mi><mi>i</mi></msub><mo>−</mo><mfrac><mrow><msup><mi>s</mi><mn>3</mn></msup><msub><mi>h</mi><mi>i</mi></msub></mrow><mi>D</mi></mfrac><munderover><mo>∑</mo><mrow><mi>j</mi><mo>=</mo><mn>0</mn></mrow><mrow><mi>D</mi><mo>−</mo><mn>1</mn></mrow></munderover><msub><mi>g</mi><mrow><mi>y</mi><mo>,</mo><mi>j</mi></mrow></msub><msub><mi>w</mi><mi>j</mi></msub><msub><mi>h</mi><mi>j</mi></msub><mi>.</mi></mrow><annotation encoding="application/x-tex">\left.\frac{\partial L}{\partial h_i}\right|_{y\ \mathrm{path}}=s g_{y,i}w_i-\frac{s^3h_i}{D}\sum_{j=0}^{D-1}g_{y,j}w_jh_j.</annotation></semantics></math></p>
-<p>Now add <code>gh</code> for the path through the returned residual.
-Since
+<p>The returned residual contributes <code>gh</code> in addition to this
+expression. Since
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>h</mi><mo>=</mo><mi>x</mi><mo>+</mo><mi>r</mi></mrow><annotation encoding="application/x-tex">h=x+r</annotation></semantics></math>,
-the resulting <code>dh</code> goes to both <code>x</code> and
-<code>r</code>.</p>
+both inputs receive the same total gradient <code>dh</code>.</p>
 <p>The reduction for <code>dw</code> runs in the other direction. Every
 row uses the same weight in column
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>j</mi><annotation encoding="application/x-tex">j</annotation></semantics></math>,
@@ -1844,11 +1850,11 @@ so <code>sum(0)</code> computes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>∂</mi><mi>L</mi><mi>/</mi><mi>∂</mi><msub><mi>w</mi><mi>j</mi></msub><mo>=</mo><msubsup><mo>∑</mo><mrow><mi>m</mi><mo>=</mo><mn>0</mn></mrow><mrow><mi>M</mi><mo>−</mo><mn>1</mn></mrow></msubsup><msub><mi>g</mi><mrow><mi>y</mi><mo>,</mo><mi>m</mi><mo>,</mo><mi>j</mi></mrow></msub><msub><mi>h</mi><mrow><mi>m</mi><mo>,</mo><mi>j</mi></mrow></msub><msub><mi>s</mi><mi>m</mi></msub></mrow><annotation encoding="application/x-tex">\partial L/\partial w_j=\sum_{m=0}^{M-1}g_{y,m,j}h_{m,j}s_m</annotation></semantics></math>.
 <a href="#ch10:p06">Practice</a> checks both directions numerically.</p>
 <p>Saving <code>rstd</code> costs just 32 KiB for 8,192 rows and avoids
-a second sum of squares. Use <code>ctx.save_for_backward</code> for it
-and the other tensors. Autograd manages their lifetimes and checks
-version counters for in-place changes. An ordinary attribute on
-<code>ctx</code> skips that check. Use those attributes for scalars such
-as <code>eps</code>.</p>
+a second sum of squares. Autograd tracks the lifetimes of tensors saved
+with <code>ctx.save_for_backward</code> and checks their version
+counters for in-place changes. Storing a tensor as an ordinary attribute
+on <code>ctx</code> skips that check. Ordinary attributes are suitable
+for scalars such as <code>eps</code>.</p>
 </div>
 <figure id="c10-residual-gradient" class="visual">
 <img src="../figures/c10-residual-gradient.png"
@@ -1873,9 +1879,10 @@ operators tutorial</a> covers registration and
 reference</a>. Test backward in both eager and compiled runs.</p>
 <section id="ch10:testing-a-kernel-that-runs-can-still" class="level3">
 <h3>4.1 Testing forward values and gradients</h3>
-<p>A forward test can pass even if you delete the line that adds
-<code>gh</code>. A test of <code>y.sum().backward()</code> can miss the
-same bug. To catch it, let the loss use both outputs.</p>
+<p>Omitting the addition of <code>gh</code> leaves every forward value
+correct. A test of <code>y.sum().backward()</code> can miss the same bug
+because it sends no gradient through the residual. A test loss that uses
+both outputs exercises both paths.</p>
 <ol type="1">
 <li><strong>Check shapes.</strong> At <code>(7, 5000)</code> the tile
 has 8,192 positions and <a href="#ch10:p04">3,192 need masking</a>.
@@ -1896,12 +1903,11 @@ in each direction. Compare
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mi>L</mi><mo stretchy="false" form="prefix">(</mo><mi>a</mi><mo>+</mo><mi>δ</mi><mo stretchy="false" form="postfix">)</mo><mo>−</mo><mi>L</mi><mo stretchy="false" form="prefix">(</mo><mi>a</mi><mo>−</mo><mi>δ</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">]</mo><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>2</mn><mi>δ</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">[L(a+\delta)-L(a-\delta)]/(2\delta)</annotation></semantics></math>
 with the corresponding backward entry.</li>
 </ol>
-<p>Read the tolerance in the test below as an error budget. With
-<code>atol=0.05, rtol=0.05</code>,
+<p>With <code>atol=0.05, rtol=0.05</code>,
 <code>torch.testing.assert_close</code> accepts
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">|</mo><mi>a</mi><mo>−</mo><mi>b</mi><mo stretchy="false" form="prefix">|</mo><mo>≤</mo><mn>0.05</mn><mo>+</mo><mn>0.05</mn><mo stretchy="false" form="prefix">|</mo><mi>b</mi><mo stretchy="false" form="prefix">|</mo></mrow><annotation encoding="application/x-tex">|a-b|\le0.05+0.05|b|</annotation></semantics></math>.
-That allows 5.05 at 100 and 0.0505 at 0.01. For comparison, a single
-BF16 step on
+That permits an error of 5.05 at 100 and 0.0505 at 0.01. For comparison,
+a single BF16 step on
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>8</mn><mo>,</mo><mn>16</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">[8,16)</annotation></semantics></math>
 is 0.0625. Log the largest absolute and relative errors and their
 indices before deciding whether a tolerance is appropriate.</p>
@@ -1938,28 +1944,31 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb325-1"><a 
 </section>
 <section id="ch10:strategy" class="level2">
 <h2>5. When is a custom kernel worth writing?</h2>
-<p>Your profile shows a millisecond in residual add and RMSNorm. Before
-writing a kernel, replace the explicit reduction with
-<code>F.rms_norm</code>. Then try <code>torch.compile</code> on the
-original function with the same inputs. Which of the three times should
-a custom kernel have to beat?</p>
-<p>Inspect the library choice and <a
-href="#ch10:what-fuses-and-what-does-not">Inductor’s output</a>. If a
-large temporary still makes a round trip, try a Triton tile or a <a
-href="#ch10:cute-fusion">vectorized CuTe Python copy</a>. If the time
-already approaches the transfer estimate, work out how many microseconds
-remain to save. For a GEMM that trails cuBLAS, <a
-href="ch05.html#ch11">profile</a> the main loop and epilogue separately.</p>
-<p>A kernel you keep will also need a backward pass, tests for partial
-tiles, a policy for noncontiguous strides and support for <a
-href="ch14.html#ch12:memory">recomputation during activation checkpointing</a>. A
-forward benchmark on a single convenient shape can miss all four.</p>
+<p>If a profile shows a millisecond in residual add and RMSNorm, two
+alternatives to the explicit reduction are worth timing on the same
+inputs. One replaces the reduction with <code>F.rms_norm</code>. The
+other applies <code>torch.compile</code> to the original function. The
+fastest of the three times sets the baseline for a custom kernel.</p>
+<p>The library choice and <a
+href="#ch10:what-fuses-and-what-does-not">Inductor’s output</a> indicate
+how much room remains. If a large temporary still makes a round trip, a
+Triton tile or a <a href="#ch10:cute-fusion">vectorized CuTe Python
+copy</a> may eliminate it. If the time already approaches the transfer
+estimate, only a few microseconds may remain to save. For a GEMM that
+trails cuBLAS, <a href="ch05.html#ch11">profile</a> the main loop and epilogue
+separately.</p>
+<p>Maintaining a custom training kernel also requires a backward pass,
+tests for partial tiles, a policy for noncontiguous strides and support
+for <a href="ch14.html#ch12:memory">recomputation during activation
+checkpointing</a>. A forward benchmark on one contiguous, evenly tiled
+shape can miss all four.</p>
 <figure id="ch10-fig04">
 <img src="../web/color/ch10-fig04.svg" class="colorfig"
-alt="Figure 4. On Blackwell, choose which decisions you need to make yourself, from the tile dimensions to the timing of TMA transfers and TMEM reuse." />
-<figcaption aria-hidden="true"><strong>Figure 4.</strong> On Blackwell,
-choose which decisions you need to make yourself, from the tile
-dimensions to the timing of TMA transfers and TMEM reuse.</figcaption>
+alt="Figure 4. Choosing an implementation on Blackwell. Each step exposes more decisions to the kernel author, from tile dimensions to the timing of TMA transfers and TMEM reuse." />
+<figcaption aria-hidden="true"><strong>Figure 4.</strong> Choosing an
+implementation on Blackwell. Each step exposes more decisions to the
+kernel author, from tile dimensions to the timing of TMA transfers and
+TMEM reuse.</figcaption>
 </figure>
 <div class="tablewrap" data-widths="0,25,25">
 <table style="width:70%;">
@@ -2041,24 +2050,24 @@ FP32 casts at 990.34 µs. The library path
 (<code>add + F.rms_norm</code>) took 118.02 µs,
 <code>torch.compile</code> took 84.95 µs and custom Triton took 84.05
 µs.</p>
-<p>Use the 80-layer decoder again, with two calls per layer. Across 160
-calls the four times become 158.45, 18.88, 13.59 and 13.45 ms. Moving
-from the library to the compiled function saves 5.29 ms. The remaining
-difference is
+<p>An 80-layer decoder running this shape twice per layer makes 160
+calls. The four times become 158.45, 18.88, 13.59 and 13.45 ms
+respectively. Compilation saves 5.29 ms over the library path. A custom
+kernel would save another
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>160</mn><mo>×</mo><mo stretchy="false" form="prefix">(</mo><mn>84.95</mn><mo>−</mo><mn>84.05</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo></mrow><annotation encoding="application/x-tex">160\times(84.95-84.05)=</annotation></semantics></math>
-<strong>144 µs</strong>. For this shape I’d keep the compiled version
-and avoid maintaining another backward pass.</p>
+<strong>144 µs</strong> per step. For this shape I would keep the
+compiled version and avoid maintaining another backward pass.</p>
 </div>
 </section>
 <section id="ch10:lab" class="level2">
 <h2>6. Interactive lab · Fusion and HBM traffic</h2>
-<p>Start with the default B300 (8 TB/s HBM, 2,250 TFLOP/s BF16). In
-<strong>A</strong>, the fusion calculator, watch the byte ratio and the
-predicted time ratio while you change the cost of a launch. Only the
-second ratio includes launch time.</p>
-<p>In <strong>B</strong>, set your priorities and minimum performance
-ceiling. See which of the <a href="#ch10:strategy">five options</a>
-remain. You can also try the exercise on H100 or A100.</p>
+<p>The default GPU is B300 (8 TB/s HBM, 2,250 TFLOP/s BF16). In
+<strong>A</strong>, the fusion calculator, changing the launch cost
+affects the predicted time ratio while the byte ratio stays fixed.</p>
+<p>In <strong>B</strong>, the selection matrix, the priorities and
+minimum performance ceiling determine which of the <a
+href="#ch10:strategy">five options</a> remain. The lab also supports
+H100 and A100.</p>
 <figure id="ch10-fig05" class="lab">
 <iframe class="lab-frame" data-lab="ch10-fig05" src="../web/ch10-fig05.html" title="Figure 5. Fusion HBM traffic calculator · Framework selection matrix" scrolling="no"></iframe>
 <figcaption><strong>Figure 5.</strong> Fusion HBM traffic calculator ·
@@ -2066,31 +2075,31 @@ Framework selection matrix</figcaption>
 </figure>
 <p><strong>Four predictions to check at 6.4 TB/s</strong></p>
 <ol type="1">
-<li><strong>RMSNorm+Residual.</strong> Set launch cost to zero. The time
-ratio matches the byte ratio of 2.0. Raise it to 5 µs. Four launches
-bring the unfused time to
+<li><strong>RMSNorm+Residual.</strong> At zero launch cost the time
+ratio matches the byte ratio of 2.0. At 5 µs per launch the four-stage
+chain takes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>167.78</mn><mo>+</mo><mn>20</mn><mo>=</mo><mn>187.78</mn></mrow><annotation encoding="application/x-tex">167.78+20=187.78</annotation></semantics></math>
-µs. One brings the fused time to
+µs and the fused kernel takes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>83.89</mn><mo>+</mo><mn>5</mn><mo>=</mo><mn>88.89</mn></mrow><annotation encoding="application/x-tex">83.89+5=88.89</annotation></semantics></math>
 µs. The ratio rises to about 2.11.</li>
-<li><strong>Decode M=1.</strong> Now <code>w</code> is as long as
-<code>x</code>. The byte ratio falls to
+<li><strong>Decode M=1.</strong> With one row, <code>w</code> is as long
+as <code>x</code>, so the byte ratio falls to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>73</mn><mo>,</mo><mn>732</mn><mi>/</mi><mn>40</mn><mo>,</mo><mn>960</mn><mo>≈</mo><mn>1.8</mn></mrow><annotation encoding="application/x-tex">73{,}732/40{,}960\approx1.8</annotation></semantics></math>.
-Yet the transfer times are just 0.012 and 0.006 µs. Including launches
-gives about 20.012 versus 5.006 µs, nearly 4×.</li>
-<li><strong>D=32768.</strong> Raise the row budget to 128 KiB. The FP32
-row alone costs
+Transfer times fall from 0.012 to 0.006 µs. Including launches gives
+about 20.012 versus 5.006 µs, nearly 4×.</li>
+<li><strong>D=32768.</strong> At a row budget of 128 KiB the FP32 row
+alone takes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32768</mn><mo>×</mo><mn>4</mn><mo>=</mo><mn>131</mn><mo>,</mo><mn>072</mn></mrow><annotation encoding="application/x-tex">32768\times4=131{,}072</annotation></semantics></math>
 B and just fits. The calculator drops the extra read of <code>h</code>,
-restoring
+restoring the single-pass count of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mi>M</mi><mi>D</mi><mo>+</mo><mi>D</mi></mrow><annotation encoding="application/x-tex">4MD+D</annotation></semantics></math>
 and a byte ratio near two.</li>
-<li><strong>GEMM + bias epilogue.</strong> Start at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>8192</mn><mn>3</mn></msup><annotation encoding="application/x-tex">8192^3</annotation></semantics></math>,
-where we saved less than 10%. Shrink each dimension to 256. Now the BF16
-GEMM does 33,554,432 FLOP and moves 393,216 B. Its 85.3 FLOP/B falls
-below the ridge of 281.25 FLOP/B, so bandwidth becomes the predicted
-limit.</li>
+<li><strong>GEMM + bias epilogue.</strong> At
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>8192</mn><mn>3</mn></msup><annotation encoding="application/x-tex">8192^3</annotation></semantics></math>
+the saving was less than 10%. Reducing each dimension to 256 gives a
+BF16 GEMM with 33,554,432 FLOP and 393,216 B of traffic. Its 85.3 FLOP/B
+falls below the ridge of 281.25 FLOP/B, so the model predicts a
+bandwidth limit.</li>
 </ol>
 <p>The <a href="#ch10:fusion">transfer model</a> adds <a
 href="#ch10:three-cases-where-the-gain-differs-f">launch cost</a> to
@@ -2103,35 +2112,31 @@ Figure <a href="#ch10-fig04">4</a>.</p>
 </section>
 <section id="ch10:pitfalls" class="level2">
 <h2>7. Debugging a fused kernel</h2>
-<p>Suppose the kernel takes the predicted 83.89 µs, yet the full step
-saves only half as much time as you expected. Start the timer one line
-earlier. Did the caller run
-<code>x.transpose(...).contiguous()</code>?</p>
-<p>The transpose can return a view. Making that view contiguous can read
-and write a full matrix. At
+<p><strong>Hidden copies.</strong> A fused kernel can take the predicted
+83.89 µs and still save only half the expected time over a full step if
+the caller runs <code>x.transpose(...).contiguous()</code> first.</p>
+<p>A transpose can return a view, but calling <code>.contiguous()</code>
+on that view can copy the whole tensor. At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>M</mi><mo>=</mo><mi>D</mi><mo>=</mo><mn>8192</mn></mrow><annotation encoding="application/x-tex">M=D=8192</annotation></semantics></math>
-in BF16, that’s 128 MiB each way and 41.94 µs at 6.4 TB/s. The fused
-path now costs
+one BF16 copy reads 128 MiB and writes another 128 MiB. At 6.4 TB/s that
+costs 41.94 µs. The fused path takes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>83.89</mn><mo>+</mo><mn>41.94</mn><mo>=</mo><mn>125.83</mn></mrow><annotation encoding="application/x-tex">83.89+41.94=125.83</annotation></semantics></math>
-µs. Against 167.78 µs unfused, the apparent 2× gain shrinks to
-<strong>1.33×</strong>.</p>
-<p>If the discrepancy looks different, choose a test that can expose
-it.</p>
-<ul>
-<li><strong>Only repeated calls look fast.</strong> Try fresh data to
-check for cache reuse. Report warmup and autotuning separately from
-steady-state times. Label graph replay explicitly.</li>
-<li><strong>One request in a hundred is slow.</strong> Replay a mix of
-lengths and match <code>TORCH_LOGS=graph_breaks,recompiles</code> to the
-timeline. A single shape can hide recompilations that raise
-99th-percentile latency.</li>
-<li><strong>Training changed despite identical outputs.</strong> Make
-sure the loss uses <code>h</code>. Compare each input gradient against
-the reference and <a
+µs, compared with 167.78 µs unfused. Including the copy reduces the
+apparent 2× gain to <strong>1.33×</strong>.</p>
+<p><strong>Benchmark scope.</strong> Reusing one small tensor can make a
+cache-resident test look faster than the same kernel on fresh data.
+Report warmup and autotuning separately from steady-state times. Label
+graph replay explicitly.</p>
+<p><strong>Latency spikes.</strong> Replay a mix of request lengths and
+match <code>TORCH_LOGS=graph_breaks,recompiles</code> to the timeline. A
+benchmark that repeats one shape can miss recompilations that raise
+99th-percentile latency.</p>
+<p><strong>Missing gradients.</strong> Omitting <code>gh</code> leaves
+the forward result unchanged and can let training continue with
+incorrect gradients. Use a loss that depends on <code>h</code>, compare
+each input gradient with the reference and <a
 href="#ch10:testing-a-kernel-that-runs-can-still">check the derivative
-numerically</a>. Omitting <code>gh</code> can let training continue with
-the wrong gradients.</li>
-</ul>
+numerically</a>.</p>
 </section>
 <section id="ch10:quiz" class="level2">
 <h2>8. Self-check</h2>
@@ -2156,9 +2161,8 @@ spends most of its time moving bytes.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(c) About 8× because fusion removes most of the arithmetic</p>
-<p><em>Not correct.</em> Find the sum of squares in each version. Every
-column still contributes a square and every output still needs
-scaling.</p>
+<p><em>Not correct.</em> Both versions perform the same normalization.
+Every column contributes a square and every output needs scaling.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(d) Almost none because h is still stored</p>
@@ -2198,10 +2202,9 @@ uses a Tensor Core matrix multiply.</p>
 </div>
 <div class="quiz">
 <div class="quiz-q">
-<p><strong>Q3. Keep the full residual row in FP32 for a width of 32,768.
-You have 64 KiB of registers for it. What changes in the traffic
-estimate when you switch to the two-pass kernel that stores
-h?</strong></p>
+<p><strong>Q3. A residual row holds 32,768 FP32 values. The kernel has a
+64 KiB register budget for that row. How does the traffic estimate
+change with a two-pass kernel that stores h?</strong></p>
 </div>
 <div class="quiz-option correct">
 <p>(a) One more read of h brings the ratio down to about 1.6</p>
@@ -2222,23 +2225,25 @@ skip padding, but it cannot discard real data.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(d) The fusion gain disappears completely</p>
-<p><em>Not correct.</em> We still save three full transfers. The second
-pass needs only the stored sum, and the normalized matrix stays
-local.</p>
+<p><em>Not correct.</em> Even with the extra read, the fused kernel
+saves three full transfers. The second pass reuses the stored sum and
+the normalized matrix stays local.</p>
 </div>
 </div>
 <div class="quiz">
 <div class="quiz-q">
-<p><strong>Q4. You call <code>FusedAddRMSNorm.apply(x, r, w, eps)</code>
-around a CuTe Python or Triton kernel. It saves three tensors and
-returns two. What must the <code>torch.autograd.Function</code> backward
-method return?</strong></p>
+<p><strong>Q4. A call to
+<code>FusedAddRMSNorm.apply(x, r, w, eps)</code> wraps a CuTe Python or
+Triton kernel. It saves three tensors and returns two. What must the
+<code>torch.autograd.Function</code> backward method
+return?</strong></p>
 </div>
 <div class="quiz-option correct">
 <p>(a) Four entries (dx, dr, dw, None)</p>
-<p><em>Correct.</em> Count arguments to <code>.apply</code>. Each needs
-a matching entry in the same position. The Python scalar eps gets None.
-Omitting that entry gives a gradient-count error.</p>
+<p><em>Correct.</em> Backward returns one entry per argument to
+<code>.apply</code>, in the same order. The Python scalar eps has no
+gradient, so the fourth entry is None. Omitting it gives a
+gradient-count error.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(b) One gradient because x and r receive the same value</p>
@@ -2275,11 +2280,11 @@ costs, what fraction of total time do you save?</strong></p>
 <div class="quiz-option wrong">
 <p>(b) About 94%</p>
 <p><em>Not correct.</em> That is the share of time the multiply takes.
-We still pay it after fusion.</p>
+Its cost stays the same after fusion.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(c) About 50%</p>
-<p><em>Not correct.</em> We halved the launch count. The two kernels
+<p><em>Not correct.</em> Fusion halves the launch count. The two kernels
 take very different amounts of time, and this estimate ignores
 launches.</p>
 </div>
@@ -2292,9 +2297,9 @@ arithmetic stays.</p>
 </div>
 <div class="quiz">
 <div class="quiz-q">
-<p><strong>Q6. Your <code>torch.compile</code> model handles requests of
+<p><strong>Q6. A <code>torch.compile</code> model handles requests of
 many lengths. Requests for a previously unseen length sometimes pause
-before the GPU starts. Where would you look first?</strong></p>
+before the GPU starts. What should be checked first?</strong></p>
 </div>
 <div class="quiz-option correct">
 <p>(a) Guard failures, recompilations and graph breaks</p>
@@ -2305,8 +2310,8 @@ lengths and compare the slowest requests again.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(b) DRAM throughput during the kernel</p>
-<p><em>Not correct.</em> Throughput can change with shape. It won’t tell
-you whether the host spent the preceding gap compiling.</p>
+<p><em>Not correct.</em> Throughput can vary with shape. It cannot
+establish whether the host spent the preceding gap compiling.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(c) Tensor Core utilization</p>
@@ -2323,10 +2328,9 @@ compilation.</p>
 </section>
 <section id="ch10:labs-ex10" class="level2">
 <h2>9. Labs and exercises</h2>
-<p>Start with the first command on CPU. Compare the four-stage byte
-estimate with your count, then check both numerical outputs. On B300,
-the second command tests RoPE, one- and two-pass RMSNorm, autograd and
-graph replay.</p>
+<p>The first command runs the four-stage traffic model and checks both
+numerical outputs on CPU. On B300 the CuTe Python lab also tests RoPE,
+one- and two-pass RMSNorm, autograd and CUDA Graph replay.</p>
 <div class="code-block">
 <div class="code-title">
 <p>shell</p>
@@ -2336,9 +2340,9 @@ class="sourceCode bash"><code class="sourceCode bash"><span id="cb326-1"><a href
 <span id="cb326-2"><a href="#cb326-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch10_cute_fusion_b300.py   <span class="co"># NVIDIA B300 (nvidia-cutlass-dsl 4.9.0)</span></span></code></pre></div>
 </div>
 <p>The seven graded exercises in <code>ex10_fusion_traffic.md</code>
-(<code>exercises.html#ex10</code>) turn the byte counts into code. Try
-predicting when the time ratio will depart from the byte ratio before
-running the tests.</p>
+(<code>exercises.html#ex10</code>) ask for byte counts in code, time
+estimates and predictions of when the time ratio will differ from the
+byte ratio.</p>
 <div class="code-block">
 <div class="code-title">
 <p>shell</p>
@@ -2362,10 +2366,9 @@ Triton 3.7.1 and CuTe DSL (<code>nvidia-cutlass-dsl</code> 4.8.0 or
 4.9.0). The Triton lab (<code>labs/ch10_fused_rmsnorm_triton.py</code>)
 used BF16 with <code>eps=1e-6</code>.</p>
 </div>
-<p>Look first at the 8192 × 8192 row. The <a href="#ch10:fusion">6.4
-TB/s model</a> predicts 83.89 µs for the fused kernel. Compare the time
-in the first column of measurements, then change the baseline from eager
-to the library path.</p>
+<p>At 8192 × 8192 the <a href="#ch10:fusion">6.4 TB/s model</a> predicts
+83.89 µs for the fused kernel. The first table compares the measured
+time with two baselines, eager and the library path.</p>
 <p>The Triton kernel rounds
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>h</mi><annotation encoding="application/x-tex">h</annotation></semantics></math>
 to BF16 before computing statistics. After 10 warmup calls, the lab used
@@ -2425,11 +2428,11 @@ per GPU, bytes moved/call)</strong></th>
 eager and <strong>1.40×</strong> over the library call. Before
 attributing either ratio to a particular optimization, check which
 intermediate tensors each baseline writes.</p>
-<p>For the last column, count the bytes read from
+<p>The last column gives effective bandwidth, the bytes read from
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>x</mi><mo>,</mo><mi>r</mi><mo>,</mo><mi>w</mi></mrow><annotation encoding="application/x-tex">x,r,w</annotation></semantics></math>
 and written to
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>y</mi><mo>,</mo><mi>h</mi><mo>,</mo><mtext mathvariant="normal">rstd</mtext></mrow><annotation encoding="application/x-tex">y,h,\text{rstd}</annotation></semantics></math>.
-Divide by median latency. GB and MB use powers of ten and one MiB is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>y</mi><mo>,</mo><mi>h</mi><mo>,</mo><mtext mathvariant="normal">rstd</mtext></mrow><annotation encoding="application/x-tex">y,h,\text{rstd}</annotation></semantics></math>
+divided by median latency. GB and MB use powers of ten and one MiB is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>20</mn></msup><annotation encoding="application/x-tex">2^{20}</annotation></semantics></math>
 bytes. At widths 4096 and 8192 the maximum absolute errors against
 <code>float64</code> were <code>6.637e-02</code> and
@@ -2437,12 +2440,13 @@ bytes. At widths 4096 and 8192 the maximum absolute errors against
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>y</mi><annotation encoding="application/x-tex">y</annotation></semantics></math>,
 and <code>1.562e-02</code> at both widths for
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>h</mi><annotation encoding="application/x-tex">h</annotation></semantics></math>.</p>
-<p><strong>Adding <code>torch.compile</code>.</strong> In
-<code>labs/ch10_compile_timing_b300.py</code> the eager function casts
+<p><strong>Adding <code>torch.compile</code>.</strong> The second
+script, <code>labs/ch10_compile_timing_b300.py</code>, times the
+compiled function alongside all three paths. Its eager function casts
 <code>hh</code> to FP32 for the statistics and again for the multiply.
-Compile that function and time all four paths together. Each session
-repeats the same 10 warmups and 11 trials. Here the median [minimum,
-maximum] summarizes <strong>three sessions</strong>.</p>
+Each session follows the same 10-warmup, 11-trial protocol. This time
+the table reports the median [minimum, maximum] <strong>across three
+sessions</strong>.</p>
 <div class="tablewrap">
 <table>
 <colgroup>
@@ -2483,15 +2487,16 @@ maximum] summarizes <strong>three sessions</strong>.</p>
 </tbody>
 </table>
 </div>
-<p>At width 4096, compilation won and the custom Triton kernel varied
-from 35.68 to 45.78 µs. At width 8192 the compiled version took 28% less
-time than the library path and just 0.90 µs more than custom Triton. The
-compiled outputs differed from FP64 by at most 0.06723 and 0.06901 at
-widths 4096 and 8192 respectively.</p>
+<p>At width 4096, compilation was fastest, while custom Triton varied
+from 35.68 to 45.78 µs across sessions. At width 8192 the compiled
+version took 28% less time than the library path and just 0.90 µs more
+than custom Triton. The compiled outputs differed from FP64 by at most
+0.06723 and 0.06901 at widths 4096 and 8192 respectively.</p>
 <p>An earlier five-run session included an unexplained 459.03 µs eager
-result at width 8192. We excluded that session. All three sessions shown
-put eager near 990 µs. The log excerpt below belongs to the
-<strong>first table</strong>, before we added the compiled path.</p>
+result at width 8192. The table excludes that session. All three
+retained sessions put eager near 990 µs. The log excerpt below belongs
+to the <strong>first table</strong>, before the addition of the compiled
+path.</p>
 <div class="code-block">
 <div class="code-title">
 <p>raw log excerpt</p>
@@ -2511,11 +2516,11 @@ M=8192 D=8192: max_abs_err y=7.002e-02 h=1.562e-02 (vs float64)
    add+F.rms_norm: median    117.50 us  min    117.11  max    117.70  speedup fused/F.rms_norm = 1.40x</code></pre>
 </div>
 <p>The 84.02 µs measurement is within 0.13 µs of the 83.89 µs
-prediction. It tells us how fast the kernel processed the
-<strong>logical tensor bytes</strong>. To find how many bytes actually
-reached the DRAM controllers, we still need counters.</p>
-<p><strong>CuTe Python.</strong> Compare the two input sizes again in
-<code>labs/ch10_cute_fusion_b300.log</code>. This run used
+prediction. This agreement concerns effective bandwidth calculated from
+<strong>logical tensor bytes</strong>. Measuring actual traffic at the
+DRAM controllers requires hardware counters.</p>
+<p><strong>CuTe Python.</strong> The B300 measurements in
+<code>labs/ch10_cute_fusion_b300.log</code> used
 <code>labs/ch10_cute_fusion_b300.py</code> and
 <code>nvidia-cutlass-dsl 4.9.0</code>.</p>
 <div class="tablewrap">
@@ -2588,10 +2593,9 @@ Relative gradient errors were 0.00233, 0.00233 and 0.00259 against a
 limit of 0.01. Both <code>float64</code> <code>gradcheck</code> and the
 <code>custom_op</code> test under
 <code>torch.compile(fullgraph=True)</code> passed.</p>
-<p>In the B0–B13 checks from
-<code>labs/ch10_chapter_blocks_b300.py</code>, look closely at B11. The
-test passes when it <strong>catches</strong> an autotuner selecting a
-tile too small for the row.</p>
+<p>The chapter checks in <code>labs/ch10_chapter_blocks_b300.py</code>
+(B0–B13) also passed. B11 passes when it <strong>catches</strong> the
+autotuner selecting a tile too small for the row.</p>
 <div class="code-block">
 <div class="code-title">
 <p>$ python labs/ch10_chapter_blocks_b300.py · B300 (trimmed)</p>
@@ -2609,56 +2613,59 @@ ALL CHECKS PASSED
 </div>
 <p><strong>Reconciling the two ratios.</strong> The <a
 href="#ch10:fusion">model</a> predicted 2× from four BF16 stages. The
-first table showed 8.24× to 11.78× over eager. Count the FP32
-intermediates in <code>labs/ch10_compile_timing_b300.py</code>. The <a
-href="#ch10:p01">46 B example</a> reuses one cast. If the two calls to
-<code>hh.float()</code> materialize separately, the extra conversion
-adds a two-byte read and a four-byte write. That brings the estimate to
-52 B per element against 8 B fused, a ratio of 6.5. This explains only
-part of the difference. With <code>add + F.rms_norm</code> as the
-baseline we measured <strong>1.04× to 1.40×</strong>.</p>
+first table showed 8.24× to 11.78× over eager. The benchmark
+materializes FP32 intermediates. In
+<code>labs/ch10_compile_timing_b300.py</code>, <code>hh.float()</code>
+appears twice, whereas the <a href="#ch10:p01">46 B example</a> reuses
+one cast. If the conversions materialize separately, the extra
+conversion adds a two-byte read and a four-byte write. That brings the
+estimate to 52 B per element against 8 B fused, a ratio of 6.5.</p>
+<p>These extra transfers explain only part of the difference. Against
+<code>add + F.rms_norm</code> the gain in the first table is
+<strong>1.04× to 1.40×</strong>.</p>
 <p><strong>Changing the workload.</strong> The remaining runs used
 <code>labs/ch10_fusion_bwd_epilogue_b300.py</code> (PyTorch
 2.13.0+cu130, Triton 3.7.1, BF16). See
 <code>labs/pass_c1_evidence/ch10_fusion_bwd_epilogue_b300.log</code>.</p>
 <ul>
-<li><strong>Include backward.</strong> At
+<li><strong>Residual add and RMSNorm.</strong> At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4096</mn><mo>×</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">4096\times4096</annotation></semantics></math>,
-compiling residual add and RMSNorm cut forward time from 185.1 to 41.4
-µs (4.47×). With backward the times were 505.5 and 256.1 µs (1.97×). At
+<code>torch.compile</code> reduced forward time from 185.1 to 41.4 µs
+(4.47×). Including backward reduced the speedup to 1.97× (505.5 to 256.1
+µs). At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8192</mn><mo>×</mo><mn>8192</mn></mrow><annotation encoding="application/x-tex">8192\times8192</annotation></semantics></math>
-the speedup fell from 4.05× for forward (697.0 to 171.9 µs) to 2.37×
-with backward (1,837.0 to 776.5 µs).</li>
-<li><strong>Change the chain.</strong> Compilation cut RoPE
+the corresponding gains were 4.05× for forward (697.0 to 171.9 µs) and
+2.37× with backward (1,837.0 to 776.5 µs).</li>
+<li><strong>Other operator chains.</strong> Compilation cut RoPE
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>4</mn><mo>,</mo><mn>4096</mn><mo>,</mo><mn>32</mn><mo>,</mo><mn>128</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(4,4096,32,128)</annotation></semantics></math>
 from 612.1 to 103.6 µs (5.91×). SwiGLU
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>4096</mn><mo>,</mo><mn>28672</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(4096,28672)</annotation></semantics></math>
 went from 206.7 to 137.5 µs (1.50×, 5,126 GB/s). AdaLN
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>4</mn><mo>,</mo><mn>4096</mn><mo>,</mo><mn>4096</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(4,4096,4096)</annotation></semantics></math>
 went from 1,636.1 to 80.6 µs (20.30×).</li>
-<li><strong>Widen the row.</strong> For 2,048 Triton RMSNorm rows of
-width 16,384, the one- and two-pass times were 40.8 and 36.5 µs. At
-32,768 they separated sharply, 476.8 versus 74.3 µs. Two passes won by
-<strong>6.4×</strong>. Check local-memory traffic before blaming spills.
-At width 65,536 the script skipped the single-pass kernel and timed the
-two-pass kernel at 147.8 µs.</li>
-<li><strong>Shrink the batch.</strong> At
+<li><strong>Wide rows in Triton RMSNorm.</strong> With 2,048 rows of
+width 16,384 the one- and two-pass times were 40.8 and 36.5 µs. At width
+32,768 they were 476.8 and 74.3 µs, a <strong>6.4×</strong> advantage
+for two passes. Inspect local-memory traffic before attributing the
+slowdown to spills. At width 65,536 the script skipped the single-pass
+kernel and timed the two-pass kernel at 147.8 µs.</li>
+<li><strong>Linear layer followed by SiLU.</strong> At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>=</mo><mi>N</mi><mo>=</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">K=N=4096</annotation></semantics></math>,
 <code>max-autotune-no-cudagraphs</code> fused SiLU into the linear
 layer’s epilogue. At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>M</mi><mo>=</mo><mn>8192</mn></mrow><annotation encoding="application/x-tex">M=8192</annotation></semantics></math>
 it beat eager cuBLAS plus SiLU (219.8 to 207.3 µs, 1.06×). At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>M</mi><mo>=</mo><mn>128</mn><mo>,</mo><mn>512</mn><mo>,</mo><mn>2048</mn></mrow><annotation encoding="application/x-tex">M=128,512,2048</annotation></semantics></math>
-the ratios fell to 0.61×–0.85×. Compare each batch size with the
-cuBLASLt path before committing to fusion.</li>
+the ratios fell to 0.61×–0.85×. Benchmark each batch size against the
+cuBLASLt path before choosing a kernel.</li>
 </ul>
 </section>
 </section>
 <section id="ch10:practice" class="level2">
 <h2>10. Practice problems</h2>
-<p>In the <a href="#ch10:fusion">traffic exercises</a> we counted on a
-correct kernel. Now try to break it. Change the width, the order in
-which shapes arrive, the loss and finally the number of passes through a
+<p>The <a href="#ch10:fusion">traffic exercises</a> assume the fused
+kernel is correct. The next four problems vary the row width, the
+sequence of request lengths, the loss and the number of passes through a
 row.</p>
 <p>Unless a problem says otherwise, use 80% of B300’s nominal 8 TB/s
 (6.4 TB/s effective) and 5 µs of exposed launch cost per kernel.</p>
@@ -2681,18 +2688,16 @@ class="sourceCode bash"><code class="sourceCode bash"><span id="cb330-1"><a href
 <p><strong>Practice 5 · ★★★</strong> Why does the fastest tile lose half
 the row?</p>
 </div>
-<p>You add <code>@triton.autotune</code> to a <a
-href="#ch10:triton">single-pass RMSNorm kernel</a>. The test passes at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mn>1024</mn></mrow><annotation encoding="application/x-tex">D=1024</annotation></semantics></math>,
-but training at
+<p>With <code>@triton.autotune</code> enabled, a <a
+href="#ch10:triton">single-pass RMSNorm kernel</a> passes its test at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mn>1024</mn></mrow><annotation encoding="application/x-tex">D=1024</annotation></semantics></math>.
+At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mn>8192</mn></mrow><annotation encoding="application/x-tex">D=8192</annotation></semantics></math>
-produces a NaN. You replace the candidate widths with
-<code>BLOCK = next_power_of_2(D)</code>. The NaN goes away. Now the
-outputs at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mn>5000</mn></mrow><annotation encoding="application/x-tex">D=5000</annotation></semantics></math>
-look too large.</p>
-<p>Look for the instruction that would write column 4096 in the original
-kernel.</p>
+the training loss becomes NaN. Replacing the candidate widths with
+<code>BLOCK = next_power_of_2(D)</code> eliminates that symptom, but the
+output is now too large at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mn>5000</mn></mrow><annotation encoding="application/x-tex">D=5000</annotation></semantics></math>.</p>
+<p>Which instruction in the original kernel can write column 4096?</p>
 <div class="code-block">
 <div class="code-title">
 <p>buggy_rmsnorm.py · code to review</p>
@@ -2715,10 +2720,10 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb331-1"><a 
 <p>(a) For each tile width, what fraction of an 8,192-element row can
 the program visit? Which other line can give a wrong result even if the
 whole row fits?</p>
-<p>(b) Try the row <code>[1, 2, 3, 4, 5, 6, 7, 8]</code> with
+<p>(b) For the row <code>[1, 2, 3, 4, 5, 6, 7, 8]</code> with
 <code>BLOCK=4</code> and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>ε</mi><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">\varepsilon=0</annotation></semantics></math>.
-Compare the inverse RMS from the code with the correct value.</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>ε</mi><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">\varepsilon=0</annotation></semantics></math>,
+compare the inverse RMS from the code with the correct value.</p>
 <p>(c) At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mn>5000</mn></mrow><annotation encoding="application/x-tex">D=5000</annotation></semantics></math>,
 how much does dividing by <code>BLOCK=8192</code> change the result?
@@ -2732,8 +2737,9 @@ No loop moves the program to the next tile. Widths 1024, 2048 and 4096
 cover <strong>12.5%, 25% and 50%</strong> of the row. Changing
 <code>num_warps</code> gives the same positions to different threads.
 The untouched outputs can contain arbitrary bits, including NaNs.</p>
-<p>Now inspect the divisor. <code>BLOCK</code> counts positions,
-including padding. The mean needs the number of real inputs,
+<p>A second bug survives even after every column is covered. The divisor
+<code>BLOCK</code> includes padding. The mean needs the actual number of
+inputs
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>D</mi><annotation encoding="application/x-tex">D</annotation></semantics></math>.</p>
 <p><strong>(b)</strong> All eight squares sum to 204. The correct scale
 is
@@ -2742,28 +2748,28 @@ The kernel sees only
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>+</mo><mn>4</mn><mo>+</mo><mn>9</mn><mo>+</mo><mn>16</mn><mo>=</mo><mn>30</mn></mrow><annotation encoding="application/x-tex">1+4+9+16=30</annotation></semantics></math>
 and computes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mi>/</mi><msqrt><mrow><mn>30</mn><mi>/</mi><mn>4</mn></mrow></msqrt><mo>≈</mo><mn>0.36515</mn></mrow><annotation encoding="application/x-tex">1/\sqrt{30/4}\approx0.36515</annotation></semantics></math>,
-about <strong>1.844×</strong> too large. Fix just the divisor and you
-get
+about <strong>1.844×</strong> the correct value. Fixing only the divisor
+gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mi>/</mi><msqrt><mrow><mn>30</mn><mi>/</mi><mn>8</mn></mrow></msqrt><mo>≈</mo><mn>0.51640</mn></mrow><annotation encoding="application/x-tex">1/\sqrt{30/8}\approx0.51640</annotation></semantics></math>,
 even farther off. Four outputs are still missing.</p>
 <p><strong>(c)</strong> The 3,192 masked zeros leave the numerator
-alone. Dividing by 8192 shrinks the mean by
+unchanged. Dividing by 8192 shrinks the mean by a factor of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5000</mn><mi>/</mi><mn>8192</mn></mrow><annotation encoding="application/x-tex">5000/8192</annotation></semantics></math>.
 Taking the inverse root multiplies the output by
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msqrt><mrow><mn>8192</mn><mi>/</mi><mn>5000</mn></mrow></msqrt><mo>=</mo><mn>1.28</mn></mrow><annotation encoding="application/x-tex">\sqrt{8192/5000}=1.28</annotation></semantics></math>.
-We fixed coverage and still got a finite result <strong>28% too
+Even with full coverage, a finite output can be <strong>28% too
 large</strong>.</p>
 <p><strong>(d)</strong> At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mn>1024</mn></mrow><annotation encoding="application/x-tex">D=1024</annotation></semantics></math>,
-<code>BLOCK=1024</code> gives the right coverage and divisor by
-coincidence. At
+choosing <code>BLOCK=1024</code> hides both bugs. At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mn>8192</mn></mrow><annotation encoding="application/x-tex">D=8192</annotation></semantics></math>
-none of the choices works. The autotuner times them anyway.</p>
-<p>Let the launcher set the width. Tune only the warp count and divide
-by
+every candidate is invalid. Autotuning records elapsed time and can
+reward a configuration that skips most of the work.</p>
+<p>The corrected launcher sets the tile width and tunes only the warp
+count. The kernel divides by
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>D</mi><annotation encoding="application/x-tex">D</annotation></semantics></math>.
-In the <a href="#ch10:testing-a-kernel-that-runs-can-still">reference
-checks</a>, include a wide row to test coverage and a width between
+The <a href="#ch10:testing-a-kernel-that-runs-can-still">reference
+checks</a> include a wide row to test coverage and a width between
 powers of two to test the divisor.</p>
 <div class="code-block">
 <div class="code-title">
@@ -2803,19 +2809,19 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb332-1"><a 
 <span id="cb332-31"><a href="#cb332-31" aria-hidden="true" tabindex="-1"></a>    <span class="cf">assert</span> torch.isfinite(y).<span class="bu">all</span>()</span>
 <span id="cb332-32"><a href="#cb332-32" aria-hidden="true" tabindex="-1"></a>    torch.testing.assert_close(y.double(), ref, atol<span class="op">=</span><span class="fl">2e-2</span>, rtol<span class="op">=</span><span class="fl">2e-2</span>)</span></code></pre></div>
 </div>
-<p>If you initialize the output to zero, the missing entries can pass
+<p>Initializing the output to zero lets unwritten entries pass
 <code>isfinite</code>. The comparison with the reference catches them.
-If a valid tile exceeds the register budget, switch to the <a
-href="#ch10:p07">two-pass design</a>.</p>
+For rows that exceed the register budget, the <a
+href="#ch10:p07">two-pass design</a> avoids keeping a full row live.</p>
 </details>
 </div>
 <div id="ch10:p05" class="practice">
 <div class="practice-title">
-<p><strong>Practice 6 · ★★★</strong> How much padding buys six compiled
-shapes?</p>
+<p><strong>Practice 6 · ★★★</strong> Choosing six sequence length
+buckets</p>
 </div>
-<p>One request has 1,537 tokens and the next has 1,538. They differ by a
-single token, but the log below shows why the second can pay for a new
+<p>Two consecutive requests contain 1,537 and 1,538 tokens. A single
+extra token can fail a static length guard and trigger another
 compilation.</p>
 <div class="code-block">
 <div class="code-title">
@@ -2827,12 +2833,11 @@ compilation.</p>
 ...
 torch._dynamo hit config.recompile_limit (8)   → after this, this function runs in eager mode</code></pre>
 </div>
-<p>Suppose both requests use a bucket of 2048. They can reuse one shape
-at the cost of 511 and 510 padded positions. Assume
-<code>dynamic=False</code>, one specialization per padded length and a
-limit of eight. Reserve two slots for other variants, leaving
-<strong>six buckets</strong>. Batch size and dtype changes can also
-require specializations.</p>
+<p>A bucket of 2048 lets both requests reuse one shape at the cost of
+511 and 510 padded positions. With <code>dynamic=False</code>, assume
+one specialization per padded length and a limit of eight. Reserving two
+slots for other variants leaves <strong>six buckets</strong>. Changes in
+batch size or dtype can also require specializations.</p>
 <p>Round each length
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>n</mi><annotation encoding="application/x-tex">n</annotation></semantics></math>
 up to the smallest available bucket
@@ -2844,19 +2849,19 @@ length. Measure overhead relative to useful tokens,
 of two starting at 16 or 64 with evenly spaced buckets at steps of 128,
 256 or 512. Count the buckets and overhead. Which plans meet the
 limit?</p>
-<p>(b) Now request
+<p>(b) A second workload requests
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>2048</mn><mi>/</mi><mi>k</mi><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">\lfloor2048/k\rfloor</annotation></semantics></math>
 tokens for
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>=</mo><mn>1</mn><mo>,</mo><mi>…</mi><mo>,</mo><mn>2048</mn></mrow><annotation encoding="application/x-tex">k=1,\ldots,2048</annotation></semantics></math>.
-The same number of requests contains just 15,937 tokens. How do the
-plans fare?</p>
+The same number of requests contains just 15,937 tokens. What is the
+overhead of each plan?</p>
 <p>(c) Write a function that chooses six bucket sizes to minimize
 padding for a known distribution. Run it on both sets of requests.</p>
 <details class="solution"><summary>Solution</summary>
-<p><strong>(a)</strong> Start with step 512. The first 512 requests all
-round to 512, the next 512 to 1024, and so on. That gives
+<p><strong>(a)</strong> With a step of 512, the first 512 requests all
+round to 512, the next 512 to 1024, and so on. The padded total is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>512</mn><mo stretchy="false" form="prefix">(</mo><mn>512</mn><mo>+</mo><mn>1024</mn><mo>+</mo><mn>1536</mn><mo>+</mo><mn>2048</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>2</mn><mo>,</mo><mn>621</mn><mo>,</mo><mn>440</mn></mrow><annotation encoding="application/x-tex">512(512+1024+1536+2048)=2{,}621{,}440</annotation></semantics></math>
-padded positions. The requests contain
+positions. The requests contain
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2048</mn><mo>×</mo><mn>2049</mn><mi>/</mi><mn>2</mn><mo>=</mo><mn>2</mn><mo>,</mo><mn>098</mn><mo>,</mo><mn>176</mn></mrow><annotation encoding="application/x-tex">2048\times2049/2=2{,}098{,}176</annotation></semantics></math>
 real tokens. The difference divided by the real count is
 <strong>24.94%</strong>.</p>
@@ -2917,12 +2922,11 @@ real tokens. The difference divided by the real count is
 </tbody>
 </table>
 </div>
-<p>Step 128 looks attractive at 6.2%, but its 16 lengths exceed even the
+<p>Step 128 reduces overhead to 6.2%, but its 16 lengths exceed even the
 full compile limit. Of the two eligible plans, step 512 wastes less.</p>
-<p><strong>(b)</strong> This time some buckets never see a request.
-Count only the ones reached by the 2,048 lengths
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>2048</mn><mi>/</mi><mi>k</mi><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">\lfloor2048/k\rfloor</annotation></semantics></math>
-in the middle column.</p>
+<p><strong>(b)</strong> Some buckets receive no requests. The middle
+column counts only the buckets reached by the 2,048 lengths
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>2048</mn><mi>/</mi><mi>k</mi><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">\lfloor2048/k\rfloor</annotation></semantics></math>.</p>
 <div class="tablewrap">
 <table>
 <thead>
@@ -2965,15 +2969,15 @@ in the middle column.</p>
 has at most 512 tokens. With step 512, the 1536 bucket stays empty and
 2,045 requests round to 512. The winner for uniform lengths now has the
 largest overhead.</p>
-<p><strong>(c)</strong> Try three requests of lengths 2, 2 and 5. One
-bucket must fit the 5, so it costs
+<p><strong>(c)</strong> Padding three requests of lengths 2, 2 and 5 to
+a single bucket of size 5 adds
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mo>×</mo><mn>5</mn><mo>−</mo><mo stretchy="false" form="prefix">(</mo><mn>2</mn><mo>+</mo><mn>2</mn><mo>+</mo><mn>5</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>6</mn></mrow><annotation encoding="application/x-tex">3\times5-(2+2+5)=6</annotation></semantics></math>
-extra tokens. Two buckets, 2 and 5, need no padding. Notice where the
-split happened. After sorting, each bucket covers a consecutive range,
-and its cheapest size is the largest length in that range.</p>
-<p>To choose six buckets, try every possible start of the sixth and add
-the best cost for the first five. Store those earlier costs so we can
-reuse them. This is dynamic programming.</p>
+tokens. Two buckets, 2 and 5, need no padding. Once the lengths are
+sorted, each bucket covers a consecutive range and its cheapest size is
+the largest length in that range.</p>
+<p>Dynamic programming tries each possible start of the sixth bucket and
+adds the minimum cost of covering the earlier lengths with five buckets.
+A table stores those earlier costs for reuse.</p>
 <ul>
 <li><code>v</code> holds the
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>n</mi><annotation encoding="application/x-tex">n</annotation></semantics></math>
@@ -2981,24 +2985,24 @@ distinct lengths in order. For the first
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>j</mi><annotation encoding="application/x-tex">j</annotation></semantics></math>
 lengths, <code>pc[j]</code> counts requests and <code>pw[j]</code>
 counts unpadded tokens.</li>
-<li>To price <code>v[i]</code> through <code>v[j]</code>, multiply the
-number of requests by <code>v[j]</code> and subtract the real tokens.
-The running totals give <code>cost(i, j)</code> in one step,
+<li><code>cost(i, j)</code> counts the extra tokens needed to pad
+lengths <code>v[i]</code> through <code>v[j]</code> to
+<code>v[j]</code>. Multiplying the number of requests by the bucket size
+and subtracting the real tokens gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">pc</mtext><mrow><mi>j</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>−</mo><msub><mtext mathvariant="normal">pc</mtext><mi>i</mi></msub><mo stretchy="false" form="postfix">)</mo><msub><mi>v</mi><mi>j</mi></msub><mo>−</mo><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">pw</mtext><mrow><mi>j</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>−</mo><msub><mtext mathvariant="normal">pw</mtext><mi>i</mi></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(\text{pc}_{j+1}-\text{pc}_i)v_j-(\text{pw}_{j+1}-\text{pw}_i)</annotation></semantics></math>.</li>
-<li><code>best[g][j]</code> covers the first
+<li><code>best[g][j]</code> is the least waste for the first
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>j</mi><annotation encoding="application/x-tex">j</annotation></semantics></math>
-lengths with
+distinct lengths with
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>g</mi><annotation encoding="application/x-tex">g</annotation></semantics></math>
 buckets. The last length has index
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>j</mi><mo>−</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">j-1</annotation></semantics></math>,
-so try
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>j</mi><mo>−</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">j-1</annotation></semantics></math>.
+Minimizing over all possible starts of the last bucket gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mrow><mi>min</mi><mo>&#8289;</mo></mrow><mrow><mi>g</mi><mo>−</mo><mn>1</mn><mo>≤</mo><mi>i</mi><mo>&lt;</mo><mi>j</mi></mrow></msub><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">best</mtext><mo stretchy="false" form="prefix">[</mo><mi>g</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">]</mo><mo stretchy="false" form="prefix">[</mo><mi>i</mi><mo stretchy="false" form="postfix">]</mo><mo>+</mo><mrow><mi>cost</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>i</mi><mo>,</mo><mi>j</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\min_{g-1\le i&lt;j}(\text{best}[g-1][i]+\operatorname{cost}(i,j-1))</annotation></semantics></math>.
-Start <code>best[0][0]</code> at zero and the other entries at
-infinity.</li>
-<li>Save the winning
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>i</mi><annotation encoding="application/x-tex">i</annotation></semantics></math>
-in <code>cut[g][j]</code>. Following those cuts backward recovers the
-sizes.</li>
+The initial value of <code>best[0][0]</code> is zero and the other
+entries start at infinity.</li>
+<li><code>cut[g][j]</code> records the minimizing index
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>i</mi><annotation encoding="application/x-tex">i</annotation></semantics></math>.
+Tracing these indices backward recovers the sizes.</li>
 </ul>
 <div class="code-block">
 <div class="code-title">
@@ -3056,9 +3060,10 @@ starting at 64.</li>
 <code>[341, 682, 1023, 1364, 1706, 2048]</code>. Overhead falls from
 24.9% at step 512 to <strong>16.6%</strong>.</li>
 </ul>
-<p>Try your serving log next. Warm each shape and inspect the <a
+<p>For a serving workload, replay the distribution from the request log,
+warm each new shape and check the <a
 href="#ch10:why-speed-suddenly-drops-guards-grap">recompilation log</a>.
-With <code>dynamic=None</code>, several buckets may reuse one compiled
+With <code>dynamic=None</code>, several buckets may share one compiled
 variant.</p>
 </details>
 </div>
@@ -3070,8 +3075,8 @@ gradient?</p>
 <p>After a change to <a
 href="#ch10:custom-op"><code>FusedAddRMSNorm.backward</code></a>, both
 forward outputs still agree with the reference, yet training loss falls
-more slowly. A reviewer marked A and B below. Before editing either
-line, follow <code>gh</code>. Which input gradients should it reach?</p>
+more slowly. A reviewer marked two suspected mistakes, A and B. Which
+input gradients should receive a contribution from <code>gh</code>?</p>
 <div class="code-block">
 <div class="code-title">
 <p>pr_backward.py · code to review (it also runs on CPU)</p>
@@ -3132,14 +3137,13 @@ and
 <p><strong>(b)</strong> A leaves out <code>/ D</code>, multiplying the
 scale derivative term by four. The largest error is
 <strong>2.09</strong>.</p>
-<p>At B the comment sits beside <code>dw</code>. But changing
-<code>w</code> cannot change the returned residual
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>h</mi><mo>=</mo><mi>x</mi><mo>+</mo><mi>r</mi></mrow><annotation encoding="application/x-tex">h=x+r</annotation></semantics></math>.
-Add <code>gh</code> to <code>dh</code>. Omitting it leaves
-<code>dw</code> correct and shifts both input gradients by exactly
-<code>gh</code>, at most <strong>0.4</strong> here. If the loss uses
-only <code>y</code>, then <code>gh</code> is zero and B passes
-unnoticed.</p>
+<p>The comment at B sits beside <code>dw</code>, but the residual output
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>h</mi><mo>=</mo><mi>x</mi><mo>+</mo><mi>r</mi></mrow><annotation encoding="application/x-tex">h=x+r</annotation></semantics></math>
+does not depend on <code>w</code>. The missing <code>gh</code> belongs
+in <code>dh</code>. Omitting it leaves <code>dw</code> correct and
+shifts both input gradients by exactly <code>gh</code>, at most
+<strong>0.4</strong> here. A loss using only <code>y</code> sends zero
+down the residual path and cannot catch B.</p>
 <p><strong>(c)</strong> The first row gives
 <code>gw = [1, 0, -0.5, 3]</code>. Its dot product with <code>h</code>
 is
@@ -3150,22 +3154,22 @@ That gives a mean square of 4.375,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">rstd</mtext><mo>≈</mo><mn>0.4781</mn></mrow><annotation encoding="application/x-tex">\text{rstd}\approx0.4781</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mtext mathvariant="normal">rstd</mtext><mn>3</mn></msup><mo>≈</mo><mn>0.10928</mn></mrow><annotation encoding="application/x-tex">\text{rstd}^3\approx0.10928</annotation></semantics></math>.</p>
-<p>Use the <a href="#ch10:custom-op">row-scale derivative</a>. The
-direct term is 0.4781. Subtracting
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.10928</mn><mo>×</mo><mn>1.5</mn><mo>×</mo><mo stretchy="false" form="prefix">(</mo><mi>−</mi><mn>8.5</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mn>4</mn></mrow><annotation encoding="application/x-tex">0.10928\times1.5\times(-8.5)/4</annotation></semantics></math>
-brings the total to 0.8264. Add 0.1 from the residual. Both
-<code>dx[0, 0]</code> and <code>dr[0, 0]</code> are
+<p>The direct term is 0.4781. The <a href="#ch10:custom-op">row-scale
+derivative</a> subtracts
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.10928</mn><mo>×</mo><mn>1.5</mn><mo>×</mo><mo stretchy="false" form="prefix">(</mo><mi>−</mi><mn>8.5</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mn>4</mn></mrow><annotation encoding="application/x-tex">0.10928\times1.5\times(-8.5)/4</annotation></semantics></math>,
+bringing the total to 0.8264. The residual contributes another 0.1. Both
+<code>dx[0, 0]</code> and <code>dr[0, 0]</code> are therefore
 <strong>0.9264</strong> (0.926415 in the reference).</p>
-<p>For <code>dw[0]</code>, read down column zero. The two rows
-contribute
+<p>For <code>dw[0]</code>, the two rows of column zero contribute
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>×</mo><mn>1.5</mn><mo>×</mo><mn>0.47809</mn></mrow><annotation encoding="application/x-tex">1\times1.5\times0.47809</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.5</mn><mo>×</mo><mn>1.5</mn><mo>×</mo><mn>0.66667</mn></mrow><annotation encoding="application/x-tex">0.5\times1.5\times0.66667</annotation></semantics></math>.
 They sum to about 1.2171 (1.217137 in the reference).</p>
-<p><strong>(d)</strong> Three return values for
-<code>(x, r, w, eps)</code> raise an error. Four incorrect values can
-pass that check. Also try training only <code>w</code>. A wrapper that
-checks just <code>x.requires_grad</code> can leave <code>w.grad</code>
+<p><strong>(d)</strong> Returning only three gradients for
+<code>(x, r, w, eps)</code> raises an error. Returning four entries with
+the wrong values passes the count check. The case where only
+<code>w</code> requires gradients also needs a test. A check on
+<code>x.requires_grad</code> alone can leave <code>w.grad</code>
 unset.</p>
 </details>
 </div>
@@ -3174,10 +3178,10 @@ unset.</p>
 <p><strong>Practice 8 · ★★★★</strong> Keeping the residual when the row
 outgrows the register budget</p>
 </div>
-<p>Widen each of 8,192 rows to 32,768 elements. Inputs and outputs are
-BF16, but keeping a row in FP32 requires 128 KiB. Our <a
-href="#ch10:three-cases-where-the-gain-differs-f">register budget</a> is
-only 64 KiB.</p>
+<p>Each of 8,192 rows contains 32,768 elements. Inputs and outputs are
+BF16, but keeping a row in FP32 requires 128 KiB, twice the <a
+href="#ch10:three-cases-where-the-gain-differs-f">register budget</a> of
+64 KiB.</p>
 <p>The caller still wants <code>h</code>, so pass 1 writes it in both
 designs. After the reduction, <code>store_h</code> reads <code>h</code>
 back. The other design, <code>recompute</code>, reads <code>x</code> and
@@ -3197,11 +3201,11 @@ Check the values and count the bytes.</p>
 <details class="solution"><summary>Solution</summary>
 <p><strong>(a)</strong> Each matrix contains
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8192</mn><mo>×</mo><mn>32768</mn><mo>=</mo><mn>268</mn><mo>,</mo><mn>435</mn><mo>,</mo><mn>456</mn></mrow><annotation encoding="application/x-tex">8192\times32768=268{,}435{,}456</annotation></semantics></math>
-elements. In the first pass we read <code>x</code> and <code>r</code>
-and write <code>h</code>. In the second we need one matrix read for
-<code>store_h</code> or two for <code>recompute</code>. Both versions
-read the weights and write <code>y</code>. Multiply by two bytes per
-element and divide by 6,400,000 bytes per microsecond.</p>
+elements. The first pass reads <code>x</code> and <code>r</code> and
+writes <code>h</code>. In the second pass <code>store_h</code> reads one
+matrix and <code>recompute</code> reads two. Both versions read the
+weights and write <code>y</code>. Each element costs two bytes at a rate
+of 6,400,000 bytes per microsecond.</p>
 <div class="tablewrap">
 <table>
 <thead>
@@ -3247,11 +3251,12 @@ The byte ratio against four stages is about
 for <code>store_h</code> and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mi>/</mi><mn>6</mn><mo>≈</mo><mn>1.33</mn></mrow><annotation encoding="application/x-tex">8/6\approx1.33</annotation></semantics></math>
 for recomputation.</p>
-<p><strong>(c)</strong> Follow thread 0 again. It visits columns 0, 256,
-512 and so on through 32,512. After each store it can forget the
-residual and carry just one FP32 sum of squares. The eight warps combine
-their sums once, after all 128 iterations. Then thread 0 visits the same
-columns again to normalize them.</p>
+<p><strong>(c)</strong> Each thread starts at its thread index and
+advances by the block size. Thread 0 visits columns 0, 256, 512 and so
+on through 32,512. After each store it needs to keep only one FP32 sum
+of squares. The eight warps combine their sums once, after all 128
+iterations. Thread 0 then revisits the same columns to normalize
+them.</p>
 <div class="code-block">
 <div class="code-title">
 <p>add_rmsnorm_two_pass_cute.py · CuTe Python two-pass store_h
@@ -3302,36 +3307,36 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb336-1"><a 
 <span id="cb336-42"><a href="#cb336-42" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> _add_rmsnorm_2pass_jit(mX, mR, mW, mY, mH, mRstd, M: cutlass.Int32, D: cutlass.Int32, eps: cutlass.Float32):</span>
 <span id="cb336-43"><a href="#cb336-43" aria-hidden="true" tabindex="-1"></a>    _add_rmsnorm_2pass_kernel(mX, mR, mW, mY, mH, mRstd, D, eps).launch(grid<span class="op">=</span>(M, <span class="dv">1</span>, <span class="dv">1</span>), block<span class="op">=</span>(<span class="dv">256</span>, <span class="dv">1</span>, <span class="dv">1</span>))</span></code></pre></div>
 </div>
-<p>Notice which value goes into <code>acc</code>. We square the
-BF16-rounded <code>hq</code> in FP32. The second loop will load exactly
+<p>The first loop rounds <code>hq</code> to BF16 before squaring it in
+FP32 and adding it to <code>acc</code>. The second loop loads exactly
 that rounded residual, even for the sum <code>256 + 1</code>.</p>
 <p>The <a href="#ch10:b300-measured">B300 run</a> took 1,037.29 µs, 2.47
 times the 419.44 µs estimate. Its effective bandwidth was 2,587.9 GB/s.
 A BF16 row takes 64 KiB and may still be in L2 on the second pass. Check
 <a href="ch05.html#ch11:ncu">DRAM counters</a> for reuse and profile the
 reduction before explaining the gap.</p>
-<p><strong>(d)</strong> Start smaller in
-<code>rmsnorm_two_pass_sim</code> from
-<code>exercises/solutions/practice_ch10.py</code>. For
+<p><strong>(d)</strong> The simulator <code>rmsnorm_two_pass_sim</code>
+in <code>exercises/solutions/practice_ch10.py</code> also handles small
+inputs. For
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>M</mi><mo>=</mo><mn>6</mn><mo>,</mo><mi>D</mi><mo>=</mo><mn>40</mn></mrow><annotation encoding="application/x-tex">M=6,D=40</annotation></semantics></math>
-and chunks of 16, each row takes two full chunks and a final eight
-elements. Compare both outputs with FP64.</p>
-<p>Pass <strong>FP32</strong> inputs. The simulator counts only calls to
+and chunks of 16, each row takes two full chunks and a final chunk of
+eight. Compare both outputs with FP64.</p>
+<p>With <strong>FP32</strong> inputs the simulator counts only calls to
 <code>Hbm.load</code> and <code>Hbm.store</code>, so it reports
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo stretchy="false" form="prefix">(</mo><mn>5</mn><mi>M</mi><mi>D</mi><mo>+</mo><mi>D</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo></mrow><annotation encoding="application/x-tex">4(5MD+D)=</annotation></semantics></math>
 <strong>4,960 B</strong> for the matrices and one read of
-<code>w</code>. It keeps <code>rstd</code> local. To model the CuTe
-kernel’s six extra FP32 stores for backward, add 24 B for <strong>4,984
-B</strong> in all. Now repeat with chunks of 4096 on the full row.</p>
+<code>w</code>. It keeps <code>rstd</code> local. The CuTe kernel makes
+six extra FP32 stores for backward, adding 24 B for <strong>4,984
+B</strong> in all. Repeat with chunks of 4096 on the full row.</p>
 </details>
 </div>
 </section>
 <section id="ch10:summary" class="level2">
 <h2>11. What did fusion save?</h2>
-<p>Follow the 3 from the first column one last time. The next layer
-still gets its copy in <code>h</code>. The single-pass kernel keeps
-another copy until it knows the scale. That saves two reads. Multiplying
-by the weight before storing <code>y</code> saves the write and read of
+<p>The single-pass kernel still writes the 3 in the first column of
+<code>h</code> because the next layer needs it. Keeping a copy on chip
+until the scale is ready saves two reads. Multiplying by the weight
+before storing <code>y</code> saves the write and read of
 <code>n</code>.</p>
 <p>At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>M</mi><mo>=</mo><mi>D</mi><mo>=</mo><mn>8192</mn></mrow><annotation encoding="application/x-tex">M=D=8192</annotation></semantics></math>
@@ -3339,10 +3344,10 @@ those four transfers cost 512 MiB, half the original 1024 MiB. Equal
 bandwidth would halve the transfer time. The <a
 href="#ch10:b300-measured">measured gain</a> depends on whether the
 baseline already combines operations and where it changes precision.</p>
-<p>When the estimate misses, look at the shape. For one decode row,
-measure the <a href="ch05.html#ch11:triage">gaps between launches</a>. For a very
-wide row, look for <a href="ch04.html#ch03:sass">spills</a> and time a deliberate
-second read.</p>
+<p>The ideal byte count omits the <a href="ch05.html#ch11:triage">gaps between
+launches</a> that can dominate a single decode row. For a very wide row,
+the cost of <a href="ch04.html#ch03:sass">spills</a> may exceed that of a
+deliberate second read. Timing both kernels tests that tradeoff.</p>
 <div class="callout callout-info">
 <div class="callout-title">
 <p><strong>What if we never need to return the row?</strong></p>
@@ -3355,9 +3360,8 @@ We use those probabilities as weights in
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mi>V</mi></mrow><annotation encoding="application/x-tex">PV</annotation></semantics></math>.
 No later operation in this forward pass needs the whole score
 matrix.</p>
-<p>A long row may still exceed the space on chip. Imagine processing its
-first tile and then seeing a much larger score in the second. The
-weights you gave the first tile just changed. <a
+<p>A long row may still exceed the space on chip. If the second tile
+contains a much larger score, the weights of the first tile change. <a
 href="ch11.html#ch09:online-softmax">Chapter 11</a> shows how to correct their
 contribution without keeping every score.</p>
 </div>
@@ -3368,71 +3372,71 @@ contribution without keeping every score.</p>
 <div class="refentry">
 <p><a href="https://triton-lang.org/main/index.html"><strong>Triton
 Documentation</strong></a> (Triton)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-triton-lang-org-main-index-html">In References &rarr;</a></p>
-<p>Check the mask arguments to <code>tl.load</code> and
-<code>tl.store</code> and the rules for compile-time constants and
-autotuning.</p>
+<p>Covers the mask arguments to <code>tl.load</code> and
+<code>tl.store</code>, compile-time constants and autotuning.</p>
 </div>
 <div class="refentry">
 <p><a
 href="https://triton-lang.org/main/getting-started/tutorials/index.html"><strong>Triton
 Tutorials</strong></a> (Triton)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-triton-lang-org-main-getting-started-7d5efe">In References &rarr;</a></p>
-<p>Compare the row reductions in softmax and attention with the tile
-loop in GEMM.</p>
+<p>Worked examples of row reductions in softmax and attention and the
+tile loop in GEMM.</p>
 </div>
 <div class="refentry">
 <p><a
 href="https://www.eecs.harvard.edu/~htk/publication/2019-mapl-tillet-kung-cox.pdf"><strong>Triton:
 An Intermediate Language and Compiler for Tiled Neural Network
 Computations</strong></a> (Tillet, Kung, Cox (MAPL 2019))<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-www-eecs-harvard-edu-htk-publication-c54d89">In References &rarr;</a></p>
-<p>Follow the original compiler’s mapping from tile operations to
+<p>Explains how the original compiler distributes tiles over
 threads.</p>
 </div>
 <div class="refentry">
 <p><a
 href="https://docs.pytorch.org/docs/stable/generated/torch.compile.html"><strong>torch.compile</strong></a>
 (PyTorch)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-docs-pytorch-org-docs-stable-generat-dc1009">In References &rarr;</a></p>
-<p>Look up <code>mode</code>, <code>fullgraph</code> and
-<code>dynamic</code> before varying them in a benchmark.</p>
+<p>Documents <code>mode</code>, <code>fullgraph</code> and
+<code>dynamic</code> and their effects on compilation.</p>
 </div>
 <div class="refentry">
 <p><a
 href="https://docs.pytorch.org/docs/stable/torch.compiler.html"><strong>torch.compiler
 Overview</strong></a> (PyTorch)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-docs-pytorch-org-docs-stable-torch-compiler-html">In References &rarr;</a></p>
-<p>Trace how a captured TorchDynamo graph reaches TorchInductor’s code
-generator.</p>
+<p>An overview of graph capture in TorchDynamo and code generation in
+TorchInductor.</p>
 </div>
 <div class="refentry">
 <p><a
 href="https://docs.pytorch.org/docs/stable/torch.compiler_faq.html"><strong>torch.compiler
 FAQ</strong></a> (PyTorch)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-docs-pytorch-org-docs-stable-torch-c-efe2da">In References &rarr;</a></p>
-<p>Compare a break in your log with the examples of unsupported Python
-operations.</p>
+<p>Gives examples of Python operations that cause graph breaks and
+explains how to avoid them.</p>
 </div>
 <div class="refentry">
 <p><a
 href="https://docs.pytorch.org/docs/stable/library.html"><strong>torch.library</strong></a>
 (PyTorch)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-docs-pytorch-org-docs-stable-library-html">In References &rarr;</a></p>
-<p>Check the registration rules for custom operators, fake
-implementations and autograd.</p>
+<p>Describes operator registration, fake implementations and
+autograd.</p>
 </div>
 <div class="refentry">
 <p><a
 href="https://docs.pytorch.org/tutorials/advanced/python_custom_ops.html"><strong>Python
 Custom Operators</strong></a> (PyTorch)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-docs-pytorch-org-tutorials-advanced-9b24db">In References &rarr;</a></p>
-<p>See how to tell <code>torch.compile</code> the shapes and types of a
-custom operator’s results without running it.</p>
+<p>Shows how to describe the shapes and types of a custom operator’s
+outputs to <code>torch.compile</code> without computing their
+values.</p>
 </div>
 <div class="refentry">
 <p><a href="https://horace.io/brrr_intro.html"><strong>Making Deep
 Learning Go Brrrr From First Principles</strong></a> (Horace He)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-horace-io-brrr-intro-html">In References &rarr;</a></p>
-<p>Compare the time spent on arithmetic, memory traffic and
-launches.</p>
+<p>Compares arithmetic, memory traffic and launch overhead as limits on
+performance.</p>
 </div>
 <div class="refentry">
 <p><a
 href="https://docs.nvidia.com/cutlass/latest/media/docs/pythonDSL/overview.html"><strong>CUTLASS
 Python DSL Overview</strong></a> (NVIDIA CUTLASS)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-docs-nvidia-com-cutlass-latest-media-b2b885">In References &rarr;</a></p>
-<p>Look up the CuTe Python layout and kernel interfaces used in the
+<p>Introduces the CuTe Python layout and kernel APIs used in the
 single-pass example.</p>
 </div>
 </div>

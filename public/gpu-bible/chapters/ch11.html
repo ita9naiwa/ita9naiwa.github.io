@@ -14,11 +14,11 @@ class="chapter-title">FlashAttention and Block Sparsity</span></h1>
 <p><em>Online softmax, FlashAttention 1 through 4, and skipping masked
 tiles</em></p>
 <div class="chapterlead">
-<p>We want one output row from attention. We have room for only two
-scores at a time. The first two scores are 1 and 3. By the time we see 2
-and 5, we’ve already used the first pair and thrown it away. The 5
-changes the weight of every earlier value. What should we have
-saved?</p>
+<p>The first tile of an attention row contains the scores 1 and 3. The
+kernel adds the weighted values to a running sum and discards the scores
+to make room for the next two, 2 and 5. The maximum has risen from 3 to
+5. Every term in the sum used 3 as its reference. How can we correct
+them all without reading the first tile again?</p>
 </div>
 <div class="objectives">
 <p><strong>After this chapter you can</strong></p>
@@ -37,21 +37,22 @@ entire row is masked.</li>
 <div class="callout-title">
 <p><strong>One row, two reductions</strong></p>
 </div>
-<p>In <a href="ch10.html#ch10:triton">fused RMSNorm</a>, each row needs a single
-scale. Attention also needs a row sum, but each weight has another job.
-It determines how much of a value vector goes into the output. We can
-accumulate both sums as we go.</p>
-<p>We’ll count bytes for <a href="#ch09:memory-bound">one head</a> with
-the <a href="ch01.html#ch01:roofline">bandwidth estimate</a>, then see what has
-to stay on the SM when we discard <a href="ch07.html#ch04:step3">score tiles</a>.
-That choice determines how we split the work among warps, which ones <a
-href="ch08.html#ch07:warp-spec">fetch inputs</a> and what goes in <a
-href="ch09.html#ch08:tmem">Tensor Memory</a> on Blackwell.</p>
+<p>In <a href="ch10.html#ch10:triton">fused RMSNorm</a>, a row reduction produces
+a scale shared by all elements. A softmax row also needs a common scale.
+In attention, each weight contributes to two sums, the sum of the
+weights and the weighted sum of the value vectors. Both can accumulate
+as the scores arrive.</p>
+<p>For <a href="#ch09:memory-bound">one head</a>, the <a
+href="ch01.html#ch01:roofline">bandwidth estimate</a> shows how much traffic we
+can save by keeping <a href="ch07.html#ch04:step3">score tiles</a> on chip. The
+storage needed for the running sums affects how warps share the work,
+which warps <a href="ch08.html#ch07:warp-spec">fetch inputs</a> and which
+accumulators occupy <a href="ch09.html#ch08:tmem">Tensor Memory</a> on
+Blackwell.</p>
 </div>
 <section id="ch09:memory-bound" class="level2">
 <h2>1. Where attention spends memory bandwidth</h2>
-<p>Pick one number to compute, output column 2 of query row 997. In a
-single head,
+<p>For one attention head, the query, key and value matrices
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>Q</mi><annotation encoding="application/x-tex">Q</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
 and
@@ -60,29 +61,31 @@ each have
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>N</mi><annotation encoding="application/x-tex">N</annotation></semantics></math>
 rows of width
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>d</mi><annotation encoding="application/x-tex">d</annotation></semantics></math>.
-We need one number from column 2 of <strong>every</strong> value row.
-What weight should we give each of them?</p>
+A single output element, <code>O[997, 2]</code>, depends on column 2 of
+<strong>every</strong> value row. The score of query 997 against each
+key determines how much that row contributes.</p>
 <pre class="text"><code>Q[997, :] and K[j, :]    -&gt;  score S[997, j]
 all scores in row 997    -&gt;  weights P[997, :]
 P[997, j] times V[j, 2]  -&gt;  one contribution to O[997, 2]</code></pre>
-<p>The score is a dot product divided by
+<p>Each score is a dot product divided by
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msqrt><mi>d</mi></msqrt><annotation encoding="application/x-tex">\sqrt d</annotation></semantics></math>.
 <a href="#ch09:safe-softmax-and-the-problem">Softmax</a> converts the
-row to weights that sum to one. Use those same weights for all
+scores in a row to weights that sum to one. All
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>d</mi><annotation encoding="application/x-tex">d</annotation></semantics></math>
-output columns. Do this for every query and the three steps become</p>
+output columns use the same weights. For the whole head the three steps
+are</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>S</mi><mo>=</mo><mi>Q</mi><msup><mi>K</mi><mi>𝖳</mi></msup><mi>/</mi><msqrt><mi>d</mi></msqrt><mo>,</mo><mspace width="2.0em"></mspace><mi>P</mi><mo>=</mo><mrow><mi>softmax</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>S</mi><mo stretchy="false" form="postfix">)</mo><mo>,</mo><mspace width="2.0em"></mspace><mi>O</mi><mo>=</mo><mi>P</mi><mi>V</mi><mi>.</mi></mrow><annotation encoding="application/x-tex">S=QK^{\mathsf T}/\sqrt d,\qquad P=\operatorname{softmax}(S),\qquad O=PV.</annotation></semantics></math></p>
-<p>Suppose we run three separate kernels with
+<p>With
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>8192</mn></mrow><annotation encoding="application/x-tex">N=8192</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">d=128</annotation></semantics></math>
-and FP16 storage. The first writes 8,192 scores for row 997. The second
-reads those scores and writes 8,192 weights. The third reads those
-weights. At two bytes per entry, that’s four trips of 16 KiB each
-<strong>for one row</strong>.</p>
-<p>Across 8,192 rows the four trips add up to <strong>512 MiB</strong>
-if they reach HBM. Compare that with the work. Each multiply costs
+and FP16 storage, the first matrix multiply writes 8,192 scores for row
+997. A separate softmax kernel reads those scores and writes 8,192
+weights. The second multiply reads the weights. At two bytes per entry,
+that’s four transfers of 16 KiB each <strong>for one row</strong>.</p>
+<p>Across 8,192 rows the four transfers total <strong>512 MiB</strong>
+if they all reach HBM. Each matrix multiply costs
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><msup><mi>N</mi><mn>2</mn></msup><mi>d</mi></mrow><annotation encoding="application/x-tex">2N^2d</annotation></semantics></math>
-FLOP, counting a multiply and an add separately. Together they cost
+FLOP, counting a multiply and an add separately, for a total of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><msup><mi>N</mi><mn>2</mn></msup><mi>d</mi></mrow><annotation encoding="application/x-tex">4N^2d</annotation></semantics></math>
 FLOP. The table estimates how long the transfers and the multiplies
 would take in isolation.</p>
@@ -181,26 +184,26 @@ and the multiplies take 34.7 µs (989 TFLOP/s).</p>
 <div class="callout-title">
 <p><strong>What can we keep on the SM?</strong></p>
 </div>
-<p>A 128 MiB score matrix won’t fit. Pick 128 queries and just 128 of
-their keys. The scores now occupy
+<p>A 128 MiB score matrix cannot fit in one SM. The scores for 128
+queries against 128 keys take only
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>128</mn><mo>×</mo><mn>2</mn><mo>=</mo><mn>32</mn></mrow><annotation encoding="application/x-tex">128\times128\times2=32</annotation></semantics></math>
-KiB in FP16. FlashAttention uses each such tile to update the output,
-then reuses the storage for the next keys.</p>
+KiB in FP16. FlashAttention adds the tile’s contribution to the output
+while the scores are still on chip, then reuses that space for the next
+keys.</p>
 </div>
-<p>Use the <a href="ch01.html#ch01:roofline">Roofline calculation</a> to see
-what’s at stake. The three kernels move 512 MiB of intermediates plus 8
-MiB for
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>Q</mi><mo>,</mo><mi>K</mi><mo>,</mo><mi>V</mi><mo>,</mo><mi>O</mi></mrow><annotation encoding="application/x-tex">Q,K,V,O</annotation></semantics></math>,
-giving about 63 FLOP/B. If we could get by with just those 8 MiB, the
-same arithmetic would give
+<p>The <a href="ch01.html#ch01:roofline">Roofline calculation</a> puts the three
+kernels at about 63 FLOP/B, counting 512 MiB of intermediates and 8 MiB
+for
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>Q</mi><mo>,</mo><mi>K</mi><mo>,</mo><mi>V</mi><mo>,</mo><mi>O</mi></mrow><annotation encoding="application/x-tex">Q,K,V,O</annotation></semantics></math>.
+If only those 8 MiB crossed HBM, the same arithmetic would give
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mi>/</mi><mn>2</mn><mo>=</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">N/2=4096</annotation></semantics></math>
 FLOP/B. Is discarding each score tile enough to reach that figure?</p>
 <figure id="c11-quadratic" class="visual">
 <img src="../figures/c11-quadratic.png"
-alt="The score matrix grows in both dimensions as the sequence gets longer. Follow the four transfers of 128 MiB each to see where the 512 MiB comes from." />
+alt="The score matrix grows in both dimensions as the sequence gets longer. Four transfers of 128 MiB each account for the 512 MiB of intermediate traffic." />
 <figcaption aria-hidden="true">The score matrix grows in both dimensions
-as the sequence gets longer. Follow the four transfers of 128 MiB each
-to see where the 512 MiB comes from.</figcaption>
+as the sequence gets longer. Four transfers of 128 MiB each account for
+the 512 MiB of intermediate traffic.</figcaption>
 </figure>
 <figure id="ch09-fig01">
 <img src="../web/color/ch09-fig01.svg" class="colorfig"
@@ -209,32 +212,33 @@ alt="Figure 1. The green bar shows the 8 MiB for the inputs and output. It assum
 shows the 8 MiB for the inputs and output. It assumes each moves
 once.</figcaption>
 </figure>
-<p>Follow key row 997. The first block of 128 queries needs it, and so
-do all the other query blocks. At
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>B</mi><mi>r</mi></msub><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">B_r=128</annotation></semantics></math>
+<p>Every query block needs key row 997. With
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>B</mi><mi>r</mi></msub><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">B_r=128</annotation></semantics></math>,
 there are
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8192</mn><mi>/</mi><mn>128</mn><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">8192/128=64</annotation></semantics></math>
-such blocks. Suppose every one fetches the full 4 MiB of
+such blocks. If each fetches all 4 MiB of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>V</mi><annotation encoding="application/x-tex">V</annotation></semantics></math>
-from HBM. Add 4 MiB for
+from HBM, the kernel moves 256 MiB for
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>,</mo><mi>V</mi></mrow><annotation encoding="application/x-tex">K,V</annotation></semantics></math>
+plus 4 MiB to read
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>Q</mi><annotation encoding="application/x-tex">Q</annotation></semantics></math>
-and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>O</mi><annotation encoding="application/x-tex">O</annotation></semantics></math>
-across the whole head. We get
+and write
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>O</mi><annotation encoding="application/x-tex">O</annotation></semantics></math>.
+The total of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>64</mn><mo>×</mo><mn>4</mn><mo>+</mo><mn>4</mn><mo>=</mo><mn>𝟐𝟔𝟎</mn></mrow><annotation encoding="application/x-tex">64\times4+4=\mathbf{260}</annotation></semantics></math>
-MiB. That halves the original 520 MiB and raises the intensity to 126
-FLOP/B. The <a href="#ch09:labs-drills">lab</a> prints this estimate in
+MiB halves the original 520 MiB and raises arithmetic intensity to 126
+FLOP/B. The <a href="#ch09:labs-drills">lab</a> reports this estimate in
 GiB.</p>
-<p>A block can also find that key in L2. One head’s 4 MiB of
+<p>One head’s 4 MiB of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>V</mi><annotation encoding="application/x-tex">V</annotation></semantics></math>
-fit easily in B300’s 126 MiB L2. If they survive there, HBM traffic can
-approach 8 MiB. Other heads compete for the same space, so compare <a
-href="ch05.html#ch11:ncu">DRAM and L2 counters</a> before assuming that
-reuse.</p>
+fit easily in B300’s 126 MiB L2. If they stay there, repeated loads can
+reach the SMs from L2 and HBM traffic can approach 8 MiB. Other heads
+compete for the same space, so the <a href="ch05.html#ch11:ncu">DRAM and L2
+counters</a> are useful for checking how much reuse actually occurs.</p>
 <p><strong>What if the on-chip budget changes?</strong> The <a
 href="https://arxiv.org/pdf/2205.14135">FlashAttention-1 paper</a>
 counts HBM accesses in elements. Let
@@ -261,67 +265,66 @@ the range. At
 the tiled bound is already proportional to the cost of reading the
 inputs,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi mathvariant="normal">Ω</mi><mo stretchy="false" form="prefix">(</mo><mi>N</mi><mi>d</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\Omega(Nd)</annotation></semantics></math>.</p>
-<p>For a longer sequence, <a href="#ch09:p01">work through a profiler
-trace</a>. For now, return to row 997. We can reuse the space for its
-first 128 scores only if we know how to correct their contributions
-after seeing the last 128.</p>
+<p>The <a href="#ch09:p01">profiler example</a> repeats the calculation
+for a longer sequence. For row 997, reusing the space for the first 128
+scores poses a separate problem. A larger score among the last 128 can
+change every weight in the first tile.</p>
 </section>
 <section id="ch09:online-softmax" class="level2">
 <h2>2. Online softmax, one tile at a time</h2>
 <section id="ch09:safe-softmax-and-the-problem" class="level3">
 <h3>2.1 When the largest score arrives last</h3>
-<p>Shrink the row to four keys and keep just one column of
+<p>The same problem arises with just four keys and one column of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>V</mi><annotation encoding="application/x-tex">V</annotation></semantics></math>.
-Here’s the entire input to the row calculation. We’ll cover up the
-second tile for a moment.</p>
+Each tile contains two scores and their corresponding values.</p>
 <pre class="text"><code>key           0       1    |    2       3
 score         1       3    |    2       5
 value         2      -1    |    4     0.5</code></pre>
-<p>To weight the two values on the left, exponentiate each score and
-divide by the sum of the exponentials. A direct exponential can
-overflow. For example, if the scores were 100 and 98,
+<p>Softmax divides each exponential by the sum of all the exponentials
+in the row. For scores 100 and 98, the exponential
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>e</mi><mn>100</mn></msup><annotation encoding="application/x-tex">e^{100}</annotation></semantics></math>
-would overflow FP32. Subtract 100 first and the exponentials become 1
-and
+would overflow FP32. Subtracting 100 from both scores gives exponentials
+of 1 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>e</mi><mrow><mi>−</mi><mn>2</mn></mrow></msup><annotation encoding="application/x-tex">e^{-2}</annotation></semantics></math>.
-Both numerator and denominator acquired the same factor, so the ratio
-stays the same. This is <strong>safe softmax</strong>.</p>
+The numerator and denominator both change by the same factor, so the
+normalized weights stay the same. This is <strong>safe
+softmax</strong>.</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>softmax</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>x</mi><msub><mo stretchy="false" form="postfix">)</mo><mi>i</mi></msub><mo>=</mo><mfrac><msup><mi>e</mi><mrow><msub><mi>x</mi><mi>i</mi></msub><mo>−</mo><mi>m</mi></mrow></msup><mrow><munder><mo>∑</mo><mi>j</mi></munder><msup><mi>e</mi><mrow><msub><mi>x</mi><mi>j</mi></msub><mo>−</mo><mi>m</mi></mrow></msup></mrow></mfrac><mo>,</mo><mspace width="2.0em"></mspace><mi>m</mi><mo>=</mo><munder><mi>max</mi><mi>j</mi></munder><msub><mi>x</mi><mi>j</mi></msub><mi>.</mi></mrow><annotation encoding="application/x-tex">\operatorname{softmax}(x)_i = \frac{e^{x_i-m}}{\sum_j e^{x_j-m}},\qquad m=\max_j x_j.</annotation></semantics></math></p>
-<p>For our first tile, subtract 3. The weights before division are
+<p>For the first tile, subtracting its maximum of 3 gives weights of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>e</mi><mrow><mi>−</mi><mn>2</mn></mrow></msup><annotation encoding="application/x-tex">e^{-2}</annotation></semantics></math>
-and 1. Save three numbers.</p>
+and 1 before division. Three numbers summarize the tile.</p>
 <pre class="text"><code>largest score              m = 3
 sum of weights             l = exp(-2) + 1             =  1.135335...
 weighted sum of values     U = exp(-2) * 2 + 1 * (-1)  = -0.729329...</code></pre>
-<p>If the row ended here we’d divide
+<p>If the row ended here, the output would be
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>U</mi><annotation encoding="application/x-tex">U</annotation></semantics></math>
-by
+divided by
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>ℓ</mi><annotation encoding="application/x-tex">\ell</annotation></semantics></math>.
-Instead, discard the first tile and uncover the second. The new maximum
-is <strong>5</strong>. What should happen to the old value
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>−</mi><mn>1</mn></mrow><annotation encoding="application/x-tex">-1</annotation></semantics></math>?
-Its score was 3. Its old weight was 1, and its new weight must be
+The second tile raises the maximum to <strong>5</strong> after the first
+tile’s scores have been discarded. The value
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>−</mi><mn>1</mn></mrow><annotation encoding="application/x-tex">-1</annotation></semantics></math>
+had score 3, so its weight must change from 1 to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mi>e</mi><mrow><mn>3</mn><mo>−</mo><mn>5</mn></mrow></msup><mo>=</mo><msup><mi>e</mi><mrow><mi>−</mi><mn>2</mn></mrow></msup></mrow><annotation encoding="application/x-tex">e^{3-5}=e^{-2}</annotation></semantics></math>.</p>
-<p>Check the other old score. Its weight goes from
+<p>The weight of the other score changes from
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>e</mi><mrow><mn>1</mn><mo>−</mo><mn>3</mn></mrow></msup><annotation encoding="application/x-tex">e^{1-3}</annotation></semantics></math>
 to
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>e</mi><mrow><mn>1</mn><mo>−</mo><mn>5</mn></mrow></msup><annotation encoding="application/x-tex">e^{1-5}</annotation></semantics></math>.
-Again we multiplied by
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>e</mi><mrow><mn>1</mn><mo>−</mo><mn>5</mn></mrow></msup><annotation encoding="application/x-tex">e^{1-5}</annotation></semantics></math>,
+again by a factor of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>e</mi><mrow><mi>−</mi><mn>2</mn></mrow></msup><annotation encoding="application/x-tex">e^{-2}</annotation></semantics></math>.
 Every earlier score
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>s</mi><annotation encoding="application/x-tex">s</annotation></semantics></math>
 obeys the same identity,</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mi>e</mi><mrow><mi>s</mi><mo>−</mo><mn>5</mn></mrow></msup><mo>=</mo><msup><mi>e</mi><mrow><mi>s</mi><mo>−</mo><mn>3</mn></mrow></msup><msup><mi>e</mi><mrow><mi>−</mi><mn>2</mn></mrow></msup><mi>.</mi></mrow><annotation encoding="application/x-tex">e^{s-5}=e^{s-3}e^{-2}.</annotation></semantics></math></p>
-<p>So multiply <strong>both saved sums</strong> by
+<p>Multiplying <strong>both saved sums</strong> by
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>e</mi><mrow><mi>−</mi><mn>2</mn></mrow></msup><annotation encoding="application/x-tex">e^{-2}</annotation></semantics></math>
-just once. We can make that correction without recovering either old
-score. This is the step that makes softmax <em>online</em>.</p>
+once corrects every term without recovering either old score. This is
+what makes softmax <em>online</em>.</p>
 </section>
 <section id="ch09:the-update-rule-and-the-two-tile-spl" class="level3">
 <h3>2.2 Combining two tiles</h3>
-<p>Suppose two workers each finish a tile independently. The left worker
-subtracted 3 and the right worker subtracted 5. To combine the weight
-sums, choose the larger reference, 5. Multiply the first sum by
+<p>Two tiles processed independently use their own maxima, 3 on the left
+and 5 on the right. To merge their weight sums, first put both on the
+same scale. Using the larger reference, 5, multiplies the first sum by
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>e</mi><mrow><mn>3</mn><mo>−</mo><mn>5</mn></mrow></msup><annotation encoding="application/x-tex">e^{3-5}</annotation></semantics></math>
 and the second by
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mi>e</mi><mrow><mn>5</mn><mo>−</mo><mn>5</mn></mrow></msup><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">e^{5-5}=1</annotation></semantics></math>.
@@ -330,17 +333,17 @@ The general rule (Gray et al., cited in FlashAttention-1) is</p>
 \text{max\_all} &amp;= \max(\text{max\_1}, \text{max\_2}) \\
 \text{sum\_all} &amp;= e^{\text{max\_1} - \text{max\_all}} \cdot \text{sum\_1} + e^{\text{max\_2} - \text{max\_all}} \cdot \text{sum\_2}
 \end{align*}</annotation></semantics></math></p>
-<p>In a single loop we know the old maximum before processing the next
-tile. We can evaluate every incoming score against the new maximum right
-away. Only the old sums need correction. Call that factor
+<p>In a single loop, the previous maximum is already available when the
+next tile arrives. The kernel evaluates incoming scores against the new
+maximum, so only the old sums need the correction factor
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>α</mi><annotation encoding="application/x-tex">\alpha</annotation></semantics></math>.
-Let
+For one row of scores
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>S</mi><mi>j</mi></msub><annotation encoding="application/x-tex">S_j</annotation></semantics></math>
-hold one row’s scores for key tile
+in key tile
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>j</mi><annotation encoding="application/x-tex">j</annotation></semantics></math>
-and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>V</mi><mi>j</mi></msub><annotation encoding="application/x-tex">V_j</annotation></semantics></math>
-the corresponding rows of values. The update is</p>
+and the corresponding values
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>V</mi><mi>j</mi></msub><annotation encoding="application/x-tex">V_j</annotation></semantics></math>,
+the update is</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mtable><mtr><mtd columnalign="right" style="text-align: right; padding-right: 0"><msup><mi>m</mi><mo>′</mo></msup></mtd><mtd columnalign="left" style="text-align: left; padding-left: 0"><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>m</mi><mo>,</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><msub><mi>S</mi><mi>j</mi></msub><mo stretchy="false" form="postfix">)</mo><mo>,</mo><mspace width="2.0em"></mspace><mi>α</mi><mo>=</mo><msup><mi>e</mi><mrow><mi>m</mi><mo>−</mo><msup><mi>m</mi><mo>′</mo></msup></mrow></msup></mtd></mtr><mtr><mtd columnalign="right" style="text-align: right; padding-right: 0"><mi>p</mi></mtd><mtd columnalign="left" style="text-align: left; padding-left: 0"><mo>=</mo><mrow><mi>exp</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>S</mi><mi>j</mi></msub><mo>−</mo><msup><mi>m</mi><mo>′</mo></msup><mo stretchy="false" form="postfix">)</mo></mtd></mtr><mtr><mtd columnalign="right" style="text-align: right; padding-right: 0"><msup><mi>ℓ</mi><mo>′</mo></msup></mtd><mtd columnalign="left" style="text-align: left; padding-left: 0"><mo>=</mo><mi>α</mi><mi>ℓ</mi><mo>+</mo><munder><mo>∑</mo><mi>k</mi></munder><msub><mi>p</mi><mi>k</mi></msub></mtd></mtr><mtr><mtd columnalign="right" style="text-align: right; padding-right: 0"><msup><mi>U</mi><mo>′</mo></msup></mtd><mtd columnalign="left" style="text-align: left; padding-left: 0"><mo>=</mo><mi>α</mi><mi>U</mi><mo>+</mo><mi>p</mi><msub><mi>V</mi><mi>j</mi></msub><mi>.</mi></mtd></mtr></mtable><annotation encoding="application/x-tex">\begin{align*}
 m&#39; &amp;= \max(m,\max S_j), \qquad \alpha=e^{m-m&#39;} \\
 p &amp;= \exp(S_j-m&#39;) \\
@@ -382,40 +385,40 @@ log sum of
 </section>
 <section id="ch09:proof-by-induction" class="level3">
 <h3>2.3 Why every earlier key gets the right weight</h3>
-<p>A score can survive many changes of maximum. Suppose the reference
-rises from 3 to 5 and later to 8. The old factor
+<p>A single weight may change scale several times. If the reference
+rises from 3 to 5 and later to 8, the old factor
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>e</mi><mrow><mi>s</mi><mo>−</mo><mn>3</mn></mrow></msup><annotation encoding="application/x-tex">e^{s-3}</annotation></semantics></math>
 becomes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mi>e</mi><mrow><mi>s</mi><mo>−</mo><mn>3</mn></mrow></msup><msup><mi>e</mi><mrow><mn>3</mn><mo>−</mo><mn>5</mn></mrow></msup><msup><mi>e</mi><mrow><mn>5</mn><mo>−</mo><mn>8</mn></mrow></msup><mo>=</mo><msup><mi>e</mi><mrow><mi>s</mi><mo>−</mo><mn>8</mn></mrow></msup></mrow><annotation encoding="application/x-tex">e^{s-3}e^{3-5}e^{5-8}=e^{s-8}</annotation></semantics></math>.
 Every intermediate reference cancels.</p>
-<p>Here is the induction behind that calculation, extending the online
-normalizer of Milakov and Gimelshein (2018). After tile
+<p>After tile
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>j</mi><annotation encoding="application/x-tex">j</annotation></semantics></math>,
 let
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>m</mi><mi>j</mi></msub><annotation encoding="application/x-tex">m_j</annotation></semantics></math>
-be the largest score so far. Our claim is that
+be the largest score seen. We claim that
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>ℓ</mi><mi>j</mi></msub><mo>=</mo><msub><mo>∑</mo><mi>k</mi></msub><msup><mi>e</mi><mrow><msub><mi>s</mi><mi>k</mi></msub><mo>−</mo><msub><mi>m</mi><mi>j</mi></msub></mrow></msup></mrow><annotation encoding="application/x-tex">\ell_j=\sum_k e^{s_k-m_j}</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>U</mi><mi>j</mi></msub><mo>=</mo><msub><mo>∑</mo><mi>k</mi></msub><msup><mi>e</mi><mrow><msub><mi>s</mi><mi>k</mi></msub><mo>−</mo><msub><mi>m</mi><mi>j</mi></msub></mrow></msup><msub><mi>v</mi><mi>k</mi></msub></mrow><annotation encoding="application/x-tex">U_j=\sum_k e^{s_k-m_j}v_k</annotation></semantics></math>
-over the keys seen.</p>
-<p>The empty sums are zero. The first nonempty tile computes both sums
-directly. Assume the claim holds through tile
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>j</mi><annotation encoding="application/x-tex">j</annotation></semantics></math>
-and let
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mi>m</mi><mo>′</mo></msup><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>m</mi><mi>j</mi></msub><mo>,</mo><mover><mi>m</mi><mo accent="true">̃</mo></mover><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">m&#39;=\max(m_j,\tilde m)</annotation></semantics></math>
-for the next tile’s maximum
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mover><mi>m</mi><mo accent="true">̃</mo></mover><annotation encoding="application/x-tex">\tilde m</annotation></semantics></math>.
-Rescale just the old keys.</p>
+over the keys seen so far. This extends the online normalizer of Milakov
+and Gimelshein (2018).</p>
+<p>The empty sums start at zero. The first nonempty tile satisfies both
+identities by construction. Suppose they hold after tile
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>j</mi><annotation encoding="application/x-tex">j</annotation></semantics></math>.
+If the next tile has maximum
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mover><mi>m</mi><mo accent="true">̃</mo></mover><annotation encoding="application/x-tex">\tilde m</annotation></semantics></math>,
+the new reference is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mi>m</mi><mo>′</mo></msup><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>m</mi><mi>j</mi></msub><mo>,</mo><mover><mi>m</mi><mo accent="true">̃</mo></mover><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">m&#39;=\max(m_j,\tilde m)</annotation></semantics></math>.
+Only the old terms need rescaling.</p>
 <div class="formula">
 <p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mi>ℓ</mi><mo>′</mo></msup><mo>=</mo><msup><mi>e</mi><mrow><msub><mi>m</mi><mi>j</mi></msub><mo>−</mo><msup><mi>m</mi><mo>′</mo></msup></mrow></msup><mo>⋅</mo><msub><mo>∑</mo><mtext mathvariant="normal">old</mtext></msub><msup><mi>e</mi><mrow><mi>s</mi><mo>−</mo><msub><mi>m</mi><mi>j</mi></msub></mrow></msup><mo>+</mo><msub><mo>∑</mo><mtext mathvariant="normal">new</mtext></msub><msup><mi>e</mi><mrow><mi>s</mi><mo>−</mo><msup><mi>m</mi><mo>′</mo></msup></mrow></msup><mo>=</mo><msub><mo>∑</mo><mtext mathvariant="normal">old</mtext></msub><msup><mi>e</mi><mrow><mi>s</mi><mo>−</mo><msup><mi>m</mi><mo>′</mo></msup></mrow></msup><mo>+</mo><msub><mo>∑</mo><mtext mathvariant="normal">new</mtext></msub><msup><mi>e</mi><mrow><mi>s</mi><mo>−</mo><msup><mi>m</mi><mo>′</mo></msup></mrow></msup><mo>=</mo><msub><mo>∑</mo><mtext mathvariant="normal">all</mtext></msub><msup><mi>e</mi><mrow><mi>s</mi><mo>−</mo><msup><mi>m</mi><mo>′</mo></msup></mrow></msup></mrow><annotation encoding="application/x-tex">\ell&#39; = e^{m_{j} - m&#39;} \cdot \sum_{\text{old}} e^{s - m_{j}} + \sum_{\text{new}} e^{s - m&#39;} = \sum_{\text{old}} e^{s - m&#39;} + \sum_{\text{new}} e^{s - m&#39;} = \sum_{\text{all}} e^{s - m&#39;}</annotation></semantics></math></p>
 </div>
-<p>The cancellation
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mi>e</mi><mrow><msub><mi>m</mi><mi>j</mi></msub><mo>−</mo><msup><mi>m</mi><mo>′</mo></msup></mrow></msup><msup><mi>e</mi><mrow><mi>s</mi><mo>−</mo><msub><mi>m</mi><mi>j</mi></msub></mrow></msup><mo>=</mo><msup><mi>e</mi><mrow><mi>s</mi><mo>−</mo><msup><mi>m</mi><mo>′</mo></msup></mrow></msup></mrow><annotation encoding="application/x-tex">e^{m_j-m&#39;}e^{s-m_j}=e^{s-m&#39;}</annotation></semantics></math>
-works term by term. Carry each vector
+<p>The old reference cancels in every term because
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mi>e</mi><mrow><msub><mi>m</mi><mi>j</mi></msub><mo>−</mo><msup><mi>m</mi><mo>′</mo></msup></mrow></msup><msup><mi>e</mi><mrow><mi>s</mi><mo>−</mo><msub><mi>m</mi><mi>j</mi></msub></mrow></msup><mo>=</mo><msup><mi>e</mi><mrow><mi>s</mi><mo>−</mo><msup><mi>m</mi><mo>′</mo></msup></mrow></msup></mrow><annotation encoding="application/x-tex">e^{m_j-m&#39;}e^{s-m_j}=e^{s-m&#39;}</annotation></semantics></math>.
+Multiplying each term by its value vector
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>v</mi><mi>k</mi></msub><annotation encoding="application/x-tex">v_k</annotation></semantics></math>
-along with its factor and we get the same identity for
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>U</mi><mo>′</mo></msup><annotation encoding="application/x-tex">U&#39;</annotation></semantics></math>.
-This proves both claims for the next tile.</p>
+gives the same identity for
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>U</mi><mo>′</mo></msup><annotation encoding="application/x-tex">U&#39;</annotation></semantics></math>,
+proving both claims for the next tile.</p>
 <p>At the end of a nonempty row the common
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>e</mi><mrow><mi>−</mi><mi>m</mi></mrow></msup><annotation encoding="application/x-tex">e^{-m}</annotation></semantics></math>
 cancels in the division.</p>
@@ -426,19 +429,19 @@ operations.</p>
 </section>
 <section id="ch09:by-hand-two-tiles" class="level3">
 <h3>2.4 Finishing the four-key row by hand</h3>
-<p>Bring back <code>s = [1, 3 | 2, 5]</code> and
+<p>For <code>s = [1, 3 | 2, 5]</code> and
 <code>v = [2, −1 | 4, 0.5]</code> with
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">d=1</annotation></semantics></math>.
-Follow key 0. It started with weight
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">d=1</annotation></semantics></math>,
+key 0 starts with weight
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mi>e</mi><mrow><mi>−</mi><mn>2</mn></mrow></msup><mo>≈</mo><mn>0.135335</mn></mrow><annotation encoding="application/x-tex">e^{-2}\approx0.135335</annotation></semantics></math>.
-Multiplying by
+Rescaling by
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>e</mi><mrow><mn>3</mn><mo>−</mo><mn>5</mn></mrow></msup><annotation encoding="application/x-tex">e^{3-5}</annotation></semantics></math>
 gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>0.018316</mn><annotation encoding="application/x-tex">0.018316</annotation></semantics></math>,
-just what we’d get from
+the same as computing
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>e</mi><mrow><mn>1</mn><mo>−</mo><mn>5</mn></mrow></msup><annotation encoding="application/x-tex">e^{1-5}</annotation></semantics></math>
-directly. The table carries full precision between steps and rounds the
-displayed values.</p>
+directly. The calculation keeps full precision between steps and rounds
+only the displayed values.</p>
 <div class="tablewrap" data-widths="0,0,0,0,22,29">
 <table>
 <colgroup>
@@ -498,23 +501,22 @@ style="text-align: left;"><math display="inline" xmlns="http://www.w3.org/1998/M
 </tbody>
 </table>
 </div>
-<p>Divide
+<p>Dividing
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>0.600444</mn><annotation encoding="application/x-tex">0.600444</annotation></semantics></math>
 by
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>1.203438</mn><annotation encoding="application/x-tex">1.203438</annotation></semantics></math>
-to get <strong>0.498941</strong>. Check it in one pass with the final
-maximum 5. The four weights before division,
-<code>[0.018316, 0.135335, 0.049787, 1]</code>, give the same
-result.</p>
-<p>Now leave out
+gives <strong>0.498941</strong>. A single pass with the final maximum 5
+gives the four weights <code>[0.018316, 0.135335, 0.049787, 1]</code>
+before division and the same output.</p>
+<p>Omitting
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>α</mi><annotation encoding="application/x-tex">\alpha</annotation></semantics></math>
-on both old sums. The numerator becomes
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>−</mi><mn>0.729329</mn><mo>+</mo><mn>4</mn><msup><mi>e</mi><mrow><mi>−</mi><mn>3</mn></mrow></msup><mo>+</mo><mn>0.5</mn><mo>≈</mo><mi>−</mi><mn>0.030181</mn></mrow><annotation encoding="application/x-tex">-0.729329+4e^{-3}+0.5\approx-0.030181</annotation></semantics></math>.
-The output changes sign to
+on both old sums mixes terms relative to 3 and 5. The numerator becomes
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>−</mi><mn>0.729329</mn><mo>+</mo><mn>4</mn><msup><mi>e</mi><mrow><mi>−</mi><mn>3</mn></mrow></msup><mo>+</mo><mn>0.5</mn><mo>≈</mo><mi>−</mi><mn>0.030181</mn></mrow><annotation encoding="application/x-tex">-0.729329+4e^{-3}+0.5\approx-0.030181</annotation></semantics></math>
+and the result changes sign to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>−</mi><mn>0.0138</mn></mrow><annotation encoding="application/x-tex">-0.0138</annotation></semantics></math>.
-Find the two places where the NumPy code prevents that. It calls the
-running numerator <code>O</code> and returns the normalized output
-<code>O / l</code>.</p>
+The NumPy loop multiplies both <code>l</code> and <code>O</code> by
+<code>alpha</code>. Here <code>O</code> is the running numerator, and
+<code>O / l</code> is the normalized output.</p>
 <div class="code-block">
 <div class="code-title">
 <p>online_attention.py · one query row, scalar V · needs only NumPy</p>
@@ -541,30 +543,28 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb340-1"><a 
 <span id="cb340-19"><a href="#cb340-19" aria-hidden="true" tabindex="-1"></a>out, L <span class="op">=</span> online_attention_row(s, v, tile<span class="op">=</span><span class="dv">2</span>)</span>
 <span id="cb340-20"><a href="#cb340-20" aria-hidden="true" tabindex="-1"></a>w <span class="op">=</span> np.exp(s <span class="op">-</span> s.<span class="bu">max</span>())<span class="op">;</span> <span class="bu">print</span>(out, (w <span class="op">/</span> w.<span class="bu">sum</span>()) <span class="op">@</span> v)      <span class="co"># 0.49894076..., 0.49894076...</span></span></code></pre></div>
 </div>
-<p><strong>Follow query 997 through a CuTe block.</strong></p>
-<p>Now open <code>labs/ch09_flash_fwd_cute_b300.py</code> and pick the
-run with
+<p><strong>One query per thread in CuTe Python</strong></p>
+<p>In <code>labs/ch09_flash_fwd_cute_b300.py</code>, each CTA handles 64
+queries (<code>BM=64</code>), one per thread. For the run with
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>1000</mn></mrow><annotation encoding="application/x-tex">N=1000</annotation></semantics></math>
 and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">d=64</annotation></semantics></math>.
-We want <code>gO[997, 2]</code>. Each CTA handles 64 queries
-(<code>BM=64</code>), one per thread. Divide 997 by 64. The quotient 15
-selects the last CTA and the remainder <strong>37</strong> selects our
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">d=64</annotation></semantics></math>,
+dividing 997 by 64 locates <code>gO[997, 2]</code>. The quotient 15
+selects the last CTA and the remainder <strong>37</strong> selects the
 thread.</p>
 <p>Thread 37 never enters <code>if tidx &lt; BN</code> because
-<code>BN=32</code>. Who loads its keys? The first 32 threads put 32 rows
-of
+<code>BN=32</code>. All 64 threads need the same keys and values, so the
+first 32 load 32 rows of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>V</mi><annotation encoding="application/x-tex">V</annotation></semantics></math>
-in shared memory. Thread 37 uses all of them. It keeps the running
-maximum in <code>m_i</code>, the denominator in <code>l_i</code> and its
-64-component numerator in <code>rO</code>, all FP32.</p>
-<p>Follow key 997 on the last pass, when <code>start = 992</code>.
-Thread 5 loads key and value 997. Thread 37 computes its score in
-<code>rS[5]</code>. After rescaling the old numerator, the update for
-column 2 reads <code>sV[5, 2]</code>. Look for the two barriers
-surrounding that exchange.</p>
+into shared memory. Thread 37 uses all of them and keeps its running
+maximum <code>m_i</code>, denominator <code>l_i</code> and 64-component
+numerator <code>rO</code> in FP32.</p>
+<p>On the last pass, <code>start = 992</code>, so thread 5 loads key and
+value 997. Thread 37 computes the score in <code>rS[5]</code> and, after
+rescaling the old numerator, reads <code>sV[5, 2]</code> to update
+column 2. The two barriers protect this exchange.</p>
 <div class="code-block">
 <div class="code-title">
 <p>flash_fwd_cute.py · CuTe Python primary teaching kernel (non-causal,
@@ -643,11 +643,11 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb341-1"><a 
 <span id="cb341-70"><a href="#cb341-70" aria-hidden="true" tabindex="-1"></a>        gL[row] <span class="op">=</span> m_i <span class="op">+</span> cute.math.log(l_safe)                 <span class="co"># logsumexp read by backward</span></span></code></pre></div>
 </div>
 <p>The first <code>sync_threads()</code> makes thread 37 wait for thread
-5. The second holds back the writers while any reader still needs this
-tile. What about thread 45 in this CTA? Its query index is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>15</mn><mo>×</mo><mn>64</mn><mo>+</mo><mn>45</mn><mo>=</mo><mn>1005</mn></mrow><annotation encoding="application/x-tex">15\times64+45=1005</annotation></semantics></math>,
-outside the matrix. It skips the query arithmetic and final write but
-still has to reach both barriers.</p>
+5. The second keeps the writers from overwriting the tile while another
+thread is still reading it. Even thread 45, whose query index
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>15</mn><mo>×</mo><mn>64</mn><mo>+</mo><mn>45</mn><mo>=</mo><mn>1005</mn></mrow><annotation encoding="application/x-tex">15\times64+45=1005</annotation></semantics></math>
+falls outside the matrix, must reach both barriers. It skips the query
+arithmetic and final write.</p>
 <p>The scalar FP32 FMAs make the row update easy to trace. With FP16
 inputs and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">d=64</annotation></semantics></math>
@@ -662,10 +662,10 @@ and
 for the log sum
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>L</mi><annotation encoding="application/x-tex">L</annotation></semantics></math>
 (<code>labs/ch09_evidence/raw/ch09_flash_fwd_cute_b300.log</code>).</p>
-<p><strong>Keep row 997 and change the implementation.</strong> In the
-next kernel a program computes all 64 queries together. Replace the
-inner scalar products with two <code>tl.dot</code> calls. Find the same
-two multiplications by <code>alpha</code> between them.</p>
+<p><strong>One query block per Triton program.</strong> A program
+computes all 64 queries together. Two <code>tl.dot</code> calls replace
+the inner scalar products, with the same two multiplications by
+<code>alpha</code> between them.</p>
 <div class="code-block">
 <div class="code-title">
 <p>flash_fwd_sketch.py · teaching sketch (non-causal, one head) · the
@@ -705,23 +705,24 @@ row 997. Row 37 is now an index within a tile. The compiler distributes
 the work across threads. This run uses <code>BM=BN=64</code>, so the
 final key tile begins at 960 instead of 992.</p>
 <ul>
-<li><strong>Locate a query element.</strong> With packed rows of width
-64, <code>offs_m[37] * stride_m + offs_d[2]</code> gives
+<li><strong>Query element.</strong> With packed rows of width 64,
+<code>offs_m[37] * stride_m + offs_d[2]</code> gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>997</mn><mo>×</mo><mn>64</mn><mo>+</mo><mn>2</mn><mo>=</mo><mn>63</mn><mo>,</mo><mn>810</mn></mrow><annotation encoding="application/x-tex">997\times64+2=63{,}810</annotation></semantics></math>.
 Broadcasting the <code>BM×1</code> row starts and <code>1×D</code>
 column indices produces the entire offset grid.</li>
-<li><strong>Locate its score.</strong> The key load puts
+<li><strong>Score.</strong> The key load puts
 <code>offs_d[:, None]</code> down the first axis and
 <code>offs_n[None, :]</code> along the second, giving a
 <code>[D, BN]</code> view of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>K</mi><mi>𝖳</mi></msup><annotation encoding="application/x-tex">K^{\mathsf T}</annotation></semantics></math>.
 The first <code>tl.dot</code> and <code>scale</code> put the score for
 query 997 and key 997 at <code>s[37, 37]</code> in the last tile.</li>
-<li><strong>Add its contribution.</strong> The row maximum determines
-<code>alpha[37]</code>. Rescale <code>l_i[37]</code> and every column of
-<code>acc[37, :]</code>. The second <code>tl.dot</code> adds the
-contribution of <code>p[37, 37] * v[37, 2]</code> along with all the
-other keys in the tile.</li>
+<li><strong>Contribution to the output.</strong> The row maximum
+determines <code>alpha[37]</code>, which rescales <code>l_i[37]</code>
+and every column of <code>acc[37, :]</code>. The second
+<code>tl.dot</code> adds the contribution of
+<code>p[37, 37] * v[37, 2]</code> along with all the other keys in the
+tile.</li>
 </ul>
 <p>Only 40 of those last 64 keys exist. Why mask the scores when the
 load already supplied zeros? A zero key gives score zero. For a row with
@@ -761,21 +762,21 @@ alt="Figure 2. In the two-tile example, omitting the rescaling step changes the 
 href="#ch09:by-hand-two-tiles">two-tile example</a>, omitting the
 rescaling step changes the sign of the result.</figcaption>
 </figure>
-<p>In the <a href="#ch09:lab">step tracer</a>, pause as the maximum
-rises to 5. Look for the change in the old numerator
-<strong>before</strong> the new values enter the sum.</p>
+<p>The <a href="#ch09:lab">step tracer</a> shows the change in the old
+numerator as the maximum rises to 5, <strong>before</strong> the new
+values enter the sum.</p>
 <div id="ch09:p01" class="practice quickdrill">
 <div class="practice-title">
 <p><strong>Quick Drill 1 · ★★</strong> Would a faster matrix multiply
 fix this profile?</p>
 </div>
-<p>Double the sequence length to
+<p>In this illustrative B300 profile for one FP16 head, the sequence
+length doubles to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>16</mn><mo>,</mo><mn>384</mn></mrow><annotation encoding="application/x-tex">N=16{,}384</annotation></semantics></math>
-and keep
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">d=128</annotation></semantics></math>.
-In this illustrative B300 profile for one FP16 head, the three kernels
-pass the entire score and probability matrices through global
-memory.</p>
+while
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">d=128</annotation></semantics></math>
+stays fixed. The three kernels exchange full score and probability
+matrices through global memory.</p>
 <div class="code-block">
 <div class="code-title">
 <p>ncu summary (example)</p>
@@ -801,11 +802,11 @@ What cost would a faster multiply leave unchanged?</p>
 <p><strong>(a)</strong> Doubling both axes quadruples the 128 MiB matrix
 in the opening example. Each matrix now occupies
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><mo>,</mo><msup><mn>384</mn><mn>2</mn></msup><mo>×</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">16{,}384^2\times2</annotation></semantics></math>
-B, or <strong>512 MiB</strong>. Count one write and one read each for
+B, or <strong>512 MiB</strong>. One write and one read each for
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>S</mi><annotation encoding="application/x-tex">S</annotation></semantics></math>
 and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>P</mi><annotation encoding="application/x-tex">P</annotation></semantics></math>.
-That gives <strong>2 GiB</strong> (about 2.15 GB). Softmax alone reads
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>P</mi><annotation encoding="application/x-tex">P</annotation></semantics></math>
+total <strong>2 GiB</strong> (about 2.15 GB). Softmax alone reads
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>S</mi><annotation encoding="application/x-tex">S</annotation></semantics></math>
 and writes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>P</mi><annotation encoding="application/x-tex">P</annotation></semantics></math>,
@@ -821,8 +822,8 @@ as long. At nominal peaks the ratio is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>268.4</mn><mi>/</mi><mn>61.08</mn><mo>=</mo><mn>4.39</mn></mrow><annotation encoding="application/x-tex">268.4/61.08=4.39</annotation></semantics></math>.</p>
 <p><strong>(c)</strong> Each of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>Q</mi><mo>,</mo><mi>K</mi><mo>,</mo><mi>V</mi><mo>,</mo><mi>O</mi></mrow><annotation encoding="application/x-tex">Q,K,V,O</annotation></semantics></math>
-occupies 4 MiB. Keep the FLOP count fixed and change only the bytes in
-the denominator.</p>
+occupies 4 MiB. The FLOP count is the same in all three cases. Only the
+bytes in the denominator change.</p>
 <div class="tablewrap">
 <table>
 <colgroup>
@@ -858,13 +859,13 @@ once</td>
 </tbody>
 </table>
 </div>
-<p>In the middle row, 128 query tiles each fetch 8 MiB of
+<p>In the middle row, each of 128 query tiles fetches 8 MiB of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>,</mo><mi>V</mi></mrow><annotation encoding="application/x-tex">K,V</annotation></semantics></math>.
-Add another 8 MiB for
+The transfers of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>Q</mi><mo>,</mo><mi>O</mi></mrow><annotation encoding="application/x-tex">Q,O</annotation></semantics></math>
-over the head. Only the last row crosses the measured ridge of 263.5
-FLOP/B. Look at reuse of the keys and values before predicting a compute
-bottleneck.</p>
+cost another 8 MiB across the whole head. Only the last row crosses the
+measured ridge of 263.5 FLOP/B. Whether computation limits throughput
+depends on how often the kernel can reuse the keys and values.</p>
 <p><strong>(d)</strong> The higher DRAM percentage makes sense given the
 traffic. Dividing modeled times gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>77.62</mn><mi>/</mi><mn>319.5</mn><mo>=</mo><mn>24.3</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">77.62/319.5=24.3\%</annotation></semantics></math>,
@@ -878,9 +879,12 @@ transfers. Inspect each kernel’s traffic separately.</p>
 <p><strong>Quick Drill 2 · ★★★</strong> How can an average of ones come
 out to 16?</p>
 </div>
-<p>Give a row 4,096 identical scores and set each value to one. Subtract
-the maximum and every weight before division is also one. Assume the
-numerator sums exactly to 4,096. The correct output is 1.</p>
+<p>A row of 4,096 identical scores gives a weight of one at every
+position after subtracting the maximum and before dividing. Let every
+value in
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>V</mi><annotation encoding="application/x-tex">V</annotation></semantics></math>
+also be one and assume the numerator accumulates exactly to 4,096. The
+correct output is 1.</p>
 <p>Two kernels accumulate the denominator
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>ℓ</mi><annotation encoding="application/x-tex">\ell</annotation></semantics></math>
 one term at a time. One uses FP16, the other BF16. Both pass up to 256
@@ -916,12 +920,11 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb344-1"><a 
 <span id="cb344-12"><a href="#cb344-12" aria-hidden="true" tabindex="-1"></a>    sbf <span class="op">=</span> round_bf16(sbf <span class="op">+</span> np.float32(<span class="fl">1.0</span>))</span>
 <span id="cb344-13"><a href="#cb344-13" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="bu">float</span>(s32), <span class="bu">float</span>(s16), <span class="bu">float</span>(sbf))  <span class="co"># 4096.0 2048.0 256.0</span></span></code></pre></div>
 </div>
-<p><strong>(b)</strong> Zoom in on the BF16 addition after 256 steps.
-With seven fraction bits the spacing here is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mi>/</mi><msup><mn>2</mn><mn>7</mn></msup><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">256/2^7=2</annotation></semantics></math>.
-Our next sum is 257, exactly halfway from 256 to 258. Ties go to the
-value with an even low bit, 256. Every later addition tries the same 257
-and gets the same answer.</p>
+<p><strong>(b)</strong> With seven fraction bits, BF16 has a spacing of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mi>/</mi><msup><mn>2</mn><mn>7</mn></msup><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">256/2^7=2</annotation></semantics></math>
+at 256. Adding one gives 257, exactly halfway between 256 and 258.
+Rounding to even selects 256. Every later addition repeats the same
+tie.</p>
 <p>FP16’s ten fraction bits put the first such tie at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2048</mn><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">2048+1</annotation></semantics></math>,
 halfway to 2050. The spacing throughout
@@ -948,22 +951,21 @@ output after division.</p>
 </section>
 <section id="ch09:fa1" class="level2">
 <h2>3. FlashAttention-1 keeps the keys in place</h2>
-<p>Suppose a block already has 128 keys and their values on the SM.
-Before replacing them, how many queries could we use them for?
-FlashAttention-1 works through <strong>all</strong> the queries. This
-avoids fetching that tile of keys again, at the cost of revisiting the
-output.</p>
+<p>FlashAttention-1 holds a tile of keys and values on the SM while it
+sweeps <strong>all</strong> the queries. For a tile of 128 keys, one
+load supplies those 128 keys and their values to every query block. The
+cost is a separate visit to the output for each new tile of keys.</p>
 <p>On the A100 in Dao et al. (2022, section 2.1), aggregate SRAM
 bandwidth reached about 19 TB/s across 108 SMs, versus 1.5–2.0 TB/s for
 HBM. To use that roughly tenfold advantage, the <a
 href="#ch09:the-shape-of-the-algorithm">tiled algorithm</a> has to work
 within 192 KiB of shared memory and L1 per SM.</p>
 <section id="ch09:the-shape-of-the-algorithm" class="level3">
-<h3>3.1 What does query 997 leave behind?</h3>
+<h3>3.1 Saving the partial output for query 997</h3>
 <p>With 128 queries per block, row 997 lies in query tile 7, at local
-row 101. On the first visit, we combine it with keys 0 through 127. Then
-we need the space for query tile 8. By the time keys 128 through 255
-meet row 997, the first partial result has already gone to HBM.</p>
+row 101. The first sweep combines it with keys 0 through 127. The kernel
+then writes the partial output to HBM to make room for query tile 8. The
+next sweep reloads row 997 for keys 128 through 255.</p>
 <pre class="text"><code>                  query tile 0     ...   query tile 7    ...   last tile
 keys   0..127      update    ---------&gt;  save row 997   -----&gt;  update
 keys 128..255      update    ---------&gt;  reload row 997 -----&gt;  update</code></pre>
@@ -973,13 +975,14 @@ along with the row’s
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>ℓ</mi><mi>i</mi></msub><annotation encoding="application/x-tex">\ell_i</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>m</mi><mi>i</mi></msub><annotation encoding="application/x-tex">m_i</annotation></semantics></math>.
-Our update uses a numerator. To recover it, first multiply
+The update we derived needs the numerator, so the kernel first
+multiplies
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>O</mi><mi>i</mi></msub><annotation encoding="application/x-tex">O_i</annotation></semantics></math>
-by
+by its saved denominator
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>ℓ</mi><mi>i</mi></msub><annotation encoding="application/x-tex">\ell_i</annotation></semantics></math>.
-Now rescale the sums, add the new contributions, divide by the new
-denominator and save all three quantities again. <a
-href="#ch09:fa2">FlashAttention-2</a> will move that division out of the
+It then rescales both sums, adds the new contributions, divides by the
+new denominator and saves all three quantities again. <a
+href="#ch09:fa2">FlashAttention-2</a> moves that division out of the
 loop.</p>
 <p>How many rows fit? In a first estimate, allow four
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>B</mi><mo>×</mo><mi>d</mi></mrow><annotation encoding="application/x-tex">B\times d</annotation></semantics></math>
@@ -1018,22 +1021,21 @@ at length 512 and 3× on GPT-2 at length 1024.</p>
 </section>
 <section id="ch09:backward-recompute-instead-of-store" class="level3">
 <h3>3.2 Recovering one probability in backward</h3>
-<p>Backward needs the probability of key 0 in our four-key row. Standard
-attention can read it from the saved
+<p>Standard backward attention reads the
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>×</mo><mi>N</mi></mrow><annotation encoding="application/x-tex">N\times N</annotation></semantics></math>
 matrix
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>P</mi><annotation encoding="application/x-tex">P</annotation></semantics></math>.
-FlashAttention-1 keeps the inputs, output and row statistics
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>P</mi><annotation encoding="application/x-tex">P</annotation></semantics></math>
+saved in HBM. FlashAttention-1 saves only the output and row statistics
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>m</mi><mo>,</mo><mi>ℓ</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(m,\ell)</annotation></semantics></math>
-instead. Recompute the score 1 for key 0 and use the final maximum 5 and
-denominator 1.203438. Its probability is
+alongside the inputs. In the four-key example, recomputing the score 1
+for key 0 and using the final maximum 5 and denominator 1.203438 gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mi>e</mi><mrow><mn>1</mn><mo>−</mo><mn>5</mn></mrow></msup><mi>/</mi><mn>1.203438</mn><mo>≈</mo><mn>0.015219</mn></mrow><annotation encoding="application/x-tex">e^{1-5}/1.203438\approx0.015219</annotation></semantics></math>.
-We didn’t have to visit keys 1, 2 or 3.</p>
-<p>FlashAttention-2 packs the two statistics into one number,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>L</mi><mo>=</mo><mi>m</mi><mo>+</mo><mrow><mi>ln</mi><mo>&#8289;</mo></mrow><mi>ℓ</mi></mrow><annotation encoding="application/x-tex">L=m+\ln\ell</annotation></semantics></math>.
-This is the <code>gL</code> written by the teaching kernel. For our row
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>L</mi><mo>=</mo><mn>5</mn><mo>+</mo><mrow><mi>ln</mi><mo>&#8289;</mo></mrow><mn>1.203438</mn><mo>≈</mo><mn>5.185182</mn></mrow><annotation encoding="application/x-tex">L=5+\ln1.203438\approx5.185182</annotation></semantics></math>.
-Now
+Recovering that probability requires no visits to keys 1, 2 or 3.</p>
+<p>FlashAttention-2 combines the two statistics into one number,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>L</mi><mo>=</mo><mi>m</mi><mo>+</mo><mrow><mi>ln</mi><mo>&#8289;</mo></mrow><mi>ℓ</mi></mrow><annotation encoding="application/x-tex">L=m+\ln\ell</annotation></semantics></math>,
+stored in <code>gL</code> in the teaching kernel. For this row
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>L</mi><mo>=</mo><mn>5</mn><mo>+</mo><mrow><mi>ln</mi><mo>&#8289;</mo></mrow><mn>1.203438</mn><mo>≈</mo><mn>5.185182</mn></mrow><annotation encoding="application/x-tex">L=5+\ln1.203438\approx5.185182</annotation></semantics></math>,
+so
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>e</mi><mrow><mn>1</mn><mo>−</mo><mn>5.185182</mn></mrow></msup><annotation encoding="application/x-tex">e^{1-5.185182}</annotation></semantics></math>
 gives the same probability. In general
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>L</mi><mi>i</mi></msub><mo>=</mo><mrow><mi>ln</mi><mo>&#8289;</mo></mrow><msub><mo>∑</mo><mi>j</mi></msub><msup><mi>e</mi><msub><mi>S</mi><mrow><mi>i</mi><mi>j</mi></mrow></msub></msup></mrow><annotation encoding="application/x-tex">L_i=\ln\sum_j e^{S_{ij}}</annotation></semantics></math>,
@@ -1066,16 +1068,16 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb346-1"><a 
 </div>
 <p>Both checks agree to about
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>10</mn><mrow><mi>−</mi><mn>16</mn></mrow></msup><annotation encoding="application/x-tex">10^{-16}</annotation></semantics></math>
-in float64. To see what the second check saves, suppose the incoming
-gradient is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mi>O</mi></mrow><annotation encoding="application/x-tex">dO</annotation></semantics></math>.
-A single value row
+in float64. The second check concerns the gradient of a single row. A
+value row
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>V</mi><mi>j</mi></msub><annotation encoding="application/x-tex">V_j</annotation></semantics></math>
 contributes to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>O</mi><mi>i</mi></msub><annotation encoding="application/x-tex">O_i</annotation></semantics></math>
 with weight
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>P</mi><mrow><mi>i</mi><mi>j</mi></mrow></msub><annotation encoding="application/x-tex">P_{ij}</annotation></semantics></math>.
-The derivative with respect to the weight is the dot product
+Given the incoming gradient
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mi>O</mi></mrow><annotation encoding="application/x-tex">dO</annotation></semantics></math>,
+the derivative with respect to that weight is the dot product
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><msub><mi>P</mi><mrow><mi>i</mi><mi>j</mi></mrow></msub><mo>=</mo><mi>d</mi><msub><mi>O</mi><mi>i</mi></msub><mo>⋅</mo><msub><mi>V</mi><mi>j</mi></msub></mrow><annotation encoding="application/x-tex">dP_{ij}=dO_i\cdot V_j</annotation></semantics></math>.</p>
 <p>Changing score
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>S</mi><mrow><mi>i</mi><mi>k</mi></mrow></msub><annotation encoding="application/x-tex">S_{ik}</annotation></semantics></math>
@@ -1098,10 +1100,10 @@ times a weighted average shared by the whole row.</p>
 <div class="formula">
 <p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><msub><mi>S</mi><mrow><mi>i</mi><mi>k</mi></mrow></msub><mo>=</mo><msub><mi>P</mi><mrow><mi>i</mi><mi>k</mi></mrow></msub><mo stretchy="false" form="prefix">(</mo><mi>d</mi><msub><mi>P</mi><mrow><mi>i</mi><mi>k</mi></mrow></msub><mo>−</mo><msub><mi>δ</mi><mi>i</mi></msub><mo stretchy="false" form="postfix">)</mo><mo>,</mo><mspace width="2.0em"></mspace><msub><mi>δ</mi><mi>i</mi></msub><mo>=</mo><msub><mo>∑</mo><mi>j</mi></msub><msub><mi>P</mi><mrow><mi>i</mi><mi>j</mi></mrow></msub><mi>d</mi><msub><mi>P</mi><mrow><mi>i</mi><mi>j</mi></mrow></msub></mrow><annotation encoding="application/x-tex">dS_{ik}=P_{ik}(dP_{ik}-\delta_i),\qquad \delta_i=\sum_j P_{ij}dP_{ij}</annotation></semantics></math></p>
 </div>
-<p>That average looks like another pass over every key. Substitute the
-dot product for
+<p>Computing that average appears to require another pass over every
+key. Substituting the dot product for
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mi>P</mi></mrow><annotation encoding="application/x-tex">dP</annotation></semantics></math>
-and do the sum over keys first.</p>
+lets us sum over the keys first.</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>δ</mi><mi>i</mi></msub><mo>=</mo><munder><mo>∑</mo><mi>j</mi></munder><msub><mi>P</mi><mrow><mi>i</mi><mi>j</mi></mrow></msub><mi>d</mi><msub><mi>P</mi><mrow><mi>i</mi><mi>j</mi></mrow></msub><mo>=</mo><munder><mo>∑</mo><mi>t</mi></munder><mi>d</mi><msub><mi>O</mi><mrow><mi>i</mi><mi>t</mi></mrow></msub><mrow><mo stretchy="true" form="prefix">(</mo><munder><mo>∑</mo><mi>j</mi></munder><msub><mi>P</mi><mrow><mi>i</mi><mi>j</mi></mrow></msub><msub><mi>V</mi><mrow><mi>j</mi><mi>t</mi></mrow></msub><mo stretchy="true" form="postfix">)</mo></mrow><mo>=</mo><munder><mo>∑</mo><mi>t</mi></munder><mi>d</mi><msub><mi>O</mi><mrow><mi>i</mi><mi>t</mi></mrow></msub><msub><mi>O</mi><mrow><mi>i</mi><mi>t</mi></mrow></msub><mi>.</mi></mrow><annotation encoding="application/x-tex">\delta_i=\sum_j P_{ij}dP_{ij}=\sum_t dO_{it}\left(\sum_j P_{ij}V_{jt}\right)=\sum_t dO_{it}O_{it}.</annotation></semantics></math></p>
 <p>The term in parentheses is the saved output. A dot product of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>O</mi><mi>i</mi></msub><annotation encoding="application/x-tex">O_i</annotation></semantics></math>
@@ -1125,16 +1127,16 @@ brings the backward pass to five matrix multiplies
 about 2.5 times the two forward multiplies. The extra product pays for
 itself when it costs less than rereading the saved intermediates. Only a
 tile of each quadratic intermediate has to stay on chip.</p>
-<p><strong>A second use for the log sum.</strong> Let two workers
-process opposite halves of one row in <strong>split-KV</strong>
-attention. Each returns its own normalized output and log sum
+<p><strong>A second use for the log sum.</strong> In
+<strong>split-KV</strong> attention, two workers can process opposite
+halves of a row. Each returns a normalized output and a log sum
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>s</mi><annotation encoding="application/x-tex">s</annotation></semantics></math>.
-Should we average the two results equally? Each worker divided by the
-weight of its own keys,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>e</mi><mi>s</mi></msup><annotation encoding="application/x-tex">e^s</annotation></semantics></math>.
-Undo those divisions by weighting each local result by its share of the
-combined weight. To avoid overflow, subtract the larger log sum from
-both before exponentiating.</p>
+Although both workers handled the same number of keys, their total
+weights
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>e</mi><mi>s</mi></msup><annotation encoding="application/x-tex">e^s</annotation></semantics></math>
+can differ. The merge weights each local output by its share of the
+combined weight. Subtracting the larger log sum from both before
+exponentiating avoids overflow.</p>
 <p>For the <a href="#ch09:by-hand-two-tiles">four-key row</a>, each
 worker sees two scores.</p>
 <pre class="text"><code>worker   scores    values       local output     log sum
@@ -1150,13 +1152,14 @@ A’s keys account for only
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mi>a</mi><mo>+</mo><mi>b</mi><mo stretchy="false" form="postfix">)</mo><mo>≈</mo><mn>12.77</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">a/(a+b)\approx12.77\%</annotation></semantics></math>
 of the total weight even though A processed half the keys.</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>o</mi><mo>=</mo><mfrac><mrow><mi>a</mi><mspace width="0.167em"></mspace><msub><mi>o</mi><mi>A</mi></msub><mo>+</mo><mi>b</mi><mspace width="0.167em"></mspace><msub><mi>o</mi><mi>B</mi></msub></mrow><mrow><mi>a</mi><mo>+</mo><mi>b</mi></mrow></mfrac><mo>≈</mo><mfrac><mrow><mn>0.146364</mn><mo stretchy="false" form="prefix">(</mo><mi>−</mi><mn>0.642391</mn><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mn>0.665991</mn></mrow><mn>1.146364</mn></mfrac><mo>≈</mo><mn>0.498941</mn><mi>.</mi></mrow><annotation encoding="application/x-tex">o=\frac{a\,o_A+b\,o_B}{a+b}\approx\frac{0.146364(-0.642391)+0.665991}{1.146364}\approx0.498941.</annotation></semantics></math></p>
-<p>Check the units of the stored log sums. In base 2,
+<p>The merge must use the same log base as the two workers. With base-2
+logs,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>s</mi><mn>2</mn></msub><mo>=</mo><msub><mi>s</mi><mi>e</mi></msub><mi>/</mi><mrow><mi>ln</mi><mo>&#8289;</mo></mrow><mn>2</mn></mrow><annotation encoding="application/x-tex">s_2=s_e/\ln2</annotation></semantics></math>,
-so the two workers return 4.5112 and 7.2836. The difference is
+so the workers return 4.5112 and 7.2836. Their difference is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>−</mi><mn>2.7724</mn></mrow><annotation encoding="application/x-tex">-2.7724</annotation></semantics></math>.
-Using
+The weight
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mrow><mi>−</mi><mn>2.7724</mn></mrow></msup><annotation encoding="application/x-tex">2^{-2.7724}</annotation></semantics></math>
-recovers A’s original weight. Using
+recovers A’s original contribution, whereas
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>e</mi><mrow><mi>−</mi><mn>2.7724</mn></mrow></msup><annotation encoding="application/x-tex">e^{-2.7724}</annotation></semantics></math>
 gives only 0.0625. A’s share falls to 5.88% and the output rises to
 0.5890, about 18% high.</p>
@@ -1192,10 +1195,10 @@ row in registers until its last key arrives?</p>
 </section>
 <section id="ch09:fa2" class="level2">
 <h2>4. FlashAttention-2: how to split the work</h2>
-<p>Give one CTA query tile 7 for the entire sweep over all 64 key tiles.
-It holds the numerator for row 997 in registers and divides once.
-Meanwhile another CTA can start on tile 8, even within the same head.
-FlashAttention-2 (Dao, 2023) uses this division of work.</p>
+<p>FlashAttention-2 (Dao, 2023) assigns each query tile to its own CTA.
+The CTA for query tile 7 holds the numerator for row 997 in registers
+through all 64 key tiles and divides once. Another CTA can start on
+query tile 8 independently, even within the same head.</p>
 <div class="tablewrap" data-widths="0,34">
 <table style="width:67%;">
 <colgroup>
@@ -1244,24 +1247,21 @@ reports about 1.7–1.8× the speed of unmasked attention.</td>
 </tbody>
 </table>
 </div>
-<p><strong>Count the divisions.</strong> At
+<p>On A100, peak FP16 matrix throughput is 16 times FP32 SIMT throughput
+(312 versus 19.5 TFLOP/s). At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>8192</mn></mrow><annotation encoding="application/x-tex">N=8192</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>B</mi><mi>c</mi></msub><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">B_c=128</annotation></semantics></math>,
-the old loop normalized each output element 64 times. Removing 63 of
-those steps matters on A100, where FP16 matrix arithmetic peaks at 312
-TFLOP/s and FP32 SIMT arithmetic at just 19.5 TFLOP/s, a factor of 16
-apart.</p>
-<p><strong>Count the blocks.</strong> With batch one and 16 heads,
-launching one CTA per head leaves at least 132 of our B300’s 148 SMs
-idle. Give each head 64 query blocks and the scheduler has
+deferring normalization eliminates 63 of the 64 divisions per output
+element.</p>
+<p>At batch one with 16 heads, one CTA per head leaves at least 132 of
+B300’s 148 SMs idle. Splitting each head into 64 query blocks supplies
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><mo>×</mo><mn>64</mn><mo>=</mo><mn>1</mn><mo>,</mo><mn>024</mn></mrow><annotation encoding="application/x-tex">16\times64=1{,}024</annotation></semantics></math>
-CTAs to distribute.</p>
-<p><strong>Count the owners of one row.</strong> If two warps take
-opposite halves of the keys, both have a partial answer for row 997.
-They must exchange data to merge the results, as in our split-KV
-example. Split the queries instead. Both warps use the same keys, and
-only one accumulates row 997.</p>
+CTAs.</p>
+<p>Within a CTA, two warps that take opposite halves of the keys each
+have a partial answer for row 997. They must exchange data to merge the
+results, as in the split-KV example. Splitting the queries lets both
+warps use the same keys while only one accumulates row 997.</p>
 <p>The implementation tunes both tile dimensions (64 or 128) and the
 number of warps (4 or 8) for each
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>d</mi><annotation encoding="application/x-tex">d</annotation></semantics></math>.
@@ -1278,9 +1278,9 @@ for that run was
 <section id="ch09:fa2-loop" class="level3">
 <h3>4.1 Why the loop order flips: from K/V outer to Q outer</h3>
 <p>In the <a href="#ch09:the-shape-of-the-algorithm">FlashAttention-1
-loop</a> (Algorithm 1, lines 8, 12 and 13), our next visit after query
-tile 7 was query tile 8. Now stay with query tile 7 and advance to the
-next <strong>key</strong> tile.</p>
+loop</a> (Algorithm 1, lines 8, 12 and 13), the step after query tile 7
+processes query tile 8. FlashAttention-2 stays with query tile 7 and
+advances to the next <strong>key</strong> tile.</p>
 <pre class="text"><code>CTA 7     Q[896..1023]     keys 0..127 -&gt; keys 128..255 -&gt; ... -&gt; write O
 CTA 8     Q[1024..1151]    keys 0..127 -&gt; keys 128..255 -&gt; ... -&gt; write O</code></pre>
 <p>With <code>grid = (query_row_blocks, batch, head)</code>, each line
@@ -1290,12 +1290,12 @@ in registers throughout. We traded repeated transfers of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>Q</mi><mo>,</mo><mi>O</mi></mrow><annotation encoding="application/x-tex">Q,O</annotation></semantics></math>
 for repeated reads of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>,</mo><mi>V</mi></mrow><annotation encoding="application/x-tex">K,V</annotation></semantics></math>.</p>
-<p>How much do we save? At
+<p>With
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>8192</mn></mrow><annotation encoding="application/x-tex">N=8192</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">d=128</annotation></semantics></math>
-and 128-token blocks, each FP16 matrix occupies 2 MiB. Ignore cache hits
-and the small row statistics. Count each read and each write
-separately.</p>
+and 128-token blocks, each FP16 matrix occupies 2 MiB. Counting reads
+and writes separately and ignoring cache hits and the small row
+statistics, the traffic falls by a third.</p>
 <div class="tablewrap" data-widths="0,34,0">
 <table style="width:84%;">
 <colgroup>
@@ -1343,61 +1343,60 @@ end.</figcaption>
 </section>
 <section id="ch09:fa2-limit" class="level3">
 <h3>4.2 FlashAttention-2: cost and remaining limit</h3>
-<p>Watch a warp as it finishes a
+<p>The Ampere kernel uses warp-synchronous
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><mo>×</mo><mn>8</mn><mo>×</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">16\times8\times16</annotation></semantics></math>
-MMA. The Ampere instruction is warp-synchronous. Threads also issue
-<code>cp.async</code> copies for upcoming tiles. Running this schedule
-on H100 reaches about 35% of peak. Hopper offers two ways to let work
-continue after the issuing threads have moved on. <a
-href="#ch09:fa3">FlashAttention-3</a> uses both.</p>
+MMA instructions and threads issue copies with <code>cp.async</code>. On
+H100 this schedule reaches about 35% of theoretical peak. <a
+href="#ch09:fa3">FlashAttention-3</a> uses two Hopper features that let
+work continue after the issuing threads have moved on, TMA and
+WGMMA.</p>
 </section>
 </section>
 <section id="ch09:fa3" class="level2">
 <h2>5. FlashAttention-3: using Hopper’s asynchronous hardware</h2>
-<p>Our query needs key tiles 0, 1 and 2 in succession. While the Tensor
-Cores multiply by tile 0, we’d like the GPU to fetch tile 1. As soon as
-the scores for tile 0 arrive, we’d also like to work on tile 1 while
-converting the old scores to weights. The first overlap uses Hopper’s
-Tensor Memory Accelerator (TMA). The second relies on asynchronous
-matrix multiplies issued by 128 threads together (WGMMA, Shah et al.,
-2024, section 2.2).</p>
+<p>Hopper’s Tensor Memory Accelerator (TMA) can fetch key tile 1 while
+the Tensor Cores multiply by tile 0. The GPU can then convert tile 0’s
+scores to weights while computing scores for tile 1, and repeat the
+overlap with tile 2. The second overlap relies on asynchronous matrix
+multiplies issued by 128 threads together (WGMMA, Shah et al., 2024,
+section 2.2).</p>
 <section id="ch09:warp-specialization" class="level3">
 <h3>5.1 Warp specialization</h3>
-<p>Take one slot in <a href="ch08.html#ch07:warp-spec">Chapter 8’s ring
-buffer</a>. A producer warpgroup has already loaded
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>Q</mi><mi>i</mi></msub><annotation encoding="application/x-tex">Q_i</annotation></semantics></math>
-and now issues TMA loads of
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>K</mi><mi>j</mi></msub><mo>,</mo><msub><mi>V</mi><mi>j</mi></msub></mrow><annotation encoding="application/x-tex">K_j,V_j</annotation></semantics></math>.
-The slot’s <code>mbarrier</code> signals arrival to two consumer
-warpgroups. The producer can move ahead to another of the
+<p>FlashAttention-3 uses <a href="ch08.html#ch07:warp-spec">Chapter 8’s ring
+buffer</a> of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>S</mi><annotation encoding="application/x-tex">S</annotation></semantics></math>
-shared-memory stages. It must wait for both consumers to finish with
-this slot before reusing it.</p>
+shared-memory stages. A producer warpgroup issues TMA loads for
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>Q</mi><mi>i</mi></msub><annotation encoding="application/x-tex">Q_i</annotation></semantics></math>
+and then for
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>K</mi><mi>j</mi></msub><mo>,</mo><msub><mi>V</mi><mi>j</mi></msub></mrow><annotation encoding="application/x-tex">K_j,V_j</annotation></semantics></math>.
+The <code>mbarrier</code> at each stage tells two consumer warpgroups
+when the data is ready. The producer can move on to another slot, but
+must wait for both consumers to finish before reusing this one.</p>
 <p>The two products differ in where their inputs come from.</p>
 <ul>
-<li>To form the scores, read both
+<li>The score product reads both
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>Q</mi><annotation encoding="application/x-tex">Q</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
-from shared memory. This product is called <strong>SS-GEMM</strong>.
-Scale the scores and run the online softmax.</li>
-<li>Keep the resulting tile of weights
+from shared memory (<strong>SS-GEMM</strong>). The consumers scale the
+scores and run online softmax.</li>
+<li>The consumers keep the resulting tile of weights
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>P</mi><annotation encoding="application/x-tex">P</annotation></semantics></math>
-in registers. Multiply by
+in registers and multiply it by
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>V</mi><annotation encoding="application/x-tex">V</annotation></semantics></math>
-in shared memory to update the output accumulator. This combination is
-<strong>RS-GEMM</strong>. Here
+in shared memory to update the output accumulator
+(<strong>RS-GEMM</strong>). Here
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>P</mi><annotation encoding="application/x-tex">P</annotation></semantics></math>
 still awaits the final row division.</li>
 </ul>
 <p>The producer needs few registers for addresses. The consumers hold
 MMA fragments, weights and FP32 softmax state. An even split of 65,536
-registers across 384 threads gives about 170 each, rounded down to 168
-in groups of eight. How much could we give the consumers if the producer
-needed only 24 per thread?</p>
+registers across 384 threads gives about 170 per thread, rounded down to
+168 in groups of eight.</p>
 <p>FlashAttention-3 uses <code>setmaxnreg</code>
 (<code>arch.warpgroup_reg_dealloc</code> and <code>alloc</code> in CuTe
-Python) to give each consumer thread 240. Check the budget,
+Python) to give each producer thread 24 registers and each consumer
+thread 240. Together they use
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo stretchy="false" form="prefix">(</mo><mn>24</mn><mo>+</mo><mn>2</mn><mo>×</mo><mn>240</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>64</mn><mo>,</mo><mn>512</mn></mrow><annotation encoding="application/x-tex">128(24+2\times240)=64{,}512</annotation></semantics></math>
 registers. Each consumer gets
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>240</mn><mi>/</mi><mn>168</mn><mo>≈</mo><mn>1.43</mn></mrow><annotation encoding="application/x-tex">240/168\approx1.43</annotation></semantics></math>
@@ -1411,16 +1410,16 @@ a dot product of length 128 costs 256 FLOP. Applying the resulting
 weight to 128 output columns costs another 256. It takes just
 <strong>one</strong> exponential to turn the shifted score into a
 weight. Is that one instruction worth scheduling around?</p>
-<p>Compare the units that do the work. H100 SXM5 Tensor Cores peak at
-989 TFLOP/s in FP16. The special function units (MUFU) can produce 16
-exponentials per SM per cycle. Across 132 SMs at 1,830 MHz that gives
+<p>H100 SXM5 Tensor Cores peak at 989 TFLOP/s in FP16. The special
+function units (MUFU) can produce 16 exponentials per SM per cycle.
+Across 132 SMs at 1,830 MHz that gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><mo>×</mo><mn>132</mn><mo>×</mo><mn>1.83</mn><mo>×</mo><msup><mn>10</mn><mn>9</mn></msup><mo>=</mo><mn>3.865</mn><mo>×</mo><msup><mn>10</mn><mn>12</mn></msup></mrow><annotation encoding="application/x-tex">16\times132\times1.83\times10^9=3.865\times10^{12}</annotation></semantics></math>
 results per second. At peak rates, the GPU can do about <strong>256
 matrix FLOP per exponential</strong>.</p>
-<p>For many scores, divide the work per score by the corresponding
-throughput. With head width
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>d</mi><annotation encoding="application/x-tex">d</annotation></semantics></math>
-we get</p>
+<p>For head width
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>d</mi><annotation encoding="application/x-tex">d</annotation></semantics></math>,
+dividing each operation count per score by the corresponding throughput
+gives</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mfrac><msub><mi>t</mi><mi>exp</mi></msub><msub><mi>t</mi><mtext mathvariant="normal">MMA</mtext></msub></mfrac><mo>=</mo><mfrac><mrow><mn>1</mn><mi>/</mi><msub><mi>R</mi><mi>exp</mi></msub></mrow><mrow><mn>4</mn><mi>d</mi><mi>/</mi><msub><mi>R</mi><mtext mathvariant="normal">MMA</mtext></msub></mrow></mfrac><mo>≈</mo><mfrac><mn>256</mn><mrow><mn>4</mn><mi>d</mi></mrow></mfrac><mi>.</mi></mrow><annotation encoding="application/x-tex">\frac{t_{\exp}}{t_{\text{MMA}}} = \frac{1/R_{\exp}}{4d/R_{\text{MMA}}} \approx \frac{256}{4d}.</annotation></semantics></math></p>
 <p>At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">d=128</annotation></semantics></math>
@@ -1431,36 +1430,37 @@ they tie. At
 the ratio falls to 0.25. These are throughput estimates across many
 scores. Timing a dependent chain of instructions measures latency
 instead.</p>
-<p>We can make a prediction to test on B300. Using the 16 operations per
-cycle per SM in CUDA Best Practices Table 5, we get
+<p>For B300, the 16 operations per cycle per SM in CUDA Best Practices
+Table 5 give
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>148</mn><mo>×</mo><mn>16</mn><mo>×</mo><mn>2.032</mn><mo>×</mo><msup><mn>10</mn><mn>9</mn></msup><mo>=</mo><mn>4.81</mn><mo>×</mo><msup><mn>10</mn><mn>12</mn></msup></mrow><annotation encoding="application/x-tex">148\times16\times2.032\times10^9=4.81\times10^{12}</annotation></semantics></math>
 results per second at maximum clock. At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">d=128</annotation></semantics></math>
-the ratio would be 0.91 against the 2,250 TFLOP/s vendor peak or 0.72
-against our measured 1,770.6 TFLOP/s GEMM rate. We’ll <a
-href="#ch09:fa4-b300">measure the actual EX2 rate on SM103</a>.</p>
-<p>Back on Hopper, let one consumer warpgroup start softmax while the
-other issues matrix multiplies. Then swap roles. This <strong>ping-pong
-schedule</strong> uses <code>bar.sync</code> to coordinate the turns.
-Shah et al. (2024) report an increase from about 570 to 620–640 TFLOP/s
-for H100 FP16 forward attention
+the predicted ratio is 0.91 against the 2,250 TFLOP/s vendor peak and
+0.72 against our measured 1,770.6 TFLOP/s GEMM rate. The <a
+href="#ch09:fa4-b300">SM103 measurements</a> test that assumption about
+EX2 throughput.</p>
+<p>Hopper’s <strong>ping-pong schedule</strong> alternates two consumer
+warpgroups via <code>bar.sync</code>. One runs softmax while the other
+issues matrix multiplies, then the two swap roles. Shah et al. (2024)
+report an increase from about 570 to 620–640 TFLOP/s for H100 FP16
+forward attention
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">d=128</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>8192</mn></mrow><annotation encoding="application/x-tex">N=8192</annotation></semantics></math>).</p>
 <figure id="ch09-fig03">
 <img src="../web/ch09-fig03.gif"
-alt="Figure 3. Follow the green Tensor Core work as it passes between consumers. The other consumer computes exponentials in amber. The producer in blue prefetches the next K and V tiles with TMA." />
-<figcaption aria-hidden="true"><strong>Figure 3.</strong> Follow the
-green Tensor Core work as it passes between consumers. The other
-consumer computes exponentials in amber. The producer in blue prefetches
-the next K and V tiles with TMA.</figcaption>
+alt="Figure 3. The consumer warpgroups alternate between Tensor Core work (green) and exponentials (amber). The producer in blue prefetches the next K and V tiles with TMA." />
+<figcaption aria-hidden="true"><strong>Figure 3.</strong> The consumer
+warpgroups alternate between Tensor Core work (green) and exponentials
+(amber). The producer in blue prefetches the next K and V tiles with
+TMA.</figcaption>
 </figure>
-<p>Even one consumer can have two tiles in flight. Issue WGMMA for tile
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>j</mi><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">j+1</annotation></semantics></math>,
-then run softmax on tile
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>j</mi><annotation encoding="application/x-tex">j</annotation></semantics></math>.
-That requires registers for both <code>S_cur</code> and
-<code>S_next</code>. The paper discusses a third stage in the appendix
-because it increases register pressure further.</p>
+<p>A single consumer warpgroup can also overlap the softmax of tile
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>j</mi><annotation encoding="application/x-tex">j</annotation></semantics></math>
+with the WGMMA that produces tile
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>j</mi><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">j+1</annotation></semantics></math>.
+It needs room in registers for both <code>S_cur</code> and
+<code>S_next</code>. A third stage puts enough pressure on registers
+that the paper leaves it to the appendix.</p>
 <p>In a separate experiment, the authors timed non-causal FP16 attention
 with batch 4,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>8448</mn></mrow><annotation encoding="application/x-tex">N=8448</annotation></semantics></math>,
@@ -1472,34 +1472,34 @@ Without warp specialization the time reached 4.105 ms (570 TFLOP/s).</p>
 </section>
 <section id="ch09:fp8-two-techniques-that-protect-accu" class="level3">
 <h3>5.3 FP8: two techniques that protect accuracy</h3>
-<p>Suppose one coordinate of a key is 64 and its neighbors are tiny.
-Scaling the entire tensor to fit that 64 into FP8 can push small values
-in distant tiles to zero. Giving each block its own scale confines the
-damage. Can we make the outlier smaller <em>inside</em> its block
-too?</p>
-<p>Try a normalized Hadamard transform on
-<code>[64, 0, 0, 0, 0, 0, 0, 0]</code>. All eight coordinates now have
+<p>An outlier can set the quantization scale for an entire tensor. If
+one coordinate of a key is 64, scaling the tensor to fit that value into
+FP8 can push small values in distant tiles to zero. Per-block scaling
+limits the effect to one block. A change of basis can reduce the outlier
+within that block as well.</p>
+<p>Applying a normalized Hadamard transform to
+<code>[64, 0, 0, 0, 0, 0, 0, 0]</code> gives eight coordinates of
 magnitude
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>64</mn><mi>/</mi><msqrt><mn>8</mn></msqrt><mo>≈</mo><mn>22.6</mn></mrow><annotation encoding="application/x-tex">64/\sqrt8\approx22.6</annotation></semantics></math>.
 The sum of squares is still
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mo stretchy="false" form="prefix">(</mo><mn>64</mn><mi>/</mi><msqrt><mn>8</mn></msqrt><msup><mo stretchy="false" form="postfix">)</mo><mn>2</mn></msup><mo>=</mo><msup><mn>64</mn><mn>2</mn></msup></mrow><annotation encoding="application/x-tex">8(64/\sqrt8)^2=64^2</annotation></semantics></math>.
-Attention needs dot products to survive this change as well.</p>
-<p>Apply the same random-sign Hadamard transform
+Attention also requires the dot products to stay the same.</p>
+<p>FlashAttention-3 applies the same random-sign Hadamard transform
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>R</mi><annotation encoding="application/x-tex">R</annotation></semantics></math>
 to both queries and keys before quantization. This costs
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>𝒪</mi><mo stretchy="false" form="prefix">(</mo><mi>d</mi><mrow><mi>log</mi><mo>&#8289;</mo></mrow><mi>d</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\mathcal{O}(d\log d)</annotation></semantics></math>
-per vector. Because
+per vector. Since
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>R</mi><annotation encoding="application/x-tex">R</annotation></semantics></math>
 is orthogonal
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mi>R</mi><mi>𝖳</mi></msup><mi>R</mi><mo>=</mo><mi>R</mi><msup><mi>R</mi><mi>𝖳</mi></msup><mo>=</mo><mi>I</mi></mrow><annotation encoding="application/x-tex">R^{\mathsf T}R=RR^{\mathsf T}=I</annotation></semantics></math>),
-the unquantized score is unchanged.</p>
+the scores before quantization stay the same.</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>Q</mi><mi>R</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="prefix">(</mo><mi>K</mi><mi>R</mi><msup><mo stretchy="false" form="postfix">)</mo><mi>𝖳</mi></msup><mo>=</mo><mi>Q</mi><mi>R</mi><msup><mi>R</mi><mi>𝖳</mi></msup><msup><mi>K</mi><mi>𝖳</mi></msup><mo>=</mo><mi>Q</mi><msup><mi>K</mi><mi>𝖳</mi></msup></mrow><annotation encoding="application/x-tex">(Q R)(K R)^{\mathsf{T}} = Q R R^{\mathsf{T}} K^{\mathsf{T}} = Q K^{\mathsf{T}}</annotation></semantics></math></p>
-<p>FlashAttention-3 calls this <strong>incoherent processing</strong>.
-Which step mattered more? On synthetic inputs with outliers, the two
-together reduced FP8 root mean square error from 2.4e-2 to 9.1e-3, a
-factor of 2.6 (Shah et al., 2024). Dropping block quantization barely
-changed the error (9.3e-3). Dropping the transform took it back to
-2.4e-2.</p>
+<p>FlashAttention-3 calls this change of basis <strong>incoherent
+processing</strong>. On synthetic inputs with outliers, the transform
+and per-block scaling together reduced FP8 root mean square error from
+2.4e-2 to 9.1e-3, a factor of 2.6 (Shah et al., 2024). Removing block
+quantization barely changed the error (9.3e-3). Removing the transform
+brought it back to 2.4e-2.</p>
 </section>
 <section id="ch09:fa3-limit" class="level3">
 <h3>5.4 FlashAttention-3: cost and remaining limit</h3>
@@ -1509,23 +1509,23 @@ at 1,830 MHz, H100 SXM5 reached 740 TFLOP/s in FP16. That’s
 of peak, or 1.5–2.0× the FlashAttention-2 rate. FP8 approached 1.2
 PFLOP/s even with the extra transform. Three-stage schedules were
 sensitive to compiler reordering.</p>
-<p>Recall the <a href="#ch09:ping-pong-scheduling-exp-costs-more-">512
-FLOP per exponential</a> at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">d=128</annotation></semantics></math>.
-We hid work by overlapping it, and we still have to evaluate every
-exponential. What if the next GPU can do those 512 FLOP in half the
-cycles? On Blackwell B200 we also have to replace Hopper’s WGMMA with
-<code>tcgen05.mma</code>, which sends results to TMEM.</p>
+<p>Ping-pong scheduling hides some of the time spent on exponentials
+without reducing their number. At
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">d=128</annotation></semantics></math>
+there are still <a href="#ch09:ping-pong-scheduling-exp-costs-more-">512
+matrix FLOP per exponential</a>. Blackwell B200 can perform those 512
+FLOP in half as many cycles. It also replaces Hopper’s WGMMA with
+<code>tcgen05.mma</code>, which writes results to TMEM.</p>
 </section>
 </section>
 <section id="ch09:fa4" class="level2">
 <h2>6. FlashAttention-4: Blackwell and asymmetric scaling</h2>
-<p>Take a tile with 128 queries, 128 keys and 128 columns per value.
-Before porting the Hopper schedule, budget the cycles for the matrix
-products, operand reads and softmax separately. FlashAttention-4 uses
-this comparison to decide which work to move (Zadouri et al.,
-<em>Algorithm and Kernel Pipelining Co-Design for Asymmetric Hardware
-Scaling</em>, March 2026, and the Tri Dao / Together AI blog).</p>
+<p>FlashAttention-4 compares the cycles needed for the matrix products,
+operand reads and softmax to decide which work to move on Blackwell
+(Zadouri et al., <em>Algorithm and Kernel Pipelining Co-Design for
+Asymmetric Hardware Scaling</em>, March 2026, and the Tri Dao / Together
+AI blog). The first example uses 128 queries, 128 keys and 128 columns
+per value.</p>
 <section id="ch09:the-problem-only-the-tensor-cores-go" class="level3">
 <h3>6.1 The problem: only the Tensor Cores got twice as fast</h3>
 <p>On B200 a single SM can do 8,192 BF16 matrix FLOP per cycle, up from
@@ -1533,13 +1533,13 @@ Scaling</em>, March 2026, and the Tri Dao / Together AI blog).</p>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><msup><mn>128</mn><mn>3</mn></msup><mo>=</mo><mn>8</mn><mo>,</mo><mn>388</mn><mo>,</mo><mn>608</mn></mrow><annotation encoding="application/x-tex">4\times128^3=8{,}388{,}608</annotation></semantics></math>
 FLOP. The two products now take 1,024 cycles instead of 2,048 at
 peak.</p>
-<p>Count the other work at B200 rates. The SM can still read 128 bytes
-of shared memory and evaluate 16 <code>exp2</code> results per cycle.
-Three 32 KiB BF16 input tiles take 768 cycles to read. The
+<p>Shared-memory bandwidth remains at 128 bytes per SM per cycle and
+<code>exp2</code> throughput at 16 results per SM per cycle. Reading
+three 32 KiB BF16 input tiles takes 768 cycles. Exponentiating the
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>128</mn><mn>2</mn></msup><annotation encoding="application/x-tex">128^2</annotation></semantics></math>
-scores take 1,024 cycles to exponentiate. Even with perfect overlap,
-softmax alone could keep pace with the two multiplies only if nothing
-slowed those exponentials down.</p>
+scores takes 1,024 cycles, as long as both matrix products together.
+Even with perfect overlap, any slowdown in the exponentials delays the
+tile.</p>
 <div class="tablewrap" data-widths="34,0,0,0">
 <table style="width:94%;">
 <colgroup>
@@ -1595,23 +1595,24 @@ for shared operand reads and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>M</mi><mi>N</mi><mi>/</mi><mn>16</mn></mrow><annotation encoding="application/x-tex">MN/16</annotation></semantics></math>
 for exponentials. The columns can overlap. Adding them assumes all three
 run in sequence.</p>
-<p>Now halve just the head width. With
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>M</mi><mo>=</mo><mi>N</mi><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">M=N=128</annotation></semantics></math>
-we still have 16,384 scores, so the exponential cost stays at 1,024
-cycles. At
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">d=64</annotation></semantics></math>
-that’s twice the 512 cycles for the multiplies. Shared reads take 384
-cycles. At
+<p>At fixed
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>M</mi><mo>=</mo><mi>N</mi><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">M=N=128</annotation></semantics></math>,
+changing the head width leaves the score count at 16,384 and the
+exponential cost at 1,024 cycles. At
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">d=64</annotation></semantics></math>,
+the multiplies take 512 cycles and shared reads take 384. Exponentials
+now take twice as long as the multiplies. At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">d=256</annotation></semantics></math>
-the multiplies take 2,048 cycles and the comparison reverses.</p>
-<p><strong>What about backward?</strong> We counted five multiplies when
-we reconstructed the probabilities. At
+the comparison reverses as the multiply time rises to 2,048 cycles.</p>
+<p><strong>Backward.</strong> Shared-memory traffic can take longer than
+the five multiplies needed to reconstruct the scores and compute the
+gradients. At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>M</mi><mo>=</mo><mi>N</mi><mo>=</mo><mi>d</mi><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">M=N=d=128</annotation></semantics></math>
 each multiply costs
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>×</mo><msup><mn>128</mn><mn>3</mn></msup><mi>/</mi><mn>8192</mn><mo>=</mo><mn>512</mn></mrow><annotation encoding="application/x-tex">2\times128^3/8192=512</annotation></semantics></math>
-cycles. Can shared memory supply the data in
+cycles, for a total of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mo>×</mo><mn>512</mn><mo>=</mo><mn>2</mn><mo>,</mo><mn>560</mn></mrow><annotation encoding="application/x-tex">5\times512=2{,}560</annotation></semantics></math>
-cycles? Use Table 3’s unit of
+cycles. Table 3 of the paper counts cycles in units of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>M</mi><mi>N</mi><mi>d</mi><mi>/</mi><mn>8192</mn><mo>=</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">MNd/8192=256</annotation></semantics></math>
 cycles.</p>
 <ul>
@@ -1636,7 +1637,7 @@ cycles, only 5% over budget.</li>
 </ul>
 </section>
 <section id="ch09:three-techniques" class="level3">
-<h3>6.2 Where do the scores, exponentials and gradients go?</h3>
+<h3>6.2 Scheduling forward and backward on Blackwell</h3>
 <p><strong>1. Keep two sets of scores in TMEM.</strong> Query 997 sits
 at local row 101 in a 128-row query tile. In this FlashAttention-4
 configuration, one softmax thread owns all 128 scores in that row. A
@@ -1645,9 +1646,9 @@ elected thread issues <code>tcgen05.mma</code>. The accumulator lives in
 <a href="ch09.html#ch08:tmem">TMEM</a>, leaving registers for softmax and
 correction (<code>flash_attn/cute/flash_fwd_sm100.py</code>, lines
 449–455).</p>
-<p>If row 997 belongs to the second tile, look for it among warps 4–7.
-When its maximum increases enough to need a correction, warps 8–11
-rescale the output accumulated so far.</p>
+<p>If row 997 belongs to the second tile, one thread in warps 4–7
+computes its softmax. When the maximum increases enough to require a
+correction, warps 8–11 rescale the output accumulated so far.</p>
 <div class="tablewrap" data-widths="0,34">
 <table style="width:34%;">
 <colgroup>
@@ -1694,14 +1695,14 @@ thread)</td>
 </tbody>
 </table>
 </div>
-<p>Two FP32 score tiles and two FP32 output tiles already occupy
+<p>At
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">d=128</annotation></semantics></math>,
+two FP32 score tiles and two FP32 output tiles fill all
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><mn>128</mn><mo>=</mo><mn>512</mn></mrow><annotation encoding="application/x-tex">4\times128=512</annotation></semantics></math>
-columns at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">d=128</annotation></semantics></math>.
-Where can the weights for row 997 go? After softmax has read its 128
-FP32 scores, the 128 BF16 weights take just 64 columns. Reuse the right
-half of the original score storage (<code>flash_fwd_sm100.py</code>,
-lines 519–545).</p>
+columns. The weights for row 997 still fit because the 128 BF16 weights
+take just 64 columns. Once softmax has read the 128 FP32 scores, the
+kernel reuses the right half of the original score storage
+(<code>flash_fwd_sm100.py</code>, lines 519–545).</p>
 <figure id="c11-alias" class="visual">
 <img src="../figures/c11-alias.png"
 alt="Each score tile frees its right half as the scores are consumed. Two BF16 weights fit in the space of one FP32 score." />
@@ -1711,11 +1712,10 @@ score.</figcaption>
 </figure>
 <figure id="ch09-fig04">
 <img src="../web/color/ch09-fig04.svg" class="colorfig"
-alt="Figure 4. Trace the second tile across TMEM. Scores S_1 occupy columns 128–255 and weights P_1 reuse 192–255. In the first tile P_0 reuses 64–127. At d=128 one CTA uses all 512×128×4 bytes (256 KiB) per SM." />
-<figcaption><strong>Figure 4.</strong> Trace the second tile across
-TMEM. Scores
+alt="Figure 4. Scores S_1 occupy TMEM columns 128–255 and weights P_1 reuse 192–255. In the first tile P_0 reuses 64–127. At d=128 one CTA uses all 512×128×4 bytes (256 KiB) per SM." />
+<figcaption><strong>Figure 4.</strong> Scores
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>S</mi><mn>1</mn></msub><annotation encoding="application/x-tex">S_1</annotation></semantics></math>
-occupy columns 128–255 and weights
+occupy TMEM columns 128–255 and weights
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>P</mi><mn>1</mn></msub><annotation encoding="application/x-tex">P_1</annotation></semantics></math>
 reuse 192–255. In the first tile
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>P</mi><mn>0</mn></msub><annotation encoding="application/x-tex">P_0</annotation></semantics></math>
@@ -1725,28 +1725,30 @@ one CTA uses all
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>512</mn><mo>×</mo><mn>128</mn><mo>×</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">512\times128\times4</annotation></semantics></math>
 bytes (256 KiB) per SM.</figcaption>
 </figure>
-<p><strong>2. Share the exponentials with the CUDA cores.</strong> At
+<p><strong>2. Polynomial approximation of <code>exp2</code>.</strong> At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">d=64</annotation></semantics></math>,
 the B200 estimate leaves the matrix units waiting on exponentials.
-FlashAttention-4 moves 10–25% of the row’s <code>exp2</code> operations
-off <code>MUFU.EX2</code>. Ordinary multiply-add instructions can
-approximate the hard part of an exponential over a short interval.</p>
-<p>Try
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>3.7</mn></msup><annotation encoding="application/x-tex">2^{3.7}</annotation></semantics></math>.
-Set aside
+FlashAttention-4 shifts 10–25% of each row’s <code>exp2</code>
+operations from <code>MUFU.EX2</code> to CUDA cores, which use
+multiply-add instructions to approximate the exponential over a short
+interval.</p>
+<p>For
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>3.7</mn></msup><annotation encoding="application/x-tex">2^{3.7}</annotation></semantics></math>,
+factoring out
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mn>2</mn><mn>3</mn></msup><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">2^3=8</annotation></semantics></math>
-and approximate only
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>0.7</mn></msup><annotation encoding="application/x-tex">2^{0.7}</annotation></semantics></math>.
-In general, Cody-Waite range reduction writes
+leaves only
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>0.7</mn></msup><annotation encoding="application/x-tex">2^{0.7}</annotation></semantics></math>
+to approximate. In general, Cody-Waite range reduction writes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>x</mi><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mi>x</mi><mo stretchy="false" form="postfix">⌋</mo><mo>+</mo><mi>f</mi></mrow><annotation encoding="application/x-tex">x=\lfloor x\rfloor+f</annotation></semantics></math>,
 with
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mo>≤</mo><mi>f</mi><mo>&lt;</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">0\le f&lt;1</annotation></semantics></math>.
-The integer part adjusts the IEEE exponent bits. For the fractional part
-evaluate
+The integer part adjusts the IEEE exponent bits. For the fractional
+part, the kernel evaluates
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>p</mi><mo stretchy="false" form="prefix">(</mo><mi>f</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><msub><mi>c</mi><mn>0</mn></msub><mo>+</mo><mi>f</mi><mo stretchy="false" form="prefix">(</mo><msub><mi>c</mi><mn>1</mn></msub><mo>+</mo><mi>f</mi><mo stretchy="false" form="prefix">(</mo><msub><mi>c</mi><mn>2</mn></msub><mo>+</mo><mi>f</mi><msub><mi>c</mi><mn>3</mn></msub><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">p(f)=c_0+f(c_1+f(c_2+fc_3))</annotation></semantics></math>
-from the inside out. Each line below is one fused multiply-add using the
-rounded coefficients from <code>flash_attn/cute/utils.py</code>, lines
-41–46.</p>
+from the inside out. Each line below is one fused multiply-add at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>f</mi><mo>=</mo><mn>0.7</mn></mrow><annotation encoding="application/x-tex">f=0.7</annotation></semantics></math>,
+using the rounded coefficients from
+<code>flash_attn/cute/utils.py</code>, lines 41–46.</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mtable><mtr><mtd columnalign="right" style="text-align: right; padding-right: 0"><mn>0.077119</mn><mo>×</mo><mn>0.7</mn><mo>+</mo><mn>0.227564</mn></mtd><mtd columnalign="left" style="text-align: left; padding-left: 0"><mo>≈</mo><mn>0.281547</mn></mtd></mtr><mtr><mtd columnalign="right" style="text-align: right; padding-right: 0"><mn>0.281547</mn><mo>×</mo><mn>0.7</mn><mo>+</mo><mn>0.695146</mn></mtd><mtd columnalign="left" style="text-align: left; padding-left: 0"><mo>≈</mo><mn>0.892229</mn></mtd></mtr><mtr><mtd columnalign="right" style="text-align: right; padding-right: 0"><mn>0.892229</mn><mo>×</mo><mn>0.7</mn><mo>+</mo><mn>1.0</mn></mtd><mtd columnalign="left" style="text-align: left; padding-left: 0"><mo>≈</mo><mn>1.624560</mn></mtd></mtr></mtable><annotation encoding="application/x-tex">\begin{aligned}
 0.077119 \times 0.7 + 0.227564 &amp;\approx 0.281547 \\
 0.281547 \times 0.7 + 0.695146 &amp;\approx 0.892229 \\
@@ -1758,30 +1760,29 @@ The exact result rounds to 12.99604, a difference of 0.00044 or about
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3.4</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>5</mn></mrow></msup></mrow><annotation encoding="application/x-tex">3.4\times10^{-5}</annotation></semantics></math>
 relative error.</p>
 <p>Across four million random inputs the maximum relative error was
-1.41e-7 for <code>MUFU.EX2</code>. Increasing the polynomial degree from
-3 to 4 to 5 reduced the maximum from 8.77e-5 to 3.05e-6 to 1.44e-7. How
-much survives the cast to BF16? For degree 3 and above, 99% of the
-rounded results were within one BF16 <a href="ch05.html#ch11:numerics">unit in
-the last place</a> (ULP) of the ideal rounded result. Maximum relative
-errors after rounding were nearly the same (3.89e-3 versus 3.90e-3).</p>
-<p><strong>When can the correction warps wait?</strong> Use base-2 score
-units and suppose we last scaled the sums relative to 10. The next tiles
-have maxima 13, 16 and 19. A maximum of 13 gives a largest weight of
+1.41e-7 for <code>MUFU.EX2</code>. For polynomials of degrees 3, 4 and 5
+it was 8.77e-5, 3.05e-6 and 1.44e-7 respectively. Rounding to BF16
+narrowed the difference. For degree 3 and above, 99% of the rounded
+results were within one BF16 <a href="ch05.html#ch11:numerics">unit in the last
+place</a> (ULP) of the ideal rounded result. Maximum relative errors
+after rounding were nearly the same (3.89e-3 versus 3.90e-3).</p>
+<p><strong>Conditional rescaling.</strong> Suppose the sums use a
+reference of 10 in base-2 units and successive tiles have maxima 13, 16
+and 19. The largest weight at 13 is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mn>2</mn><mrow><mn>13</mn><mo>−</mo><mn>10</mn></mrow></msup><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">2^{13-10}=8</annotation></semantics></math>.
-At 16 it’s 64. Both still fit comfortably under a limit of
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mn>2</mn><mn>8</mn></msup><mo>=</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">2^8=256</annotation></semantics></math>.
-At 19 it would be 512.</p>
-<p>Compare each maximum to <strong>10</strong>, the reference the sums
-still use. Comparing consecutive maxima would see three harmless
-increases of 3. When
+At 16 it is 64. Both are below the limit of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mn>2</mn><mn>8</mn></msup><mo>=</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">2^8=256</annotation></semantics></math>,
+but a maximum of 19 would give a weight of 512.</p>
+<p>The kernel compares each maximum with <strong>10</strong>, the
+reference still in use. Comparing consecutive maxima would give three
+gaps of 3 and miss the increase. When
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>m</mi><mtext mathvariant="normal">obs</mtext></msub><mo>−</mo><msub><mi>m</mi><mtext mathvariant="normal">ref</mtext></msub><mo>&gt;</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">m_{\text{obs}}-m_{\text{ref}}&gt;8</annotation></semantics></math>,
-rescale both old sums by
+the kernel multiplies both old sums by
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mrow><msub><mi>m</mi><mtext mathvariant="normal">ref</mtext></msub><mo>−</mo><msub><mi>m</mi><mtext mathvariant="normal">obs</mtext></msub></mrow></msup><annotation encoding="application/x-tex">2^{m_{\text{ref}}-m_{\text{obs}}}</annotation></semantics></math>,
 here
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mrow><mi>−</mi><mn>9</mn></mrow></msup><annotation encoding="application/x-tex">2^{-9}</annotation></semantics></math>,
-and move the reference to 19. The common factor still <a
-href="#ch09:proof-by-induction">cancels in the final division</a>. This
-is <strong>conditional rescaling</strong>.</p>
+and moves the reference to 19. The common factor still <a
+href="#ch09:proof-by-induction">cancels in the final division</a>.</p>
 <p><strong>3. Share the backward pass between two CTAs.</strong> Four
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">128\times128</annotation></semantics></math>
 FP32 tiles already take
@@ -1806,12 +1807,11 @@ of unordered throughput. Forward can also use a pair when
 </section>
 <section id="ch09:results-and-open-points" class="level3">
 <h3>6.3 Results and open points</h3>
-<p>To find out which MMA the kernel builds, install the <a
-href="ch12.html#ch13">Python CuTe DSL</a> implementation with
-<code>pip install flash-attn-4</code>. Open
+<p>The <a href="ch12.html#ch13">Python CuTe DSL</a> implementation installs with
+<code>pip install flash-attn-4</code>. In
 <code>flash_attn/cute/flash_fwd_sm100.py</code> (commit 002acd59, lines
-672 and 681–689). Follow <code>self.use_2cta_instrs</code> from the
-first line into the construction of the score multiply.</p>
+672 and 681–689), <code>self.use_2cta_instrs</code> selects the CTA
+group for the score multiply.</p>
 <div class="code-block">
 <div class="code-title">
 <p>flash_fwd_sm100.py · lines 672 and 681–689 (CuTe DSL, indentation
@@ -1835,11 +1835,11 @@ major modes, the FP32 accumulator type and the tile shape
 <code>mma_tiler_qk[:2]</code>. This <code>tcgen05</code> and TMEM path
 targets compute capabilities 10.x and 11.x. Hopper has a separate
 backend.</p>
-<p>Before comparing accuracy, record the exponential implementation and
-rescale threshold. The cubic’s maximum relative error was 8.77e-5
-against 1.41e-7 for hardware <code>exp2</code>. The FP8 path sets the
-threshold to 0.0 (<code>flash_fwd_sm100.py</code>, line 2961). In our
-example it would rescale at 13, 16 <strong>and</strong> 19.</p>
+<p>Two settings affect the accuracy comparison. The cubic’s maximum
+relative error was 8.77e-5 against 1.41e-7 for hardware
+<code>exp2</code>. The FP8 path also sets the rescaling threshold to 0.0
+(<code>flash_fwd_sm100.py</code>, line 2961), so the example above would
+rescale at 13, 16 <strong>and</strong> 19.</p>
 <p>Zadouri et al. (2026) report 20–30× faster compilation than C++
 templates and up to 1,613 TFLOP/s per B200 in BF16, about 71% of peak.
 Forward ran 1.1–1.3× as fast as cuDNN 9.13 and 2.1–2.7× as fast as
@@ -1848,11 +1848,12 @@ Triton. Library versions matter here. Appendix A.1 describes how cuDNN
 </section>
 <section id="ch09:at-a-glance-bottleneck-fix-and-repor" class="level3">
 <h3>6.4 What changed between generations?</h3>
-<p>Trace the lifetime of row 997 across the first two columns. How often
-does its partial output leave the SM? Then follow its scores across the
-last two columns. Where do they wait while the next scores are computed?
-Those choices carry over to other kernels. The rates in the table depend
-on the GPU, precision and workload used in each paper.</p>
+<p>For row 997, changing the loop order from FlashAttention-1 to
+FlashAttention-2 cuts the number of output writes from 64 to one. The
+next two generations change where the scores wait while the next tile is
+computed, first in registers on Hopper and then in TMEM on Blackwell.
+The reported rates depend on the GPU, precision and workload used in
+each paper.</p>
 </section>
 <section id="ch09:compare-fa1-4" class="level3">
 <h3>6.5 FlashAttention kernels and reported results</h3>
@@ -1997,16 +1998,16 @@ repository</a>.</p>
 </section>
 <section id="ch09:fa4-b300" class="level3">
 <h3>6.6 What applies on B300 (SM103)</h3>
-<p>Should we move a quarter of the exponentials to CUDA cores on B300
-too? The kernel still has <code>tcgen05</code>, TMEM, optional CTA pairs
-and conditional rescaling. Start by checking native <code>exp2</code>
+<p>The B300 kernel still uses <code>tcgen05</code>, TMEM, optional CTA
+pairs and conditional rescaling. Whether it helps to move a quarter of
+the exponentials to CUDA cores depends on native <code>exp2</code>
 throughput. The sources below disagree by a factor of two.</p>
-<p>First identify the device. The <a
+<p>The <a
 href="https://developer.nvidia.com/blog/inside-nvidia-blackwell-ultra-the-chip-powering-the-ai-factory-era/">NVIDIA
 blog</a> describes Blackwell Ultra configurations with up to 160 SMs and
 288 GB (268.2 GiB) of HBM3e at 8 TB/s. <a href="#ch09:b300-measured">Our
-B300</a> has 148 SMs. Use that count to convert a whole-GPU rate to a
-per-SM rate.</p>
+B300</a> has 148 SMs, so the conversion from whole-GPU to per-SM rates
+uses 148.</p>
 <div class="tablewrap" data-widths="0,20,27,20,0">
 <table style="width:92%;">
 <colgroup>
@@ -2062,25 +2063,23 @@ divided by 2 and then by 8 GPUs)</td>
 </tbody>
 </table>
 </div>
-<p>In <code>labs/ch09_sfu_exp2_b300.cu</code>, inline PTX lets us issue
-exactly the instruction we want to time. In a dependent chain each
-result becomes the next input. <code>clock64()</code> gives about 14
-cycles per EX2 step. Run independent instructions instead and the SM can
-finish many results in a cycle. The log
+<p>The probe in <code>labs/ch09_sfu_exp2_b300.cu</code> uses inline PTX
+to isolate individual instructions. In a dependent chain each result
+becomes the next input, and <code>clock64()</code> gives about 14 cycles
+per EX2 step. Independent instructions measure throughput. The log
 (<code>labs/ch09_evidence/raw/ch09_sfu_exp2_b300.log</code>) gives 9.588
 trillion EX2 results/s at 2.025 GHz.</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mfrac><mrow><mn>9.588</mn><mo>×</mo><msup><mn>10</mn><mn>12</mn></msup></mrow><mrow><mn>148</mn><mo>×</mo><mn>2.025</mn><mo>×</mo><msup><mn>10</mn><mn>9</mn></msup></mrow></mfrac><mo>≈</mo><mn>𝟑𝟐</mn><mspace width="1.0em"></mspace><mtext mathvariant="normal">EX2 results per SM per cycle</mtext><mi>.</mi></mrow><annotation encoding="application/x-tex">\frac{9.588\times10^{12}}{148\times2.025\times10^9}\approx\mathbf{32}\quad\text{EX2 results per SM per cycle}.</annotation></semantics></math></p>
 <p>LG2 reaches only 15.99. Using the LG2 rate for both would double our
 estimate for exponential time. The Blackwell Ultra blog quotes 10.7
 trillion exponentials/s for a full GPU.</p>
-<p>Return to the <a
-href="#ch09:the-problem-only-the-tensor-cores-go">128 × 128 tile</a>.
-Its 16,384 exponentials now need
+<p>In the <a href="#ch09:the-problem-only-the-tensor-cores-go">128 × 128
+tile model</a>, 16,384 exponentials now take
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><mo>,</mo><mn>384</mn><mi>/</mi><mn>32</mn><mo>=</mo><mn>512</mn></mrow><annotation encoding="application/x-tex">16{,}384/32=512</annotation></semantics></math>
 cycles, about 46% of the estimated
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mo>,</mo><mn>388</mn><mo>,</mo><mn>608</mn><mi>/</mi><mn>7482</mn><mo>≈</mo><mn>1</mn><mo>,</mo><mn>121</mn></mrow><annotation encoding="application/x-tex">8{,}388{,}608/7482\approx1{,}121</annotation></semantics></math>
-MMA cycles. That halves our earlier prediction of 0.91 against vendor
-peak.</p>
+MMA cycles. The ratio is half the earlier prediction of 0.91 against
+vendor peak.</p>
 <div class="tablewrap" data-widths="31,0,0,0,0,0">
 <table>
 <colgroup>
@@ -2179,15 +2178,15 @@ peak.</p>
 </div>
 <div class="workedexample callout-tip">
 <div class="callout-title">
-<p><strong>Worked example: Should row 5a become the
-default?</strong></p>
+<p><strong>Worked example: Does a faster exponential loop speed up
+attention?</strong></p>
 </div>
-<p>Row 5a replaces two out of every eight exponentials with cubic
-evaluations. In isolation the rate rises from 32.00 to 38.19 results per
-cycle. But softmax already uses the FMA pipelines for scaling and
-accumulation. Look at rows 6b and 6c. Moving from two to four FFMAs per
-native exponential drops EX2 throughput from 29.26 to 22.50. The full
-kernel needs its own timing.</p>
+<p>In isolation, replacing two out of every eight exponentials with
+cubic evaluations raises throughput from 32.00 to 38.19 results per
+cycle (row 5a). Softmax already uses the FMA pipelines for scaling and
+accumulation. In rows 6b and 6c, increasing the number of FFMAs per
+native exponential from two to four drops EX2 throughput from 29.26 to
+22.50. The full kernel needs its own timing.</p>
 <p>In BF16 with
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>B</mi><mo>=</mo><mn>4</mn><mo>,</mo><mi>H</mi><mo>=</mo><mn>32</mn><mo>,</mo><mi>N</mi><mo>=</mo><mn>8192</mn></mrow><annotation encoding="application/x-tex">B=4,H=32,N=8192</annotation></semantics></math>,
 forcing 75% polynomial evaluation (<code>freq=4</code>,
@@ -2205,10 +2204,10 @@ native EX2 alone
 (<code>labs/ch09_evidence/raw/ch09_fa4_fwd_bwd_b300.log</code>, part
 1D).</p>
 </div>
-<p>Start with the upstream default and sweep the fraction for your
-shape. In <code>config.py</code> (lines 313–317, 348–366 and 664–700),
-SM103 uses <code>freq=0</code> because native <code>exp2</code> is fast.
-B200 keeps polynomial emulation enabled.</p>
+<p>Upstream <code>config.py</code> (lines 313–317, 348–366 and 664–700)
+sets <code>freq=0</code> on SM103 because native <code>exp2</code> is
+fast. B200 keeps polynomial emulation enabled. The default provides a
+baseline for sweeping the fraction at a particular shape.</p>
 <p>For the <a href="#ch09:b300-measured">B300 runs</a> in
 <code>labs/ch09_fa4_fwd_bwd_b300.py</code> we used
 <code>flash-attn-4</code> 4.0.0b42 CuTe DSL and cuDNN 9.20. At
@@ -2219,63 +2218,63 @@ non-causal attention
 and <strong>1,635.6 TFLOP/s</strong> for causal attention
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>8192</mn></mrow><annotation encoding="application/x-tex">N=8192</annotation></semantics></math>).
 The paper’s 1,613 TFLOP/s came from B200.</p>
-<p>For the Triton teaching kernel, compare against <code>torch</code>
-SDPA on the same single-head FP16 non-causal workload
+<p>The single-head Triton teaching kernel used a different workload
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">d=64</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>8192</mn></mrow><annotation encoding="application/x-tex">N=8192</annotation></semantics></math>).
-The teaching kernel reached 184.61 TFLOP/s there,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>8192</mn></mrow><annotation encoding="application/x-tex">N=8192</annotation></semantics></math>,
+FP16 non-causal). It reached 184.61 TFLOP/s, or
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.81</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">0.81\times</annotation></semantics></math>
-the SDPA rate.</p>
+the rate of <code>torch</code> SDPA on that workload.</p>
 </section>
 </section>
 <section id="ch09:sparse" class="level2">
 <h2>7. Skipping masked tiles in block-sparse attention</h2>
 <section id="ch09:the-idea-look-at-the-mask-tile-by-ti" class="level3">
 <h3>7.1 Which tiles can the kernel skip?</h3>
-<p>Return to query 997 with
+<p>At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>1024</mn></mrow><annotation encoding="application/x-tex">N=1024</annotation></semantics></math>
-and tiles of 128. Our query sits in tile 7. Suppose it may read only the
-first tile (the <strong>attention sink</strong>), the preceding tile and
-its own tile up to the current token. Which loads can we remove?</p>
+with 128 tokens per tile, query 997 lies in tile 7. A two-tile causal
+window with an <strong>attention sink</strong> lets it read the first
+tile, the preceding tile and its own tile up to the current token.</p>
 <pre class="text"><code>key tile          0       1   2   3   4   5       6            7
 query 997       0..127    -   -   -   -   -    768..895    896..997</code></pre>
-<p>We can skip tiles 1 through 5 before loading any keys. Tile 7 is
-harder. Key 997 is visible to our query, but key 998 is in the future.
-The next query in the same tile <em>can</em> use key 998. Keep the whole
-tile and mask individual scores before taking the row maximum.</p>
+<p>The kernel can skip tiles 1 through 5 before loading any keys. Tile 7
+contains both visible and hidden keys. Query 997 can use key 997 but
+cannot see key 998. Query 998, in the same tile, can use both. The
+kernel keeps tile 7 and masks individual scores before taking the row
+maximum.</p>
 <p>A <strong>block mask</strong> records which tiles to visit. A skipped
 tile costs no K/V loads or matrix products and leaves the <a
 href="#ch09:online-softmax">running sums</a> unchanged. Applying the
 mask after the dot product would already have spent the first
 multiply.</p>
-<p>How many tiles does that save over all eight query blocks? Dense
-attention visits 64. Causal attention visits
+<p>Across eight query blocks, dense attention visits 64 tiles. Causal
+attention visits
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>+</mo><mn>2</mn><mo>+</mo><mi>⋯</mi><mo>+</mo><mn>8</mn><mo>=</mo><mn>8</mn><mo>×</mo><mn>9</mn><mi>/</mi><mn>2</mn><mo>=</mo><mn>36</mn></mrow><annotation encoding="application/x-tex">1+2+\cdots+8=8\times9/2=36</annotation></semantics></math>
 (56.25%). With the sink and two-tile window, tile 0 is already in the
-window for rows 0 and 1. From row 2 onward the three tiles are distinct.
-We visit
+window for rows 0 and 1. Only from row 2 onward are all three tiles
+distinct. The total falls to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>+</mo><mn>2</mn><mo>+</mo><mn>6</mn><mo>×</mo><mn>3</mn><mo>=</mo><mn>21</mn></mrow><annotation encoding="application/x-tex">1+2+6\times3=21</annotation></semantics></math>
 (32.8%).</p>
 <figure id="ch09-fig05">
 <img src="../web/ch09-fig05.gif"
-alt="Figure 5. Read across Q7 to find the three green visits. Across the grid green marks 21 retained tiles, blue the 15 extra tiles that causal attention would visit, and gray the 28 future tiles." />
-<figcaption aria-hidden="true"><strong>Figure 5.</strong> Read across Q7
-to find the three green visits. Across the grid green marks 21 retained
-tiles, blue the 15 extra tiles that causal attention would visit, and
-gray the 28 future tiles.</figcaption>
+alt="Figure 5. Q7 visits three green tiles. Across the grid, green marks the 21 retained tiles, blue the 15 extra tiles that causal attention would visit, and gray the 28 future tiles." />
+<figcaption aria-hidden="true"><strong>Figure 5.</strong> Q7 visits
+three green tiles. Across the grid, green marks the 21 retained tiles,
+blue the 15 extra tiles that causal attention would visit, and gray the
+28 future tiles.</figcaption>
 </figure>
 <figure id="c11-sparse-detail" class="visual">
 <img src="../figures/c11-sparse-detail.png"
-alt="Zoom in on the eight diagonal tiles. With four tokens per tile, the first query can use just one of the four keys in its own tile." />
-<figcaption aria-hidden="true">Zoom in on the eight diagonal tiles. With
-four tokens per tile, the first query can use just one of the four keys
-in its own tile.</figcaption>
+alt="Each of the eight diagonal tiles needs a second mask. With four tokens per tile, the first query can use just one of the four keys in its own tile." />
+<figcaption aria-hidden="true">Each of the eight diagonal tiles needs a
+second mask. With four tokens per tile, the first query can use just one
+of the four keys in its own tile.</figcaption>
 </figure>
-<p>Find the two decisions in the NumPy loop. <code>continue</code> skips
-the tile before <code>q @ K</code>. For a retained tile,
-<code>visible</code> compares query and key <strong>token</strong>
-indices. The offset <code>nk - nq</code> lines up the final query with
-the final key when the lengths differ.</p>
+<p>In the NumPy loop, <code>continue</code> skips an entire tile before
+<code>q @ K</code>. For a retained tile, <code>visible</code> compares
+query and key <strong>token</strong> indices. The offset
+<code>nk - nq</code> lines up the final query with the final key when
+the lengths differ.</p>
 <div class="code-block">
 <div class="code-title">
 <p>block_sparse_loop.py · skip tiles (NumPy, same loop structure as
@@ -2349,10 +2348,10 @@ The first 32 rows contribute
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>+</mo><mi>⋯</mi><mo>+</mo><mn>32</mn><mo>=</mo><mn>528</mn></mrow><annotation encoding="application/x-tex">1+\cdots+32=528</annotation></semantics></math>
 visits. The remaining 224 each contribute 33. The total is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>528</mn><mo>+</mo><mn>224</mn><mo>×</mo><mn>33</mn><mo>=</mo><mrow><mn>𝟕</mn><mo mathvariant="bold">,</mo><mn>𝟗𝟐𝟎</mn></mrow></mrow><annotation encoding="application/x-tex">528+224\times33=\mathbf{7{,}920}</annotation></semantics></math>.</p>
-<p><strong>(c)</strong> Divide 7,920 by
+<p><strong>(c)</strong> The 7,920 visits account for 12.08% of the
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>256</mn><mn>2</mn></msup><annotation encoding="application/x-tex">256^2</annotation></semantics></math>
-and by 32,896. We keep 12.08% of dense and 24.08% of causal work. The
-ideal speedup is
+dense tiles and 24.08% of the 32,896 causal tiles. At equal cost per
+tile the speedup is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo>,</mo><mn>896</mn><mi>/</mi><mn>7920</mn><mo>≈</mo><mn mathvariant="bold">4.15</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">32{,}896/7920\approx\mathbf{4.15}\times</annotation></semantics></math>.</p>
 <p><strong>(d)</strong> The loop still has to look up mask entries.
 Also, one CTA may finish after a single visit while another needs 33.
@@ -2367,21 +2366,21 @@ or 32.8% of 64.</p>
 </section>
 <section id="ch09:nsa-learn-which-blocks-to-pick" class="level3">
 <h3>7.2 NSA: learn which blocks to pick</h3>
-<p>Suppose the answer to query 997 depends on key 300. Our fixed window
-skipped tile 2 before computing any scores. How could the query discover
-that key without reading every key in full?</p>
-<p>DeepSeek’s Native Sparse Attention (NSA, 2025) gives each query a
-cheaper first look. A learned MLP
+<p>A fixed window skips tile 2 for query 997 even if key 300 matters
+more than any nearby key. How can the query identify a useful block
+without reading every key in full?</p>
+<p>DeepSeek’s Native Sparse Attention (NSA, 2025) selects blocks from
+compressed summaries. A learned MLP
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>φ</mi><annotation encoding="application/x-tex">\varphi</annotation></semantics></math>
 compresses 32 tokens at a time, starting a new block every 16 positions.
 In the paper’s notation
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>l</mi><mo>=</mo><mn>32</mn></mrow><annotation encoding="application/x-tex">l=32</annotation></semantics></math>
-is the length and
+is the block length and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">d=16</annotation></semantics></math>
-is the <strong>stride</strong> here. The query attends to the compressed
-keys (<code>cmp</code>). The selector uses those weights
+is the <strong>stride</strong>. The query attends to the compressed keys
+(<code>cmp</code>). The selector uses those weights
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>p</mi><mtext mathvariant="normal">cmp</mtext></msub><mo>=</mo><mrow><mi>softmax</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msup><mi>q</mi><mi>𝖳</mi></msup><msub><mover><mi>K</mi><mo accent="true">̃</mo></mover><mtext mathvariant="normal">cmp</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">p_{\text{cmp}}=\operatorname{softmax}(q^{\mathsf T}\tilde K_{\text{cmp}})</annotation></semantics></math>
-to rank larger blocks for a second look.</p>
+to rank larger blocks for full-resolution attention.</p>
 <p>The selected branch (<code>slc</code>) fetches
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>n</mi><mo>=</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">n=16</annotation></semantics></math>
 blocks of
@@ -2394,54 +2393,54 @@ gates
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>g</mi><mi>c</mi></msup><annotation encoding="application/x-tex">g^c</annotation></semantics></math>
 mix all three.</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>o</mi><mo>=</mo><munder><mo>∑</mo><mrow><mi>c</mi><mo>∈</mo><mo stretchy="false" form="prefix">{</mo><mtext mathvariant="normal">cmp</mtext><mo>,</mo><mtext mathvariant="normal">slc</mtext><mo>,</mo><mtext mathvariant="normal">win</mtext><mo stretchy="false" form="postfix">}</mo></mrow></munder><msup><mi>g</mi><mi>c</mi></msup><mrow><mi>Attn</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>q</mi><mo>,</mo><msup><mover><mi>K</mi><mo accent="true">̃</mo></mover><mi>c</mi></msup><mo>,</mo><msup><mover><mi>V</mi><mo accent="true">̃</mo></mover><mi>c</mi></msup><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">o=\sum_{c\in\{\text{cmp},\text{slc},\text{win}\}}g^c\operatorname{Attn}(q,\tilde K^c,\tilde V^c)</annotation></semantics></math></p>
-<p>At 65,536 tokens, counting only full-resolution reads gives
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><mo>×</mo><mn>64</mn><mo>+</mo><mn>512</mn><mo>=</mo><mn>1</mn><mo>,</mo><mn>536</mn></mrow><annotation encoding="application/x-tex">16\times64+512=1{,}536</annotation></semantics></math>,
-apparently a
+<p>At 65,536 tokens, the selected blocks and sliding window account for
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><mo>×</mo><mn>64</mn><mo>+</mo><mn>512</mn><mo>=</mo><mn>1</mn><mo>,</mo><mn>536</mn></mrow><annotation encoding="application/x-tex">16\times64+512=1{,}536</annotation></semantics></math>
+full-resolution positions,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>42.7</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">42.7\times</annotation></semantics></math>
-reduction. We left out the first look. Add an estimated
+fewer than dense attention. The compressed branch adds an estimated
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>65</mn><mo>,</mo><mn>536</mn><mi>/</mi><mn>16</mn><mo>=</mo><mn>4</mn><mo>,</mo><mn>096</mn></mrow><annotation encoding="application/x-tex">65{,}536/16=4{,}096</annotation></semantics></math>
-compressed positions and we get <strong>5,632</strong>. Dividing 65,536
+positions, bringing the total to <strong>5,632</strong>. Dividing 65,536
 by 5,632 gives Table 4’s <strong>11.6×</strong> reduction in estimated
 decode KV reads. The paper separately measures 9.0× forward and 6.0×
 backward speedups over Triton FlashAttention-2.</p>
-<p>Query 998 may select a different set from 997. To reuse a load, look
-across heads at the <strong>same</strong> position. In grouped-query
-attention (GQA), several query heads share one KV head. NSA keeps those
-queries together in SRAM and streams their common KV blocks through it.
-The paper calls this approach <em>group-centric</em>.</p>
+<p>Query 998 can select different KV blocks from query 997. To reuse
+each load, NSA groups queries at the <strong>same</strong> position by
+the KV head they share. The kernel keeps those query heads together in
+SRAM and streams their common KV blocks through it. This is the paper’s
+<em>group-centric</em> approach to grouped-query attention (GQA).</p>
 </section>
 <section id="ch09:vsa-coarse-to-fine-for-video-dits" class="level3">
 <h3>7.3 VSA: coarse-to-fine for video DiTs</h3>
-<p>In a video diffusion transformer (DiT), let all 64 queries in one
-tile share a list of 180 key tiles. How do we find the list? Video
-Sparse Attention (VSA) mean-pools each tile into one vector. Run
-attention on the pooled vectors and take the
+<p>In a video diffusion transformer (DiT), all 64 queries in one tile
+can share a list of 180 key tiles. Video Sparse Attention (VSA)
+mean-pools each tile into one vector and ranks the tiles by attention
+scores on these pooled vectors. This
 Top-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
-tiles for each query tile. This routing costs less than 1% of the FLOPs.
-The paper reports 85% of FlashAttention-3’s MFU, a 2.53× reduction in
-training FLOPs and a 6× attention speedup on Wan2.1-1.3B.</p>
-<p>The paper uses ThunderKittens. To build the same loop with PyTorch
-and Triton, let PyTorch pool, score and select the blocks. Launch one
-Triton program per
+routing costs less than 1% of the FLOPs. The paper reports 85% of
+FlashAttention-3’s MFU, a 2.53× reduction in training FLOPs and a 6×
+attention speedup on Wan2.1-1.3B.</p>
+<p>The paper uses ThunderKittens. In a PyTorch and Triton
+implementation, PyTorch handles pooling, scoring and block selection.
+One Triton program then handles each
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">batch</mtext><mo>,</mo><mtext mathvariant="normal">head</mtext><mo>,</mo><mtext mathvariant="normal">query block</mtext><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(\text{batch},\text{head},\text{query block})</annotation></semantics></math>.</p>
 <p>With
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">TK</mtext><mo>=</mo><mn>180</mn></mrow><annotation encoding="application/x-tex">\text{TK}=180</annotation></semantics></math>
-and
+selected blocks of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">BE</mtext><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">\text{BE}=64</annotation></semantics></math>
-we have 11,520 keys per query. Even at two bytes per score a
+tokens, each query attends to 11,520 keys. Even at two bytes per score a
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>64</mn><mo>×</mo><mn>11</mn><mo>,</mo><mn>520</mn></mrow><annotation encoding="application/x-tex">64\times11{,}520</annotation></semantics></math>
-matrix would take 1,440 KiB. Use the <a
-href="#ch09:the-idea-look-at-the-mask-tile-by-ti">online loop</a> with
-just
+matrix would take 1,440 KiB. The <a
+href="#ch09:the-idea-look-at-the-mask-tile-by-ti">online loop</a> loads
+one key block at a time by its ID in the list, keeping only
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>64</mn><mo>×</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">64\times64</annotation></semantics></math>
-scores at a time. Load the next key block by its ID in the list. Set
-unused positions in a partial last block to <code>-inf</code>.</p>
-<p><strong>Who accumulates the gradients?</strong> A query block can
-walk its own list to compute
+scores. Unused positions in a partial last block receive
+<code>-inf</code>.</p>
+<p><strong>Who accumulates the gradients?</strong> A query block can use
+its own list to compute
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mi>Q</mi></mrow><annotation encoding="application/x-tex">dQ</annotation></semantics></math>.
-To give each KV block ownership of its
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mi>K</mi><mo>,</mo><mi>d</mi><mi>V</mi></mrow><annotation encoding="application/x-tex">dK,dV</annotation></semantics></math>,
-turn the list around.</p>
+A KV block responsible for its
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mi>K</mi><mo>,</mo><mi>d</mi><mi>V</mi></mrow><annotation encoding="application/x-tex">dK,dV</annotation></semantics></math>
+needs the reverse list of queries that selected it.</p>
 <pre class="text"><code>forward and dQ         dK and dV
 Q0 -&gt; K1, K4           K0 &lt;- Q1
 Q1 -&gt; K0, K4           K1 &lt;- Q0, Q2
@@ -2461,14 +2460,15 @@ see key 128. Dense SDPA sees both. The script times two different
 workloads and cannot check output agreement.</p>
 <p>With batch 2, 16 heads,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">d=128</annotation></semantics></math>
-and BF16, try a window one quarter of the sequence length. At 8,192
-tokens the mask kept 24.4% of blocks and took 0.571 ms against 0.614 ms
-dense. At 16,384 it kept even fewer (23.1%) yet took
-<strong>longer</strong> than dense, 2.576 ms against 2.392 ms.</p>
-<p>Shrink the window to one sixteenth. The times fell to 0.300 ms at
-8,192 (9.0% kept, 2.04×) and 1.086 ms at 16,384 (7.5%, 2.20×). The last
-run’s 4,050.9 effective TFLOP/s credits all dense operations. Counting
-retained blocks gives about 305 TFLOP/s
+and BF16, a window one quarter of the sequence length gave different
+results at the two lengths. At 8,192 tokens the mask kept 24.4% of
+blocks and took 0.571 ms against 0.614 ms dense. At 16,384 it kept even
+fewer (23.1%) yet took <strong>longer</strong> than dense, 2.576 ms
+against 2.392 ms.</p>
+<p>With a window one sixteenth of the sequence length, the times fell to
+0.300 ms at 8,192 (9.0% kept, 2.04×) and 1.086 ms at 16,384 (7.5%,
+2.20×). The last run’s 4,050.9 effective TFLOP/s credits all dense
+operations. Counting retained blocks gives about 305 TFLOP/s
 (<code>labs/pass_c1_evidence/ch09_block_sparse_b300.log</code>).</p>
 </section>
 </section>
@@ -2476,9 +2476,9 @@ retained blocks gives about 305 TFLOP/s
 <h2>8. Checking numerical accuracy</h2>
 <section id="ch09:rows-of-inf-where-nan-comes-from" class="level3">
 <h3>8.1 Rows of -inf: where NaN comes from</h3>
-<p>Try the sparse loop with five queries, two keys and all blocks
-enabled. Align the last query with the last key. Row 4 sees both keys
-and row 3 sees only key 0. What should row 2 return?</p>
+<p>With five queries, two keys and all blocks enabled, the sparse loop
+aligns the last query with the last key. Row 4 sees both keys and row 3
+sees only key 0. What should row 2 return?</p>
 <p>The offset in <code>visible</code> is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>n</mi><mi>k</mi></msub><mo>−</mo><msub><mi>n</mi><mi>q</mi></msub><mo>=</mo><mn>2</mn><mo>−</mo><mn>5</mn><mo>=</mo><mi>−</mi><mn>3</mn></mrow><annotation encoding="application/x-tex">n_k-n_q=2-5=-3</annotation></semantics></math>.
 The <strong>bottom-right causal mask</strong> allows key
@@ -2491,15 +2491,14 @@ Rows 0, 1 and 2 are all empty. In general, rows with
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>i</mi><mo>&lt;</mo><msub><mi>n</mi><mi>q</mi></msub><mo>−</mo><msub><mi>n</mi><mi>k</mi></msub></mrow><annotation encoding="application/x-tex">i&lt;n_q-n_k</annotation></semantics></math>
 see no keys. Unequal lengths arise with a <a href="ch14.html#ch12:inference">KV
 cache</a>, and even a square sparse mask can leave rows empty.</p>
-<p>Look at the first update of an empty row. The old maximum and every
-score are
+<p>On the first update of an empty row, the old maximum and every score
+are
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>−</mi><mi>∞</mi></mrow><annotation encoding="application/x-tex">-\infty</annotation></semantics></math>,
 so the new maximum is also
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>−</mi><mi>∞</mi></mrow><annotation encoding="application/x-tex">-\infty</annotation></semantics></math>.
-Both <code>alpha</code> and <code>p</code> then ask for
+Both <code>alpha</code> and <code>p</code> require
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>exp</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>−</mi><mi>∞</mi><mo>−</mo><mo stretchy="false" form="prefix">(</mo><mi>−</mi><mi>∞</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\exp(-\infty-(-\infty))</annotation></semantics></math>.
-The subtraction produces NaN before we even reach the final
-division.</p>
+The subtraction produces NaN long before the final division.</p>
 <p>The NumPy loop uses <code>m_safe = 0</code> for subtraction alone
 while <code>m_new</code> is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>−</mi><mi>∞</mi></mrow><annotation encoding="application/x-tex">-\infty</annotation></semantics></math>.
@@ -2544,8 +2543,8 @@ return O / l                               # &lt;- a row where l is 0</code></pr
 rows are empty?</p>
 <p>(b) Trace rows 0 and 3 across both tiles. Why does only one of them
 fail? Would reversing the tile order change that?</p>
-<p>(c) Fix the subtraction and the division. What result do you promise
-for an empty row?</p>
+<p>(c) Fix the subtraction and the division. What should the kernel
+return for an empty row?</p>
 <p>(d) Design a regression test that catches both failures.</p>
 <details class="solution"><summary>Solution</summary>
 <p><strong>(a)</strong> The last allowed index is
@@ -2576,9 +2575,9 @@ and
 The answer stays
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>v</mi><mn>0</mn></msub><annotation encoding="application/x-tex">v_0</annotation></semantics></math>.
 Row 4 sees two finite scores.</p>
-<p>Reverse the tiles and row 3 starts with a masked key. It now fails
-too. Even when key 0 finally arrives, multiplying a previous NaN by zero
-still gives NaN.</p>
+<p>With the tiles reversed, row 3 starts with a masked key and fails as
+well. Even when key 0 arrives, multiplying a previous NaN by zero still
+gives NaN.</p>
 <p><strong>(c)</strong> Use a temporary base of zero while the running
 maximum is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>−</mi><mi>∞</mi></mrow><annotation encoding="application/x-tex">-\infty</annotation></semantics></math>.
@@ -2596,12 +2595,12 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb354-1"><a 
 <span id="cb354-4"><a href="#cb354-4" aria-hidden="true" tabindex="-1"></a>...</span>
 <span id="cb354-5"><a href="#cb354-5" aria-hidden="true" tabindex="-1"></a><span class="cf">return</span> O <span class="op">/</span> np.where(l <span class="op">==</span> <span class="dv">0</span>, <span class="fl">1.0</span>, l)[:, <span class="va">None</span>]</span></code></pre></div>
 </div>
-<p><strong>(d)</strong> Give both keys score zero and set their values
-to 2 and 6. The visible counts are <code>[0, 0, 0, 1, 2]</code>, so
-expect <code>[0, 0, 0, 2, 4]</code> in either tile order. Check that
-every result is finite. Also try a sparse mask with a late first visible
-key. A square causal test alone gives every row at least its own
-key.</p>
+<p><strong>(d)</strong> With both scores zero and values 2 and 6, the
+visible counts <code>[0, 0, 0, 1, 2]</code> give outputs
+<code>[0, 0, 0, 2, 4]</code> in either tile order. Check that every
+result is finite. Include a sparse mask whose first visible key comes in
+a later tile. A square causal test alone gives every row at least its
+own key.</p>
 <p>Use the same <a
 href="#ch09:rows-of-inf-where-nan-comes-from">empty-row convention</a>
 on every backend. A finite sentinel like
@@ -2622,13 +2621,14 @@ FP32 reaches its limit near
 Subtract 100 first and the weights become 1 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>e</mi><mrow><mi>−</mi><mn>1</mn></mrow></msup><annotation encoding="application/x-tex">e^{-1}</annotation></semantics></math>.
 Dividing by their sum gives probabilities 0.731 and 0.269.</p>
-<p>Now give the row 4,096 identical scores. After the shift every term
-is exactly one. We still have to <strong>add</strong> them. As the <a
-href="#ch09:p02">uniform-row test</a> shows, a BF16 sum can stop at 256.
-Keep the running state in FP32 through the final division.</p>
+<p>Shifting prevents overflow. Accumulation poses a separate problem.
+With 4,096 identical scores, every shifted exponential is exactly one,
+yet a BF16 sum can stop at 256, as the <a href="#ch09:p02">uniform-row
+test</a> shows. Keep the running state in FP32 through the final
+division.</p>
 </section>
 <section id="ch09:checklist" class="level3">
-<h3>8.3 Which test should I run next?</h3>
+<h3>8.3 Checks for attention kernels</h3>
 <p>Start with a tiny input that changes one property of the row. For a
 failure that appears only on the GPU, record the shape and launch
 configuration alongside the result.</p>
@@ -2711,11 +2711,10 @@ FlashAttention-4’s B200 BF16 results use different conditions.</td>
 </section>
 <section id="ch09:lab" class="level2">
 <h2>9. Interactive lab · Online softmax one tile at a time</h2>
-<p>Load the <a href="#ch09:by-hand-two-tiles">two-tile input</a>. Pause
-after the first tile. The numerator is negative. Predict its sign after
-the second tile with rescaling on, then with it off. Check both
-predictions. Next, skip a tile and compare with setting all its scores
-to
+<p>In the <a href="#ch09:by-hand-two-tiles">two-tile input</a>, the
+numerator is negative after the first tile. Predict its sign after the
+second tile with and without rescaling, then check both predictions in
+the tracer. Compare skipping a tile with setting all its scores to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>−</mi><mi>∞</mi></mrow><annotation encoding="application/x-tex">-\infty</annotation></semantics></math>.
 The last line checks the backward reconstruction
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mo>=</mo><mrow><mi>exp</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>S</mi><mo>−</mo><mi>L</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">P=\exp(S-L)</annotation></semantics></math>.</p>
@@ -2763,10 +2762,14 @@ The intermediate matrices each have 8,192 columns.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(c) 128 MiB</p>
-<p><em>Not correct.</em> That accounts for writing
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>S</mi><annotation encoding="application/x-tex">S</annotation></semantics></math>.
-Follow the next kernel’s input and output, then the last kernel’s
-input.</p>
+<p><em>Not correct.</em> Writing
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>S</mi><annotation encoding="application/x-tex">S</annotation></semantics></math>
+accounts for 128 MiB. Softmax still has to read
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>S</mi><annotation encoding="application/x-tex">S</annotation></semantics></math>
+and write
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>P</mi><annotation encoding="application/x-tex">P</annotation></semantics></math>,
+and the final multiply has to read
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>P</mi><annotation encoding="application/x-tex">P</annotation></semantics></math>.</p>
 </div>
 </div>
 <div class="quiz">
@@ -2811,7 +2814,7 @@ when it should be 1.</p>
 </div>
 <div class="quiz">
 <div class="quiz-q">
-<p><strong>Q3. Two warps each hold half the answer for row 997. Which
+<p><strong>Q3. Two warps each hold a partial result for row 997. Which
 FlashAttention-2 change lets one warp finish the row without a
 cross-warp reduction?</strong></p>
 </div>
@@ -2859,7 +2862,7 @@ other group use the Tensor Cores during that interval.</p>
 <div class="quiz-option wrong">
 <p>(c) Write the first consumer’s scores to HBM</p>
 <p><em>Not correct.</em> The consumer uses those scores on chip. Writing
-the score matrix back would bring back the traffic FlashAttention
+the score matrix to HBM would restore the traffic FlashAttention
 eliminated.</p>
 </div>
 </div>
@@ -2923,10 +2926,10 @@ for the running sums.</p>
 </section>
 <section id="ch09:labs-drills" class="level2">
 <h2>11. Labs and exercises</h2>
-<p>Start with <code>labs/ch09_flash_attention_triton.py</code>. A CPU
-and NumPy are enough to trace online softmax, stream tiles, skip masked
-blocks and estimate HBM bytes. With CUDA and Triton available, the
-script also checks the GPU kernel.</p>
+<p>The lab <code>labs/ch09_flash_attention_triton.py</code> uses NumPy
+on the CPU to trace online softmax, stream tiles, skip masked blocks and
+estimate HBM bytes. With CUDA and Triton available, the script also
+checks the GPU kernel.</p>
 <p>The seven <code>ex09</code> exercises start with
 <code>[2, 5, 3 | 7, 1, 4]</code>. Predict the denominator when the
 maximum moves from 5 to 7. Then implement the streaming loop, count
@@ -2986,20 +2989,19 @@ probabilities should stay the same.</p>
 2025.3.1.0.</p></li>
 </ul>
 </div>
-<p>Check the partial tile at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>1000</mn></mrow><annotation encoding="application/x-tex">N=1000</annotation></semantics></math>
-first. The <a href="#ch09:by-hand-two-tiles">scalar CuTe Python
-kernel</a> passed the FP64 and PyTorch SDPA checks there and at 1,024
-and 4,096
+<p>The <a href="#ch09:by-hand-two-tiles">scalar CuTe Python kernel</a>
+passed the FP64 and PyTorch SDPA checks at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>1000</mn></mrow><annotation encoding="application/x-tex">N=1000</annotation></semantics></math>,
+where the last tile is only partly full, and at lengths 1,024 and 4,096
 (<code>labs/ch09_evidence/raw/ch09_flash_fwd_cute_b300.log</code>).</p>
-<p>The first log below is the <strong>Triton sketch</strong> in
+<p>The first log below comes from the <strong>Triton sketch</strong> in
 <code>labs/ch09_flash_fwd_chapter_b300.py</code> (FP16,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">d=64</annotation></semantics></math>).
-Look for two separate errors in the first row. <code>max|O-ref64|</code>
-checks the output, including row 997. <code>max|L-lse|</code> checks the
-log sum needed to reconstruct the weights in backward. The second log
-adds a causal check in the full Triton lab. Both GPU logs use square
-inputs. The rectangular extension has a separate CPU test.</p>
+The first row reports separate errors for the output, including row 997
+(<code>max|O-ref64|</code>), and for the log sum needed to reconstruct
+the weights in backward (<code>max|L-lse|</code>). The second log adds a
+causal check in the full Triton lab. Both GPU logs use square inputs.
+The rectangular extension has a separate CPU test.</p>
 <div class="code-block">
 <div class="code-title">
 <p>python labs/ch09_flash_fwd_chapter_b300.py · output on B300
@@ -3029,13 +3031,13 @@ ALL CHECKS PASSED</code></pre>
 estimates</a> in decimal GB. Its 0.55 GB and 0.273 GB correspond to
 545,259,520 B (520 MiB) and 272,629,760 B (260 MiB). The current script
 prints the same estimates in GiB.</p>
-<p>Now read down the single-head FP16 timings for
+<p>The table shows single-head FP16 timings at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">d=64</annotation></semantics></math>
-and the default
+with the default
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>64</mn><mo>×</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">64\times64</annotation></semantics></math>
-tile. After 10 warm-ups we timed 11 trials of 20 repetitions with CUDA
-events. Each entry gives the median per call, with the range shown for
-the first row. Throughput counts
+tile. After 10 warm-ups we timed 11 trials of 20 repetitions each with
+CUDA events. Each entry gives the median time per call, with the range
+shown for the first row. Throughput counts
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><msup><mi>N</mi><mn>2</mn></msup><mi>d</mi></mrow><annotation encoding="application/x-tex">4N^2d</annotation></semantics></math>
 FLOP for non-causal and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><msup><mi>N</mi><mn>2</mn></msup><mi>d</mi></mrow><annotation encoding="application/x-tex">2N^2d</annotation></semantics></math>
@@ -3139,17 +3141,18 @@ FP16 rounding near zero can give relative errors around 0.1.</p>
 id="multi-head-flashattention-4-cudnn-9.20-attention-backward-and-l2-reuse-on-b300"
 class="level4 unnumbered">
 <h4 class="unnumbered">Why does skipping half the work take longer?</h4>
-<p>Stay with the last two rows. Turning on causality takes the time
-<strong>up</strong> from 93.06 to 103.67 µs. Even the higher rate of
-184.61 TFLOP/s is just 8.2% of B300’s nominal 2,250 TFLOP/s dense BF16
-peak, used here for scale.</p>
-<p>The script <code>labs/ch09_fa4_fwd_bwd_b300.py</code> lets us change
-the loop and the number of independent heads separately. We’ll follow
-its BF16 runs from one head to
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>B</mi><mo>=</mo><mn>4</mn><mo>,</mo><mi>H</mi><mo>=</mo><mn>32</mn></mrow><annotation encoding="application/x-tex">B=4,H=32</annotation></semantics></math>
-and then through backward. Versions were <code>flash-attn-4</code>
-4.0.0b42, <code>nvidia-cutlass-dsl</code> 4.9.0, PyTorch 2.13.0+cu130
-with cuDNN 9.20.0 and Triton 3.7.1
+<p>For a single head at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>8192</mn></mrow><annotation encoding="application/x-tex">N=8192</annotation></semantics></math>,
+enabling the causal mask increased latency from 93.06 to 103.67 µs. Even
+the higher non-causal rate of 184.61 TFLOP/s is only 8.2% of B300’s
+nominal 2,250 TFLOP/s dense BF16 peak, used here for scale.</p>
+<p>To separate the effects of limited parallelism and causal masking,
+<code>labs/ch09_fa4_fwd_bwd_b300.py</code> first tests a single head in
+BF16. It then times forward and backward attention at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>B</mi><mo>=</mo><mn>4</mn><mo>,</mo><mi>H</mi><mo>=</mo><mn>32</mn></mrow><annotation encoding="application/x-tex">B=4,H=32</annotation></semantics></math>.
+These runs used <code>flash-attn-4</code> 4.0.0b42,
+<code>nvidia-cutlass-dsl</code> 4.9.0, PyTorch 2.13.0+cu130 with cuDNN
+9.20.0 and Triton 3.7.1
 (<code>labs/ch09_evidence/raw/ch09_fa4_fwd_bwd_b300.log</code>).</p>
 <div class="workedexample callout-tip">
 <div class="callout-title">
@@ -3329,10 +3332,10 @@ next read.</p>
 once costs 768 MiB. The <a href="ch05.html#ch11:ncu">counter trace</a> in
 <code>labs/ch09_evidence/ncu/ncu_fa4_vs_triton_multi_head_8k.txt</code>
 shows 770.1 MiB of HBM reads for FA4 and 769.7 MiB for Triton, both
-within 0.3% of that floor. Check one level closer to the SM. The L2
-counter <code>lts__t_bytes.sum</code> reports 27.69 GiB for Triton and
-9.11 GiB for FA4’s persistent two-CTA kernel. Almost identical HBM reads
-hide a threefold difference in L2 traffic.</p>
+within 0.3% of that minimum. The difference appears in <strong>L2
+traffic</strong>. The <code>lts__t_bytes.sum</code> counter reports
+27.69 GiB for Triton, three times the 9.11 GiB for FA4’s persistent
+two-CTA kernel.</p>
 <p><strong>How much does the CTA pair save in backward?</strong> For
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>B</mi><mo>=</mo><mn>4</mn><mo>,</mo><mi>H</mi><mo>=</mo><mn>32</mn><mo>,</mo><mi>d</mi><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">B=4,H=32,d=128</annotation></semantics></math>
 in BF16, <code>labs/ch09_fa4_fwd_bwd_b300.py</code> counts
@@ -3340,20 +3343,20 @@ in BF16, <code>labs/ch09_fa4_fwd_bwd_b300.py</code> counts
 the forward FLOP for the five backward multiplies and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3.5</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">3.5\times</annotation></semantics></math>
 for both passes together.</p>
-<p>The shared-memory model gave a ratio of
+<p>The shared-memory model predicts a ratio of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>13</mn><mi>/</mi><mn>10.5</mn><mo>=</mo><mn>1.238</mn></mrow><annotation encoding="application/x-tex">13/10.5=1.238</annotation></semantics></math>
 when two CTAs exchange
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mi>S</mi></mrow><annotation encoding="application/x-tex">dS</annotation></semantics></math>.
-Check the first two rows at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">N=4096</annotation></semantics></math>.
-Non-causal time improves by
+At
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">N=4096</annotation></semantics></math>,
+the measured speedup over one CTA was
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2.748</mn><mi>/</mi><mn>2.389</mn><mo>≈</mo><mn>1.15</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">2.748/2.389\approx1.15\times</annotation></semantics></math>
-and causal by
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.541</mn><mi>/</mi><mn>1.226</mn><mo>≈</mo><mn>1.26</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">1.541/1.226\approx1.26\times</annotation></semantics></math>.
-Now hold the pair fixed and compare rows one and three. The third orders
-the
+for non-causal attention and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.541</mn><mi>/</mi><mn>1.226</mn><mo>≈</mo><mn>1.26</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">1.541/1.226\approx1.26\times</annotation></semantics></math>
+for causal attention. The third row keeps the pair and orders the
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mi>Q</mi></mrow><annotation encoding="application/x-tex">dQ</annotation></semantics></math>
-updates and reports <code>run2run |dQ1 - dQ2| = 0.00e+00</code>.</p>
+updates. The log reports <code>run2run |dQ1 - dQ2| = 0.00e+00</code> for
+that mode.</p>
 <div class="tablewrap">
 <table style="width:100%;">
 <colgroup>
@@ -3496,21 +3499,21 @@ bit-exact</td>
 </tbody>
 </table>
 </div>
-<p>At 4,096 tokens the deterministic causal kernel retains only
+<p>At 4,096 tokens the deterministic causal kernel retained only
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.226</mn><mi>/</mi><mn>1.598</mn><mo>=</mo><mn>76.7</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">1.226/1.598=76.7\%</annotation></semantics></math>
-of unordered throughput. Even so, its 1.598 ms beats the deterministic
-SDPA fallback’s 5.907 ms. At 8,192 and 16,384 tokens the ordered
-reduction retains 93.4–96.0%. Measure the cost at the sequence lengths
-you actually train on.</p>
+of unordered throughput. At that shape deterministic FA4 took 1.598 ms
+against 5.907 ms for the deterministic SDPA fallback. At 8,192 and
+16,384 tokens the ordered reduction retained 93.4–96.0%. The cost of
+determinism therefore depends on the sequence lengths used in
+training.</p>
 </section>
 </section>
 </section>
 <section id="ch09:practice" class="level2">
 <h2>12. Practice problems</h2>
-<p>The next three problems ask you to debug a merge, choose an
-exponential implementation and budget memory for a training run. Use the
-B300 rates below. For a worked example of converting bytes and FLOP to
-times, return to the <a href="#ch09:p01">profiler trace</a>.</p>
+<p>Use the B300 rates below for the next three problems. The <a
+href="#ch09:p01">profiler example</a> shows how to convert bytes and
+FLOP to times.</p>
 <div class="tablewrap" data-widths="0,25,25">
 <table style="width:70%;">
 <colgroup>
@@ -3613,9 +3616,10 @@ bug?</p>
 and its output buffer may contain NaN. How should the merge handle
 it?</p>
 <details class="solution"><summary>Solution</summary>
-<p><strong>(a)</strong> Each partition has divided away its own total
-weight. To recover its share, compute the local output and keep track of
-the log of that total. Subtract 3 in A and 5 in B.</p>
+<p><strong>(a)</strong> Each partition normalizes its weights to sum to
+one. The log sum records the total weight before normalization.
+Subtracting the local maximum, 3 in A and 5 in B, gives the following
+outputs and log sums.</p>
 <div class="tablewrap">
 <table>
 <thead>
@@ -3677,13 +3681,12 @@ exponentials?</p>
 <p>At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">d=128</annotation></semantics></math>
 the <a href="#ch09:ping-pong-scheduling-exp-costs-more-">Hopper
-estimate</a> put exponential time near half the multiply time. You’re
-tuning a B300 kernel for a
+estimate</a> puts exponential time near half the multiply time. For a
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">128\times128</annotation></semantics></math>
-score tile. At
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">d=64</annotation></semantics></math>
-a colleague suggests moving 25% of the exponentials to CUDA cores. Check
-whether the cycle budget supports this choice.</p>
+score tile on B300 at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">d=64</annotation></semantics></math>,
+would moving 25% of the exponentials to CUDA cores shorten the time per
+tile?</p>
 <p>Use 7,482 matrix FLOP per cycle and start with
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>r</mi><mo>=</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">r=16</annotation></semantics></math>
 EX2 results per SM per cycle. Keep the shared-memory model from the
@@ -3716,14 +3719,15 @@ to get
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>7482</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>16</mn><mo>×</mo><mn>4</mn><mi>d</mi><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">7482/(16\times4d)</annotation></semantics></math>.
 The ratios are <strong>1.83, 0.91 and 0.46</strong>. Doubling the width
 doubles the multiply work for the same 16,384 exponentials.</p>
-<p><strong>(b)</strong> Start at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">d=64</annotation></semantics></math>.
-The multiplies take
+<p><strong>(b)</strong> At
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">d=64</annotation></semantics></math>
+the multiplies take
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><msup><mn>128</mn><mn>2</mn></msup><mo>×</mo><mn>64</mn><mi>/</mi><mn>7482</mn><mo>≈</mo><mn>561</mn></mrow><annotation encoding="application/x-tex">4\times128^2\times64/7482\approx561</annotation></semantics></math>
-cycles. The reads take
+cycles and the reads take
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mo>×</mo><msup><mn>128</mn><mn>2</mn></msup><mo>×</mo><mn>64</mn><mi>/</mi><mn>8192</mn><mo>=</mo><mn>384</mn></mrow><annotation encoding="application/x-tex">3\times128^2\times64/8192=384</annotation></semantics></math>.
-Both counts double down the table. EX2 stays at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><mo>,</mo><mn>384</mn><mi>/</mi><mn>16</mn><mo>=</mo><mn>1</mn><mo>,</mo><mn>024</mn></mrow><annotation encoding="application/x-tex">16{,}384/16=1{,}024</annotation></semantics></math>.</p>
+Both counts double each time the head width doubles. EX2 stays at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><mo>,</mo><mn>384</mn><mi>/</mi><mn>16</mn><mo>=</mo><mn>1</mn><mo>,</mo><mn>024</mn></mrow><annotation encoding="application/x-tex">16{,}384/16=1{,}024</annotation></semantics></math>
+cycles.</p>
 <div class="tablewrap">
 <table>
 <colgroup>
@@ -3770,14 +3774,14 @@ tile)</strong></th>
 </tbody>
 </table>
 </div>
-<p><strong>(c)</strong> A quarter leaves
+<p><strong>(c)</strong> Emulating a quarter of the exponentials leaves
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.75</mn><mo>×</mo><mn>1024</mn><mo>=</mo><mn>768</mn></mrow><annotation encoding="application/x-tex">0.75\times1024=768</annotation></semantics></math>
-EX2 cycles, still above 561. Solve
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mo>−</mo><mi>f</mi><mo stretchy="false" form="postfix">)</mo><mn>1024</mn><mo>≤</mo><msub><mi>T</mi><mtext mathvariant="normal">MMA</mtext></msub></mrow><annotation encoding="application/x-tex">(1-f)1024\le T_{\text{MMA}}</annotation></semantics></math>.
-Using the unrounded 560.586 cycles gives
+EX2 cycles, still more than 561. Solving
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mo>−</mo><mi>f</mi><mo stretchy="false" form="postfix">)</mo><mn>1024</mn><mo>≤</mo><msub><mi>T</mi><mtext mathvariant="normal">MMA</mtext></msub></mrow><annotation encoding="application/x-tex">(1-f)1024\le T_{\text{MMA}}</annotation></semantics></math>
+with the unrounded 560.586 cycles gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>f</mi><mo>≥</mo><mn>0.45255</mn><mi>…</mi></mrow><annotation encoding="application/x-tex">f\ge0.45255\ldots</annotation></semantics></math>,
-about 45.3%. The FMA pipelines would then have to do all that extra
-work.</p>
+about 45.3%. This estimate omits the FMA cost of evaluating the
+polynomial.</p>
 <p><strong>(d)</strong> At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">d=128</annotation></semantics></math>
 the multiplies already take 1,121 cycles. Taking EX2 from 1,024 to 768
@@ -3798,13 +3802,15 @@ experiment</a> to check the actual overlap.</p>
 <p><strong>Practice 7 · ★★★★★</strong> Can one B300 hold 32 layers of
 attention at 32k?</p>
 </div>
-<p>You have 268.6 GiB of HBM. Train with batch 2, 32 heads,
+<p>Estimate attention costs for 32 layers on a B300 with 268.6 GiB of
+HBM. Use batch 2, 32 heads,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>32768</mn></mrow><annotation encoding="application/x-tex">N=32768</annotation></semantics></math>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">d=128</annotation></semantics></math>
-and causal masking. Store
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">d=128</annotation></semantics></math>,
+BF16 tensors
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>Q</mi><mo>,</mo><mi>K</mi><mo>,</mo><mi>V</mi><mo>,</mo><mi>O</mi></mrow><annotation encoding="application/x-tex">Q,K,V,O</annotation></semantics></math>
-in BF16. Keep all 32 layers’ attention tensors for backward without
-checkpointing. Standard attention also saves a full square BF16
+and a causal mask. Assume all layers retain their attention tensors for
+backward without checkpointing and standard attention also saves a full
+square BF16
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>P</mi><annotation encoding="application/x-tex">P</annotation></semantics></math>.</p>
 <p>(a) Count bytes per layer for
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>Q</mi><mo>,</mo><mi>K</mi><mo>,</mo><mi>V</mi><mo>,</mo><mi>O</mi></mrow><annotation encoding="application/x-tex">Q,K,V,O</annotation></semantics></math>
@@ -3829,13 +3835,15 @@ occupies
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32768</mn><mo>×</mo><mn>128</mn><mo>×</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">32768\times128\times2</annotation></semantics></math>
 bytes, or 8 MiB. Across
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>×</mo><mn>32</mn><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">2\times32=64</annotation></semantics></math>
-heads that’s 512 MiB. The four tensors total <strong>2 GiB</strong>.
-Each head’s
+heads that’s 512 MiB. The four tensors total <strong>2 GiB</strong> per
+layer. A single head’s
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>P</mi><annotation encoding="application/x-tex">P</annotation></semantics></math>
-alone takes
+takes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mn>32768</mn><mn>2</mn></msup><mo>×</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">32768^2\times2</annotation></semantics></math>
-bytes, or 2 GiB. All 64 need <strong>128 GiB</strong>. Two layers take
-260 GiB. A third won’t fit.</p>
+bytes, or 2 GiB, so saving
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>P</mi><annotation encoding="application/x-tex">P</annotation></semantics></math>
+for all 64 heads adds <strong>128 GiB</strong> per layer. Two layers
+take 260 GiB, leaving too little room for a third.</p>
 <p><strong>(b)</strong> Saving
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>L</mi><annotation encoding="application/x-tex">L</annotation></semantics></math>
 costs
@@ -3846,24 +3854,24 @@ about 2.008 GiB per layer. Across 32 layers we go from
 GiB to <strong>64.25 GiB</strong>, a
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>64.7</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">64.7\times</annotation></semantics></math>
 reduction.</p>
-<p><strong>(c)</strong> Approximate the causal triangle by half a
-square. Forward costs
+<p><strong>(c)</strong> Approximating the causal triangle as half the
+square gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>64</mn><mo>×</mo><mn>4</mn><msup><mi>N</mi><mn>2</mn></msup><mi>d</mi><mi>/</mi><mn>2</mn><mo>≈</mo><mn>1.759</mn><mo>×</mo><msup><mn>10</mn><mn>13</mn></msup></mrow><annotation encoding="application/x-tex">64\times4N^2d/2\approx1.759\times10^{13}</annotation></semantics></math>
-FLOP. Backward reconstructs
+forward FLOP. Backward reconstructs
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>S</mi><annotation encoding="application/x-tex">S</annotation></semantics></math>
 and computes
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mi>P</mi><mo>,</mo><mi>d</mi><mi>V</mi><mo>,</mo><mi>d</mi><mi>Q</mi><mo>,</mo><mi>d</mi><mi>K</mi></mrow><annotation encoding="application/x-tex">dP,dV,dQ,dK</annotation></semantics></math>.
-At
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mi>P</mi><mo>,</mo><mi>d</mi><mi>V</mi><mo>,</mo><mi>d</mi><mi>Q</mi><mo>,</mo><mi>d</mi><mi>K</mi></mrow><annotation encoding="application/x-tex">dP,dV,dQ,dK</annotation></semantics></math>,
+for
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mi>/</mi><mn>2</mn></mrow><annotation encoding="application/x-tex">5/2</annotation></semantics></math>
-times forward work that’s
+times that work, or
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4.398</mn><mo>×</mo><msup><mn>10</mn><mn>13</mn></msup></mrow><annotation encoding="application/x-tex">4.398\times10^{13}</annotation></semantics></math>
 FLOP.</p>
-<p><strong>(d)</strong> Divide
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>6.157</mn><mo>×</mo><msup><mn>10</mn><mn>13</mn></msup></mrow><annotation encoding="application/x-tex">6.157\times10^{13}</annotation></semantics></math>
-FLOP by
+<p><strong>(d)</strong> At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>,</mo><mn>125</mn><mo>×</mo><msup><mn>10</mn><mn>12</mn></msup></mrow><annotation encoding="application/x-tex">1{,}125\times10^{12}</annotation></semantics></math>
-FLOP/s. The result is <strong>54.7 ms</strong> per layer, or
-<strong>1.75 s of attention</strong> across 32 layers.</p>
+FLOP/s, the combined
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>6.157</mn><mo>×</mo><msup><mn>10</mn><mn>13</mn></msup></mrow><annotation encoding="application/x-tex">6.157\times10^{13}</annotation></semantics></math>
+FLOP take <strong>54.7 ms</strong> per layer, or <strong>1.75 s of
+attention</strong> across 32 layers.</p>
 <p><strong>(e)</strong> The saved FlashAttention tensors fit. We still
 need space for parameters, gradients, optimizer state, other activations
 and temporary storage. The timing excludes the rest of the model and
@@ -3875,33 +3883,34 @@ training step</a> to measure the total.</p>
 </section>
 <section id="ch09:summary" class="level2">
 <h2>13. What survives a tile?</h2>
-<p>After the first two keys of our <a
-href="#ch09:by-hand-two-tiles">four-key row</a>, we could discard both
-scores. We kept three numbers,
+<p>After the first tile of the <a
+href="#ch09:by-hand-two-tiles">four-key row</a>, the kernel can discard
+both scores and keep just three numbers,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>m</mi><mo>=</mo><mn>3</mn></mrow><annotation encoding="application/x-tex">m=3</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>ℓ</mi><mo>=</mo><mn>1.135335</mn></mrow><annotation encoding="application/x-tex">\ell=1.135335</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>U</mi><mo>=</mo><mi>−</mi><mn>0.729329</mn></mrow><annotation encoding="application/x-tex">U=-0.729329</annotation></semantics></math>.
-When the 5 arrived we multiplied both sums by
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>e</mi><mrow><mi>−</mi><mn>2</mn></mrow></msup><annotation encoding="application/x-tex">e^{-2}</annotation></semantics></math>,
-added the new contributions and divided once. The result was
+When the maximum rises to 5, both sums change scale by
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mi>e</mi><mrow><mi>−</mi><mn>2</mn></mrow></msup><annotation encoding="application/x-tex">e^{-2}</annotation></semantics></math>.
+Adding the new contributions and dividing once gives
 <strong>0.498941</strong>. For query 997 with 128 output columns, the
 same scalar correction applies to all 128 components of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>U</mi><annotation encoding="application/x-tex">U</annotation></semantics></math>.</p>
-<p>Use that row as a test. Change the tile width, reverse the tiles and
-compare with direct softmax. Then mask every key and check the <a
-href="#ch09:pitfalls">empty-row convention</a>. For backward,
-reconstruct one weight from its score and the saved log sum. A
-disagreement only after splitting the row is a good reason to check the
-log base.</p>
+<p>The four-key row makes a useful test for a new kernel. Changing the
+tile width or reversing the tiles should preserve agreement with direct
+softmax. Masking every key tests the <a href="#ch09:pitfalls">empty-row
+convention</a>. In backward, one score and the saved log sum suffice to
+reconstruct a weight. If results differ only after splitting the row,
+check the log base.</p>
 <div class="callout callout-info">
 <div class="callout-title">
 <p><strong>What if the PyTorch tensor is a view?</strong></p>
 </div>
-<p>Our Triton sketch found column 2 of row 997 at offset
+<p>The Triton sketch assumes packed rows of 64 columns, so column 2 of
+row 997 lies at offset
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>997</mn><mo>×</mo><mn>64</mn><mo>+</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">997\times64+2</annotation></semantics></math>.
-Take every other column of a packed 128-column tensor. The view still
-has 64 columns, but that same element now sits at
+A view taking every other column of a packed 128-column tensor also has
+64 columns, but the same element lies at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>997</mn><mo>×</mo><mn>128</mn><mo>+</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">997\times128+4</annotation></semantics></math>.
 <a href="ch12.html#ch13:torch">Chapter 12</a> checks which strides the compiled
 kernel assumes.</p>
@@ -3914,30 +3923,30 @@ kernel assumes.</p>
 <p><a href="https://arxiv.org/abs/2205.14135"><strong>FlashAttention:
 Fast and Memory-Efficient Exact Attention with IO-Awareness</strong></a>
 (Stanford / Dao, Fu, Ermon, Rudra, Ré)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-arxiv-2205-14135">In References &rarr;</a></p>
-<p>In Sections 1–3, follow one query through Algorithm 1. Count its HBM
-visits and see which values backward recomputes.</p>
+<p>Sections 1–3 derive the online update, the HBM access count for
+Algorithm 1 and recomputation in backward.</p>
 </div>
 <div class="refentry">
 <p><a href="https://arxiv.org/abs/2307.08691"><strong>FlashAttention-2:
 Faster Attention with Better Parallelism and Work
 Partitioning</strong></a> (Stanford / Dao)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-arxiv-2307-08691">In References &rarr;</a></p>
-<p>Compare the A100 costs of scalar and matrix arithmetic. Trace how
-splitting Q changes the work shared by warps.</p>
+<p>The paper compares scalar and matrix arithmetic on A100 and explains
+how splitting Q changes the work shared by warps.</p>
 </div>
 <div class="refentry">
 <p><a href="https://arxiv.org/abs/2407.08608"><strong>FlashAttention-3:
 Fast and Accurate Attention with Asynchrony and
 Low-precision</strong></a> (Dao-AILab / Colfax / Meta / NVIDIA /
 Princeton / Together AI)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-arxiv-2407-08608">In References &rarr;</a></p>
-<p>Use the H100 SXM5 experiments to separate the gains from pipelining
-and warp specialization. The FP8 tests isolate the effect of the
-Hadamard transform.</p>
+<p>The H100 SXM5 experiments separate the gains from pipelining and warp
+specialization. The FP8 tests isolate the effect of the Hadamard
+transform.</p>
 </div>
 <div class="refentry">
 <p><a href="https://tridao.me/blog/2024/flash3/"><strong>Tri Dao:
 FlashAttention-3 blog post</strong></a> (Tri Dao)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-tridao-me-blog-2024-flash3">In References &rarr;</a></p>
-<p>Follow the Hopper schedule as FP16 forward throughput rises from
-roughly 350 to 660 TFLOP/s.</p>
+<p>The post traces the FP16 forward speedup on Hopper from roughly 350
+to 660 TFLOP/s.</p>
 </div>
 <div class="refentry">
 <p><a href="https://arxiv.org/abs/2603.05451"><strong>FlashAttention-4:
@@ -3945,14 +3954,14 @@ Algorithm and Kernel Pipelining Co-Design for Asymmetric Hardware
 Scaling (arXiv:2603.05451)</strong></a> (Zadouri, Hoehnerbach, Shah,
 Liu, Thakkar, Dao (Princeton / Meta / Colfax Research / NVIDIA / Georgia
 Tech / Together AI))<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-arxiv-2603-05451">In References &rarr;</a></p>
-<p>Compare the Blackwell cycle estimates with our tile calculation. The
-paper develops conditional rescaling for forward and the two-CTA
-exchange for backward.</p>
+<p>The paper gives the Blackwell cycle estimates used in the tile
+calculation and develops conditional rescaling for forward and the
+two-CTA exchange for backward.</p>
 </div>
 <div class="refentry">
 <p><a href="https://tridao.me/blog/2026/flash4/"><strong>Tri Dao:
 FlashAttention-4 blog post</strong></a> (Tri Dao)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-tridao-me-blog-2026-flash4">In References &rarr;</a></p>
-<p>Check the assumptions in the Blackwell cycle model and the cost of
+<p>The post describes the Blackwell cycle model and reports the cost of
 ordering gradient updates.</p>
 </div>
 <div class="refentry">
@@ -3960,17 +3969,17 @@ ordering gradient updates.</p>
 Attention: Hardware-Aligned and Natively Trainable Sparse Attention
 (arXiv:2502.11089)</strong></a> (DeepSeek-AI / Peking University et
 al.)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-arxiv-2502-11089">In References &rarr;</a></p>
-<p>Trace a compressed block through selection and see how the Triton
-kernel reuses KV data across query heads. Compare the selected branch
-with the sliding window.</p>
+<p>The paper describes the compression, selection and sliding-window
+branches of NSA and the Triton kernel’s reuse of KV data across query
+heads.</p>
 </div>
 <div class="refentry">
 <p><a href="https://arxiv.org/abs/2505.13389"><strong>VSA: Faster Video
 Diffusion with Trainable Sparse Attention
 (arXiv:2505.13389)</strong></a><span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-arxiv-2505-13389">In References &rarr;</a></p>
-<p>Follow one video tile from pooling through trainable
+<p>The paper describes mean pooling, trainable
 Top-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
-selection to token-level attention.</p>
+selection and token-level attention for video tiles.</p>
 </div>
 <div class="refentry">
 <p><a
@@ -3984,8 +3993,8 @@ sketch</a>.</p>
 <p><a
 href="https://github.com/Dao-AILab/flash-attention"><strong>Dao-AILab
 flash-attention (GitHub)</strong></a> (Dao-AILab)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-github-com-dao-ailab-flash-attention">In References &rarr;</a></p>
-<p>Check the entry point for your GPU generation and the options for
-deterministic backward.</p>
+<p>The repository includes the entry points for each GPU generation and
+the options for deterministic backward.</p>
 </div>
 </div>
 </section>

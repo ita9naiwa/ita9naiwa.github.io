@@ -14,12 +14,13 @@ class="chapter-title">Scheduling Persistent Megakernels</span></h1>
 <p><em>Distributing tiles with Stream-K and Blackwell Cluster Launch
 Control</em></p>
 <div class="chapterlead">
-<p>You have 160 matrix tiles to compute and room for 148 thread blocks
-on a B300. Give each block a tile. When those finish, 12 tiles remain.
-How do you keep the other 136 blocks busy?</p>
-<p>We’ll try letting a block claim another tile, then splitting the last
-12 tiles into smaller pieces. Once two blocks contribute to the same
-output, we also need a way to tell when both pieces are ready.</p>
+<p>A B300 with one thread block per SM can compute 148 of 160 matrix
+tiles in the first wave. The last 12 tiles leave 136 SMs idle if each
+block computes a whole tile and all tiles take the same time.</p>
+<p>A block that finishes early can claim a pending tile. Splitting the
+last 12 tiles lets more blocks share the work, but then two or more
+blocks contribute to the same output. How does the consumer know when
+all the pieces are ready?</p>
 </div>
 <div class="objectives">
 <p><strong>After this chapter you can</strong></p>
@@ -38,34 +39,32 @@ tasks.</li>
 <div class="callout-title">
 <p><strong>What can we reuse on the next tile?</strong></p>
 </div>
-<p>In the <a href="ch15.html#ch15:routing">routed layer</a>, suppose a CTA
-finishes the only tile of a small expert. A busier expert still needs
-its tenth tile. If the CTA stays alive to take another assignment, it
-can keep its <a href="ch01.html#ch01:memory-hierarchy">registers and shared
-memory</a>. We call such a CTA <strong>persistent</strong>.</p>
-<p>Follow one buffer. A <a href="ch08.html#ch07:tma">TMA copy</a> fills it, a <a
-href="ch04.html#ch03:mbarrier">completion barrier</a> tells the multiply that its
-inputs have arrived, and the multiply starts reading. Only when the
-<strong>last reader</strong> finishes can we <a
-href="ch12.html#ch13:advanced-patterns">reuse the buffer</a>. The <a
-href="ch09.html#ch08:tcgen05">accumulator in Tensor Memory</a> may still hold
+<p>In the <a href="ch15.html#ch15:routing">routed layer</a>, a CTA might process
+the only tile of a small expert, then take the tenth tile of a busier
+one. A CTA that stays resident across assignments is
+<strong>persistent</strong>. It can keep its <a
+href="ch01.html#ch01:memory-hierarchy">registers and shared memory</a> across
+tasks.</p>
+<p>A <a href="ch08.html#ch07:tma">TMA copy</a> fills an input buffer. Its <a
+href="ch04.html#ch03:mbarrier">completion barrier</a> tells the multiply when it
+can start reading. The CTA can <a href="ch12.html#ch13:advanced-patterns">reuse
+the buffer</a> only after the <strong>last reader</strong> finishes. The
+<a href="ch09.html#ch08:tcgen05">accumulator in Tensor Memory</a> may still hold
 partial sums long after both input buffers are free.</p>
-<p>We’ll use a B300 (<code>sm_103a</code>, 148 SMs, 126 MiB L2, 256 KiB
-of TMEM per SM). Passing a partial sum to another CTA costs
-communication. The order of additions also matters for <a
+<p>The B300 used here has 148 SMs, 126 MiB of L2 and 256 KiB of TMEM per
+SM (<code>sm_103a</code>). Passing a partial sum to another CTA requires
+communication, and the order of additions matters for <a
 href="ch05.html#ch11:determinism">reproducibility</a>. In <a
-href="ch14.html#ch12:inference">decode</a> we pay for these handoffs on every
+href="ch14.html#ch12:inference">decode</a>, these handoffs recur for every
 generated token.</p>
 </div>
 <section id="ch16:why-persistent" class="level2">
 <h2>1. Waiting for the last block</h2>
-<p>Suppose all the data needed to compute attention for one token is
-ready. A block is still writing projections for a different token. Can
-attention start?</p>
-<p>With the two kernels launched in order on one stream, the last
-projection block holds up the whole attention grid. Up to 147 other SMs
-can sit idle. Count how often a decoder layer can encounter that wait in
-this example.</p>
+<p>Can attention start as soon as one token’s inputs are ready, while
+another block is still writing projections for a different token?</p>
+<p>In a sequence of kernels on one stream, attention waits for the last
+projection block. Up to 147 other SMs can sit idle. A decoder layer can
+encounter the same wait several times in one pass.</p>
 <pre class="text"><code>1  normalize
 2  project Q, K and V, apply RoPE, update the KV cache
 3  compute split-KV attention
@@ -77,15 +76,14 @@ this example.</p>
 gets fresh registers and shared memory. A value needed across a boundary
 must survive in global memory, though it may still be in L2. A
 <strong>megakernel</strong> runs several of these operations inside one
-launch. Now we can decide how much of the projection must finish before
-a consumer starts reading.</p>
+launch. Its synchronization determines how much of the projection must
+finish before a consumer starts reading.</p>
 <section id="ch16:inter-kernel-bubbles" class="level3">
 <h3>1.1 Separating the tail from the launch gap</h3>
-<p>Follow the last busy SM during the transition from projection to
-attention. While it finishes its projection, the GPU is still running
-the first kernel. Call the stretch with only some SMs busy the
-<strong>tail</strong>. The <strong>gap</strong> starts when that last
-block finishes and ends when attention starts.</p>
+<p>While the last busy SM finishes its projection, the GPU is still
+running the first kernel. The interval at the end of a kernel when only
+some SMs are busy is its <strong>tail</strong>. The <strong>gap</strong>
+starts when that last block finishes and ends when attention starts.</p>
 <p>For a chain of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>L</mi><annotation encoding="application/x-tex">L</annotation></semantics></math>
 serialized kernels, count each gap just before the kernel it delays.
@@ -100,26 +98,26 @@ one step took 4.097 µs with eager launches, 1.351 µs with CUDA Graph
 replay and 1.171 µs with Programmatic Dependent Launch (PDL) in a graph.
 The step <strong>includes the payload operation</strong>. Treating the
 whole 1.351 µs as a gap would count that work again.</p>
-<p>PDL lets the next grid start independent instructions early. In
-<code>step_64k_pdl_kernel</code>, find <code>griddepcontrol.wait</code>.
-The consumer has to pass that wait before it reads its input. After
-issuing its own writes it signals <code>launch_dependents</code>. This
-kernel has no weight prefetch. To start on one ready output chunk while
-other chunks are still being written, we’ll need a <a
-href="#ch16:release-acquire">signal for each chunk</a>.</p>
+<p>PDL can let the next grid start independent instructions early. In
+<code>step_64k_pdl_kernel</code>, the consumer executes
+<code>griddepcontrol.wait</code> before reading its input and signals
+<code>launch_dependents</code> after issuing its writes. The code has no
+weight prefetch. Starting on one ready output chunk while others are
+still being written requires a <a href="#ch16:release-acquire">separate
+readiness signal for each chunk</a>.</p>
 <figure id="ch16-fig01">
 <img src="../figures/ch16-fig01.png"
-alt="Figure 1. Follow the last busy SM in each row. A graph reduces dispatch overhead. In the persistent kernel, a consumer can start on one ready chunk while the producer finishes the others." />
-<figcaption aria-hidden="true"><strong>Figure 1.</strong> Follow the
-last busy SM in each row. A graph reduces dispatch overhead. In the
-persistent kernel, a consumer can start on one ready chunk while the
-producer finishes the others.</figcaption>
+alt="Figure 1. The last busy SM in each row determines when the producer finishes. A graph reduces dispatch overhead. In the persistent kernel, a consumer can start on one ready chunk while the producer finishes the others." />
+<figcaption aria-hidden="true"><strong>Figure 1.</strong> The last busy
+SM in each row determines when the producer finishes. A graph reduces
+dispatch overhead. In the persistent kernel, a consumer can start on one
+ready chunk while the producer finishes the others.</figcaption>
 </figure>
-<p>Try a separate timing budget. Suppose nine kernels do 65 µs of useful
-work in total. Ignore tails and <em>assume</em> a gap of 4.1 µs before
-each kernel. The total is
+<p>For a separate calculation, suppose nine kernels do 65 µs of useful
+work altogether. Ignore tails and <em>assume</em> a gap of 4.1 µs before
+each kernel. That gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>65</mn><mo>+</mo><mn>9</mn><mo>×</mo><mn>4.1</mn><mo>=</mo><mn>101.9</mn></mrow><annotation encoding="application/x-tex">65+9\times4.1=101.9</annotation></semantics></math>
-µs. Reduce the gap to 1.35 µs and we get 77.15 µs.</p>
+µs. Reducing the gap to 1.35 µs brings the estimate to 77.15 µs.</p>
 <p>A persistent kernel with six exposed handoffs of 0.15 µs each would
 take
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>65</mn><mo>+</mo><mn>6</mn><mo>×</mo><mn>0.15</mn><mo>=</mo><mn>65.9</mn></mrow><annotation encoding="application/x-tex">65+6\times0.15=65.9</annotation></semantics></math>
@@ -130,21 +128,21 @@ than that, the graph wins.</p>
 </section>
 <section id="ch16:three-way-dilemma" class="level3">
 <h3>1.2 Who assigns the next tile?</h3>
-<p>Number the 160 tiles from 0 to 159. For this trace, start tiles 0
-through 147 first, one CTA per SM. Suppose the worker on tile 0 runs
-long while the one on tile 12 finishes early. Watch what happens to tile
-148.</p>
+<p>Of the 160 tiles numbered 0 through 159, suppose tiles 0 through 147
+start first, one CTA per SM. Tile 0 runs long and tile 12 finishes
+early. Which worker gets tile 148?</p>
 <ul>
-<li><strong>One CTA per tile.</strong> Launch 160 CTAs. When tile 12
-finishes, the hardware can start another pending block, possibly tile
-148. Every block initializes its own barriers. At each exit the
-scheduler can also offer the slot to a higher-priority grid.</li>
-<li><strong>Static persistence.</strong> Launch 148 CTAs and initialize
-each once. Worker
+<li><strong>One CTA per tile.</strong> With 160 CTAs in the grid, the
+hardware can start another pending block when tile 12 finishes, possibly
+the block for tile 148. Every block initializes its own barriers. At
+each exit the scheduler can also offer the slot to a higher-priority
+grid.</li>
+<li><strong>Static persistence.</strong> Each of 148 CTAs initializes
+its barriers once. Worker
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>i</mi><annotation encoding="application/x-tex">i</annotation></semantics></math>
 takes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>i</mi><mo>,</mo><mi>i</mi><mo>+</mo><mn>148</mn><mo>,</mo><mi>i</mi><mo>+</mo><mn>296</mn><mo>,</mo><mi>…</mi></mrow><annotation encoding="application/x-tex">i,i+148,i+296,\ldots</annotation></semantics></math>
-while the index is below
+while the index is below the tile count
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>T</mi><annotation encoding="application/x-tex">T</annotation></semantics></math>.
 Tile 148 must wait for worker 0. Worker 12’s next index is 160, outside
 the grid, so it retires.</li>
@@ -158,29 +156,29 @@ workers keep drawing tiles.</li>
 </section>
 <section id="ch16:clc" class="level2">
 <h2>2. Blackwell Cluster Launch Control</h2>
-<p>We’d like worker 12 to reuse its barriers and the hardware scheduler
-to keep control of pending launches. Blackwell (<code>sm_100a</code> or
-<code>sm_103a</code>) offers <strong>Cluster Launch Control
-(CLC)</strong>. The worker asks the scheduler to cancel a launch that
-hasn’t started. A successful cancellation transfers responsibility for
-the work to the requester.</p>
+<p>With <strong>Cluster Launch Control (CLC)</strong> on Blackwell
+(<code>sm_100a</code> or <code>sm_103a</code>), worker 12 can reuse its
+barriers while the hardware scheduler retains control of pending
+launches. The worker asks the scheduler to cancel a launch that hasn’t
+started. If the request succeeds, worker 12 takes over the tile.</p>
 <section id="ch16:clc-model" class="level3">
 <h3>2.1 Taking over a cluster that has yet to launch</h3>
-<p>Start with one CTA per cluster and launch the full logical grid of
-160. The first time through its loop, worker 12 gets tile 12 from
-<code>block_idx()</code>. One elected thread in CTA 0 of the cluster
-issues <code>clusterlaunchcontrol.try_cancel</code>. The hardware sends
-a 16-byte response asynchronously.</p>
-<p>Suppose the response reports a successful cancellation of tile 148.
-The original launch for tile 148 will never start. Check worker 12’s
-indices now.</p>
+<p>With one CTA per cluster, the full logical grid contains 160 CTAs.
+Worker 12 starts with tile 12 from <code>block_idx()</code>. One elected
+thread in CTA 0 of the cluster issues
+<code>clusterlaunchcontrol.try_cancel</code>. The hardware returns a
+16-byte response asynchronously.</p>
+<p>If the request cancels the launch for tile 148, the original block
+for that tile will never start. Worker 12 takes over tile 148 but keeps
+its original block index.</p>
 <pre class="text"><code>                          first pass     next pass
 block_idx().x                 12            12
 tile to compute               12           148
 source of tile index       block_idx     response</code></pre>
-<p>Rereading <code>block_idx()</code> would repeat tile 12. Follow the
-response instead and keep the resources initialized on the first pass.
-The worker can ask again after a success.</p>
+<p>Rereading <code>block_idx()</code> would repeat tile 12. The worker
+uses the coordinates in the response for its next pass, keeping the
+resources it initialized on the first pass. It can ask again after a
+success.</p>
 <p>On failure, finish outstanding work and exit. The queue may be empty
 or the scheduler may want a slot for another grid. The response doesn’t
 distinguish the two. With multiple CTAs per cluster, all peers must
@@ -204,16 +202,17 @@ sends the request. In <code>exp1_schedulers.log</code>,
 <code>UGETNEXTWORKID.BROADCAST [UR4], [UR5]</code>. The hardware
 delivers a copy to both CTAs.</p>
 <p>In this SM103 build the four response words load into <code>R4</code>
-through <code>R7</code>. Start with <strong>bit 0 of
-<code>R6</code></strong>. If it’s clear, stop. If it’s set,
-<code>R4</code> gives the first CTA’s
+through <code>R7</code>. A clear <strong>bit 0 of
+<code>R6</code></strong> indicates failure. Only if the bit is set can
+the CTA read the first CTA’s
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>x</mi><annotation encoding="application/x-tex">x</annotation></semantics></math>
-coordinate and the two halves of <code>R5</code> give
+coordinate from <code>R4</code> and its
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>y</mi><annotation encoding="application/x-tex">y</annotation></semantics></math>
 and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>z</mi><annotation encoding="application/x-tex">z</annotation></semantics></math>.
-Use the query instructions in application code. These register names and
-bit positions describe this particular disassembly.</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>z</mi><annotation encoding="application/x-tex">z</annotation></semantics></math>
+coordinates from the two halves of <code>R5</code>. Use the query
+instructions in application code. These register names and bit positions
+describe this particular disassembly.</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">first_x</mtext><mo>,</mo><mspace width="0.222em"></mspace><mtext mathvariant="normal">first_y</mtext><mo>,</mo><mspace width="0.222em"></mspace><mtext mathvariant="normal">first_z</mtext><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo minsize="120%" maxsize="120%" stretchy="true" form="prefix">(</mo><msub><mi>R</mi><mn>4</mn></msub><mo>,</mo><mspace width="0.222em"></mspace><msub><mi>R</mi><mn>5</mn></msub><mo>&amp;</mo><mtext mathvariant="monospace">𝟶𝚡𝚏𝚏𝚏𝚏</mtext><mo>,</mo><mspace width="0.222em"></mspace><mo stretchy="false" form="prefix">(</mo><msub><mi>R</mi><mn>5</mn></msub><mo>≫</mo><mn>16</mn><mo stretchy="false" form="postfix">)</mo><mo>&amp;</mo><mtext mathvariant="monospace">𝟶𝚡𝚏𝚏𝚏𝚏</mtext><mo minsize="120%" maxsize="120%" stretchy="true" form="postfix">)</mo><mi>.</mi></mrow><annotation encoding="application/x-tex">\begin{equation}
 (\text{first\_x},\ \text{first\_y},\ \text{first\_z}) = \big(R_{4},\ R_{5} \mathbin{\&amp;} \texttt{0xffff},\ (R_{5} \gg 16) \mathbin{\&amp;} \texttt{0xffff}\big).
 \end{equation}</annotation></semantics></math></p>
@@ -231,15 +230,15 @@ adds
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>r</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow><mo>,</mo><mo stretchy="false" form="prefix">⌊</mo><mi>r</mi><mi>/</mi><mn>2</mn><mo stretchy="false" form="postfix">⌋</mo><mo>,</mo><mn>0</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(r\bmod2,\lfloor r/2\rfloor,0)</annotation></semantics></math>.
 Rank 2 therefore moves one tile along
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>y</mi><annotation encoding="application/x-tex">y</annotation></semantics></math>.</p>
-<p>The CuTe DSL 4.9.0 example below uses just two CTAs along
+<p>The CuTe DSL 4.9.0 example below uses two CTAs along
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>x</mi><annotation encoding="application/x-tex">x</annotation></semantics></math>.
-Trace rank 1. It arms its barrier and waits for the multicast from rank
-0. If <code>clc_response</code> succeeds with <code>m_idx=148</code>,
-rank 1 takes tile 149.</p>
-<p>Before the next response can overwrite this one, each reader must
-finish its generic load. Find the <a href="ch04.html#ch03:proxy">proxy fence</a>
-after <code>clc_response</code>, followed by the cluster
-synchronization. A pipelined version signals the slot’s empty barrier
+Rank 1 arms its barrier and waits for the multicast requested by rank 0.
+If <code>clc_response</code> succeeds with <code>m_idx=148</code>, rank
+1 takes tile 149.</p>
+<p>Each reader must finish its generic load before the next asynchronous
+write to the response slot. A <a href="ch04.html#ch03:proxy">proxy fence</a>
+follows <code>clc_response</code>, then the cluster synchronizes before
+reusing the slot. A pipelined version signals the slot’s empty barrier
 only after the fence. This loop processed 592 tiles in 39.55 µs with
 zero maximum error (<code>ch16_cute_companions_b300.log</code>).</p>
 <div class="code-block">
@@ -267,9 +266,9 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb561-1"><a 
 <span id="cb561-17"><a href="#cb561-17" aria-hidden="true" tabindex="-1"></a>cur_tile <span class="op">=</span> m_idx <span class="op">+</span> cta_rank</span>
 <span id="cb561-18"><a href="#cb561-18" aria-hidden="true" tabindex="-1"></a>keep_going <span class="op">=</span> is_valid</span></code></pre></div>
 </div>
-<p>In the PTX below, imagine <code>p_ok</code> is false. The third
-instruction must be skipped even if the caller plans to discard
-<code>nx</code>. The coordinate query itself needs the predicate.</p>
+<p>If <code>p_ok</code> is false, the third PTX instruction must be
+skipped even if the caller discards <code>nx</code>. The coordinate
+query itself needs the predicate.</p>
 <div class="code-block">
 <div class="code-title">
 <p>PTX predicate guard underlying CLC query_cancel (PTX ISA 9.5 UB Rule
@@ -304,10 +303,10 @@ logical
 for rank 2 and then for its three peers.</p>
 </div>
 <details class="solution"><summary>Solution</summary>
-<p>Bit 0 of <code>R6</code> is set. We can read
-<code>R4 = 0x0000001c</code> as
+<p>Bit 0 of <code>R6</code> is set, so the coordinates are valid.
+<code>R4 = 0x0000001c</code> gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>x</mi><mo>=</mo><mn>28</mn></mrow><annotation encoding="application/x-tex">x=28</annotation></semantics></math>.
-Split <code>R5 = 0x0003000a</code> in half. The low half
+In <code>R5 = 0x0003000a</code>, the low half
 (<code>R5 &amp; 0xffff</code>) gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>y</mi><mo>=</mo><mn>10</mn></mrow><annotation encoding="application/x-tex">y=10</annotation></semantics></math>
 and the high half (<code>R5 &gt;&gt; 16</code>) gives
@@ -336,16 +335,16 @@ three while its load warp is still busy. Two other SMs finish a moment
 later. The tiles haven’t even been loaded, yet neither SM can take one.
 CUTLASS can throttle the fetch pipeline to limit these outstanding
 claims.</p>
-<p>In the <a href="ch12.html#ch13:advanced-patterns">CuTe example</a>, find
-<code>num_stages=1</code>. There’s one response slot. Warp 0 acquires
-it, <code>ClcDynamicPersistentTileScheduler</code> requests work, and
-the consumers read the response and release the slot. The scheduler
-handles the proxy fence.</p>
-<p>To reconstruct a tile’s history, read <code>g_sm[tile_id]</code> for
-the SM and <code>g_steal[tile_id]</code> for the loop iteration. A zero
-means the CTA’s initial tile. Compare durations <code>t1 - t0</code>
-from <code>clock64()</code>. Raw timestamps from different SMs may have
-different origins.</p>
+<p>In the <a href="ch12.html#ch13:advanced-patterns">CuTe example</a>,
+<code>num_stages=1</code> provides a single response slot. Warp 0
+acquires it, <code>ClcDynamicPersistentTileScheduler</code> requests
+work, and the consumers read the response and release the slot. The
+scheduler handles the proxy fence.</p>
+<p>For each tile, <code>g_sm[tile_id]</code> records the SM and
+<code>g_steal[tile_id]</code> the loop iteration. Iteration zero
+identifies the CTA’s initial tile. Durations <code>t1 - t0</code> from
+<code>clock64()</code> are comparable across SMs even when their raw
+timestamps have different origins.</p>
 <div class="code-block">
 <div class="code-title">
 <p>CuTe Python CLC dynamic persistent scheduler with
@@ -408,10 +407,9 @@ assignments. The other
 came through CLC. Short tiles took a median 3,133 cycles and stragglers
 36,899 (<code>arch.clock64()</code>). That leaves time for a worker to
 take several short tiles while a neighbor finishes one long tile.</p>
-<p>Check the visit counts before the time. Every tile ran once and the
-maximum output difference was zero. Median time fell from 78.14 µs in
-the static persistent CuTe Python kernel to <strong>55.42 µs</strong>
-with CLC (1.41×). See
+<p>Every tile ran once and the maximum output difference was zero.
+Median time fell from 78.14 µs in the static persistent CuTe Python
+kernel to <strong>55.42 µs</strong> with CLC (1.41×). See
 <code>labs/ch16/logs/ch16_clc_scheduler_cute_b300.log</code>.</p>
 <div id="ch16:practice-4" class="practice quickdrill">
 <div class="practice-title">
@@ -439,14 +437,13 @@ and the release signal. Otherwise an asynchronous response can overwrite
 </section>
 <section id="ch16:stream-k" class="level2">
 <h2>3. Splitting the last tile with Stream-K</h2>
-<p>Give each of 148 workers one tile and leave a single extra tile in
-the queue. Suppose every tile takes the same time. When the first 148
-finish together, CLC can let any one of them claim the last tile. The
-other 147 still sit idle. To shorten the wait we have to look
-<strong>inside</strong> that tile.</p>
+<p>With 149 equal tiles and 148 workers, one tile remains in the queue
+when the first 148 finish together. CLC lets any one worker claim that
+tile. The other 147 still sit idle. Shortening the wait requires
+dividing the work within a tile.</p>
 <section id="ch16:wave-quantization" class="level3">
 <h3>3.1 Why the last wave matters</h3>
-<p>Return to the opening 160 tiles. The first 148 fill one <a
+<p>For 160 tiles, the first 148 fill one <a
 href="ch01.html#ch01:occupancy">wave</a>. In the second wave, 12 workers run and
 136 wait. The two waves together use
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>160</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>2</mn><mo>×</mo><mn>148</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>54.05</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">160/(2\times148)=54.05\%</annotation></semantics></math>
@@ -462,66 +459,67 @@ the whole-tile utilization bound.</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>η</mi><mtext mathvariant="normal">whole</mtext></msub><mo stretchy="false" form="prefix">(</mo><mi>T</mi><mo>,</mo><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mfrac><mi>T</mi><mrow><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><mspace width="0.167em"></mspace><mo stretchy="false" form="prefix">⌈</mo><mi>T</mi><mi>/</mi><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><mo stretchy="false" form="postfix">⌉</mo></mrow></mfrac><mi>.</mi></mrow><annotation encoding="application/x-tex">\begin{equation}
 \eta_{\text{whole}}(T, N_{\text{SM}}) = \frac{T}{N_{\text{SM}}\,\lceil T / N_{\text{SM}} \rceil}.
 \end{equation}</annotation></semantics></math></p>
-<p>Try 308 tiles. Again 12 reach the last wave, but we had two full
-waves first. The same 136 empty slots now cost us a smaller share of the
-run. Utilization rises to
+<p>With 308 tiles, the same 12 reach the last wave after two full waves.
+The 136 empty slots account for a smaller share of the run, so
+utilization rises to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>308</mn><mi>/</mi><mn>444</mn><mo>=</mo><mn>69.37</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">308/444=69.37\%</annotation></semantics></math>.</p>
 </section>
 <section id="ch16:stream-k-clc" class="level3">
 <h3>3.2 Sharing the reduction work</h3>
-<p>Suppose each output tile needs 128 steps along
+<p>In the 160-tile case, suppose each output tile needs 128 steps along
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>.
-Let the first 148 tiles finish as before. Write the remaining 12 tiles’
-steps in one long row, starting at step 0 of tile 148. We have
+Once the first 148 tiles finish, the remaining 12 contain
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>12</mn><mo>×</mo><mn>128</mn><mo>=</mo><mn>1</mn><mo>,</mo><mn>536</mn></mrow><annotation encoding="application/x-tex">12\times128=1{,}536</annotation></semantics></math>
-steps. Ten per worker account for 1,480, with 56 left over. Give the
-first 56 workers eleven steps each and the other 92 ten each.</p>
-<p>Find worker 11’s interval. Eleven workers before it have taken
+steps, starting at step 0 of tile 148. Ten steps per worker account for
+1,480, with 56 left over. The first 56 workers therefore get eleven
+steps each and the other 92 get ten each.</p>
+<p>By the time worker 11’s interval begins, the preceding workers have
+taken
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>11</mn><mo>×</mo><mn>11</mn><mo>=</mo><mn>121</mn></mrow><annotation encoding="application/x-tex">11\times11=121</annotation></semantics></math>
 steps. That leaves just seven steps in tile 148.</p>
 <pre class="text"><code>                     tile 148             tile 149
 worker 10            110 ... 120
 worker 11            121 ... 127           0 ...  3
 worker 12                                  4 ... 14</code></pre>
-<p>Worker 11 finishes one tile and starts another. The busiest worker
-now does
+<p>Worker 11 finishes tile 148 and takes the first four steps of tile
+149. The busiest worker does
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>+</mo><mn>11</mn><mo>=</mo><mn>139</mn></mrow><annotation encoding="application/x-tex">128+11=139</annotation></semantics></math>
 steps across the two waves. Keeping tiles whole would give some workers
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>+</mo><mn>128</mn><mo>=</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">128+128=256</annotation></semantics></math>.</p>
-<p>This is a two-phase version of <strong>Stream-K</strong>. First
-complete
+<p>This two-phase version of <strong>Stream-K</strong> first completes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mi>T</mi><mi>/</mi><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">\lfloor T/N_{\text{SM}}\rfloor</annotation></semantics></math>
-whole waves. Lay the
+whole waves. It then lays the
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
 iterations of the remaining
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub></mrow></mrow><annotation encoding="application/x-tex">T\bmod N_{\text{SM}}</annotation></semantics></math>
-tiles end to end. Give each worker a contiguous interval. The longest
-interval adds the second term below. Assume equal step times and leave
-out synchronization and partial-sum traffic for now.</p>
+tiles end to end and assigns each worker a contiguous interval. The
+first term below counts the work each worker did in full waves. The
+second counts the longest remaining interval. The estimate assumes equal
+step times and ignores partial-sum traffic and synchronization.</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msubsup><mi>K</mi><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mtext mathvariant="normal">SK</mtext></msubsup><mo>=</mo><mrow><mo stretchy="true" form="prefix">⌊</mo><mfrac><mi>T</mi><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub></mfrac><mo stretchy="true" form="postfix">⌋</mo></mrow><msub><mi>K</mi><mtext mathvariant="normal">iters</mtext></msub><mo>+</mo><mrow><mo stretchy="true" form="prefix">⌈</mo><mfrac><mrow><mo stretchy="false" form="prefix">(</mo><mi>T</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub></mrow><mo stretchy="false" form="postfix">)</mo><mspace width="0.167em"></mspace><msub><mi>K</mi><mtext mathvariant="normal">iters</mtext></msub></mrow><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub></mfrac><mo stretchy="true" form="postfix">⌉</mo></mrow><mo>,</mo><mspace width="2.0em"></mspace><msub><mtext mathvariant="normal">Speedup</mtext><mtext mathvariant="normal">ideal</mtext></msub><mo>=</mo><mfrac><mrow><mo stretchy="false" form="prefix">⌈</mo><mi>T</mi><mi>/</mi><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><mo stretchy="false" form="postfix">⌉</mo><msub><mi>K</mi><mtext mathvariant="normal">iters</mtext></msub></mrow><msubsup><mi>K</mi><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mtext mathvariant="normal">SK</mtext></msubsup></mfrac><mi>.</mi></mrow><annotation encoding="application/x-tex">\begin{equation}
 K_{\max}^{\text{SK}} = \left\lfloor \frac{T}{N_{\text{SM}}} \right\rfloor K_{\text{iters}} + \left\lceil \frac{(T \bmod N_{\text{SM}})\,K_{\text{iters}}}{N_{\text{SM}}} \right\rceil, \qquad
 \text{Speedup}_{\text{ideal}} = \frac{\lceil T / N_{\text{SM}} \rceil K_{\text{iters}}}{K_{\max}^{\text{SK}}}.
 \end{equation}</annotation></semantics></math></p>
 <p>Can worker 11 write the result for tile 148? Its seven steps produced
-only part of each dot product. Workers 0 through 10 hold the rest. Give
-each of them a separate FP32 workspace slot and have them signal
+only part of each dot product. Workers 0 through 10 hold the rest. Each
+writes its partial to a separate FP32 workspace slot and signals
 completion with a GPU-scope release. As owner of the last slice, worker
 11 waits with acquire semantics, adds the partials in a fixed slice
 order and rounds to BF16. This gives <a
 href="ch05.html#ch11:determinism">repeatable rounding</a> for the same partition.
 An unsplit dot product can round differently.</p>
-<p>Before it waits, worker 11 can already help the owner of <strong>tile
-149</strong>. Publish the partial for steps 0 through 3 of that tile
-first. Otherwise a delay in tile 148 can spread to tile 149 and every
-owner after it. Whenever a worker crosses from tile
+<p>Worker 11 also holds a partial for steps 0 through 3 of <strong>tile
+149</strong>. If it waits for tile 148 before publishing that partial,
+the delay can spread to tile 149 and every owner after it. A worker that
+crosses from tile
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>s</mi><annotation encoding="application/x-tex">s</annotation></semantics></math>
 into
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>s</mi><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">s+1</annotation></semantics></math>,
-publish the partial for
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>s</mi><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">s+1</annotation></semantics></math>
+should publish the partial for
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>s</mi><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">s+1</annotation></semantics></math>
 before waiting for
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>s</mi><annotation encoding="application/x-tex">s</annotation></semantics></math>.
-Also check that the contributing blocks can <a
+The contributing blocks must also be able to <a
 href="#ch16:co-residency">run together</a>.</p>
 <figure id="c16-wave" class="visual">
 <img src="../figures/c16-wave.png"
@@ -567,12 +565,12 @@ and 92 do 138. Utilization rises to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>20</mn><mo>,</mo><mn>480</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>148</mn><mo>×</mo><mn>139</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>99.55</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">20{,}480/(148\times139)=99.55\%</annotation></semantics></math>.
 Before combining partials, the ideal speedup is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mi>/</mi><mn>139</mn><mo>=</mo><mn>1.84</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">256/139=1.84\times</annotation></semantics></math>.</p>
-<p><strong>Now take 592 tiles and delay 28 workers for two tile
-times.</strong> Under static assignment, each worker gets four tiles.
-The late workers finish at time six. With CLC the 120 available workers
-can finish 240 tiles by time two. At that point all 148 workers can
-help. The remaining 352 tiles take three whole waves, bringing the
-finish to time five.</p>
+<p><strong>With 592 tiles and 28 workers delayed for two tile
+times</strong>, static assignment gives each worker four tiles. The late
+workers finish at time six. With CLC the 120 available workers can
+finish 240 tiles by time two. At that point all 148 workers can help.
+The remaining 352 tiles take three whole waves, bringing the finish to
+time five.</p>
 <p>If we can also repartition those 352 tiles at time two, the longest
 share is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌈</mo><mn>352</mn><mo>×</mo><mn>128</mn><mi>/</mi><mn>148</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mn>305</mn></mrow><annotation encoding="application/x-tex">\lceil352\times128/148\rceil=305</annotation></semantics></math>
@@ -596,8 +594,8 @@ what speedup does that predict before combining partial sums?</p>
 <details class="solution"><summary>Solution</summary>
 <p>In <a href="ch01.html#ch01:waves-and-the-tail-effect">Chapter 1</a> two CTAs
 per SM gave us 296 slots. Here a wave holds just 148. At 149 tiles, one
-worker takes 128 steps if we keep tiles whole. Split the last tile into
-64 steps and give them to 64 different workers. The longest job is now
+worker takes 128 steps if we keep tiles whole. Sharing the 64 steps of
+the last tile among 64 different workers reduces the longest job to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>64</mn><mo>+</mo><mn>1</mn><mo>=</mo><mn>65</mn></mrow><annotation encoding="application/x-tex">64+1=65</annotation></semantics></math>
 steps.</p>
 <p>For 222 tiles, the last 74 contain
@@ -669,25 +667,23 @@ style="text-align: right;"><math display="inline" xmlns="http://www.w3.org/1998/
 </tbody>
 </table>
 </div>
-<p>Compare the rows for 148 and 149. The first has nothing to gain. The
-second can save nearly a full wave, but someone has to combine up to 64
-partial sums for a single tile. See
-<code>p1_wave_quantization_sweep</code>.</p>
+<p>At 148 tiles, splitting saves nothing. At 149 it can save nearly a
+full wave, but the last tile’s owner has to combine up to 64 partial
+sums. See <code>p1_wave_quantization_sweep</code>.</p>
 </details>
 </section>
 </section>
 <section id="ch16:cross-cta-sync" class="level2">
 <h2>4. Publishing data to another block</h2>
-<p>Worker 11 checks the flag from worker 0 and sees “ready.” Can it now
-read worker 0’s partial sum? We need two guarantees. Worker 0 must get a
-chance to run. And once worker 11 sees the flag, it must see the data
-that went with it. Even if the whole workspace fits in the B300’s 126
-MiB L2, the cache gives us neither guarantee.</p>
+<p>Can worker 11 safely wait for worker 0’s partial sum? Worker 0 must
+get a chance to run, and once worker 11 sees the ready flag, it must see
+the data that went with it. Even if the whole workspace fits in the
+B300’s 126 MiB L2, the cache gives neither guarantee.</p>
 <section id="ch16:co-residency" class="level3">
 <h3>4.1 When a grid barrier can deadlock</h3>
-<p>Try a barrier with 149 participants and 148 resident slots. Each CTA
-arrives and spins until the counter reaches 149. Watch the last free
-slot disappear.</p>
+<p>A grid barrier with 149 participants needs 149 arrivals. If each CTA
+spins until the counter reaches 149, the first 148 arrivals occupy all
+148 resident slots.</p>
 <pre class="text"><code>arrivals     waiting CTAs    free slots    CTAs yet to start
   147             147              1                2
   148             148              0                1</code></pre>
@@ -720,8 +716,8 @@ synchronization use a supported cooperative launch, such as
 check launch support and resource limits for the device and capture
 mode.</p>
 <p>Even two resident CTAs can deadlock if each waits for the other’s
-signal before sending its own. Trace both the dependencies and the
-arrivals. Does any branch skip a required arrival?</p>
+signal before sending its own. A branch that skips a required arrival
+can also leave a CTA waiting indefinitely.</p>
 <div id="ch16:practice-9" class="practice quickdrill">
 <div class="practice-title">
 <p><strong>Quick Drill 4 · ★★★</strong> Can the producer start?</p>
@@ -767,14 +763,13 @@ a particular execution order.</p>
 </section>
 <section id="ch16:sense-barrier" class="level3">
 <h3>4.2 A reusable grid barrier in one word</h3>
-<p>Once all participants can run together, we need to reuse the barrier
-on the next iteration. Suppose CTA 0 sees the count reach 148 and
-immediately adds one for the next iteration. A slower reader waiting for
-exactly 148 could miss it.</p>
+<p>A reusable barrier must distinguish successive iterations. If CTA 0
+sees the count reach 148 and immediately adds one for the next
+iteration, a slower reader waiting for exactly 148 could miss it.</p>
 <p>The FlashInfer barrier keeps a <strong>phase bit</strong> and a count
-in one 32-bit global word, initially zero. Wait for the high bit to
-change. A few early arrivals in the next phase can change the low bits
-without hiding the previous completion.</p>
+in one 32-bit global word, initially zero. Each CTA waits for the high
+bit to change. A few early arrivals in the next phase can change the low
+bits without hiding the previous completion.</p>
 <p>How can the last arrival flip that bit without checking whether it’s
 last? With one CTA on each of 148 SMs, give 147 CTAs an increment of one
 and CTA 0 the remaining
@@ -784,8 +779,8 @@ The increments for a complete round add up to exactly
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi mathvariant="normal">Δ</mi><mn>0</mn></msub><mo>+</mo><munderover><mo>∑</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mrow><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><mo>−</mo><mn>1</mn></mrow></munderover><msub><mi mathvariant="normal">Δ</mi><mi>i</mi></msub><mo>=</mo><mo minsize="120%" maxsize="120%" stretchy="true" form="prefix">(</mo><msup><mn>2</mn><mn>31</mn></msup><mo>−</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mo minsize="120%" maxsize="120%" stretchy="true" form="postfix">)</mo><mo>+</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>N</mi><mtext mathvariant="normal">SM</mtext></msub><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><msup><mn>2</mn><mn>31</mn></msup><mo>≡</mo><mtext mathvariant="monospace">𝟶𝚡𝟾𝟶𝟶𝟶𝟶𝟶𝟶𝟶𝚞</mtext><mrow><mspace width="0.222em"></mspace><mo stretchy="false" form="prefix">(</mo><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><msup><mn>2</mn><mn>32</mn></msup><mo stretchy="false" form="postfix">)</mo></mrow><mi>.</mi></mrow><annotation encoding="application/x-tex">\begin{equation}
 \Delta_0 + \sum_{i=1}^{N_{\text{SM}}-1} \Delta_i = \big(2^{31} - (N_{\text{SM}} - 1)\big) + (N_{\text{SM}} - 1) = 2^{31} \equiv \texttt{0x80000000u} \pmod{2^{32}}.
 \end{equation}</annotation></semantics></math></p>
-<p>Start each epoch with the low 31 bits clear. Because every increment
-is positive, omit even one and the total falls short of
+<p>Each epoch starts with the low 31 bits clear. Since every increment
+is positive, any incomplete set of arrivals adds up to less than
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>31</mn></msup><annotation encoding="application/x-tex">2^{31}</annotation></semantics></math>.
 Only the final arrival can change the phase. It also clears the low
 bits. If the phase started at one, unsigned addition wraps modulo
@@ -809,14 +804,14 @@ the phase and clearing the low 31 bits.</figcaption>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi mathvariant="normal">Δ</mi><mrow><mi>i</mi><mo>&gt;</mo><mn>0</mn></mrow></msub><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">\Delta_{i &gt; 0} = 1</annotation></semantics></math>.</p>
 <ul>
-<li><strong>Epoch 0.</strong> Let CTA 0 arrive first. After 146 more
+<li><strong>Epoch 0.</strong> CTA 0 arrives first. After 146 more
 arrivals the word is <code>0x7FFFFFFF</code>. The last follower adds
 one, giving <code>0x80000000</code>.</li>
-<li><strong>Epoch 1.</strong> Now let CTA 0 arrive last. The 147
-followers leave <code>0x80000093</code>. Adding <code>0x7FFFFF6D</code>
-wraps the word to <code>0x00000000</code>. If CTA 0 had arrived earlier,
-the last follower would have seen <code>0xFFFFFFFF</code> and reached
-the same zero by adding one.</li>
+<li><strong>Epoch 1.</strong> CTA 0 arrives last. The 147 followers
+leave <code>0x80000093</code>. Adding <code>0x7FFFFF6D</code> wraps the
+word to <code>0x00000000</code>. If CTA 0 had arrived earlier, the last
+follower would have seen <code>0xFFFFFFFF</code> and reached the same
+zero by adding one.</li>
 </ul>
 <p>In <code>exp2_cross_cta_sync.log</code>, 1,000 iterations with
 <code>nanosleep.u32 20</code> ended at zero and took 1,348.9 ns per
@@ -839,18 +834,18 @@ For each size, put CTA 0 first in one trace and last in the other. Why
 can the phase bit never flip early?</p>
 </div>
 <details class="solution"><summary>Solution</summary>
-<p>With <strong>four CTAs</strong>, watch how the word reaches
-<code>0x80000000</code> in epoch 0.</p>
+<p>With <strong>four CTAs</strong>, either arrival order leaves
+<code>0x80000000</code> at the end of epoch 0.</p>
 <ul>
 <li><strong>CTA 0 first.</strong> The word goes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="monospace">𝟶𝚡𝟶𝟶𝟶𝟶𝟶𝟶𝟶𝟶</mtext><mo>→</mo><mtext mathvariant="monospace">𝟶𝚡𝟽𝙵𝙵𝙵𝙵𝙵𝙵𝙳</mtext><mo>→</mo><mtext mathvariant="monospace">𝟶𝚡𝟽𝙵𝙵𝙵𝙵𝙵𝙵𝙴</mtext><mo>→</mo><mtext mathvariant="monospace">𝟶𝚡𝟽𝙵𝙵𝙵𝙵𝙵𝙵𝙵</mtext><mo>→</mo><mtext mathvariant="monospace">𝟶𝚡𝟾𝟶𝟶𝟶𝟶𝟶𝟶𝟶</mtext></mrow><annotation encoding="application/x-tex">\texttt{0x00000000} \to \texttt{0x7FFFFFFD} \to \texttt{0x7FFFFFFE} \to \texttt{0x7FFFFFFF} \to \texttt{0x80000000}</annotation></semantics></math>.</li>
 <li><strong>CTA 0 last.</strong> The word goes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="monospace">𝟶𝚡𝟶𝟶𝟶𝟶𝟶𝟶𝟶𝟶</mtext><mo>→</mo><mtext mathvariant="monospace">𝟶𝚡𝟶𝟶𝟶𝟶𝟶𝟶𝟶𝟷</mtext><mo>→</mo><mtext mathvariant="monospace">𝟶𝚡𝟶𝟶𝟶𝟶𝟶𝟶𝟶𝟸</mtext><mo>→</mo><mtext mathvariant="monospace">𝟶𝚡𝟶𝟶𝟶𝟶𝟶𝟶𝟶𝟹</mtext><mo>→</mo><mtext mathvariant="monospace">𝟶𝚡𝟾𝟶𝟶𝟶𝟶𝟶𝟶𝟶</mtext></mrow><annotation encoding="application/x-tex">\texttt{0x00000000} \to \texttt{0x00000001} \to \texttt{0x00000002} \to \texttt{0x00000003} \to \texttt{0x80000000}</annotation></semantics></math>.</li>
 </ul>
-<p>With <strong>148 CTAs</strong>, put CTA 0 first and the word jumps to
-<code>0x7FFFFF6D</code>. The next 146 arrivals bring it to
-<code>0x7FFFFFFF</code>. One more gives <code>0x80000000</code>. Put CTA
-0 last and the other 147 arrivals bring the word to
+<p>With <strong>148 CTAs</strong>, an initial arrival by CTA 0 sets the
+word to <code>0x7FFFFF6D</code>. The next 146 arrivals bring it to
+<code>0x7FFFFFFF</code>. One more gives <code>0x80000000</code>. If CTA
+0 arrives last, the other 147 arrivals bring the word to
 <code>0x00000093</code>. Adding <code>0x7FFFFF6D</code> gives the same
 <code>0x80000000</code>.</p>
 <p>In epoch 1, invert bit 31 of every value above. For instance, with
@@ -866,9 +861,9 @@ so skipping even one leaves the sum too small to flip the phase. See
 <section id="ch16:release-acquire" class="level3">
 <h3>4.3 Publishing one chunk at a time</h3>
 <p>A grid barrier would make worker 11 wait for every tile. For tile
-148, it needs only the eleven partials from workers 0 through 10. Let
-each writer increment a counter after storing its partial. What could go
-wrong if the counter reaches 11?</p>
+148, it needs only the eleven partials from workers 0 through 10. If
+each writer increments a counter after storing its partial, is it safe
+to read the partials as soon as the counter reaches 11?</p>
 <p>An atomic increment prevents two writers from losing an update. With
 relaxed ordering, a reader on another SM can still see the new count and
 an <strong>old partial</strong>. In
@@ -880,8 +875,8 @@ checks 32 lanes for 100,000 iterations. With a relaxed increment, a
 <strong>236,800,000</strong> checks failed in the archived run. With
 GPU-scope release and acquire, none failed. The failure rate depends on
 the setup. Even a clean run wouldn’t make the relaxed version safe.</p>
-<p>Trace thread 0 on both sides of the CuTe code. Producer threads first
-drain any previously committed bulk stores they issued. They meet at
+<p>In the CuTe code, producer threads first drain any previously
+committed bulk stores they issued. They meet at
 <code>sync_threads()</code> so that thread 0 can publish for the whole
 CTA with a <strong>release</strong>. Consumer thread 0 polls with an
 <strong>acquire</strong>. Its final <code>sync_threads()</code> lets the
@@ -912,8 +907,8 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb567-1"><a 
 <span id="cb567-18"><a href="#cb567-18" aria-hidden="true" tabindex="-1"></a>        )</span>
 <span id="cb567-19"><a href="#cb567-19" aria-hidden="true" tabindex="-1"></a>cute.arch.sync_threads()</span></code></pre></div>
 </div>
-<p>On SM103, find the release in <code>exp2_cross_cta_sync.log</code> by
-looking for <code>MEMBAR.ALL.GPU</code> and
+<p>In the SM103 build recorded in <code>exp2_cross_cta_sync.log</code>,
+the release became <code>MEMBAR.ALL.GPU</code> and
 <code>REDG.E.ADD.STRONG.GPU</code>. The acquire poll became
 <code>LDG.E.STRONG.GPU</code> and <code>CCTL.IVALL</code>. Check order
 and scope in the source before comparing builds. Another target can
@@ -924,10 +919,10 @@ implement the same handoff with different instructions.</p>
 payload ready?</p>
 </div>
 <p>A producer writes activations, then increments <code>ready</code>
-with relaxed ordering. A consumer polls without an acquire. Trace the
-repair for ordinary stores. Now move the activations with a TMA store.
-Mark two points in the trace, when the producer can recycle its shared
-source and when it can publish the destination.</p>
+with relaxed ordering. A consumer polls without an acquire. How should
+the two CTAs synchronize for ordinary stores? For a TMA store, identify
+when the producer can recycle its shared source and when it can publish
+the destination.</p>
 </div>
 <details class="solution"><summary>Solution</summary>
 <p><strong>Ordinary stores.</strong> Synchronize the writers in the
@@ -952,31 +947,33 @@ acquire above.</li>
 </section>
 <section id="ch16:megakernel-arch" class="level2">
 <h2>5. Scheduling one decoder layer on B300</h2>
-<p>Take the seven operations from our decoder and run them in one launch
-with 148 persistent blocks. In the MLP, a block can begin the down
-projection once the corresponding chunk of SwiGLU results is ready. Who
-checks readiness and tells the block which chunk to use?</p>
+<p>In a single launch with 148 persistent blocks, the seven decoder
+operations can exchange results through the release–acquire protocol
+above. In the MLP, a block can begin the down projection once the
+corresponding chunk of SwiGLU results is ready. Who checks readiness and
+tells the block which chunk to use?</p>
 <section id="ch16:interpreter-vs-dag" class="level3">
 <h3>5.1 Where should the scheduler run?</h3>
-<p>Imagine a worker has just written its result. It needs either a next
-instruction to read or a ready task to pick up. Both choices cost
-registers, execution time and storage for the scheduler’s state.</p>
+<p>A scheduler needs registers, execution time and somewhere to store
+its state. Two designs put that cost in different places.</p>
 <ul>
-<li><strong>Read the next instruction.</strong> In Hazy Research’s Llama
+<li><strong>Within each worker.</strong> In Hazy Research’s Llama
 interpreter, each CTA follows an instruction sequence in global memory.
-Our B300 budget gives 16 warps to computation and four to control,
+Our B300 budget assigns 16 warps to computation and four to control,
 loading, storing and launching. Every SM can compute. When the number of
 routed tokens changes, a static schedule can leave workers processing
 padding.</li>
-<li><strong>Pick up a ready task.</strong> A task-graph runtime such as
-Mirage dispatches work through queues. Dedicate 16 of 148 SMs to this
-and only 132 workers remain. Avoiding padding has to pay for 10.8% fewer
-workers plus the queue delay.</li>
+<li><strong>On separate SMs.</strong> A task-graph runtime such as
+Mirage can dispatch ready tasks through queues. For example, dedicating
+16 of 148 SMs leaves 132 workers. To decide if that pays, compare the
+time saved by avoiding padding with the loss of 10.8% of the workers and
+the queue delay.</li>
 </ul>
-<p>Follow the interpreter’s loader. It’s ready to fetch the next weights
-while the storer is still reading shared memory. To see if that prefetch
-fits, count the pages all four roles hold <strong>at this
-instant</strong>. A page that the storer is draining still counts.</p>
+<p>In the interpreter, the loader may be ready to fetch the next weights
+while the storer is still reading shared memory. Whether the prefetch
+fits depends on how many pages all four roles hold <strong>at that
+instant</strong>. A page that the storer is draining cannot yet serve
+the next prefetch.</p>
 <figure id="ch16-fig04">
 <img src="../figures/ch16-fig04.png"
 alt="Figure 4. A 640-thread CTA divides its registers between four system warps and 16 consumer warps. The 13 shared-memory pages have a separate budget." />
@@ -1014,7 +1011,7 @@ pages).</li>
 </ul>
 </div>
 <details class="solution"><summary>Solution</summary>
-<p>Give the operations consecutive pages.</p>
+<p>One allocation gives each operation a contiguous range of pages.</p>
 <pre class="text"><code>page       0  1    2  3  4  5  6    7  8  9 10 11 12
 owner      KV       GQA softmax       O-Proj weights</code></pre>
 <p>With all thirteen pages in use, prefetching the MLP has to wait. Once
@@ -1028,17 +1025,17 @@ separately wait for the destination writes. See
 <section id="ch16:layer-pipeline" class="level3">
 <h3>5.2 Where a decoder layer can use chunk counters</h3>
 <p>In <code>exp4_transformer_layer_megakernel_b300.cu</code> the first
-seven grid barriers bring us through the second RMSNorm. Split the MLP’s
-intermediate width
+seven grid barriers cover the operations through the second RMSNorm. The
+kernel divides the MLP’s intermediate width
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>I</mi><annotation encoding="application/x-tex">I</annotation></semantics></math>
-into four chunks. Give each chunk
+into four chunks, each assigned to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>148</mn><mi>/</mi><mn>4</mn><mo>=</mo><mn>37</mn></mrow><annotation encoding="application/x-tex">148/4=37</annotation></semantics></math>
 CTAs. Each CTA computes part of the gate and up projections, writes its
 SwiGLU results and increments its group’s counter once.</p>
-<p>Watch chunk 0. The 37th increment lets the group start its part of
-the down projection. The next graph replay inherits that same counter.
-If it tests for 37 again, it can pass the check before a single new
-write and read stale activations.</p>
+<p>For chunk 0 the 37th increment lets the group start its part of the
+down projection. On the next graph replay, the counter starts at 37.
+Testing for 37 again would let the group read stale activations before a
+single new write.</p>
 <div class="tablewrap">
 <table>
 <thead>
@@ -1086,9 +1083,8 @@ eager mode.</p>
 </section>
 <section id="ch16:l2-residency" class="level3">
 <h3>5.3 Which weights can stay in L2?</h3>
-<p>The next token uses the same projection weights. To see if a whole
-layer could stay in cache, start with one input feature in grouped-query
-attention (GQA). It feeds
+<p>The next token uses the same projection weights. In grouped-query
+attention (GQA), a single input feature feeds
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>H</mi><mi>q</mi></msub><annotation encoding="application/x-tex">H_q</annotation></semantics></math>
 query heads,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>H</mi><mrow><mi>k</mi><mi>v</mi></mrow></msub><annotation encoding="application/x-tex">H_{kv}</annotation></semantics></math>
@@ -1096,7 +1092,7 @@ key heads and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>H</mi><mrow><mi>k</mi><mi>v</mi></mrow></msub><annotation encoding="application/x-tex">H_{kv}</annotation></semantics></math>
 value heads, each of width
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>d</mi><mi>h</mi></msub><annotation encoding="application/x-tex">d_h</annotation></semantics></math>.
-Multiply that count by the
+The projection needs a separate set of these weights for each of the
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>D</mi><annotation encoding="application/x-tex">D</annotation></semantics></math>
 input features.</p>
 <p>The output projection maps
@@ -1118,17 +1114,18 @@ count.</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>P</mi><mtext mathvariant="normal">lin</mtext></msub><mo>=</mo><mi>D</mi><mspace width="0.167em"></mspace><mo stretchy="false" form="prefix">(</mo><msub><mi>H</mi><mi>q</mi></msub><msub><mi>d</mi><mi>h</mi></msub><mo>+</mo><mn>2</mn><msub><mi>H</mi><mrow><mi>k</mi><mi>v</mi></mrow></msub><msub><mi>d</mi><mi>h</mi></msub><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>H</mi><mi>q</mi></msub><msub><mi>d</mi><mi>h</mi></msub><mo stretchy="false" form="postfix">)</mo><mspace width="0.167em"></mspace><mi>D</mi><mo>+</mo><mn>3</mn><mi>D</mi><mi>I</mi><mi>.</mi></mrow><annotation encoding="application/x-tex">\begin{equation}
 P_{\text{lin}} = D\,(H_q d_h + 2 H_{kv} d_h) + (H_q d_h)\,D + 3 D I.
 \end{equation}</annotation></semantics></math></p>
-<p>Multiply by bytes per weight. Compare the result with a rounded 126
-MiB <a href="ch01.html#ch01:memory-hierarchy">L2 budget</a> (the device reported
-126.5 MiB). Activations, KV data and other kernels also compete for that
-space. For a cold read, divide the weight bytes by the measured HBM
-bandwidth of 6,720.7 GB/s.</p>
+<p>Multiplying by bytes per weight gives the space needed in <a
+href="ch01.html#ch01:memory-hierarchy">L2</a>. We use a rounded 126 MiB budget
+here (the device reported 126.5 MiB). Activations, KV data and other
+kernels also compete for that space. Dividing the weight bytes by the
+measured HBM bandwidth of 6,720.7 GB/s gives a separate estimate for a
+cold read.</p>
 <div class="workedexample callout-tip">
 <div class="callout-title">
 <p><strong>Worked example: Can we keep one layer’s weights for the next
 token?</strong></p>
 </div>
-<p>For <strong>Llama-3.2-1B</strong>, use
+<p>For <strong>Llama-3.2-1B</strong>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mn>2048</mn></mrow><annotation encoding="application/x-tex">D=2048</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>H</mi><mi>q</mi></msub><mo>=</mo><mn>32</mn></mrow><annotation encoding="application/x-tex">H_q=32</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>H</mi><mrow><mi>k</mi><mi>v</mi></mrow></msub><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">H_{kv}=8</annotation></semantics></math>,
@@ -1140,14 +1137,14 @@ The queries span
 features. Keys and values add
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>×</mo><mn>8</mn><mo>×</mo><mn>64</mn><mo>=</mo><mn>1024</mn></mrow><annotation encoding="application/x-tex">2\times8\times64=1024</annotation></semantics></math>.
 The formula gives 60,817,408 weights.</p>
-<p>For <strong>Llama-3.1-8B</strong>, use
+<p><strong>Llama-3.1-8B</strong> has
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>D</mi><mo>=</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">D=4096</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>H</mi><mi>q</mi></msub><mo>=</mo><mn>32</mn></mrow><annotation encoding="application/x-tex">H_q=32</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>H</mi><mrow><mi>k</mi><mi>v</mi></mrow></msub><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">H_{kv}=8</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>d</mi><mi>h</mi></msub><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">d_h=128</annotation></semantics></math>
 and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>I</mi><mo>=</mo><mn>14336</mn></mrow><annotation encoding="application/x-tex">I=14336</annotation></semantics></math>.
-Now we have 218,103,808 weights. Try counting each at 2 B in BF16 and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>I</mi><mo>=</mo><mn>14336</mn></mrow><annotation encoding="application/x-tex">I=14336</annotation></semantics></math>,
+giving 218,103,808 weights. The table counts 2 B per weight in BF16 and
 0.5625 B in NVFP4.</p>
 <div class="tablewrap">
 <table>
@@ -1181,26 +1178,25 @@ Now we have 218,103,808 weights. Try counting each at 2 B in BF16 and
 </tbody>
 </table>
 </div>
-<p>Now follow one activation. For 8B at batch one, the BF16 tensors
+<p>For 8B at batch one, the BF16 tensors
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>x</mi><mtext mathvariant="normal">norm</mtext></msub><mo>,</mo><mi>q</mi><mo>,</mo><mi>k</mi><mo>,</mo><mi>v</mi><mo>,</mo><mi>o</mi></mrow><annotation encoding="application/x-tex">x_{\text{norm}},q,k,v,o</annotation></semantics></math>
-and the MLP activation total 56 KiB. Allow another 48 KiB for counters
-and this example takes 104 KiB. The reference kernel uses FP32 for
-several intermediates. Even a small activation can be evicted. Count how
-much of that 416 MiB BF16 weight stream passes <strong>between
-uses</strong> of the activation.</p>
+and the MLP activation total 56 KiB. Allowing 48 KiB for counters brings
+this example to 104 KiB. The reference kernel uses FP32 for several
+intermediates. Even a small activation can be evicted. Whether it
+survives depends on how much of the 416 MiB BF16 weight stream passes
+<strong>between uses</strong> of the activation.</p>
 </div>
-<p>In Experiment 5 we try streaming weight loads and L2 eviction hints
-that favor the hot buffers. A third variant adds an 8 MiB access window
-with a 16 MiB persisting set-aside. These choices influence which lines
-get evicted. They don’t reserve a particular line. The
-<code>level1_eviction_priority</code> option in
-<code>cute.arch.load</code> controls L1.</p>
+<p><code>level1_eviction_priority</code> in <code>cute.arch.load</code>
+controls L1. Experiment 5 instead uses streaming weight loads, L2
+eviction hints on the hot buffers and, in a third variant, an 8 MiB
+access window with a 16 MiB persisting set-aside. These policies
+influence eviction. They cannot guarantee residency.</p>
 <p>In the 32-step 8B benchmark with KV length 512, the hints cut
-batch-one time from 364.90 to 342.06 µs. Change only the batch to 16 and
-the hints raise the time from 571.55 to 620.06 µs. Evicting a weight
-early might help when only one token needs it and hurt when another warp
-soon needs the same weight. Hold the activation policy fixed and vary
-just the weight hint to test that explanation.</p>
+batch-one time from 364.90 to 342.06 µs. At batch 16, the time rose from
+571.55 to 620.06 µs. Evicting a weight early might help when only one
+token needs it and hurt when another warp soon needs the same weight. To
+test that explanation, hold the activation policy fixed and vary only
+the weight hint.</p>
 <div id="ch16:practice-2" class="practice quickdrill">
 <div class="practice-title">
 <p><strong>Quick Drill 8 · ★</strong> Which format leaves room for
@@ -1272,38 +1268,38 @@ B, less than 1 MiB. Check the calculation in
 <section id="ch16:register-cliff" class="level2">
 <h2>6. Dividing registers between warpgroups with
 <code>setmaxnreg</code></h2>
-<p>Return to the interpreter with four system warps and 16 consumer
-warps. A thread dispatching an instruction may hold just a few indices.
-A thread computing GQA softmax may hold many scores at once. Can we give
-the latter more registers without increasing the block’s total?</p>
+<p>In the interpreter’s four system warps, a thread dispatching an
+instruction may hold just a few indices. In the 16 consumer warps, a
+thread computing GQA softmax may hold many scores at once. Can the
+consumers use more registers without increasing the block’s total?</p>
 <section id="ch16:switch-cliff" class="level3">
 <h3>6.1 Why a <code>switch(op)</code> can reduce occupancy</h3>
-<p>Suppose a <code>switch(op)</code> selects RMSNorm or GQA softmax
-inside one kernel. The more demanding path can set the register count
-for both, even while the simpler path runs.</p>
+<p>When a <code>switch(op)</code> selects RMSNorm or GQA softmax inside
+one kernel, the more demanding path can set the register count for both,
+even while the simpler path runs.</p>
 <p>In <code>exp3_register_cliff.log</code>, variant A compiled with 109
 registers per thread. The 20 warps have 640 threads. Even before
 rounding,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>640</mn><mo>×</mo><mn>109</mn><mo>=</mo><mn>69</mn><mo>,</mo><mn>760</mn></mrow><annotation encoding="application/x-tex">640\times109=69{,}760</annotation></semantics></math>
 exceeds the SM’s 65,536 registers. The runtime reported a 512-thread
 limit and rejected the 640-thread launch with error 701.</p>
-<p>Try dividing the register file evenly. We get
+<p>Dividing the register file evenly gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>65</mn><mo>,</mo><mn>536</mn><mi>/</mi><mn>640</mn><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mn>102</mn></mrow><annotation encoding="application/x-tex">\lfloor65{,}536/640\rfloor=102</annotation></semantics></math>
-registers per thread. But registers come in units of 256 per warp, or
-eight per thread. A request for 102 rounds up to 104. That would take
+registers per thread. Registers come in units of 256 per warp, or eight
+per thread. A request for 102 rounds up to 104 and would take
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>104</mn><mo>×</mo><mn>640</mn><mo>=</mo><mn>66</mn><mo>,</mo><mn>560</mn></mrow><annotation encoding="application/x-tex">104\times640=66{,}560</annotation></semantics></math>
-registers. Step down one unit and <strong>96</strong> fit.</p>
+registers. One unit down, <strong>96</strong> fit.</p>
 <p>Variant B used that cap. It launched, but <code>ptxas</code> reported
 a 40 B stack frame and 16 B each of spill stores and loads per
 thread.</p>
 </section>
 <section id="ch16:tmem-setmaxnreg" class="level3">
 <h3>6.2 Moving accumulators and redistributing registers</h3>
-<p>The consumers want 104 registers each. Starting from 96, the 512
-consumer threads need another
+<p>Raising the allocation from 96 to 104 for the 512 consumer threads
+costs another
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>512</mn><mo>×</mo><mn>8</mn><mo>=</mo><mn>4</mn><mo>,</mo><mn>096</mn></mrow><annotation encoding="application/x-tex">512\times8=4{,}096</annotation></semantics></math>
-registers. Divide that shortage among the 128 system threads. Each would
-have to give up 32 registers, leaving 64.</p>
+registers. Shared evenly among the 128 system threads, that requires
+each to give up 32 registers, leaving 64.</p>
 <p>The system warpgroup can return registers with
 <code>cute.arch.setmaxregister_decrease</code>. Consumer warpgroups can
 request them with <code>setmaxregister_increase</code>. Use multiples of
@@ -1311,16 +1307,16 @@ eight with a minimum of 24 registers per thread. All warps in a
 warpgroup must participate consistently. An increase can wait for a
 decrease. Make sure the releasing group can reach its decrease without
 first waiting on a consumer.</p>
-<p>There’s another way to reduce demand. Keep <code>tcgen05.mma</code>
-accumulators in <a href="ch09.html#ch08:tmem">Tensor Memory</a> until the
-epilogue needs them. Count the cost of moving them back for scalar
-work.</p>
+<p><a href="ch09.html#ch08:tmem">Tensor Memory</a> holds <code>tcgen05.mma</code>
+accumulators until the epilogue needs them. That reduces demand on the
+register file during the main loop. Loading the results back for scalar
+work still has a cost.</p>
 <p>For
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>W</mi><mtext mathvariant="normal">sys</mtext></msub><annotation encoding="application/x-tex">W_{\text{sys}}</annotation></semantics></math>
 system warps and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>W</mi><mtext mathvariant="normal">cons</mtext></msub><annotation encoding="application/x-tex">W_{\text{cons}}</annotation></semantics></math>
-consumer warps, first check the SM capacity below. Then check the same
-total against the CTA’s own allocation.</p>
+consumer warps, the total must fit both the SM’s register file and the
+CTA’s own allocation.</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mspace width="0.167em"></mspace><mo stretchy="false" form="prefix">(</mo><msub><mi>W</mi><mtext mathvariant="normal">sys</mtext></msub><mspace width="0.167em"></mspace><msub><mi>R</mi><mtext mathvariant="normal">sys</mtext></msub><mo>+</mo><msub><mi>W</mi><mtext mathvariant="normal">cons</mtext></msub><mspace width="0.167em"></mspace><msub><mi>R</mi><mtext mathvariant="normal">cons</mtext></msub><mo stretchy="false" form="postfix">)</mo><mo>≤</mo><mn>65</mn><mo>,</mo><mn>536</mn><mi>.</mi></mrow><annotation encoding="application/x-tex">\begin{equation}
 32\,(W_{\text{sys}}\,R_{\text{sys}} + W_{\text{cons}}\,R_{\text{cons}}) \le 65{,}536.
 \end{equation}</annotation></semantics></math></p>
@@ -1337,8 +1333,8 @@ registers on one B300 SM.</figcaption>
 from</strong></p>
 </div>
 <p>After the transfer, four system warps (128 threads) keep 64 registers
-per thread and 16 consumer warps (512 threads) hold 104 each. Add the
-two allocations.</p>
+per thread and 16 consumer warps (512 threads) hold 104 each. The total
+is</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>64</mn><mo>+</mo><mn>512</mn><mo>×</mo><mn>104</mn><mo>=</mo><mn>8</mn><mo>,</mo><mn>192</mn><mo>+</mo><mn>53</mn><mo>,</mo><mn>248</mn><mo>=</mo><mrow><mn>𝟔𝟏</mn><mo mathvariant="bold">,</mo><mn>𝟒𝟒𝟎</mn></mrow><mi>.</mi></mrow><annotation encoding="application/x-tex">128 \times 64 + 512 \times 104 = 8{,}192 + 53{,}248 = \mathbf{61{,}440}.</annotation></semantics></math></p>
 <p>The CTA started with
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>640</mn><mo>×</mo><mn>96</mn><mo>=</mo><mn>61</mn><mo>,</mo><mn>440</mn></mrow><annotation encoding="application/x-tex">640\times96=61{,}440</annotation></semantics></math>
@@ -1374,8 +1370,8 @@ per thread can afford.</p>
 </div>
 <details class="solution"><summary>Solution</summary>
 <p>There are four times as many consumer threads as system threads.
-Adding eight registers per consumer costs 32 per system thread. Starting
-from
+Within the CTA’s original allocation, adding eight registers per
+consumer costs 32 per system thread. Starting from
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>64</mn><mo>,</mo><mn>104</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(64,104)</annotation></semantics></math>
 would leave the system threads with only 32, below their minimum.</p>
 <p>To list all options on the SM, divide
@@ -1445,9 +1441,9 @@ compute-bound, a batch of
 tokens uses up the entire saving. That’s why a kernel that wins at small
 <a href="ch14.html#ch12:inference">decode batches</a> can lose at larger
 ones.</p>
-<p>Compute the cost of an extra token from its work
+<p>Each token requires
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>F</mi><mtext mathvariant="normal">layer</mtext></msub><annotation encoding="application/x-tex">F_{\text{layer}}</annotation></semantics></math>
-and the sustained rate
+operations at a sustained rate of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>η</mi><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub></mrow><annotation encoding="application/x-tex">\eta P_{\text{peak}}</annotation></semantics></math>.
 A batch of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>B</mi><annotation encoding="application/x-tex">B</annotation></semantics></math>
@@ -1461,8 +1457,9 @@ by the difference in per-token costs.</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mi>B</mi><mo>*</mo></msup><mo>=</mo><mfrac><mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">CG</mtext></msub><mo>−</mo><msub><mi>t</mi><mtext mathvariant="normal">MK</mtext></msub><mo stretchy="false" form="postfix">)</mo><mo>⋅</mo><msub><mi>P</mi><mtext mathvariant="normal">peak</mtext></msub></mrow><mrow><msub><mi>F</mi><mtext mathvariant="normal">layer</mtext></msub><mrow><mo stretchy="true" form="prefix">(</mo><mfrac><mn>1</mn><msub><mi>η</mi><mtext mathvariant="normal">MK</mtext></msub></mfrac><mo>−</mo><mfrac><mn>1</mn><msub><mi>η</mi><mtext mathvariant="normal">CG</mtext></msub></mfrac><mo stretchy="true" form="postfix">)</mo></mrow></mrow></mfrac><mi>.</mi></mrow><annotation encoding="application/x-tex">\begin{equation}
 B^* = \frac{(t_{\text{CG}} - t_{\text{MK}})\cdot P_{\text{peak}}}{F_{\text{layer}}\left(\frac{1}{\eta_{\text{MK}}} - \frac{1}{\eta_{\text{CG}}}\right)}.
 \end{equation}</annotation></semantics></math></p>
-<p>Before using the formula, check who leads at batch one. Experiment 4
-used SIMT projections with KV length 512.</p>
+<p>This calculation assumes the megakernel leads at small batches.
+Experiment 4 measured the following batch-one times with SIMT
+projections and KV length 512.</p>
 <div class="tablewrap">
 <table>
 <thead>
@@ -1489,20 +1486,19 @@ used SIMT projections with KV length 512.</p>
 </tbody>
 </table>
 </div>
-<p>For 1B we save 80.07 µs against eager PyTorch. Compare against the
-graph and the lead vanishes. At 8B the megakernel trails both
-alternatives. Before trying to save another launch, measure how fast the
-projections stream their weights.</p>
+<p>For 1B the megakernel saves 80.07 µs against eager PyTorch, but graph
+replay takes only 63.49 µs against the megakernel’s 225.18 µs. At 8B the
+megakernel trails both alternatives. Before trying to save another
+launch, measure how fast the projections stream their weights.</p>
 <figure id="ch16-fig05">
 <img src="../figures/ch16-fig05.png"
-alt="Figure 5. Compare the SIMT megakernel with the fastest graph at each batch size. The eager baseline alone makes fusion look more attractive on the smaller layer. The KV length is 512." />
-<figcaption aria-hidden="true"><strong>Figure 5.</strong> Compare the
-SIMT megakernel with the fastest graph at each batch size. The eager
-baseline alone makes fusion look more attractive on the smaller layer.
-The KV length is 512.</figcaption>
+alt="Figure 5. The SIMT megakernel and the fastest graph at each batch size, with KV length 512. The eager baseline alone makes fusion look more attractive on the smaller layer." />
+<figcaption aria-hidden="true"><strong>Figure 5.</strong> The SIMT
+megakernel and the fastest graph at each batch size, with KV length 512.
+The eager baseline alone makes fusion look more attractive on the
+smaller layer.</figcaption>
 </figure>
-<p><strong>Before timing the persistent grid</strong>, follow one chunk
-from producer to consumer.</p>
+<p><strong>Four checks for a persistent grid</strong></p>
 <ol type="1">
 <li>Can the producer run? A spinning grid barrier can fill every slot
 when
@@ -1549,11 +1545,11 @@ arithmetic. The fixed costs are
 are compute-bound it loses about 0.03051 µs per additional token. With
 the full rates we get
 <math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mi>B</mi><mo>*</mo></msup><mo>=</mo><mfrac><mrow><mn>11.4</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>6</mn></mrow></msup><mo>×</mo><mn>1.7706</mn><mo>×</mo><msup><mn>10</mn><mn>15</mn></msup></mrow><mrow><mn>436</mn><mo>,</mo><mn>207</mn><mo>,</mo><mn>616</mn><mo>×</mo><mrow><mo stretchy="true" form="prefix">(</mo><mfrac><mn>1</mn><mn>0.85</mn></mfrac><mo>−</mo><mfrac><mn>1</mn><mn>0.95</mn></mfrac><mo stretchy="true" form="postfix">)</mo></mrow></mrow></mfrac><mo>=</mo><mfrac><mrow><mn>2.0185</mn><mo>×</mo><msup><mn>10</mn><mn>10</mn></msup></mrow><mrow><mn>5.402</mn><mo>×</mo><msup><mn>10</mn><mn>7</mn></msup></mrow></mfrac><mo>≈</mo><mn mathvariant="bold">373.7</mn><mo>⇒</mo><msup><mi>B</mi><mo>*</mo></msup><mo>=</mo><mn>374</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> tokens</mtext></mrow><mi>.</mi></mrow><annotation encoding="application/x-tex">B^* = \frac{11.4 \times 10^{-6} \times 1.7706 \times 10^{15}}{436{,}207{,}616 \times \left(\frac{1}{0.85} - \frac{1}{0.95}\right)} = \frac{2.0185 \times 10^{10}}{5.402 \times 10^{7}} \approx \mathbf{373.7} \Rightarrow B^* = 374\text{ tokens}.</annotation></semantics></math>
-Check the assumption at 374 tokens. The graph spends about 97 µs on
-arithmetic and the megakernel about 108 µs. Both exceed the 76.36 µs
-weight read, so the compute-bound formula applies. The graph first wins
-at 374 tokens in this model. The measured SIMT kernel above has
-different throughput. See <code>p10_llama8b_crossover</code>.</p>
+At 374 tokens the graph spends about 97 µs on arithmetic and the
+megakernel about 108 µs. Both exceed the 76.36 µs weight read, so the
+compute-bound formula applies. The graph first wins at 374 tokens in
+this model. The measured SIMT kernel above has different throughput. See
+<code>p10_llama8b_crossover</code>.</p>
 </details>
 </section>
 <section id="ch16:lab" class="level2">
@@ -1652,7 +1648,8 @@ hints helped at batch one
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.067</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">1.067\times</annotation></semantics></math>)
 and hurt at batch 16
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.922</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">0.922\times</annotation></semantics></math>).
-Follow one weight row. Which explanation could you test?</strong></p>
+Which explanation could you test by varying the eviction priority of a
+weight row?</strong></p>
 </div>
 <div class="quiz-option wrong">
 <p>(a) <code>EVICT_FIRST</code> disables TMA hardware on B300 for
@@ -1721,9 +1718,9 @@ Even the 96-register cap caused spills in variant B.</p>
 </section>
 <section id="ch16:labs-drills" class="level2">
 <h2>10. Labs and B300 measurements</h2>
-<p>Before running on B300, check the scheduling arithmetic on the CPU.
-For the 160-tile example, try to reproduce the 139 steps for the busiest
-worker. Keep the cost of combining partials separate.</p>
+<p>The CPU tests check the scheduling arithmetic. For 160 tiles, the
+busiest worker should take 139 steps before accounting for the cost of
+combining partials.</p>
 <div class="sourceCode" id="cb569"><pre
 class="sourceCode bash"><code class="sourceCode bash"><span id="cb569-1"><a href="#cb569-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="at">-m</span> pytest <span class="at">-q</span> exercises/test_practice_ch16.py</span>
 <span id="cb569-2"><a href="#cb569-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> labs/ch16/ch16_scheduler_oracle_cpu.py</span></code></pre></div>
@@ -1747,11 +1744,11 @@ HBM, 126.5 MiB L2), driver <code>580.178.04</code>,
 <code>labs/ch16/logs/env_ch16.log</code>. The current examples request
 cooperative launches for cross-block waits. The original timings below
 predate that change.</p>
-<p><strong>Experiment 1.</strong> Start with the two
-<code>Ragged-K</code> rows in <code>exp1_schedulers.log</code>. With
-unequal tile costs, CLC cuts the median from 241.50 to 134.94 µs. Next
-look for the 592-tile case with 28 SMs held busy. This time the
-imbalance comes from the workers.</p>
+<p><strong>Experiment 1.</strong> In the <code>Ragged-K</code> test in
+<code>exp1_schedulers.log</code>, tiles take different amounts of work.
+CLC reduced the median from 241.50 to 134.94 µs. In the 592-tile case
+with 28 SMs held busy, the imbalance came from the workers. CLC reduced
+the median from 361.38 to 301.06 µs.</p>
 <p>The regular grids also compare implementations. Triton uses a static
 stride and the CuTe variants request tiles through CLC. At 160 tiles,
 both the tile shape and the cluster size change between the two CuTe
@@ -2013,10 +2010,11 @@ style="text-align: right;">0.922<math display="inline" xmlns="http://www.w3.org/
 </section>
 <section id="ch16:practice" class="level2">
 <h2>11. Practice problems</h2>
-<p>The next two designs spend different resources to keep workers busy.
-In the first, count the signals needed to start one chunk. In the
-second, count how much padding must disappear to justify taking SMs away
-from computation.</p>
+<p>A decoder can start the down projection earlier by signaling when
+each chunk is ready. A mixture of experts can avoid padding by assigning
+some SMs to scheduling. The first design needs a counter for each chunk.
+The second needs enough savings from reduced padding to cover the loss
+of workers.</p>
 <div id="ch16:practice-11" class="practice">
 <div class="practice-title">
 <p><strong>Practice 11 · ★★★★</strong> Pipelining the two
@@ -2033,25 +2031,25 @@ row to exactly one CTA. How would you check the result?</p>
 </div>
 <details class="solution"><summary>Solution</summary>
 <p>Start with fresh workspace and zeroed counters. CTA <code>bidx</code>
-produces for group <code>bidx // 37</code>. The first 37 CTAs share
-features 0 through 3,583. Give 97 features each to 32 CTAs and 96 each
-to the other five, since
+belongs to producer group <code>bidx // 37</code>. The first 37 CTAs
+share features 0 through 3,583. Of these, 32 CTAs get 97 features each
+and the other five get 96 each, since
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo>×</mo><mn>97</mn><mo>+</mo><mn>5</mn><mo>×</mo><mn>96</mn><mo>=</mo><mn>3</mn><mo>,</mo><mn>584</mn></mrow><annotation encoding="application/x-tex">32\times97+5\times96=3{,}584</annotation></semantics></math>.
-Repeat for the next three chunks. Each CTA writes its SwiGLU results,
-synchronizes its threads and publishes one GPU-scope release increment
-to its group’s counter.</p>
-<p>For the down projection, distribute disjoint output rows across all
-148 CTAs. Follow one row. When an acquire load at GPU scope sees counter
-0 reach 37, synchronize the CTA and multiply columns 0 through 3,583 of
-that row of
+The other three groups divide their chunks the same way. Each CTA writes
+its SwiGLU results, synchronizes its threads and publishes one GPU-scope
+release increment to its group’s counter.</p>
+<p>For the down projection, all 148 CTAs own disjoint output rows. When
+a GPU-scope acquire load sees counter 0 reach 37, the CTA synchronizes
+its threads and multiplies columns 0 through 3,583 of each assigned row
+of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>W</mi><mn>2</mn></msub><annotation encoding="application/x-tex">W_2</annotation></semantics></math>
-by the ready values. Repeat for the other chunks, accumulating into the
-same row. Write the result once after all four contributions arrive.</p>
+by the ready values. It accumulates the contributions from the other
+chunks into the same rows and writes each result once after all four
+contributions arrive.</p>
 <p>Compare with an unsplit FP32 calculation.
 <code>p11_chunked_swiglu_downproj_cpu</code> checks the decomposition on
 a smaller problem. On the GPU also check that all four counters finish
-at 37. A correct CPU result can’t reveal a missing synchronization on
-the GPU.</p>
+at 37. The CPU simulation cannot detect missing synchronization.</p>
 </details>
 <div id="ch16:practice-12" class="practice">
 <div class="practice-title">
@@ -2082,11 +2080,11 @@ stretches the useful work to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>40</mn><mo>×</mo><mn>148</mn><mi>/</mi><mn>132</mn><mo>≈</mo><mn>44.85</mn></mrow><annotation encoding="application/x-tex">40\times148/132\approx44.85</annotation></semantics></math>
 µs. Add the 1.2 µs queue delay and the dynamic schedule finishes in
 46.05 µs. It wins by about 1.95 µs.</p>
-<p>To find the tie, set the time spent on padding,
+<p>At the crossover, the time spent on padding,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>40</mn><mi>w</mi></mrow><annotation encoding="application/x-tex">40w</annotation></semantics></math>,
-equal to the extra compute time
+equals the extra compute time
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>40</mn><mo stretchy="false" form="prefix">(</mo><mn>148</mn><mi>/</mi><mn>132</mn><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">40(148/132-1)</annotation></semantics></math>
-plus 1.2 µs. Divide by 40 to get</p>
+plus 1.2 µs. Dividing by 40 gives</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mi>w</mi><mo>*</mo></msup><mo>=</mo><mfrac><mn>16</mn><mn>132</mn></mfrac><mo>+</mo><mfrac><mn>1.2</mn><mn>40</mn></mfrac><mo>=</mo><mn>15.12</mn><mi>%</mi><mi>.</mi></mrow><annotation encoding="application/x-tex">
 w^*=\frac{16}{132}+\frac{1.2}{40}=15.12\%.
 </annotation></semantics></math></p>
@@ -2097,22 +2095,22 @@ dispatch term. See <code>p12_moe_megakernel_sm_split</code>.</p>
 </section>
 <section id="ch16:summary" class="level2">
 <h2>12. When a persistent block runs out of work</h2>
-<p>Return to the 160 tiles. If worker 12 finishes first, <a
-href="#ch16:clc">Cluster Launch Control</a> can give it a pending tile.
-But if all 148 workers finish together, only 12 can take a whole tile.
-<a href="#ch16:stream-k">Stream-K</a> gives everyone ten or eleven more
-reduction steps. In our model the longest job drops from 256 steps to
-139.</p>
-<p>Remember worker 11. It holds the end of tile 148 and the start of
-tile 149. Publishing its contribution to 149 before waiting for 148
-keeps the next owner moving. The time spent exchanging and adding those
-partials comes out of our ideal
+<p>In the 160-tile example, <a href="#ch16:clc">Cluster Launch
+Control</a> can give worker 12 a pending tile if it finishes early. If
+all 148 workers finish together, only 12 can take a whole tile. <a
+href="#ch16:stream-k">Stream-K</a> assigns each worker ten or eleven
+more reduction steps, reducing the longest job from 256 steps to 139 in
+the model.</p>
+<p>Worker 11 holds the end of tile 148 and the start of tile 149.
+Publishing its contribution to 149 before waiting for 148 lets the next
+owner proceed. The time spent exchanging and adding partial sums reduces
+the ideal
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.84</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">1.84\times</annotation></semantics></math>
 speedup.</p>
-<p>Now look inside that worker while it waits. Which values must it keep
-alive? One instruction where many values overlap can determine how many
-registers the entire kernel needs. <a href="ch17.html#ch17:ptxas-sass">Chapter
-17</a> follows those values into the register allocator.</p>
+<p>Which values must worker 11 keep alive while it waits? A single
+instruction with many live values can determine the register count for
+the entire kernel. <a href="ch17.html#ch17:ptxas-sass">Chapter 17</a> examines
+how the compiler assigns registers to those values.</p>
 </section>
 <section id="ch16:further" class="level2">
 <h2>13. Further reading</h2>

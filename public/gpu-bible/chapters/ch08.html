@@ -14,11 +14,13 @@ class="chapter-title">Building Asynchronous Pipelines</span></h1>
 <p><em>Overlapping TMA transfers and compute with barriers and warp
 specialization</em></p>
 <div class="chapterlead">
-<p>Thread 7 copies four numbers into shared memory. Thread 1 will add
-them up. We want thread 7 to get on with the next copy while thread 1 is
-still reading. How far ahead can it go? Follow those four numbers
-through the first kernel, then let the Tensor Memory Accelerator (TMA)
-handle a whole tile.</p>
+<p>Thread 7 copies four numbers into shared memory for thread 1 to add.
+While thread 1 reads them, thread 7 can start the next copy in a second
+buffer. When can it use the first buffer again?</p>
+<p>The two threads must synchronize twice. Thread 1 needs to know when
+the copy has finished. Thread 7 needs to know when thread 1 has finished
+reading. The same distinction applies when the Tensor Memory Accelerator
+(TMA) copies a whole tile.</p>
 </div>
 <div class="objectives">
 <p><strong>After this chapter you can</strong></p>
@@ -38,54 +40,55 @@ warps.</li>
 <div class="callout-title">
 <p><strong>Sources and time units</strong></p>
 </div>
-<p>The timelines use arbitrary units. For actual B300 runs, see
-<code>labs/ch07_tma_pipeline_cute_b300.py</code> (<code>sm_103a</code>,
-<code>nvidia-cutlass-dsl 4.9.0</code>). Instruction details follow PTX
-ISA 9.5, the CUDA Programming Guide v13.5 and the Hopper Tuning Guide.
-The Colfax tutorials and FlashAttention-3 show how complete kernels use
-these techniques.</p>
+<p>The timelines use arbitrary time units. The kernels in
+<code>labs/ch07_tma_pipeline_cute_b300.py</code> were tested on B300
+(<code>sm_103a</code>, <code>nvidia-cutlass-dsl 4.9.0</code>). For
+instruction semantics we use PTX ISA 9.5, the CUDA Programming Guide
+v13.5 and the Hopper Tuning Guide. The Colfax tutorials and
+FlashAttention-3 show these techniques in complete kernels.</p>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
-<p><strong>Where the two threads meet</strong></p>
+<p><strong>When can a buffer be reused?</strong></p>
 </div>
-<p>In the first kernel, <code>sBuf[(k &amp; 1, 7, 0)]</code> holds the
-first of thread 7’s four numbers. Try <code>k = 0, 1, 2</code>. The
-first coordinate goes <strong>0, 1, 0</strong>. Tile 1 gets a place of
-its own. Tile 2 goes right on top of tile 0.</p>
-<p>That’s also how the <a href="ch07.html#ch04:step8">two-buffer GEMM</a> in
-Chapter 7 reuses storage. The <a href="ch02.html#ch05">layout</a> and <a
-href="ch06.html#ch06:tma-modes">swizzle</a> give us an address. Now we need <a
-href="ch04.html#ch03:cp-async">synchronization</a> to decide whose turn it is to
-use it.</p>
+<p>The first of thread 7’s four numbers goes into
+<code>sBuf[(k &amp; 1, 7, 0)]</code>. For <code>k = 0, 1, 2</code>, the
+first coordinate takes the values <strong>0, 1, 0</strong>. Tile 1 has
+its own buffer. Tile 2 overwrites tile 0.</p>
+<p>The <a href="ch07.html#ch04:step8">two-buffer GEMM</a> in Chapter 7 reuses
+storage in the same way. The <a href="ch02.html#ch05">layout</a> and <a
+href="ch06.html#ch06:tma-modes">swizzle</a> determine where the data goes. The <a
+href="ch04.html#ch03:cp-async">synchronization instructions</a> determine when
+the producer can use that address again.</p>
 </div>
 <section id="ch07:intuition" class="level2">
 <h2>1. How much time can a second buffer save?</h2>
-<p>In GEMM, one step along
+<p>Each step along
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
-brings two inputs into shared memory, a
+in GEMM loads a
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>b</mi><mi>M</mi></msub><mo>×</mo><msub><mi>b</mi><mi>K</mi></msub></mrow><annotation encoding="application/x-tex">b_M\times b_K</annotation></semantics></math>
 tile of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>A</mi><annotation encoding="application/x-tex">A</annotation></semantics></math>
 and a
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>b</mi><mi>N</mi></msub><mo>×</mo><msub><mi>b</mi><mi>K</mi></msub></mrow><annotation encoding="application/x-tex">b_N\times b_K</annotation></semantics></math>
 tile of
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>B</mi><annotation encoding="application/x-tex">B</annotation></semantics></math>.
-Call that pair <em>tile 0</em> for the first step. Suppose it takes 300
-units to load the pair and 500 to multiply and accumulate it.</p>
-<p>With one slot, tile 1 must wait until time 800 to start loading.
-Across 64 steps we spend
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>B</mi><annotation encoding="application/x-tex">B</annotation></semantics></math>
+into shared memory. Together the two inputs for the first step make up
+<em>tile 0</em>. Suppose the load takes 300 time units and multiplying
+the tiles and accumulating the result takes 500.</p>
+<p>With one buffer, tile 1 cannot start loading until time 800. Doing
+one operation after the other for 64 steps costs
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>300</mn><mo>+</mo><mn>500</mn><mo stretchy="false" form="postfix">)</mo><mo>×</mo><mn>64</mn><mo>=</mo><mn>51</mn><mo>,</mo><mn>200</mn></mrow><annotation encoding="application/x-tex">(300+500)\times64=51{,}200</annotation></semantics></math>
-units. Give tile 1 a second slot and start loading it at time 300, just
-as the multiply starts on tile 0.</p>
+units. With two buffers, the load of tile 1 starts at time 300, just as
+the multiply starts on tile 0.</p>
 <pre class="text"><code>time           0       300     600   800      1100   1300
 slot 0         |load 0 |multiply 0   |load 2  |      |multiply 2 ...
 slot 1                 |load 1 |     |multiply 1     |</code></pre>
-<p>At time 600 the <strong>producer</strong> has finished loading tile
-1. Could it start tile 2? Look at slot 0. The <strong>consumer</strong>
-still needs tile 0 for another 200 units. The producer has to wait until
-time 800. Fortunately the consumer won’t need tile 2 until time 1300, so
-the delay costs us nothing.</p>
+<p>The <strong>producer</strong> finishes loading tile 1 at time 600. It
+has to wait another 200 units before it can load tile 2 into slot 0,
+because the <strong>consumer</strong> is still reading tile 0. The delay
+costs no extra time. The producer loads tile 2 at time 800 and finishes
+well before the consumer needs it at time 1300.</p>
 <p>After the first load the Tensor Cores can work continuously. The
 total drops to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>300</mn><mo>+</mo><mn>64</mn><mo>×</mo><mn>500</mn><mo>=</mo><mn>32</mn><mo>,</mo><mn>300</mn></mrow><annotation encoding="application/x-tex">300+64\times500=32{,}300</annotation></semantics></math>
@@ -95,27 +98,25 @@ speedup. In steady state the slower operation sets the pace. If the two
 operations take equally long, the speedup approaches
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">2\times</annotation></semantics></math>
 over many steps.</p>
-<p>Each slot is a <strong>stage</strong> of the pipeline. Two stages
-work here because a load fits inside one multiply. <a
-href="#ch07:stages">Later</a> we’ll try a load that takes four times as
-long.</p>
+<p>Each buffer slot is a <strong>stage</strong>. Two stages suffice here
+because the next load fits entirely inside one multiply. When a load
+takes four times as long, <a href="#ch07:stages">the stage count</a>
+determines how many transfers can overlap.</p>
 </section>
 <section id="ch07:cp-async" class="level2">
 <h2>2. Double buffering with <code>cp.async</code> on Ampere</h2>
-<p>Open <code>stream_tiles_kernel</code> in
-<code>labs/ch07_tma_pipeline_cute_b300.py</code>. To isolate the handoff
-between threads, the kernel sums numbers instead of multiplying
-matrices. Each of 256 threads copies four FP32 values per tile, then
-reads a neighbor’s four values. The line
-<code>peer = (tidx * 7) % TILE</code> makes thread 1 read thread 7’s
-values.</p>
-<p>Here is one of them. With <code>j = 0</code> and tile 0, thread 7
-writes row 7 of slot 0. Each row holds four floats, so thread 1 reads
-float
+<p>The CuTe Python kernel <code>stream_tiles_kernel</code> in
+<code>labs/ch07_tma_pipeline_cute_b300.py</code> uses a sum in place of
+a matrix multiply to isolate the handoff between threads. Each of 256
+threads copies four FP32 values per tile, then reads another row
+according to <code>peer = (tidx * 7) % TILE</code>. Thread 1 reads the
+values copied by thread 7.</p>
+<p>For tile 0 and <code>j = 0</code>, thread 7 writes the first float in
+row 7 of slot 0. With four floats per row, thread 1 reads offset
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>7</mn><mo>×</mo><mn>4</mn><mo>=</mo><mn>28</mn></mrow><annotation encoding="application/x-tex">7\times4=28</annotation></semantics></math>.
-On tile 1 it reads float
+On tile 1 the offset is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mo>×</mo><mn>4</mn><mo>+</mo><mn>28</mn><mo>=</mo><mn>1052</mn></mrow><annotation encoding="application/x-tex">256\times4+28=1052</annotation></semantics></math>.
-Tile 2 will use float <strong>28</strong> again.</p>
+On tile 2 it is <strong>28</strong> again.</p>
 <p>Ampere (<code>sm_80</code>) introduced <code>cp.async</code>
 (<code>LDGSTS</code> in SASS). One instruction can move those four
 floats, 16 B, straight from global to shared memory without holding the
@@ -124,9 +125,9 @@ data in registers. The caller promises alignment with
 copies are legal too. Only 16 B supports both <a
 href="ch04.html#ch03:cp-async">cache policies</a>, <code>.ca</code> and
 <code>.cg</code>.</p>
-<p>In the loop, watch the two calls to <code>arch.sync_threads()</code>.
-One protects thread 1 before it reads float 28. The other protects it
-from what thread 7 will do next.</p>
+<p>The two calls to <code>arch.sync_threads()</code> protect opposite
+ends of the read. The first ensures float 28 is ready for thread 1. The
+second keeps thread 7 from overwriting it too soon.</p>
 <div class="code-block">
 <div class="code-title">
 <p>labs/ch07_tma_pipeline_cute_b300.py · cp.async 2-stage double buffer
@@ -178,51 +179,51 @@ PASS: cp.async 2-stage double buffer, max_err=3.81e-06 (of 256 threads)</code></
 <p>The PyTorch reference sums the same four numbers from each of eight
 tiles for each thread. The largest absolute difference was
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3.81</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>6</mn></mrow></msup></mrow><annotation encoding="application/x-tex">3.81\times10^{-6}</annotation></semantics></math>.</p>
-<p><strong>Follow thread 7 to the first barrier.</strong> Its first
-<code>arch.cp_async_commit_group()</code> puts the copy of tile 0 in
-group 1. Before waiting, it commits tile 1 as group 2.
-<code>arch.cp_async_wait_group(1)</code> allows only the newest group to
-remain in flight. Thread 7’s copy of tile 0 must have finished.</p>
-<p>Thread 1’s wait covers only <strong>its own</strong> copies. How does
-it know about thread 7? The first block barrier brings them together
-after both waits. The second holds thread 7 back until everyone,
-including thread 1, has finished reading. Now thread 7 can overwrite
-float 28.</p>
-<p><strong>Follow the last copy.</strong> <a href="ch07.html#ch04:step8">Chapter
-7</a> used <code>wait_group(0)</code> at the end. This kernel keeps
-<code>wait_group(1)</code>. Try a shorter run of four tiles and number
-the commits.</p>
+<p><strong>The first wait.</strong> Thread 7 commits tile 0 as group 1
+with <code>arch.cp_async_commit_group()</code>. At <code>k = 0</code> it
+commits tile 1 as group 2 <em>before</em> waiting. Only the newest group
+may still be in flight when <code>arch.cp_async_wait_group(1)</code>
+returns, so thread 7’s copy of tile 0 has finished.</p>
+<p>Each thread waits for <strong>its own</strong> copies. The first
+block barrier lets thread 1 rely on thread 7’s wait. The second holds
+thread 7 back until all threads have finished reading, at which point it
+can safely overwrite float 28.</p>
+<p><strong>The last wait.</strong> Why does the loop use
+<code>wait_group(1)</code> even on the last iteration when <a
+href="ch07.html#ch04:step8">Chapter 7</a> needed <code>wait_group(0)</code>? A
+four-tile run has five commits.</p>
 <pre class="text"><code>iteration       just committed      wait covers       read
 prologue        1  tile 0                -              -
 k = 0           2  tile 1                1           tile 0
 k = 1           3  tile 2              1..2           tile 1
 k = 2           4  tile 3              1..3           tile 2
 k = 3           5  empty               1..4           tile 3</code></pre>
-<p>The last commit sits outside the <code>if</code> for good reason.
-Move it inside and the newest group at the final wait is group 4. That
-would allow tile 3 to be in flight just as we read it.</p>
-<p>Now scale up to one
+<p>At <code>k = 3</code> there is no next tile, but the commit outside
+the <code>if</code> still creates an empty group 5. The wait now covers
+groups 1–4. Without that empty commit, group 4 could still be copying
+tile 3 as the threads read it.</p>
+<p>A
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">128\times64</annotation></semantics></math>
-BF16 input tile. It takes
+BF16 input tile takes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><mo>,</mo><mn>384</mn><mi>/</mi><mn>16</mn><mo>=</mo><mn>1</mn><mo>,</mo><mn>024</mn></mrow><annotation encoding="application/x-tex">16{,}384/16=1{,}024</annotation></semantics></math>
-lane copies. A warp can issue 32 together, but with 128 threads each
-still calculates eight addresses, issues eight copies and handles any <a
-href="ch06.html#ch06">swizzle</a> and boundaries. TMA can take over that work.
-Its bulk copies use a separate completion mechanism. A
-<code>cp.async.wait_group</code> for these ordinary copies cannot tell
-us when a TMA tile arrives.</p>
+individual lane copies. A warp can issue 32 of them together. With 128
+participating threads, each still computes eight addresses, issues eight
+copies and handles the <a href="ch06.html#ch06">swizzle</a> and boundaries. TMA
+can do that work in hardware. Bulk and non-bulk copies have separate
+completion mechanisms, so an ordinary <code>cp.async.wait_group</code>
+cannot tell us when a TMA tile arrives.</p>
 <div id="ch07:p01" class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 1 · ★★</strong> Why did a four-stage loop fail
-after changing one wait?</p>
+<p><strong>Quick Drill 1 · ★★</strong> Can a four-stage loop safely wait
+with <code>N=3</code>?</p>
 </div>
-<p>A teammate extends the <a href="#ch07:cp-async">two-slot kernel</a>
-to four slots and commits tiles 0, 1 and 2 before entering the loop.
-Each tile has its own group, so tile
+<p>A four-stage version of the <a href="#ch07:cp-async">two-slot
+kernel</a> commits tiles 0, 1 and 2 in the prologue. Each tile has its
+own group, so tile
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>t</mi><annotation encoding="application/x-tex">t</annotation></semantics></math>
 is in group
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>t</mi><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">t+1</annotation></semantics></math>.
-This time the loop <strong>waits first</strong>.</p>
+In this version the loop <strong>waits first</strong>.</p>
 <ol type="1">
 <li>Call <code>arch.cp_async_wait_group(N)</code>, which lowers to <a
 href="#ch07:cp-async"><code>cp.async.wait_group N</code></a>.</li>
@@ -235,9 +236,9 @@ when there is no tile left to issue.</li>
 </ol>
 <p>The kernel passes with
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">N=2</annotation></semantics></math>.
-Hoping for more overlap, your teammate tries
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>3</mn></mrow><annotation encoding="application/x-tex">N=3</annotation></semantics></math>.
-Now the results vary between runs.</p>
+With
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>3</mn></mrow><annotation encoding="application/x-tex">N=3</annotation></semantics></math>
+more copies can overlap, but results vary between runs.</p>
 <ul>
 <li>(a) At iteration
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math>
@@ -260,16 +261,16 @@ completion of tile
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math>.</li>
 </ul>
 <details class="solution"><summary>Solution</summary>
-<p><strong>(a)</strong> Stop at the very first wait. Three groups are in
-flight at most. A wait allowing three pending groups can return without
-waiting for <strong>any</strong> of them. Allow two and group 1 must
+<p><strong>(a)</strong> At the first wait, at most three groups are in
+flight. A wait allowing three pending groups can return without waiting
+for <strong>any</strong> of them. With a limit of two, group 1 must
 finish. At iteration
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math>
-we have committed
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math>,
+the three prologue groups and the earlier loop iterations give
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mo>+</mo><mi>k</mi></mrow><annotation encoding="application/x-tex">3+k</annotation></semantics></math>
-groups, so the first
+commits, so the first
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mo>+</mo><mi>k</mi><mo>−</mo><mi>N</mi></mrow><annotation encoding="application/x-tex">3+k-N</annotation></semantics></math>
-must be complete.</p>
+groups must be complete.</p>
 <div class="tablewrap">
 <table>
 <colgroup>
@@ -324,18 +325,19 @@ k)</strong></th>
 </tbody>
 </table>
 </div>
-<p><strong>(b)</strong> Compare the two guarantee columns with the last
-column. With
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">N=2</annotation></semantics></math>
-we always reach group
+<p><strong>(b)</strong> Tile
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math>
+belongs to group
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">k+1</annotation></semantics></math>.
 With
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">N=2</annotation></semantics></math>
+the wait covers exactly that group. With
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>3</mn></mrow><annotation encoding="application/x-tex">N=3</annotation></semantics></math>
-we fall one short. The program still works whenever the needed copy
-finishes early enough, which explains the intermittent failures.</p>
-<p><strong>(c)</strong> At the wait, subtract the group we need from the
-number of commits. That tells us how many newer groups can remain
-pending.</p>
+the guarantee falls one group short on every iteration. If the copy
+happens to finish early, the race goes unnoticed.</p>
+<p><strong>(c)</strong> The number of commits at the wait minus the
+index of the required group gives the number of newer groups that can
+remain pending.</p>
 <ul>
 <li>Wait first. We have
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>S</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mi>k</mi></mrow><annotation encoding="application/x-tex">(S-1)+k</annotation></semantics></math>
@@ -365,54 +367,52 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb252-1"><a 
 <span id="cb252-6"><a href="#cb252-6" aria-hidden="true" tabindex="-1"></a>    committed <span class="op">=</span> (stages <span class="op">-</span> <span class="dv">1</span>) <span class="op">+</span> k <span class="op">+</span> (<span class="dv">0</span> <span class="cf">if</span> wait_before_commit <span class="cf">else</span> <span class="dv">1</span>)</span>
 <span id="cb252-7"><a href="#cb252-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> guaranteed_complete(committed, wait_n) <span class="op">&gt;=</span> k <span class="op">+</span> <span class="dv">1</span>   <span class="co"># tile k is in group k+1</span></span></code></pre></div>
 </div>
-<p>Try the function at <code>k=0</code> with four stages and
-<code>wait_n=3</code>. Changing only <code>wait_before_commit</code>
-changes the answer. The buffer has room for four tiles in either
-case.</p>
+<p>At <code>k=0</code> with four stages and <code>wait_n=3</code>,
+changing only <code>wait_before_commit</code> changes the answer. The
+stage count determines how many tiles have storage. The commit schedule
+determines how many groups a wait can leave pending.</p>
 </details>
 </div>
 </section>
 <section id="ch07:mbarrier" class="level2">
 <h2>3. Waiting for both the producer and the data</h2>
-<p>Suppose one thread asks TMA to load two
+<p>A TMA transfer can finish after the thread that issued it has arrived
+at a barrier. For example, one thread issues loads for two
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>64</mn><mo>×</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">64\times64</annotation></semantics></math>
 BF16 tiles,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>A</mi><annotation encoding="application/x-tex">A</annotation></semantics></math>
 and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>B</mi><annotation encoding="application/x-tex">B</annotation></semantics></math>.
-Each fills 8,192 bytes. The consumer needs both to multiply. The
-producer can finish issuing the requests before either tile reaches
-shared memory. Even if you knew the producer had arrived at a barrier,
-how would you tell whether
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>B</mi><annotation encoding="application/x-tex">B</annotation></semantics></math>
-was there?</p>
-<p>Give the producer one arrival to report and TMA <strong>16,384
-bytes</strong> to report. When
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>B</mi><annotation encoding="application/x-tex">B</annotation></semantics></math>,
+of 8,192 bytes each. The consumer needs both for the multiply. The
+producer can reach the barrier before either tile reaches shared
+memory.</p>
+<p>An <code>mbarrier</code> tracks both arrivals from threads and bytes
+from transfers. Here it expects one arrival and <strong>16,384
+bytes</strong>. After
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>A</mi><annotation encoding="application/x-tex">A</annotation></semantics></math>
-arrives, 8,192 bytes are still due. When
+arrives, 8,192 bytes are still due. Once
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>B</mi><annotation encoding="application/x-tex">B</annotation></semantics></math>
-arrives too, we can let the consumer through. A barrier that keeps both
-counts is called an <code>mbarrier</code>.</p>
+and the producer have also arrived, the consumer can proceed.</p>
 <section id="ch07:state-four-numbers" class="level3">
 <h3>3.1 What changes when a tile arrives?</h3>
-<p>Initialize the barrier with <code>init(1)</code>. Follow the state
-through one use of the buffer.</p>
+<p>With <code>init(1)</code>, the barrier starts with one thread arrival
+pending and no bytes outstanding.</p>
 <pre class="text"><code>                            thread arrivals due    bytes due    phase bit
 after init                           1                   0          0
 producer announces both tiles        0              16,384          0
 A arrives                            0               8,192          0
 B arrives                       0 -&gt; 1                   0          1</code></pre>
-<p>Why does the 1 come back in the last line? As soon as both counts
-reach zero, the barrier resets for the next use. Each round is a
-<strong>phase</strong>. The hardware flips its low bit, called the
-<em>parity</em>, so a waiting thread can see that the previous round
-finished.</p>
-<p>There are four quantities to track. The <strong>expected arrival
-count</strong> is the 1 we passed to <code>init</code>. The
-<strong>pending arrival count</strong> is how many of those arrivals we
-still need this phase. The <strong>transaction count</strong>
-(<code>tx-count</code>) tracks bytes announced minus bytes delivered.
-The <strong>phase</strong> tells these rounds apart.</p>
+<p>The 1 in the last line belongs to the next use of the buffer. Each
+round is a <strong>phase</strong>. As soon as both counts reach zero,
+the barrier resets for the next phase and flips the low bit of the phase
+number, called the <em>parity</em>.</p>
+<p>The <strong>expected arrival count</strong> gives the number of
+arrivals needed per phase, here the 1 passed to <code>init</code>. The
+<strong>pending arrival count</strong> tells us how many arrivals we
+still need in the current phase. The <strong>transaction count</strong>
+(<code>tx-count</code>) is the number of bytes announced minus the
+number already delivered. The <strong>phase</strong> identifies the
+current round.</p>
 <p>PTX ISA §9.7.15.16 defines the barrier as an opaque <code>.b64</code>
 object occupying eight bytes of shared memory on an eight-byte boundary.
 In the default <code>.layout::v0</code>, <code>init</code> accepts
@@ -424,8 +424,8 @@ counter with a range of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>−</mi><mo stretchy="false" form="prefix">(</mo><msup><mn>2</mn><mn>20</mn></msup><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">-(2^{20}-1)</annotation></semantics></math>
 through
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mn>2</mn><mn>20</mn></msup><mo>−</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">2^{20}-1</annotation></semantics></math>
-bytes (PTX ISA Table 43). Use the table to match each update to the CuTe
-call that performs it.</p>
+bytes (PTX ISA Table 43). The table shows how each CuTe Python call
+changes the state and which PTX instruction performs the update.</p>
 <div class="tablewrap" data-widths="28,24,20">
 <table style="width:72%;">
 <colgroup>
@@ -500,11 +500,11 @@ has ended. Can suspend the warp and leaves the state unchanged.</td>
 </tbody>
 </table>
 </div>
-<p>The sign of the byte count matters. Suppose the two transfers have
-already been issued and
+<p>Why is the byte count signed? Both transfers may already be in flight
+when the producer registers the total. If
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>A</mi><annotation encoding="application/x-tex">A</annotation></semantics></math>
-arrives before the producer registers the total. The barrier can still
-account for every byte.</p>
+arrives first, its bytes count against a total that has yet to be
+announced.</p>
 <ol type="1">
 <li>TMA reports <code>complete_tx(8192)</code> for
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>A</mi><annotation encoding="application/x-tex">A</annotation></semantics></math>.
@@ -517,12 +517,13 @@ pending arrival.</li>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>B</mi><annotation encoding="application/x-tex">B</annotation></semantics></math>.
 Now both counts are zero.</li>
 </ol>
-<p>In <code>.layout::v0</code> the completion test is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">pending</mtext><mo>=</mo><mn>0</mn><mo>∧</mo><mtext mathvariant="normal">tx</mtext><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">\text{pending}=0\land\text{tx}=0</annotation></semantics></math>.
-The parity flip and the reload of <code>pending</code> from
-<code>expected</code> happen atomically. Go back to the original order
-and look at the last column below. A consumer testing parity 0 can
-proceed only after that flip.</p>
+<p>In <code>.layout::v0</code> the phase ends when both counters are
+zero
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">pending</mtext><mo>=</mo><mn>0</mn><mo>∧</mo><mtext mathvariant="normal">tx</mtext><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">\text{pending}=0\land\text{tx}=0</annotation></semantics></math>).
+The barrier flips the phase bit and reloads <code>pending</code> from
+<code>expected</code> in one atomic step. In the original order below,
+the producer announces the total first. The parity-0 test succeeds only
+after the flip.</p>
 <div class="tablewrap">
 <table style="width:100%;">
 <colgroup>
@@ -579,10 +580,10 @@ proceed only after that flip.</p>
 </tbody>
 </table>
 </div>
-<p>Try replacing <code>arrive.expect_tx</code> with a plain
-<code>arrive</code> at event 1. Both counts would drop to zero before
-either copy finished. The consumer could read an empty slot (Figure <a
-href="#ch07-fig02">1</a>).</p>
+<p>At event 1 the producer has arrived, but 16,384 B are still due. A
+plain <code>arrive</code> would have left both counts at zero. The phase
+would have ended immediately, letting the consumer read an empty slot
+(Figure <a href="#ch07-fig02">1</a>).</p>
 <figure id="c08-barrier" class="visual">
 <img src="../figures/c08-barrier.png"
 alt="The producer has arrived and A has supplied 8 KiB. The remaining 8 KiB from B still holds phase zero open. Both counts must reach zero." />
@@ -638,11 +639,11 @@ arriving before the producer.</li>
 <li>(e) Implement the three updates and a parity query in Python.</li>
 </ul>
 <details class="solution"><summary>Solution</summary>
-<p><strong>(a)</strong> Start with one arrival due.
-<code>arrive.expect_tx</code> registers the bytes and clears that
-arrival. A separate <code>expect_tx</code> alone would leave the arrival
-pending. Subtract each delivery from the byte column and check both
-counts after every event.</p>
+<p><strong>(a)</strong> <code>arrive.expect_tx</code> registers the
+bytes and supplies the one pending arrival. A standalone
+<code>expect_tx</code> would leave the arrival count unchanged. Each
+<code>complete_tx</code> subtracts bytes. When both counters reach zero,
+the parity flips and the pending count resets to one.</p>
 <div class="tablewrap">
 <table style="width:100%;">
 <colgroup>
@@ -699,19 +700,19 @@ counts after every event.</p>
 </tbody>
 </table>
 </div>
-<p><strong>(b)</strong> After
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>A</mi><annotation encoding="application/x-tex">A</annotation></semantics></math>,
-the consumer can read even though just <strong>8,192 B</strong> are
-ready. The barrier has already reset to
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mo>,</mo><mn>0</mn><mo>,</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(1,0,1)</annotation></semantics></math>.
-Now
+<p><strong>(b)</strong> In the model,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>A</mi><annotation encoding="application/x-tex">A</annotation></semantics></math>
+alone brings both counts to zero. The consumer can proceed with just
+<strong>8,192 B</strong> present. The barrier resets to
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mo>,</mo><mn>0</mn><mo>,</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(1,0,1)</annotation></semantics></math>,
+so
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>B</mi><annotation encoding="application/x-tex">B</annotation></semantics></math>
-arrives, taking it to
+completes against the next phase, giving
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mo>,</mo><mi>−</mi><mn>8192</mn><mo>,</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(1,-8192,1)</annotation></semantics></math>.
-The next producer adds 8,192 and supplies the arrival. Both counts reach
-zero, so even the parity-1 wait succeeds. <strong>No bytes of the next
-tile have arrived.</strong> This model shows where the accounting fails.
-In the real kernel, either read can race a transfer.</p>
+The next producer adds 8,192 and supplies the missing arrival. The
+parity-1 wait therefore succeeds with <strong>no bytes of the next
+tile</strong> delivered. In a real kernel, either read can race a
+transfer.</p>
 <p><strong>(c)</strong> After
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>A</mi><annotation encoding="application/x-tex">A</annotation></semantics></math>
 we still expect 24,576 B. After
@@ -748,27 +749,30 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb254-1"><a 
 <span id="cb254-8"><a href="#cb254-8" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> complete_tx(<span class="va">self</span>, n):      <span class="va">self</span>.tx <span class="op">-=</span> n<span class="op">;</span>  <span class="va">self</span>._maybe_complete()</span>
 <span id="cb254-9"><a href="#cb254-9" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> try_wait_parity(<span class="va">self</span>, p):  <span class="cf">return</span> (<span class="va">self</span>.phase <span class="op">&amp;</span> <span class="dv">1</span>) <span class="op">!=</span> p</span></code></pre></div>
 </div>
-<p>Try <code>arrive_expect_tx(4096)</code> on a fresh
-<code>MBarrier(1)</code> and call <code>complete_tx(8192)</code> twice.
-The byte count goes from 4,096 to −4,096 to −12,288. It skips zero.
-Counting too few bytes can therefore cause a hang as well as an early
-read. Register the combined byte count before either transfer can
-complete the phase.</p>
+<p>On a fresh <code>MBarrier(1)</code>,
+<code>arrive_expect_tx(4096)</code> followed by two calls to
+<code>complete_tx(8192)</code> takes the byte count from 4,096 to −4,096
+to −12,288. It never reaches zero. Counting too few bytes can therefore
+cause a hang as well as an early read. The producer must register the
+combined byte count before either transfer can complete the phase.</p>
 </details>
 </div>
 </section>
 <section id="ch07:parity-why-we-ask-whether-a-phase-en" class="level3">
 <h3>3.2 Why one parity bit suffices</h3>
-<p>Look at the barrier after both transfers. <code>pending</code> is
-already back at 1. A thread polling for zero could miss the entire
-handoff. Instead it asks whether phase 0 has ended. The bit is now 1, so
-the answer is yes.</p>
-<p>That explains the argument to <code>try_wait.parity(P)</code>. Pass
-the bit of the phase you want to <strong>finish</strong>. The test
-succeeds when the current bit differs. On a fresh barrier the bit is 0,
-so a test with 1 already passes. We’ll use that to <a
+<p>Why not poll <code>pending == 0</code>? As soon as both transfers
+finish, the barrier reloads <code>pending</code> from
+<code>expected</code>. A polling thread could miss the transition. Here
+<code>pending</code> is already back at 1, but the phase bit has changed
+from 0 to 1.</p>
+<p>To wait for a phase with parity
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>P</mi><annotation encoding="application/x-tex">P</annotation></semantics></math>
+to end, <code>try_wait.parity(P)</code> tests whether the current bit
+differs from
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>P</mi><annotation encoding="application/x-tex">P</annotation></semantics></math>.
+A new barrier starts at parity 0, so the producer can <a
 href="#ch07:pipelinestate-and-why-the-producer-s">acquire an initially
-empty slot</a>.</p>
+empty slot</a> by testing parity 1.</p>
 <div class="tablewrap" data-widths="0,0,0,34">
 <table style="width:94%;">
 <colgroup>
@@ -814,11 +818,11 @@ previous phase)</td>
 </tbody>
 </table>
 </div>
-<p>Compare the first and third rows. A waiter that slept through two
-completions would find the bit back at zero. It could never distinguish
-that state from a fresh barrier. PTX only permits queries about the
-current phase or the one just completed. We need a protocol that
-prevents the producer from getting two laps ahead.</p>
+<p>One bit is enough if the waiter can fall behind by at most one phase.
+After two completions the bit is back at zero, and a thread still
+waiting for phase 0 cannot distinguish that state from a fresh barrier.
+PTX therefore permits a parity query only for the current phase or the
+one that just ended.</p>
 <div class="callout callout-info">
 <div class="callout-title">
 <p><strong>Who has to see the flip?</strong></p>
@@ -829,46 +833,45 @@ thread must have seen the previous primary phase complete (PTX ISA
 <code>mbarrier.try_wait</code> must return true. The first checks
 immediately. The second may suspend the caller and accepts an optional
 <code>timeHint</code> in nanoseconds.</p>
-<p>Give one slot two barriers. Call them <code>full</code> and
-<code>empty</code>. The consumer has to see <code>full</code> complete
-before releasing <code>empty</code>. In turn the producer has to see
-<code>empty</code> complete before starting another use of
-<code>full</code>. Neither can get two laps ahead.</p>
+<p>Each slot has two barriers. The consumer waits for <code>full</code>
+before signaling <code>empty</code>. The producer waits for that
+<code>empty</code> signal before arriving on <code>full</code> again.
+Neither can get two laps ahead.</p>
 </div>
 </section>
 <section id="ch07:how-to-wait-and-fences" class="level3">
 <h3>3.3 Making the data visible to its next reader</h3>
 <p>When thread 1 returns from
-<code>arch.mbarrier_wait(bar, phase)</code>, it can read the data that
-TMA delivered in that phase. The wait has <em>acquire</em> semantics.
-Inside, CuTe Python retries
+<code>arch.mbarrier_wait(bar, phase)</code>, the <em>acquire</em>
+semantics of the wait let it read the bytes TMA delivered in that phase.
+CuTe Python retries
 <code>arch.mbarrier_try_wait(bar, phase, ticks=0x989680)</code> until it
-succeeds. If you see <code>0x989680</code> in
-<code>mbarrier.try_wait.parity.shared::cta.b64</code>, that’s 10,000,000
-ns (10 ms), a hint for <strong>one attempt</strong>. The loop can wait
-much longer.</p>
-<p>Now reverse the direction. Thread 1 writes an updated value to shared
-memory and a different thread asks TMA to store it to global memory. The
-TMA engine accesses memory through a different path, the <em>async
-proxy</em>. A thread barrier alone cannot make the new value visible
-through that path. Two steps in <a href="ch04.html#ch03:proxy">Chapter 4’s round
-trip</a> need particular care.</p>
+succeeds. The <code>ticks</code> argument gives
+<code>mbarrier.try_wait.parity.shared::cta.b64</code> a hint of
+10,000,000 ns (10 ms) for <strong>one attempt</strong>. The loop can
+wait much longer.</p>
+<p>In the other direction, thread 1 writes an updated value to shared
+memory and a different thread asks TMA to store it to global memory. TMA
+accesses memory through a different path, the <em>async proxy</em>. A
+thread barrier alone cannot make the new value visible through that
+path. Two steps in <a href="ch04.html#ch03:proxy">Chapter 4’s round trip</a> need
+explicit fences.</p>
 <ol type="1">
-<li><strong>Before anyone uses the barrier</strong>, the initializing
-thread calls <code>arch.mbarrier_init_fence()</code>
-(<code>fence.mbarrier_init.release.cluster</code>) after
-<code>mbarrier_init</code>. The block then calls
-<code>arch.sync_threads()</code>. For peer CTAs use
-<code>arch.cluster_arrive()</code> and
+<li><strong>Barrier initialization.</strong> After
+<code>mbarrier_init</code>, the initializing thread publishes the state
+with <code>arch.mbarrier_init_fence()</code>
+(<code>fence.mbarrier_init.release.cluster</code>). The block calls
+<code>arch.sync_threads()</code> before using the barrier. With peer
+CTAs the corresponding calls are <code>arch.cluster_arrive()</code> and
 <code>arch.cluster_wait()</code>.</li>
-<li><strong>Before TMA reads the updated values</strong>, every writer
-issues <code>fence.proxy.async.shared::cta</code>. The block
-synchronizes after those fences. Now the issuing thread knows that even
-the last writer has published its value.</li>
+<li><strong>Stores through TMA.</strong> Each writer publishes its
+shared-memory stores to the async proxy with
+<code>fence.proxy.async.shared::cta</code>. The block synchronizes so
+the issuing thread knows that every writer has finished its fence. Only
+then can it launch the copy to global memory.</li>
 </ol>
-<p>The five snippets below show separate operations. In particular, a
-transfer must actually run between registering its bytes and waiting for
-them.</p>
+<p>These five snippets show separate operations. A working kernel issues
+the transfer between registering its bytes and waiting for them.</p>
 <div class="code-block">
 <div class="code-title">
 <p>labs/ch07_tma_pipeline_cute_b300.py · CuTe Python mbarrier, remote
@@ -895,29 +898,30 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb255-1"><a 
 <span id="cb255-18"><a href="#cb255-18" aria-hidden="true" tabindex="-1"></a>arch.fence_proxy(<span class="st">&quot;async.shared&quot;</span>, space<span class="op">=</span><span class="st">&quot;cta&quot;</span>)                 <span class="co"># PTX: fence.proxy.async.shared::cta;</span></span>
 <span id="cb255-19"><a href="#cb255-19" aria-hidden="true" tabindex="-1"></a>arch.sync_threads()                                           <span class="co"># all threads finish SMEM writes before elected thread issues TMA store</span></span></code></pre></div>
 </div>
-<p>In snippet 2, <code>arch.elect_one()</code> picks one lane
-<strong>per participating warp</strong>. If four warps enter, you get
-four arrivals. To supply just one arrival, let only the producer warp
-enter.</p>
+<p>In snippet 2, <code>arch.elect_one()</code> selects a lane
+<strong>per participating warp</strong>. Four participating warps
+produce four arrivals. For one arrival per block, only the producer warp
+enters the call.</p>
 </section>
 </section>
 <section id="ch07:tma" class="level2">
 <h2>4. Issuing a TMA copy by tile coordinates</h2>
-<p>In <code>test_02_tma_load_3d</code> we want to copy part of an
-<code>(8, 256, 256)</code> BF16 tensor. Pick batch 3, rows 128 through
-255 and columns 128 through 191. That’s a box of 128 rows by 64 columns.
-We already know its byte count,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>64</mn><mo>×</mo><mn>2</mn><mo>=</mo><mn>16</mn><mo>,</mo><mn>384</mn></mrow><annotation encoding="application/x-tex">128\times64\times2=16{,}384</annotation></semantics></math>.
-How can one thread ask for all those values at once?</p>
-<p>Describe the tensor and box once on the host. On the GPU, select a
-box by its coordinates. TMA uses that description, the <strong>tensor
-map</strong>, to find each address.</p>
+<p>The lab’s <code>test_02_tma_load_3d</code> copies rows 128 through
+255 and columns 128 through 191 of batch 3 in an
+<code>(8, 256, 256)</code> BF16 tensor. This box of 128 rows by 64
+columns contains
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>64</mn><mo>×</mo><mn>2</mn><mo>=</mo><mn>16</mn><mo>,</mo><mn>384</mn></mrow><annotation encoding="application/x-tex">128\times64\times2=16{,}384</annotation></semantics></math>
+bytes.</p>
+<p>A single thread can request the entire box by supplying a
+<strong>tensor map</strong> and coordinates. The host describes the
+tensor and box once in the map. TMA uses that description to turn the
+coordinates into memory addresses.</p>
 <section id="ch07:tensor-map-an-order-sheet-that-the-h" class="level3">
 <h3>4.1 Encoding the tensor map on the host</h3>
-<p>Follow the first two rows of the box. In the full tensor they start
-256 BF16 values apart, even though we copy just 64 values from each.
-Moving down one row means adding <strong>512 bytes</strong>. Moving to
-the next batch means adding
+<p>Although the copy takes only 64 BF16 values from each row, the first
+two rows of the box start 256 values apart in the original tensor. The
+row stride is therefore <strong>512 bytes</strong> and the batch stride
+is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mo>×</mo><mn>512</mn><mo>=</mo><mn>131</mn><mo>,</mo><mn>072</mn></mrow><annotation encoding="application/x-tex">256\times512=131{,}072</annotation></semantics></math>
 bytes.</p>
 <p>In the <code>@cute.jit</code> launcher,
@@ -929,15 +933,16 @@ href="https://docs.nvidia.com/cuda/archive/13.5.0/cuda-driver-api/cuda_driver_ap
 href="https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__TENSOR__MEMORY.html">driver
 API</a> requires <strong>64 B alignment</strong> for the map passed to
 <code>cuTensorMapEncodeTiled</code>.</p>
-<p><strong>What if a row has 4,100 values?</strong> The map needs each
-outer stride in multiples of 16 B. For packed FP32 that means a multiple
-of four elements per row. For BF16, 4,100 values occupy 8,200 B, eight
-bytes short of the next boundary. Reserve four extra BF16 positions to
-bring the pitch to 8,208 B. The logical width is still 4,100.</p>
-<p>The last 64-element box starts at column 4,096. Its first four values
-belong to the tensor. TMA zero-fills the remaining 60, even the four
-positions for which we reserved physical storage. Set the logical width
-to 4,104 by mistake and those four padding positions become inputs.</p>
+<p><strong>Logical width and physical pitch.</strong> The map records
+logical dimensions and physical byte strides separately. Each outer
+stride must be a multiple of 16 B, so a packed FP32 row needs a width
+divisible by four. For BF16, a row of 4,100 values occupies 8,200 B,
+eight bytes short of the next boundary. Four extra BF16 positions bring
+the pitch to 8,208 B while the logical width stays at 4,100.</p>
+<p>The last 64-element box starts at column 4,096. Four elements are in
+bounds. TMA zero-fills the other 60, including the four positions that
+fall in the physical padding. If the map advertised a width of 4,104,
+those four positions would be read as data.</p>
 <figure id="c08-tma-tail" class="visual">
 <img src="../figures/c08-tma-tail.png"
 alt="At K = 4100 the padded BF16 pitch is 8208 bytes. Each row of the last TMA box holds four data values and 60 zeros, including the padding positions." />
@@ -945,19 +950,21 @@ alt="At K = 4100 the padded BF16 pitch is 8208 bytes. Each row of the last TMA b
 bytes. Each row of the last TMA box holds four data values and 60 zeros,
 including the padding positions.</figcaption>
 </figure>
-<p><strong>Read the map from the fastest axis out.</strong> For the lab
-tensor and a larger packed tensor, the fields look like this.</p>
+<p><strong>Axis order.</strong> The fastest axis comes first in the
+tensor map. The lab tensor and a larger packed tensor have the following
+fields.</p>
 <pre class="text"><code>                              lab                     larger example
 shape (batch, M, K)           (8, 256, 256)           (8, 4096, 4096)
 globalDim (K, M, batch)      [256, 256, 8]           [4096, 4096, 8]
 globalStrides (bytes)        [512, 131072]           [8192, 33554432]
 boxDim                       [64, 128, 1]            [64, 128, 1]</code></pre>
-<p>Only two strides appear because TMA already knows that advancing one
-BF16 value costs two bytes. CuTe’s tiler <code>(1, 128, 64)</code> puts
-the batch axis first. The driver puts it last. Either way, 64 contiguous
-BF16 values occupy exactly one <a href="ch06.html#ch06:tma-modes">128 B swizzle
-span</a>. Both boxes need 16,384 B at the barrier. Here are the checks
-for ordinary tiled copies.</p>
+<p>Only two strides appear because TMA infers the spacing of consecutive
+BF16 values from the element size. CuTe’s tiler
+<code>(1, 128, 64)</code> puts the batch axis first and the driver puts
+it last. In both examples, 64 contiguous BF16 values fill the <a
+href="ch06.html#ch06:tma-modes">128 B swizzle span</a> and each box requires
+16,384 B at the barrier. The following checks cover ordinary tiled
+copies.</p>
 <div class="tablewrap" data-widths="0,25,25">
 <table style="width:70%;">
 <colgroup>
@@ -1051,9 +1058,9 @@ with <code>make_swizzle(3, 4, 3)</code> and fills out-of-bounds
 positions with zeros.</figcaption>
 </figure>
 <p>In Figure <a href="#ch07-fig01">2</a>, TMA checks bounds and applies
-the swizzle. The threads need no separate predicate for each element.
-The 3D load below uses a plain layout so we can follow one cell
-directly. The later bandwidth benchmark turns on the swizzle.</p>
+the swizzle, eliminating per-element software predicates. The 3D load
+below uses a plain layout so that the offset of each cell is easy to
+calculate. The bandwidth benchmark uses the swizzle.</p>
 <div id="ch07:p02" class="practice quickdrill">
 <div class="practice-title">
 <p><strong>Quick Drill 3 · ★★★</strong> Why does encoding fail when we
@@ -1090,26 +1097,25 @@ How many bytes should the producer register with
 width.</li>
 </ul>
 <details class="solution"><summary>Solution</summary>
-<p><strong>(a)</strong> Step down one row. That adds
+<p><strong>(a)</strong> The row stride is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4100</mn><mo>×</mo><mn>2</mn><mo>=</mo><mn>8</mn><mo>,</mo><mn>200</mn></mrow><annotation encoding="application/x-tex">4100\times2=8{,}200</annotation></semantics></math>
-B, leaving remainder 8 when divided by 16. Step one batch and the
-distance is
+B, leaving remainder 8 when divided by 16. The batch stride is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4096</mn><mo>×</mo><mn>8200</mn><mo>=</mo><mn>33</mn><mo>,</mo><mn>587</mn><mo>,</mo><mn>200</mn></mrow><annotation encoding="application/x-tex">4096\times8200=33{,}587{,}200</annotation></semantics></math>
 B, divisible by 16. Only the first of the two <a
 href="#ch07:tensor-map-an-order-sheet-that-the-h">byte strides</a>
-fails. The box itself fits at
+fails. The inner box is legal at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>64</mn><mo>×</mo><mn>2</mn><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">64\times2=128</annotation></semantics></math>
 B.</p>
 <p><strong>(b)</strong> Four more BF16 positions give a pitch of
 <strong>8,208 B</strong> and a batch stride of <strong>33,619,968
 B</strong>. Leave <code>globalDim[0] = 4100</code> so TMA reads only
 four real columns in the final box.</p>
-<p>Why did <a href="ch07.html#ch04:p06">Chapter 7</a> round up to 4,128? That
-kernel also needed to fill a 32-element K tile. Here padding only has to
-align the pitch. If the allocation cannot change, use the <a
-href="ch04.html#ch03:p05">smaller-copy option</a>. With an aligned base, an 8,200
-B pitch still aligns every row for <a href="#ch07:cp-async">8 B
-<code>cp.async.ca</code> copies</a>. Guard the tail.</p>
+<p>In <a href="ch07.html#ch04:p06">Chapter 7</a>, padding to 4,128 also filled a
+32-element K tile. Here the tensor map only needs a legal stride. If the
+allocation cannot change, the <a href="ch04.html#ch03:p05">smaller-copy
+option</a> applies. With an aligned base, an 8,200 B pitch still aligns
+every row for <a href="#ch07:cp-async">8 B <code>cp.async.ca</code>
+copies</a>. The kernel must guard the tail.</p>
 <p><strong>(c)</strong> In <code>[128, 128]</code>, the first dimension
 spans 256 B, twice the swizzle width. Split it into two 64-element
 strips. In <code>[64, 300]</code>, the first dimension fits but the
@@ -1145,36 +1151,36 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb257-1"><a 
 <span id="cb257-16"><a href="#cb257-16" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> swizzle_bytes <span class="kw">and</span> inner <span class="op">&gt;</span> swizzle_bytes: v.append(<span class="ss">f&quot;inner box </span><span class="sc">{</span>inner<span class="sc">}</span><span class="ss"> B exceeds swizzle span </span><span class="sc">{</span>swizzle_bytes<span class="sc">}</span><span class="ss"> B&quot;</span>)</span>
 <span id="cb257-17"><a href="#cb257-17" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> v</span></code></pre></div>
 </div>
-<p>Try
-<code>tensor_map_violations([4100, 4096, 8], 2, [64, 128, 1])</code>.
-The error names <code>globalStrides[0]</code>. That is the distance from
-row to row. The stride along K is implicit.</p>
+<p>The call
+<code>tensor_map_violations([4100, 4096, 8], 2, [64, 128, 1])</code>
+reports an error in <code>globalStrides[0]</code>, the distance from row
+to row. The stride along K is implicit.</p>
 </details>
 </div>
 </section>
 <section id="ch07:device-one-thread-issues-the-copy-an" class="level3">
 <h3>4.2 From a box index to one output cell</h3>
-<p>Return to the lab’s <code>(8, 256, 256)</code> tensor. Follow the
-value that should appear in <code>gOut[1, 2]</code>. We chose batch 3,
-row tile 1 and column tile 2.</p>
+<p>In the lab’s <code>(8, 256, 256)</code> tensor, the box index
+<code>(3, 1, 2)</code> selects batch 3, row tile 1 and column tile 2.
+The input coordinates for <code>gOut[1, 2]</code> come from the box
+origin and the local offset.</p>
 <pre class="text"><code>tile coordinate               (3,   1,   2)
 multiply by (1, 128, 64)      (3, 128, 128)   first element
 add local row 1, column 2     (3, 129, 130)   value we want</code></pre>
-<p>Look for <code>tAgA[(None, (b_idx, m_idx, k_idx))]</code> below. We
-pass the <strong>tile</strong> coordinate <code>(3, 1, 2)</code> to
-CuTe. The tiled view accounts for the box dimensions. Passing
-<code>(3, 128, 128)</code> there would multiply by the dimensions
-twice.</p>
+<p>The expression <code>tAgA[(None, (b_idx, m_idx, k_idx))]</code> takes
+the <strong>tile</strong> coordinate <code>(3, 1, 2)</code>. CuTe’s
+tiled view already accounts for the box dimensions. Passing
+<code>(3, 128, 128)</code> would multiply by those dimensions twice.</p>
 <p><code>cpasync.tma_partition</code> returns the shared view first and
 global view second. Grouping the first three modes of <code>sTile</code>
 leaves the slot index separate. The destination
 <code>tAsA[(None, 0)]</code> selects slot 0 and <a
 href="#ch07:ring"><code>PipelineTmaAsync</code></a> supplies its
 barrier.</p>
-<p>In this CuTe version the entire producer warp enters both
+<p>In this version of CuTe Python, the entire producer warp enters both
 <code>producer_acquire</code> and <code>cute.copy</code>. Each call
-elects a lane internally. In PTX look for
-<code>cp.async.bulk.tensor</code> and its completion mode
+elects its own lane internally. The generated PTX uses
+<code>cp.async.bulk.tensor</code> with completion mode
 <code>mbarrier::complete_tx::bytes</code>.</p>
 <div class="code-block">
 <div class="code-title">
@@ -1237,10 +1243,10 @@ PASS: TMA 3D box load + PipelineTmaAsync, mismatches=0 (of 8192)</code></pre>
 in shared memory, and writes <code>gOut[1, 2]</code>. The lab checks
 that cell against the value at <code>(3, 129, 130)</code> in the input,
 along with all the other cells of the box.</p>
-<p>Drop the batch dimension and <code>tma_partition</code> now groups
-two shared-memory modes. The copy lowers to
-<code>cp.async.bulk.tensor.2d</code>. Watch how little of the
-synchronization code changes.</p>
+<p>Without the batch dimension, <code>tma_partition</code> groups two
+shared-memory modes and the copy lowers to
+<code>cp.async.bulk.tensor.2d</code>. The producer and consumer still
+use the same single-stage pipeline.</p>
 <div class="code-block">
 <div class="code-title">
 <p>labs/ch07_tma_pipeline_cute_b300.py · 2D single-stage TMA · CuTe
@@ -1262,10 +1268,9 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb261-1"><a 
 <span id="cb261-13"><a href="#cb261-13" aria-hidden="true" tabindex="-1"></a>    cute.copy(tma_atom, tAgA[(<span class="va">None</span>, <span class="dv">0</span>)], tAsA[(<span class="va">None</span>, <span class="dv">0</span>)], tma_bar_ptr<span class="op">=</span>tma_pipe.producer_get_barrier(prod_state))</span>
 <span id="cb261-14"><a href="#cb261-14" aria-hidden="true" tabindex="-1"></a>tma_pipe.consumer_wait(cons_state)     <span class="co"># try_wait.parity 0; reuse in a loop flips parity via cons_state.advance()</span></span></code></pre></div>
 </div>
-<p>Both tests matched the B300 reference bit for bit, all 8,192 elements
-in 3D and all 4,096 in 2D. Before extending the code to several boxes,
-look at what went into a single call to <code>consumer_wait</code> in
-the 3D case.</p>
+<p>On B300, all 8,192 elements of the 3D box and all 4,096 elements of
+the 2D box matched the reference bit for bit. In the 3D example, three
+steps determine when <code>consumer_wait</code> can return.</p>
 <ol type="1">
 <li><code>PipelineTmaAsync.create</code> set up two 8 B-aligned barriers
 with <code>mbarrier.init</code>. One counts a single producer arrival.
@@ -1290,10 +1295,10 @@ completion. The next wait on this barrier needs parity 1.</p>
 <h2>5. Reusing a ring of slots</h2>
 <section id="ch07:why-we-need-two-barriers" class="level3">
 <h3>5.1 Why we need two barriers</h3>
-<p>Give the producer four slots. It issues tiles 0, 1, 2 and 3 into
-slots 0, 1, 2 and 3. As TMA finishes tile 0, thread 1 can start reading
-row 1. Meanwhile the producer is ready to put tile 4 into slot 0. Which
-signal is it waiting for?</p>
+<p>In a ring of four slots, the producer issues tiles 0, 1, 2 and 3 into
+slots 0, 1, 2 and 3. When TMA finishes writing tile 0, thread 1 can
+begin reading row 1. At that very moment the producer may be ready to
+load tile 4. Both tiles map to slot 0.</p>
 <pre class="text"><code>slot 0
 producer      load tile 0                         load tile 4
                     |                                  ^
@@ -1302,10 +1307,10 @@ producer      load tile 0                         load tile 4
                     |                                  ^
                     v                                  |
 consumer         read row 1 ... finish all rows ... release</code></pre>
-<p>If the producer waits only for <code>full[0]</code>, both sides start
-at the left-hand arrow. The producer could overwrite row 1 just as the
-consumer reaches it. The second arrow gives the consumer a way to send
-permission back.</p>
+<p>If the producer waits only for <code>full[0]</code>, it can overwrite
+row 1 just as the consumer reaches it. The consumer signals
+<code>empty[0]</code> once it has finished reading. Only then can the
+producer reuse the slot.</p>
 <p>CuTe’s <code>PipelineTmaAsync</code> keeps these two <a
 href="ch04.html#ch03:mbarrier">barriers</a> for each slot. A
 <code>PipelineState</code> cursor remembers which slot to visit next and
@@ -1380,18 +1385,19 @@ still multicast or arrive.</td>
 </tbody>
 </table>
 </div>
-<p><strong>Why does the 3D kernel say <code>consumer_group=...4</code>
-when 128 threads read?</strong> Count signals that reach one barrier
-during one phase. One elected thread contributes the
-<code>producer_group</code> arrival on <code>full</code>. On
-<code>empty</code>, one lane from each of the four consumer warps
-signals. The count in
-<code>consumer_group = CooperativeGroup(Agent.Thread, count)</code> is
-therefore four.</p>
-<p>If every thread signals, count threads. If the kernel elects one
-leader per group of four warps (a <em>warpgroup</em>), count those
-leaders. With two consumer warpgroups per CTA, compare these three
-arrangements.</p>
+<p><strong>Why does the 3D kernel use <code>consumer_group=...4</code>
+for 128 readers?</strong> The count refers to signals reaching
+<strong>one barrier in one phase</strong>. Here
+<code>producer_group</code> contributes one elected thread to
+<code>full</code>. On <code>empty</code>, one lane from each consumer
+warp signals, so
+<code>consumer_group = CooperativeGroup(Agent.Thread, count)</code>
+takes a count of four.</p>
+<p>If every thread signals, the count is the number of threads. If one
+leader signals per group of four warps (a <em>warpgroup</em>), the count
+is the number of leaders. With two consumer warpgroups per CTA, the same
+amount of computation can produce very different numbers of
+releases.</p>
 <ul>
 <li><strong>One CTA, all threads signal.</strong> Two groups of 128
 threads send
@@ -1416,21 +1422,20 @@ producer may start overwriting before the last reader finishes.</p>
 </section>
 <section id="ch07:pipelinestate-and-why-the-producer-s" class="level3">
 <h3>5.2 Why <code>PipelineState</code> starts the producer at 1</h3>
-<p>On the first visit to slot 0, both barriers have bit 0. We want the
-producer to go ahead and the consumer to wait. Recall that a wait passes
-when the bit <strong>differs</strong> from its argument.</p>
+<p>A parity wait succeeds when the barrier bit <strong>differs</strong>
+from the supplied bit. On the first visit to slot 0, both barriers have
+bit 0. The producer can fill the slot immediately, while the consumer
+must wait.</p>
 <ul>
-<li>Give the producer 1. Its <code>empty[0]</code> test sees 0 and
-succeeds. Giving it 0 would leave it waiting for someone to release a
-tile that nobody has loaded.</li>
-<li>Give the consumer 0. Its <code>full[0]</code> test sees 0 and waits.
-When the bytes arrive, the bit flips to 1 and the consumer can
-read.</li>
+<li>The producer supplies 1 to <code>empty[0]</code>. The test sees 0
+and succeeds. Supplying 0 would leave the producer waiting for a release
+from a consumer that has no data yet.</li>
+<li>The consumer supplies 0 to <code>full[0]</code>. It waits until the
+first transfer completes and flips the bit to 1.</li>
 </ul>
-<p>Try advancing the two cursors by hand. Each call to
-<code>advance()</code> adds one to the tile count and moves to the next
-slot. Flip the cursor’s bit only on a return to slot 0. The lab records
-ten steps for a ring with four slots.</p>
+<p>Each call to <code>advance()</code> increments the tile count and
+moves to the next slot. The cursor changes parity only when it wraps to
+slot 0. The lab records ten steps for a four-slot ring.</p>
 <div class="code-block">
 <div class="code-title">
 <p>labs/ch07_tma_pipeline_cute_b300.py · PipelineState Producer/Consumer
@@ -1449,29 +1454,29 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb263-1"><a 
 <span id="cb263-10"><a href="#cb263-10" aria-hidden="true" tabindex="-1"></a>            cons.advance()</span>
 <span id="cb263-11"><a href="#cb263-11" aria-hidden="true" tabindex="-1"></a><span class="co"># B300 output: PASS: PipelineState S=4 k=0..9 idx=[0,1,2,3,0,1,2,3,0,1] cons_p=[0,0,0,0,1,1,1,1,0,0] prod_p=[1,1,1,1,0,0,0,0,1,1]</span></span></code></pre></div>
 </div>
-<p>Read the lab output at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">k=5</annotation></semantics></math>.
-Four steps took us once around the ring and one more took us to slot 1.
-One full lap means the consumer now tests 1 and the producer tests 0.
-For two slots, the same change happens sooner. Tile 2 already reuses
-tile 0’s slot, so it must wait for the first release to flip
-<code>empty[0]</code> to 1.</p>
-<p>To find the state directly, divide
+<p>At
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">k=5</annotation></semantics></math>
+the cursor has made one full lap and advanced to slot 1. The consumer
+now tests 1 and the producer tests 0. With two slots the change comes
+sooner. Tile 2 already reuses tile 0’s slot, so it must wait for the
+first release to flip <code>empty[0]</code> to 1.</p>
+<p>Dividing
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math>
 by
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>S</mi><annotation encoding="application/x-tex">S</annotation></semantics></math>.
-The remainder selects the <strong>slot</strong>,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mi>S</mi></mrow></mrow><annotation encoding="application/x-tex">k\bmod S</annotation></semantics></math>.
-The quotient tells how many laps we made. Its low bit is the
-<strong>consumer parity</strong>. Flip that bit with XOR
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>S</mi><annotation encoding="application/x-tex">S</annotation></semantics></math>
+gives both parts of the cursor state. The remainder
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mi>S</mi></mrow></mrow><annotation encoding="application/x-tex">k\bmod S</annotation></semantics></math>
+selects the <strong>slot</strong>. The quotient counts completed laps,
+and its low bit gives the <strong>consumer parity</strong>. The
+<strong>producer parity</strong> is the opposite bit, obtained by XOR
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>⊕</mi><annotation encoding="application/x-tex">\oplus</annotation></semantics></math>)
-to get the <strong>producer parity</strong>.</p>
+with 1.</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>p</mi><mtext mathvariant="normal">cons</mtext></msub><mo stretchy="false" form="prefix">(</mo><mi>k</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mi>k</mi><mi>/</mi><mi>S</mi><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow><mo>,</mo><mspace width="2.0em"></mspace><msub><mi>p</mi><mtext mathvariant="normal">prod</mtext></msub><mo stretchy="false" form="prefix">(</mo><mi>k</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><msub><mi>p</mi><mtext mathvariant="normal">cons</mtext></msub><mo stretchy="false" form="prefix">(</mo><mi>k</mi><mo stretchy="false" form="postfix">)</mo><mo>⊕</mo><mn>1</mn><mi>.</mi></mrow><annotation encoding="application/x-tex">
 p_{\text{cons}}(k)=\lfloor k/S\rfloor\bmod 2,\qquad
 p_{\text{prod}}(k)=p_{\text{cons}}(k)\oplus1.
 </annotation></semantics></math></p>
-<p>Here is the four-slot trace with the wait arguments lined up under
-the tile numbers.</p>
+<p>For four slots, the two parity rows give the arguments to the waits
+for each tile.</p>
 <div class="tablewrap">
 <table>
 <colgroup>
@@ -1545,25 +1550,24 @@ the tile numbers.</p>
 </tbody>
 </table>
 </div>
-<p>Read down columns 0, 4 and 8 (Figure <a href="#ch07-fig03">3</a>). At
-tile 4 the producer tests 0 on <code>empty[0]</code> and the consumer
-tests 1 on <code>full[0]</code>. At tile 8 both arguments look just like
-tile 0’s. With three slots the same sequence occurs at tiles 0, 3 and 6
-(Figure <a href="#ch07-fig04">4</a>).</p>
+<p>Slot 0 holds tiles 0, 4 and 8 (Figure <a href="#ch07-fig03">3</a>).
+At tile 4 the producer tests 0 on <code>empty[0]</code> and the consumer
+tests 1 on <code>full[0]</code>. At tile 8 both arguments return to
+their initial values. With three slots the same sequence occurs at tiles
+0, 3 and 6 (Figure <a href="#ch07-fig04">4</a>).</p>
 <div class="practice quickdrill">
 <div class="practice-title">
 <p><strong>Quick Drill 4 · ★★</strong> Can tile 8 overtake tile 4?</p>
 </div>
-<p>The consumer is still reading tile 4 from slot 0. Tile 8 wants the
-same slot, with the same wait argument that let tile 0 through
-immediately. Could it get through early if the other three slots were
+<p>The consumer is still reading tile 4 from slot 0. The producer’s wait
+argument for tile 8 is the same one that let tile 0 through immediately.
+Can the producer reuse slot 0 early if the other three slots are
 free?</p>
 <details class="solution"><summary>Solution</summary>
-<p>No. Check the <strong>barrier’s</strong> bit as well as the
-producer’s argument. Releasing tile 0 changed <code>empty[0]</code> to
-1. Tile 8 tests 1, so it has to wait until the release of tile 4 flips
-that bit back to 0. None of the other three slots can change
-<code>empty[0]</code>.</p>
+<p>No. Releasing tile 0 changed the <strong>barrier’s</strong> bit on
+<code>empty[0]</code> to 1. Tile 8 tests 1, so the producer has to wait
+until the release of tile 4 flips that bit back to 0. A free slot
+elsewhere cannot satisfy this wait.</p>
 </details>
 </div>
 <figure id="c08-wrap" class="visual">
@@ -1602,20 +1606,19 @@ href="#ch07:lab">the lab</a>.</figcaption>
 <h2>6. Choosing a stage count within the shared memory budget</h2>
 <section id="ch07:timing-model" class="level3">
 <h3>6.1 Where do the Tensor Cores go idle?</h3>
-<p>Go back to two slots and try six tiles. This time each load takes
-<strong>eight</strong> units and each multiply takes
-<strong>two</strong>. Even if TMA accepts both initial requests at time
-zero, we will run out of work. Find the first gap in the MMA column
-below.</p>
-<p>The simulator in the lab and <code>ex07</code> assumes that issuing a
-request takes no time. We call the load latency
+<p>With two slots and six tiles, a load latency of
+<strong>eight</strong> units and a multiply time of <strong>two</strong>
+leave gaps between multiplies. Even if TMA accepts both initial requests
+at time zero, the consumer runs out of work after tile 1.</p>
+<p>In the lab simulator and <code>ex07</code>, issuing a request costs
+no time. The load latency is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><annotation encoding="application/x-tex">t_{\text{load}}</annotation></semantics></math>
-and the multiply time
+and each multiply takes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><annotation encoding="application/x-tex">t_{\text{mma}}</annotation></semantics></math>.
-For now let both transfers finish at once. Later we’ll impose a minimum
-spacing
+Bandwidth imposes a minimum interval
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><annotation encoding="application/x-tex">t_{\text{xfer}}</annotation></semantics></math>
-between completions to model finite bandwidth.</p>
+between completions. In the first example that interval is zero, so both
+transfers can finish together.</p>
 <div class="tablewrap" data-widths="0,0,0,0,0,34">
 <table>
 <colgroup>
@@ -1693,14 +1696,13 @@ MMA of k = 0 ends. The consumer waits 6 units.</td>
 </table>
 </div>
 <p>The multiply for tile 1 finishes at time 12. The next one starts at
-18. To find the cause of those six idle units, trace tile 2 back to its
-slot.</p>
+18. The six idle units come from reusing slot 0 for tile 2.</p>
 <ol type="1">
 <li>Slot 0 belongs to tile 0 until time 10. The producer issued the
 preceding request at time zero, so the earliest issue is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>0</mn><mo>,</mo><mn>10</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>10</mn></mrow><annotation encoding="application/x-tex">\max(0,10)=10</annotation></semantics></math>.</li>
-<li>Add eight units for the load. The preceding delivery at time 8
-imposes no extra spacing, so the arrival time is
+<li>The load takes eight units. The preceding delivery at time 8 imposes
+no extra spacing, so the arrival time is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>18</mn><mo>,</mo><mn>8</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>18</mn></mrow><annotation encoding="application/x-tex">\max(18,8)=18</annotation></semantics></math>.</li>
 <li>Tile 1 has already finished. We start at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>18</mn><mo>,</mo><mn>12</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>18</mn></mrow><annotation encoding="application/x-tex">\max(18,12)=18</annotation></semantics></math>
@@ -1714,17 +1716,19 @@ utilization. A single slot would cost
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>6</mn><mo stretchy="false" form="prefix">(</mo><mn>8</mn><mo>+</mo><mn>2</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>60</mn></mrow><annotation encoding="application/x-tex">6(8+2)=60</annotation></semantics></math>
 units. Removing both gaps would bring us down to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mo>+</mo><mn>12</mn><mo>=</mo><mn>20</mn></mrow><annotation encoding="application/x-tex">8+12=20</annotation></semantics></math>.</p>
-<p>To repeat those three steps for tile
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math>,
-find the previous user of its slot, tile
+<p>In a ring of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>S</mi><annotation encoding="application/x-tex">S</annotation></semantics></math>
+slots, tile
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math>
+reuses the slot last occupied by tile
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>−</mo><mi>S</mi></mrow><annotation encoding="application/x-tex">k-S</annotation></semantics></math>.
 The first
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>S</mi><annotation encoding="application/x-tex">S</annotation></semantics></math>
-requests issue at zero. Tile 0 arrives at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><annotation encoding="application/x-tex">t_{\text{load}}</annotation></semantics></math>
-and finishes at
+requests all issue at time zero. Tile 0 arrives at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><annotation encoding="application/x-tex">t_{\text{load}}</annotation></semantics></math>,
+starts its multiply immediately and releases its slot at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub></mrow><annotation encoding="application/x-tex">t_{\text{load}}+t_{\text{mma}}</annotation></semantics></math>.
-Use the following rules for the rest.</p>
+The remaining times follow from the same three steps.</p>
 <div class="formula">
 <p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">start</mtext><mi>k</mi></msub><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">start</mtext><mrow><mi>k</mi><mo>−</mo><mn>1</mn></mrow></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mtext mathvariant="normal">mmaDone</mtext><mrow><mi>k</mi><mo>−</mo><mi>S</mi></mrow></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\text{start}_{k} = \max(\text{start}_{k-1},\, \text{mmaDone}_{k-S})</annotation></semantics></math>
 for
@@ -1732,37 +1736,40 @@ for
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">arrive</mtext><mi>k</mi></msub><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">start</mtext><mi>k</mi></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mtext mathvariant="normal">arrive</mtext><mrow><mi>k</mi><mo>−</mo><mn>1</mn></mrow></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\text{arrive}_{k} = \max(\text{start}_{k} + t_{\text{load}},\, \text{arrive}_{k-1} + t_{\text{xfer}})</annotation></semantics></math><br />
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">mmaStart</mtext><mi>k</mi></msub><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mtext mathvariant="normal">arrive</mtext><mi>k</mi></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mtext mathvariant="normal">mmaDone</mtext><mrow><mi>k</mi><mo>−</mo><mn>1</mn></mrow></msub><mo stretchy="false" form="postfix">)</mo><mo>,</mo><mspace width="1.0em"></mspace><msub><mtext mathvariant="normal">mmaDone</mtext><mi>k</mi></msub><mo>=</mo><msub><mtext mathvariant="normal">mmaStart</mtext><mi>k</mi></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub></mrow><annotation encoding="application/x-tex">\text{mmaStart}_{k} = \max(\text{arrive}_{k},\, \text{mmaDone}_{k-1}),\quad \text{mmaDone}_{k} = \text{mmaStart}_{k} + t_{\text{mma}}</annotation></semantics></math></p>
 </div>
-<p>The second line lets us change one assumption. Set
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">t_{\text{xfer}}=4</annotation></semantics></math>.
-Now tile 1 can arrive no earlier than time
+<p>With a transfer interval of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">t_{\text{xfer}}=4</annotation></semantics></math>,
+the second line puts the earliest arrival of tile 1 at time
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mo>+</mo><mn>4</mn><mo>=</mo><mn>12</mn></mrow><annotation encoding="application/x-tex">8+4=12</annotation></semantics></math>,
-even though it was issued alongside tile 0.</p>
+even though both requests went out together.</p>
 </section>
 <section id="ch07:derivation-of-the-minimum-stage-coun" class="level3">
 <h3>6.2 How many slots would remove the gaps?</h3>
-<p>First return to unlimited bandwidth. We want to start a multiply at
-times 8, 10, 12, 14, 16 and 18. Count the tiles we need to have
-requested <strong>before</strong> slot 0 comes free at time 10.</p>
+<p>With unlimited bandwidth, six consecutive multiplies would start at
+times 8, 10, 12, 14, 16 and 18. Each load must start at least eight
+units before its multiply. Slot 0 first becomes available for reuse at
+time 10.</p>
 <pre class="text"><code>tile                      0    1    2    3    4    5
 desired multiply start    8   10   12   14   16   18
 latest possible issue     0    2    4    6    8   10</code></pre>
 <p>Tile 4 must issue by time 8, just as the consumer starts using tile
-0. The first five tiles all need storage at once. Tile 5 can reuse slot
-0. That’s the fifth slot people miss when they divide the load time by
-the multiply time and get four.</p>
-<p>In general we can start a tile every
+0. All five tiles therefore need storage at once. Tile 5 can reuse slot
+0. Dividing the load time by the multiply time gives only four slots
+because it leaves out the one still in use by the multiply.</p>
+<p>In steady state, a new tile can start every
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi mathvariant="normal">Δ</mi><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mrow><mi mathvariant="normal">m</mi><mi mathvariant="normal">m</mi><mi mathvariant="normal">a</mi></mrow></msub><mo>,</mo><msub><mi>t</mi><mrow><mi mathvariant="normal">x</mi><mi mathvariant="normal">f</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">r</mi></mrow></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\Delta=\max(t_{\mathrm{mma}},t_{\mathrm{xfer}})</annotation></semantics></math>
-units at best. A slot returns after
+units at best. A slot comes up for reuse after
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>S</mi><mi mathvariant="normal">Δ</mi></mrow><annotation encoding="application/x-tex">S\Delta</annotation></semantics></math>
 units and stays occupied for at least
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mrow><mi mathvariant="normal">l</mi><mi mathvariant="normal">o</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">d</mi></mrow></msub><mo>+</mo><msub><mi>t</mi><mrow><mi mathvariant="normal">m</mi><mi mathvariant="normal">m</mi><mi mathvariant="normal">a</mi></mrow></msub></mrow><annotation encoding="application/x-tex">t_{\mathrm{load}}+t_{\mathrm{mma}}</annotation></semantics></math>.
-To keep up,
+For the next use to start on time,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>S</mi><mi mathvariant="normal">Δ</mi></mrow><annotation encoding="application/x-tex">S\Delta</annotation></semantics></math>
-must cover that entire interval. This is Little’s law applied to the
-number of occupied slots. Round up to whole slots. The first tile takes
-one load plus one multiply, and the remaining
+must cover that entire interval. Dividing by
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi mathvariant="normal">Δ</mi><annotation encoding="application/x-tex">\Delta</annotation></semantics></math>
+and rounding up gives the storage requirement in whole slots (Little’s
+law). The first tile takes a full load and multiply. Each of the
+remaining
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>−</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">N-1</annotation></semantics></math>
-tiles each add one interval.</p>
+tiles adds one interval.</p>
 <div class="formula">
 <p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi>min</mi></msub><mo>=</mo><mrow><mo stretchy="true" form="prefix">⌈</mo><mstyle displaystyle="true"><mfrac><mrow><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub></mrow><mrow><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow></mfrac></mstyle><mo stretchy="true" form="postfix">⌉</mo></mrow><mspace width="1.0em"></mspace><mo minsize="180%" maxsize="180%" stretchy="true" form="prefix">|</mo><mspace width="1.0em"></mspace><msub><mi>T</mi><mi>min</mi></msub><mo>=</mo><msub><mi>t</mi><mtext mathvariant="normal">load</mtext></msub><mo>+</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>+</mo><mo stretchy="false" form="prefix">(</mo><mi>N</mi><mo>−</mo><mn>1</mn><mo stretchy="false" form="postfix">)</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mtext mathvariant="normal">mma</mtext></msub><mo>,</mo><mspace width="0.167em"></mspace><msub><mi>t</mi><mtext mathvariant="normal">xfer</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">S_{\min} = \left\lceil \dfrac{t_{\text{load}} + t_{\text{mma}}}{\max(t_{\text{mma}},\, t_{\text{xfer}})} \right\rceil \quad\Big|\quad T_{\min} = t_{\text{load}} + t_{\text{mma}} + (N - 1)\max(t_{\text{mma}},\, t_{\text{xfer}})</annotation></semantics></math></p>
 </div>
@@ -1771,28 +1778,29 @@ tiles each add one interval.</p>
 units. Running the recurrence for one through six stages gives
 <strong>60, 32, 24, 22, 20 and 20</strong>. A sixth slot buys no
 time.</p>
-<p>Now restore the four-unit transfer spacing. The minimum falls to
+<p>With four units between transfers, the minimum falls to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌈</mo><mn>10</mn><mi>/</mi><mn>4</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mn>𝟑</mn></mrow><annotation encoding="application/x-tex">\lceil10/4\rceil=\mathbf{3}</annotation></semantics></math>
 stages, but the total rises to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mo>+</mo><mn>2</mn><mo>+</mo><mn>5</mn><mo>×</mo><mn>4</mn><mo>=</mo><mn>𝟑𝟎</mn></mrow><annotation encoding="application/x-tex">8+2+5\times4=\mathbf{30}</annotation></semantics></math>
 units. Fewer slots suffice because the memory system delivers tiles more
 slowly. Adding slots cannot raise that delivery rate.</p>
-<p>Try 50 tiles with a load time of 12, a multiply time of 3 and no
-bandwidth limit. Four slots would cover the load alone. We need
+<p>For 50 tiles with a load time of 12, a multiply time of 3 and no
+bandwidth limit, four slots would cover the load alone. Including the
+active multiply gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌈</mo><mn>15</mn><mi>/</mi><mn>3</mn><mo stretchy="false" form="postfix">⌉</mo><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">\lceil15/3\rceil=5</annotation></semantics></math>
-to include the active multiply, giving
+stages and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>12</mn><mo>+</mo><mn>3</mn><mo>+</mo><mn>49</mn><mo>×</mo><mn>3</mn><mo>=</mo><mn>𝟏𝟔𝟐</mn></mrow><annotation encoding="application/x-tex">12+3+49\times3=\mathbf{162}</annotation></semantics></math>
-units. This depth is for steady state. A single tile always fits in one
-slot.</p>
+units. This depth is a steady-state requirement. A single tile always
+fits in one slot.</p>
 <figure>
 <img src="../web/ch07-stage-timeline.gif"
-alt="The timing model of this section for 6 tiles with tload = 8 and tmma = 2 units. Each row is one stage (slot), and the bottom row is the MMA unit. S = 1 takes 60 units, S = 2 takes 32 units (37.5% Tensor Core utilization), and S = 5 reaches the lower bound of 20 units. Follow the moving cursor in the web edition, or compare S = 2 and S = 5 in print." />
-<figcaption aria-hidden="true">The timing model of this section for 6
-tiles with <code>tload</code> = 8 and <code>tmma</code> = 2 units. Each
-row is one stage (slot), and the bottom row is the MMA unit. S = 1 takes
-60 units, S = 2 takes 32 units (37.5% Tensor Core utilization), and S =
-5 reaches the lower bound of 20 units. Follow the moving cursor in the
-web edition, or compare S = 2 and S = 5 in print.</figcaption>
+alt="Six tiles with tload = 8 and tmma = 2 units. Each row represents a stage, with MMA activity along the bottom. S = 1 takes 60 units, S = 2 takes 32 units (37.5% Tensor Core utilization), and S = 5 reaches the lower bound of 20 units. The web animation tracks time with a moving cursor. The print edition compares S = 2 and S = 5." />
+<figcaption aria-hidden="true">Six tiles with <code>tload</code> = 8 and
+<code>tmma</code> = 2 units. Each row represents a stage, with MMA
+activity along the bottom. S = 1 takes 60 units, S = 2 takes 32 units
+(37.5% Tensor Core utilization), and S = 5 reaches the lower bound of 20
+units. The web animation tracks time with a moving cursor. The print
+edition compares S = 2 and S = 5.</figcaption>
 </figure>
 <div class="callout callout-tip">
 <div class="callout-title">
@@ -1807,19 +1815,16 @@ draining its pipeline.</p>
 </section>
 <section id="ch07:fitting-the-smem-budget" class="level3">
 <h3>6.3 Fitting the SMEM budget</h3>
-<p>Can we actually allocate the five slots from the timing example? Use
-the
+<p>Will five slots fit in shared memory? Each
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>256</mn><mo>×</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">128\times256\times64</annotation></semantics></math>
-BF16 step from the tensor map exercise. It brings 16,384 B of
+BF16 step in the tensor map exercise brings in 16,384 B of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>A</mi><annotation encoding="application/x-tex">A</annotation></semantics></math>
 and 32,768 B of
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>B</mi><annotation encoding="application/x-tex">B</annotation></semantics></math>
-into shared memory.</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>B</mi><annotation encoding="application/x-tex">B</annotation></semantics></math>.</p>
 <p>The barrier expects the <strong>49,152 B</strong> of data that TMA
-delivers. The allocator has to reserve another 16 B for the two barriers
-themselves. A fifth stage needs one more pair of inputs and barriers.
-The epilogue still writes just one final output tile, so reserve its
-buffer once.</p>
+delivers. The two barriers themselves cost another 16 B per stage. Each
+additional stage needs its own pair of inputs and barriers, whereas the
+CTA reserves only one epilogue buffer for the final output tile.</p>
 <p>This gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>B</mi><mrow><mi mathvariant="normal">f</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">x</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">d</mi></mrow></msub><mo>+</mo><mi>S</mi><msub><mi>B</mi><mrow><mi mathvariant="normal">s</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">g</mi><mi mathvariant="normal">e</mi></mrow></msub></mrow><annotation encoding="application/x-tex">B_{\mathrm{fixed}}+S B_{\mathrm{stage}}</annotation></semantics></math>
 bytes. On both B300 (CUDA Device Query) and H100 (Hopper Tuning Guide),
@@ -1828,14 +1833,12 @@ a CTA can opt in to 227 KiB (232,448 B). Reserve 32 KiB for the epilogue
 and divide what remains by the cost of one stage.</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>S</mi><mi>max</mi></msub><mo>=</mo><mrow><mo stretchy="true" form="prefix">⌊</mo><mfrac><mrow><mn>232</mn><mo>,</mo><mn>448</mn><mo>−</mo><mn>32</mn><mo>,</mo><mn>768</mn></mrow><mrow><mn>49</mn><mo>,</mo><mn>152</mn><mo>+</mo><mn>16</mn></mrow></mfrac><mo stretchy="true" form="postfix">⌋</mo></mrow><mo>=</mo><mn>4</mn><mi>.</mi></mrow><annotation encoding="application/x-tex">
 S_{\max}=\left\lfloor\frac{232{,}448-32{,}768}{49{,}152+16}\right\rfloor=4.
-</annotation></semantics></math> We run out of room one stage short.
-Even removing the entire epilogue would leave
+</annotation></semantics></math> Five input stages alone need
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mo>×</mo><mn>48</mn><mo>=</mo><mn>240</mn></mrow><annotation encoding="application/x-tex">5\times48=240</annotation></semantics></math>
-KiB of inputs to fit in 227 KiB. Halving
+KiB, more than the 227 KiB available even without the epilogue. Halving
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>b</mi><mi>K</mi></msub><annotation encoding="application/x-tex">b_K</annotation></semantics></math>
-to 32 cuts each input pair to 24 KiB. Check the timing again, though.
-The multiply now has only half as many products to do while the next
-pair loads. Widening
+to 32 cuts each input pair to 24 KiB. It also halves the number of
+products in each multiply, so the timing requirement changes. Widening
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>b</mi><mi>M</mi></msub><annotation encoding="application/x-tex">b_M</annotation></semantics></math>
 or
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>b</mi><mi>N</mi></msub><annotation encoding="application/x-tex">b_N</annotation></semantics></math>
@@ -1848,9 +1851,9 @@ alt="Four 48 KiB stages, a 32 KiB epilogue and 64 bytes of barriers leave 3008 b
 64 bytes of barriers leave 3008 bytes free. The timing model needs a
 fifth stage to hide latency.</figcaption>
 </figure>
-<p>Follow the offsets in the four-stage GEMM allocation below. The <a
-href="#ch07:labs-drills">copy benchmark</a> can try eight stages because
-each slot there holds only one 8 KiB tile.</p>
+<p>The table gives the allocation for the four-stage GEMM. The <a
+href="#ch07:labs-drills">copy benchmark</a> can test eight stages
+because each slot holds only one 8 KiB tile.</p>
 <div class="tablewrap">
 <table>
 <thead>
@@ -1901,21 +1904,19 @@ each slot there holds only one 8 KiB tile.</p>
 <section id="ch07:why-split-the-roles" class="level3">
 <h3>7.1 Why split the roles?</h3>
 <p>In <code>load_one_box_3d</code>, warp 0 helped read the data it had
-just requested. Once we have several slots, we might prefer to send it
-straight on to the next load. The other warps can work on the tile that
-just arrived. This division of labor is <strong>warp
-specialization</strong>.</p>
-<p>The producer keeps going until it finds a slot that hasn’t received
-all its <code>empty</code> signals. The consumers wait on
-<code>full</code>. On Hopper and Blackwell a single elected lane
+just requested. With several slots, it can issue the next load while
+other warps consume the tile that just arrived. This division of labor
+is <strong>warp specialization</strong>.</p>
+<p>A producer can fill slots until it reaches one whose
+<code>empty</code> barrier still has readers to wait for. The consumers
+wait on <code>full</code>. On Hopper and Blackwell a single elected lane
 (<code>with arch.elect_one():</code>) can issue a TMA copy, and the
-Tensor Cores can read the inputs directly from shared memory. This
-leaves the producer with relatively few values to keep in registers.
-We’ll see how <code>setmaxnreg</code> lets it give some to the
-consumers.</p>
-<p>For Hopper GEMM, assemble warps in groups of four (128 threads) to
-issue a warpgroup multiply. Reserve the first group for loading and
-count what each additional MMA group costs.</p>
+Tensor Cores can read the inputs directly from shared memory. The
+producer needs relatively few registers and can give some to the
+consumers through <code>setmaxnreg</code>.</p>
+<p>A Hopper warpgroup multiply takes four warps (128 threads). With the
+first warpgroup reserved for loading, each additional MMA group adds 128
+threads to the CTA.</p>
 <ul>
 <li>With one MMA group, warps 0–3 load and warps 4–7 multiply. That’s
 256 threads.</li>
@@ -1937,14 +1938,13 @@ uses TMEM for the accumulator and signals completion through
 </section>
 <section id="ch07:the-warp-specialized-mainloop-on-one" class="level3">
 <h3>7.2 The warp-specialized mainloop on one page</h3>
-<p>Open <code>test_06_ws_mainloop</code>. The B300 lab needs just three
-<strong>warps</strong> here. Warp 0 loads eight
+<p>The B300 lab’s <code>test_06_ws_mainloop</code> uses just three
+<strong>warps</strong>. Warp 0 loads eight
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>64</mn><mo>×</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">64\times64</annotation></semantics></math>
 BF16 tiles into three slots. Warps 1 and 2 sum the 64 rows of the
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>64</mn><mo>×</mo><mn>512</mn></mrow><annotation encoding="application/x-tex">64\times512</annotation></semantics></math>
-input. Pick thread 33. Subtract the 32 producer threads to get
-<code>cons_lane = 1</code>. Follow its row through the first return to
-slot 0.</p>
+input. The consumer index is the thread index minus the 32 producer
+threads, so thread 33 has <code>cons_lane = 1</code> and sums row 1.</p>
 <div class="code-block">
 <div class="code-title">
 <p>labs/ch07_tma_pipeline_cute_b300.py · Warp-specialized
@@ -1992,25 +1992,25 @@ release slot 0 between those passes. After eight tiles,
 <code>gOut[1]</code> contains the sum of all 512 values. The largest
 absolute error across the 64 outputs on B300 was
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.91</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>6</mn></mrow></msup></mrow><annotation encoding="application/x-tex">1.91\times10^{-6}</annotation></semantics></math>.</p>
-<p>In GEMM the producer registers the combined bytes of
+<p>In a GEMM the producer registers the combined byte count of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>A</mi><annotation encoding="application/x-tex">A</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>B</mi><annotation encoding="application/x-tex">B</annotation></semantics></math>
 on the same <code>full</code> barrier. A Hopper consumer warpgroup waits
 on that barrier, fences its accumulator registers, calls
-<code>cute.gemm</code> and commits the WGMMA batch. There is one
-important difference from our row sum.</p>
-<p><strong>WGMMA can keep reading after the warpgroup moves on.</strong>
-If the consumer releases slot 0 as soon as it issues the multiply, the
-producer may overwrite inputs still in use. Try one WGMMA batch per tile
-and <code>K_PIPE_MMAS=1</code>. Issue tile 0, keep its slot, then issue
-tile 1. Now <code>warpgroup.wait_group(1)</code> lets only the newest
-batch stay in flight. Tile 0 can finally release its slot.</p>
-<p>This gives us two cursors. The read cursor is working on tile 1 while
-<code>release_state</code> still points to tile 0. After the final
-issue, <code>wait_group(0)</code> covers the last batch too. On <a
-href="ch09.html#ch08">Blackwell</a> the matrix engine can send the release signal
-itself.</p>
+<code>cute.gemm</code> and commits the WGMMA batch.</p>
+<p><strong>An asynchronous multiply can still be reading its input after
+the consumer issues it.</strong> Releasing slot 0 immediately would let
+the producer overwrite data still in use. With one WGMMA batch per tile
+and <code>K_PIPE_MMAS=1</code>, the consumer issues tile 0 and keeps its
+slot. After it issues tile 1, <code>warpgroup.wait_group(1)</code>
+allows only the newest batch to remain in flight. It is now safe to
+release tile 0.</p>
+<p>That one-tile gap explains the two cursors. The read cursor is on
+tile 1 while <code>release_state</code> still points to tile 0. After
+the final issue, <code>wait_group(0)</code> covers the last batch too.
+On <a href="ch09.html#ch08">Blackwell</a> the matrix engine itself can signal
+release.</p>
 <div class="tablewrap" data-widths="0,23,27">
 <table style="width:70%;">
 <colgroup>
@@ -2068,36 +2068,35 @@ warpgroup stalls</td>
 </tbody>
 </table>
 </div>
-<p>Try a four-slot Hopper loop. Allowing two outstanding batches instead
-of one changes which slot we can release.</p>
+<p>In a four-slot Hopper loop, the number of outstanding batches
+determines how far the release cursor trails the issue cursor.</p>
 <pre class="text"><code>allowed   just issued   issue slot   safe through     release slot
    1        tile 0          0            none           hold 0
    1        tile 1          1           tile 0             0
    2        tile 4          0           tile 2             2</code></pre>
 <p>In the last row, <code>warpgroup.wait_group(2)</code> can leave tiles
 3 and 4 in flight. The read cursor has wrapped to slot 0, but
-<code>release_state</code> still belongs to the first lap (phase 0).
-Release slot
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>−</mo><mn>2</mn><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">4-2=2</annotation></semantics></math>.</p>
+<code>release_state</code> still points to slot
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>−</mo><mn>2</mn><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">4-2=2</annotation></semantics></math>
+on the first lap (phase 0). That slot is safe to release.</p>
 </section>
 <section id="ch07:setmaxnreg-move-registers-to-the-war" class="level3">
 <h3>7.3 Giving registers back to the consumers</h3>
-<p>Consider a 384-thread Hopper CTA. Pick a thread that holds part of
-the result. Two MMA warpgroups split a
+<p>In a 384-thread Hopper CTA, two MMA warpgroups split a
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">128\times256</annotation></semantics></math>
-FP32 accumulator, so each group keeps
+FP32 accumulator. Each group holds
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>64</mn><mo>×</mo><mn>256</mn><mo>=</mo><mn>16</mn><mo>,</mo><mn>384</mn></mrow><annotation encoding="application/x-tex">64\times256=16{,}384</annotation></semantics></math>
-values. Across 128 threads that costs <strong>128 registers per
-thread</strong> before we even count operand fragments, descriptors or
-loop state. A consumer may need over 200 registers. A thread in the
-producer group may use fewer than 40.</p>
+values across 128 threads, or <strong>128 registers per thread</strong>
+for the accumulator alone. With operand fragments, descriptors and loop
+state, a consumer may need over 200 registers. A producer thread may use
+fewer than 40.</p>
 <p>The SM has 65,536 registers (256 KiB), with at most 255 usable per
-thread. Divide evenly among 384 threads and round
+thread. An even split across 384 threads gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mn>170.67</mn><annotation encoding="application/x-tex">170.67</annotation></semantics></math>
-down to a multiple of eight. Each thread gets 168. A producer with a
-quota of 40 could return
+per thread, rounded down to 168 in multiples of eight. A producer with a
+quota of 40 can return
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>168</mn><mo>−</mo><mn>40</mn><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">168-40=128</annotation></semantics></math>
-registers. Where would they go?</p>
+registers per thread.</p>
 <pre class="text"><code>                          producer    consumer 1    consumer 2
 initial per thread           168          168           168
 change per thread           -128          +64           +64
@@ -2199,10 +2198,10 @@ remaining 1,024 lie outside this allocation.</figcaption>
 <p><strong>Quick Drill 5 · ★★★★</strong> How far can you raise a
 consumer’s register quota?</p>
 </div>
-<p>Your 384-thread kernel spills values to local memory. One producer
+<p>A 384-thread kernel spills values to local memory. One producer
 warpgroup feeds two consumer warpgroups that split a
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">128\times256</annotation></semantics></math>
-FP32 accumulator. Start from this example compiler report.</p>
+FP32 accumulator. The compiler reports the following figures.</p>
 <div class="code-block">
 <div class="code-title">
 <p>ptxas -v excerpt (example log)</p>
@@ -2210,8 +2209,8 @@ FP32 accumulator. Start from this example compiler report.</p>
 <pre class="text"><code>ptxas info : Used 168 registers  (no setmaxnreg, 384 threads/CTA)
 ptxas info : 3912 bytes spill stores, 3720 bytes spill loads</code></pre>
 </div>
-<p>Try reallocating registers with <code>setmaxnreg</code> while keeping
-the same CTA size through part (c).</p>
+<p>Reallocate registers with <code>setmaxnreg</code>, keeping the CTA
+size fixed through part (c).</p>
 <ul>
 <li>(a) Recover the compiler’s 168 from the SM budget. How many of those
 registers hold accumulator values on a consumer thread?</li>
@@ -2233,12 +2232,12 @@ values among the 256 consumer threads to get <strong>128</strong>
 registers each. That leaves just 40 for everything else, including
 operands and addresses. The spill report alone cannot tell us how many
 more registers would eliminate all spills.</p>
-<p><strong>(b)</strong> Start with 40. Subtract
+<p><strong>(b)</strong> With a producer quota of 40, subtracting
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>40</mn></mrow><annotation encoding="application/x-tex">128\times40</annotation></semantics></math>
-from 65,536 and divide by 256 to get 236, which rounds down to
-<strong>232</strong>. Lowering the producer quota to 24 saves 16 per
-producer. Spread those across twice as many consumers and each gets
-eight more, giving <strong>240</strong> after rounding 244 down. Both
+from 65,536 leaves 236 registers for each of the 256 consumers, rounded
+down to <strong>232</strong>. Lowering the producer quota to 24 saves 16
+per producer. There are twice as many consumers, so each gets eight
+more, giving <strong>240</strong> after rounding 244 down. Both
 configurations use
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>504</mn><mo>=</mo><mrow><mn>𝟔𝟒</mn><mo mathvariant="bold">,</mo><mn>𝟓𝟏𝟐</mn></mrow></mrow><annotation encoding="application/x-tex">128\times504=\mathbf{64{,}512}</annotation></semantics></math>
 registers.</p>
@@ -2246,9 +2245,9 @@ registers.</p>
 consumer groups alone would occupy 65,536 registers. The producer needs
 another 5,120, bringing the request to <strong>70,656</strong>.</p>
 <p><strong>(d)</strong>
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo stretchy="false" form="prefix">(</mo><mn>32</mn><mo>+</mo><mn>3</mn><mo>×</mo><mn>160</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mrow><mn>𝟔𝟓</mn><mo mathvariant="bold">,</mo><mn>𝟓𝟑𝟔</mn></mrow></mrow><annotation encoding="application/x-tex">128(32+3\times160)=\mathbf{65{,}536}</annotation></semantics></math>.
-Every register is spoken for. To give one consumer group 168 instead,
-try quotas of 168, 160 and 152.</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo stretchy="false" form="prefix">(</mo><mn>32</mn><mo>+</mo><mn>3</mn><mo>×</mo><mn>160</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mrow><mn>𝟔𝟓</mn><mo mathvariant="bold">,</mo><mn>𝟓𝟑𝟔</mn></mrow></mrow><annotation encoding="application/x-tex">128(32+3\times160)=\mathbf{65{,}536}</annotation></semantics></math>
+uses the entire register file. Raising one consumer quota to 168
+requires lowering another to 152, giving 168, 160 and 152.</p>
 <p><strong>(e)</strong> Subtract the producers’ share, divide by the
 consumer thread count and round down. Reject any result below 24 before
 calling <code>setmaxnreg</code>.</p>
@@ -2263,36 +2262,36 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb269-1"><a 
 <span id="cb269-4"><a href="#cb269-4" aria-hidden="true" tabindex="-1"></a>    per <span class="op">=</span> left <span class="op">//</span> (consumer_wgs <span class="op">*</span> <span class="dv">128</span>)                         <span class="co"># per consumer thread</span></span>
 <span id="cb269-5"><a href="#cb269-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">min</span>(<span class="dv">256</span>, per <span class="op">-</span> per <span class="op">%</span> <span class="dv">8</span>)                             <span class="co"># setmaxnreg needs a multiple of 8, at most 256</span></span></code></pre></div>
 </div>
-<p>Now substitute the actual CTA pool,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>384</mn><mo>×</mo><mn>168</mn><mo>=</mo><mn>64</mn><mo>,</mo><mn>512</mn></mrow><annotation encoding="application/x-tex">384\times168=64{,}512</annotation></semantics></math>,
-for <code>REGFILE</code> in part (b). Both splits still fit, exactly.
-Rebuild with each split and compare the spill loads and stores.</p>
+<p>Both splits in part (b) also fit the actual CTA pool of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>384</mn><mo>×</mo><mn>168</mn><mo>=</mo><mn>64</mn><mo>,</mo><mn>512</mn></mrow><annotation encoding="application/x-tex">384\times168=64{,}512</annotation></semantics></math>
+registers exactly. Substitute that value for <code>REGFILE</code>,
+rebuild with each split and compare the spill loads and stores.</p>
 </details>
 </div>
 </section>
 <section id="ch07:cooperative-vs-ping-pong-and-flashat" class="level3">
-<h3>7.4 How far does a warpgroup advance while its partner works?</h3>
-<p>We have two consumer warpgroups. Give each half the rows of output
-tile 0 and both must release the inputs for that tile. CUTLASS calls
-this <strong>cooperative</strong> scheduling. Give one group tile 0 and
-its partner tile 1 and the first group can run its epilogue while the
-second multiplies. They keep alternating in a <strong>ping-pong</strong>
-schedule. <a href="ch11.html#ch09:memory-bound">FlashAttention-3</a> uses this
-idea to overlap a row-wise softmax with a GEMM.</p>
-<p>Follow the second group. Before it starts output tile 1, it must skip
-every input pair used by tile 0. Suppose each output takes ten pairs
-along
+<h3>7.4 Cooperative and ping-pong scheduling</h3>
+<p>In a <strong>cooperative</strong> CUTLASS schedule, two consumer
+warpgroups each compute half the rows of output tile 0. Both must
+release the inputs for that tile. In a <strong>ping-pong</strong>
+schedule the groups alternate whole output tiles. The first group can
+run the epilogue for tile 0 while the second multiplies tile 1. <a
+href="ch11.html#ch09:memory-bound">FlashAttention-3</a> uses this idea to overlap
+a row-wise softmax with a GEMM.</p>
+<p>Before the second group starts output tile 1, its cursor must skip
+every input pair used by tile 0. For example, each output may take ten
+pairs along
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
-(<code>k_tile_count = 10</code>) and we have four slots.</p>
+(<code>k_tile_count = 10</code>) in a ring of four slots.</p>
 <pre class="text"><code>input pair         0 1 2 3   4 5 6 7   8 9  | 10
 slot               0 1 2 3   0 1 2 3   0 1  |  2
 consumer parity    0 0 0 0   1 1 1 1   0 0  |  0</code></pre>
-<p>Starting at <code>(index=0, phase=0)</code>, advance ten times. Two
-full laps restore parity 0 and two further steps select slot 2. Now try
-12 steps. The index returns to 0, but three laps leave parity 1. With 64
-steps, 16 laps restore both index 0 and parity 0. Skipping an output
-tile changes the cursor even though this warpgroup did none of its
-multiplies.</p>
+<p>Starting at <code>(index=0, phase=0)</code>, ten advances take the
+cursor through two full laps and two more slots, leaving it at slot 2
+with parity 0. With 12 advances it returns to slot 0, but three laps
+leave parity 1. With 64 advances, 16 laps restore both index 0 and
+parity 0. The cursor advances even for an output tile whose multiplies
+all ran on the other warpgroup.</p>
 <div class="callout callout-info">
 <div class="callout-title">
 <p><strong>Hopper results (H100), for comparison</strong></p>
@@ -2323,14 +2322,14 @@ per thread. Without <code>setmaxnreg</code>, <code>ptxas</code> reported
 </section>
 <section id="ch07:persistent" class="level2">
 <h2>8. Keeping a block alive for its next output tile</h2>
-<p>Suppose we have 512 output tiles for 148 SMs and room for one CTA per
-SM. We can launch 512 blocks, or launch 148 and let each block loop. In
+<p>With 512 output tiles, 148 SMs and room for one CTA per SM, the
+kernel can launch 512 blocks or launch 148 and let each block loop. In
 the second version, block 0 handles tiles 0, 148, 296 and 444. Block 68
 handles 68, 216 and 364. Its next index would be 512, one past the
 end.</p>
-<p>Keeping the CTA alive across tiles lets it reuse its setup, including
-the barriers. This is a <strong>persistent kernel</strong>. Notice that
-block 68 still runs out of work before block 0.</p>
+<p>Reusing each CTA across tiles also reuses its setup, including the
+barriers. This is a <strong>persistent kernel</strong>. Block 68 still
+runs out of work before block 0.</p>
 <figure>
 <img src="../web/ch07-persistent-waves.gif"
 alt="In the fourth wave, only 68 of 148 blocks have a tile. With just 149 tiles, a single block works in the second wave and the overall fill is 50.3%. The web animation shows each wave." />
@@ -2339,14 +2338,14 @@ have a tile. With just 149 tiles, a single block works in the second
 wave and the overall fill is 50.3%. The web animation shows each
 wave.</figcaption>
 </figure>
-<p>Where do the 512 tiles come from? A
+<p>A
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4096</mn><mo>×</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">4096\times4096</annotation></semantics></math>
 GEMM tiled at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">128\times256</annotation></semantics></math>
 produces
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo>×</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">32\times16</annotation></semantics></math>
-tiles. Three full waves cover 444, leaving 68 for the fourth. Across all
-waves the fill is
+tiles, or 512 in all. Three full waves cover 444, leaving 68 for the
+fourth. Across all waves the fill is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>512</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>4</mn><mo>×</mo><mn>148</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>86.5</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">512/(4\times148)=86.5\%</annotation></semantics></math>.
 An
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>8192</mn><mn>2</mn></msup><annotation encoding="application/x-tex">8192^2</annotation></semantics></math>
@@ -2354,14 +2353,13 @@ output fills
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2048</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>14</mn><mo>×</mo><mn>148</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>98.8</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">2048/(14\times148)=98.8\%</annotation></semantics></math>.
 <a href="ch16.html#ch16">Stream-K</a> can balance the last wave by splitting the
 reduction.</p>
-<p>The lab uses the same assignment for a copy. Here each
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>64</mn><mo>×</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">64\times64</annotation></semantics></math>
-tile of the
+<p>The lab uses the same assignment for a copy. The
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8192</mn><mo>×</mo><mn>8192</mn></mrow><annotation encoding="application/x-tex">8192\times8192</annotation></semantics></math>
-matrix has 128 possible column positions. For block 0’s second tile,
-divide 148 by 128. The quotient gives tile row 1 and the remainder gives
-tile column 20. Look for the same calculation on both sides of the
-<code>if</code>.</p>
+matrix has 128 columns of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>64</mn><mo>×</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">64\times64</annotation></semantics></math>
+tiles. Block 0’s second tile has index 148. Dividing 148 by 128 gives
+tile row 1 and remainder 20, the tile column. The producer and consumer
+branches of the <code>if</code> compute the same coordinates.</p>
 <div class="code-block">
 <div class="code-title">
 <p>labs/ch07_tma_pipeline_cute_b300.py · Persistent 148-CTA TMA pipeline
@@ -2395,22 +2393,22 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb271-1"><a 
 <span id="cb271-25"><a href="#cb271-25" aria-hidden="true" tabindex="-1"></a>        cons_state.advance()</span>
 <span id="cb271-26"><a href="#cb271-26" aria-hidden="true" tabindex="-1"></a>        tile <span class="op">=</span> tile <span class="op">+</span> gdim</span></code></pre></div>
 </div>
-<p>Two counters advance at different rates. Block 0’s global tile
-numbers jump by 148, but <code>prod_state.advance()</code> and
-<code>cons_state.advance()</code> each move just <strong>one
-slot</strong> per copy. Keep both cursors alive across the loop.</p>
-<p>A GEMM needs several input pairs per output. Try two slots and
-<code>k_tiles = 3</code>. Here is what the consumer sees after the first
-output.</p>
+<p>Block 0’s global tile number advances by 148, but
+<code>prod_state.advance()</code> and <code>cons_state.advance()</code>
+each move just <strong>one slot</strong> per copy. Both cursors retain
+their state across iterations.</p>
+<p>A GEMM needs several input pairs per output. With two slots and
+<code>k_tiles = 3</code>, the first output uses slots 0, 1, 0. That
+flips <code>full[0]</code> twice and <code>full[1]</code> once.</p>
 <pre class="text"><code>first output            input 0    input 1    input 2
 slot                       0          1          0
 full bits after copy     [1,0]      [1,1]      [0,1]
 next consumer wait      (1,0)      (0,1)      (1,1)    (slot, parity)</code></pre>
-<p>The next wait belongs to slot 1 with parity 1. If we reset the
-cursors instead, the first wait uses slot 0 and parity 0. That may work.
-The second wait uses slot 1 with parity 0. Its bit is <strong>already
-1</strong> from the previous output, so the wait can return before the
-fresh data arrives.</p>
+<p>The next wait belongs to slot 1 with parity 1. Resetting the cursors
+instead starts the second output at slot 0 with parity 0. That first
+read may succeed. The second wait tests slot 1 with parity 0, but its
+bit is <strong>already 1</strong> from the previous output. The wait can
+return before the new data arrives.</p>
 <p>Resetting the software cursors leaves the hardware barriers
 untouched. Two input pairs per output also expose this race. Four pairs
 happen to return both slots and bits to their initial states. Any
@@ -2426,50 +2424,55 @@ can read stale data. A consumer that kept its cursor tests parity 1 and
 waits for fresh data. The HTML edition animates both paths. The print
 edition shows the two decisive frames.</figcaption>
 </figure>
-<p>In <a href="ch16.html#ch16">Chapter 16</a> we’ll let a producer warp choose
-its next tile dynamically. Blackwell’s <strong>Cluster Launch
-Control</strong> (CLC) provides
+<p>In the dynamic persistent kernels of <a href="ch16.html#ch16">Chapter 16</a>,
+a producer warp chooses its next tile at runtime. Blackwell’s
+<strong>Cluster Launch Control</strong> (CLC) provides
 <code>clusterlaunchcontrol.try_cancel</code> to claim work that has yet
 to start.</p>
 </section>
 <section id="ch07:cluster" class="level2">
 <h2>9. Sharing a tile across blocks</h2>
-<p>Two neighboring output tiles need the same input tile of
+<p>Two neighboring output tiles often need the same input tile of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>A</mi><annotation encoding="application/x-tex">A</annotation></semantics></math>.
-Can we fetch that input from L2 once and deliver it to both CTAs? Launch
-the pair with <code>cluster=(2, 1, 1)</code>. The two CTAs run in the
-same Graphics Processing Cluster (GPC) and can synchronize with
-<code>arch.cluster_arrive()</code> and <code>cluster_wait()</code>.</p>
-<p>There are two useful ways to move data here. A CTA can access its
-peer’s shared memory through <code>cute.dsmem</code>, using
-<strong>distributed shared memory</strong> (DSMEM). Or a <strong>TMA
-multicast</strong> can deliver one L2 fetch to the same shared-memory
-offset in each selected CTA. In the 16-bit destination mask, set bit 0
-and bit 1 to select both CTAs, giving <code>0b11</code>. To select every
-rank, use <code>(1 &lt;&lt; cluster_size) - 1</code>.</p>
+A single fetch from L2 can supply both CTAs if they belong to the same
+thread block cluster. With <code>cluster=(2, 1, 1)</code>, the two CTAs
+run in the same Graphics Processing Cluster (GPC) and can synchronize
+with <code>arch.cluster_arrive()</code> and
+<code>cluster_wait()</code>.</p>
+<p>A CTA can access its peer’s shared memory through
+<code>cute.dsmem</code>, using <strong>distributed shared
+memory</strong> (DSMEM). Alternatively, a <strong>TMA multicast</strong>
+delivers one L2 fetch to the same shared-memory offset in each selected
+CTA. Bits 0 and 1 in the 16-bit destination mask select both CTAs,
+giving <code>0b11</code>. The mask for all ranks is
+<code>(1 &lt;&lt; cluster_size) - 1</code>.</p>
 <p><strong>How many blocks can we launch together?</strong> A thread
 block cluster with shape <code>(cx, cy, 1)</code> contains
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><msub><mi>C</mi><mi>x</mi></msub><msub><mi>C</mi><mi>y</mi></msub></mrow><annotation encoding="application/x-tex">C=C_xC_y</annotation></semantics></math>
 CTAs. The portable limit is eight. Blackwell can support up to 16 with
 <code>NonPortableClusterSizeAllowed</code> enabled. Each grid dimension
 must be divisible by its corresponding cluster dimension.</p>
-<p>Start with a target of one CTA per SM on our 148-SM B300. Pairs give
-74 clusters. A
+<p>At one CTA per SM on a 148-SM B300, pairs give 74 clusters and a
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>×</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">2\times2</annotation></semantics></math>
-shape gives 37 clusters. Both use all 148 CTAs if placement permits.
-With
+shape gives 37. Both use all 148 CTAs if placement permits. With
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">4\times2</annotation></semantics></math>
 clusters,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>148</mn><mo>=</mo><mn>18</mn><mo>×</mo><mn>8</mn><mo>+</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">148=18\times8+4</annotation></semantics></math>.
-The four remaining CTAs cannot form a cluster, so use 144 CTAs. Check
-placement with
-<code>cutlass.utils.HardwareInfo().get_max_active_clusters(cluster_size)</code>.</p>
-<p><strong>Who releases a shared tile?</strong> Draw a
+The four remaining CTAs cannot form a cluster, so the grid has 144 CTAs.
+The call
+<code>cutlass.utils.HardwareInfo().get_max_active_clusters(cluster_size)</code>
+checks placement limits.</p>
+<p><strong>Who releases a shared tile?</strong> In the
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">4\times2</annotation></semantics></math>
-cluster and mark rank 2. Assume the CTAs along each row share
+cluster below, the CTAs along each row share
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>A</mi><annotation encoding="application/x-tex">A</annotation></semantics></math>
 and those along each column share
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>B</mi><annotation encoding="application/x-tex">B</annotation></semantics></math>.</p>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>B</mi><annotation encoding="application/x-tex">B</annotation></semantics></math>.
+Rank 2 shares
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>A</mi><annotation encoding="application/x-tex">A</annotation></semantics></math>
+with ranks 0, 1 and 3, and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>B</mi><annotation encoding="application/x-tex">B</annotation></semantics></math>
+with rank 6.</p>
 <pre class="text"><code>rank       0   1   2   3       shares with rank 2     A   A   AB   A
            4   5   6   7                              .   .    B   .</code></pre>
 <p>Rank 2 belongs to both lists. Count it once and we get
@@ -2510,15 +2513,16 @@ measurements</a> took 754 and 450 cycles, or 3.67 and 2.19 times as
 long. With 148 CTAs issuing <code>ld.shared::cluster.v4.u32</code>,
 throughput reached <strong>4.94 TB/s</strong> (16.5 B/clk/SM).</p>
 <p>The Python lab <code>labs/ch07_tma_pipeline_cute_b300.py</code> uses
-a two-CTA cluster. For a wider sweep see the <a
-href="ch09.html#ch08:b300-measured">cycle-level probe</a> in
-<code>labs/ch08_tmem512_cluster_mcast_b300.cu</code> and its log
-<code>labs/ch08_evidence/raw/ch08_tmem512_cluster_mcast_b300.log</code>.
-With 256 threads and 4.0 KiB of shared memory per CTA, this
-configuration can fit up to eight CTAs per SM. Compare rows two and
-three below. Both cluster sizes divide 148, but grouping CTAs within
-GPCs leaves fewer active CTAs at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>×</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">2\times2</annotation></semantics></math>.</p>
+a two-CTA cluster. The <a href="ch09.html#ch08:b300-measured">cycle-level
+probe</a> in <code>labs/ch08_tmem512_cluster_mcast_b300.cu</code> covers
+six shapes
+(<code>labs/ch08_evidence/raw/ch08_tmem512_cluster_mcast_b300.log</code>).
+With 256 threads and 4.0 KiB of shared memory per CTA, up to eight CTAs
+fit per SM. Both 2 and 4 divide 148, yet grouping CTAs within GPCs
+leaves fewer active CTAs at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>×</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">2\times2</annotation></semantics></math>
+than at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>×</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">2\times1</annotation></semantics></math>.</p>
 <div class="tablewrap" data-widths="0,0,0,0,34">
 <table>
 <colgroup>
@@ -2603,12 +2607,12 @@ of 16 CTAs</td>
 </tbody>
 </table>
 </div>
-<p>Now follow one signal in the two-CTA test. Rank 1 owns a barrier
-initialized to two. Thread 0 in each CTA supplies one arrival. Either
-can arrive first. The first cluster synchronization makes initialization
-visible to rank 0. The last keeps the storage alive. After both
-arrivals, rank 1 separately tests whether an arrival promising zero
-bytes completes immediately.</p>
+<p>In the two-CTA test, rank 1 owns a barrier initialized to two. Thread
+0 in each CTA supplies one arrival, one local and one remote, in either
+order. The first cluster synchronization publishes the initialized
+barrier to rank 0. The last keeps its storage alive until both CTAs
+finish. After both arrivals, rank 1 separately tests whether an arrival
+promising zero bytes completes immediately.</p>
 <div class="code-block">
 <div class="code-title">
 <p>labs/ch07_tma_pipeline_cute_b300.py · 2-CTA cluster barrier &amp;
@@ -2656,12 +2660,12 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb274-1"><a 
 </section>
 <section id="ch07:lab" class="level2">
 <h2>10. Interactive lab · Pipeline timing and barrier phases</h2>
-<p>Choose “S=2 double buffer” and watch slot 0 at time 10. Tile 0
-releases the slot. Tile 2 can start loading, but its bytes are still
-eight units away. The simulator tracks the tile and bytes separately
-from the barrier. If a wait returns too soon, compare what the barrier
-claims with what has actually arrived in the <a
-href="#ch07:timing-model">timing model</a>.</p>
+<p>In “S=2 double buffer”, tile 0 releases slot 0 at time 10. Tile 2 can
+start loading then, but its bytes are still eight units away. The
+simulator tracks the tile and bytes separately from the barrier. If a
+wait returns too soon, compare what the barrier reports with what has
+actually arrived in the <a href="#ch07:timing-model">timing
+model</a>.</p>
 <figure id="ch07-fig06" class="lab">
 <iframe class="lab-frame" data-lab="ch07-fig06" src="../web/ch07-fig06.html" title="Figure 6. Multi-Stage Pipeline Gantt &amp; mbarrier Phase-Flip Simulator" scrolling="no"></iframe>
 <figcaption><strong>Figure 6.</strong> Multi-Stage Pipeline Gantt &amp;
@@ -2701,10 +2705,10 @@ Quantization Calculator</figcaption>
 </section>
 <section id="ch07:failures" class="level2">
 <h2>11. Failure modes: from symptom to cause</h2>
-<p>Two kernels stop at slot 0. One has issued zero tiles. The other has
-consumed exactly four in a four-slot ring. In the first kernel, inspect
-the producer’s initial parity. In the second, look for a missing
-release. The slot number alone can’t tell you which bug you have.</p>
+<p>Two kernels can both stall at slot 0 for different reasons. If the
+producer has issued no tiles, its initial parity may be wrong. If the
+consumer has finished exactly four tiles in a four-slot ring, the
+producer has reached its first reuse and may be missing a release.</p>
 <p>For intermittent wrong answers, look for the first wait that returned
 too early. The simulator’s fault menu reproduces the first five rows.
 The remaining rows cover fences, cluster exit and persistent loops.</p>
@@ -2840,7 +2844,7 @@ several laps and an incomplete final tile.</li>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
-<p><strong>Benchmark trap</strong></p>
+<p><strong>Input values and measured throughput</strong></p>
 </div>
 <p>Before crediting a new schedule, repeat the baseline with the same
 input values. In the Colfax study, changing the input distribution alone
@@ -2848,14 +2852,14 @@ moved multistage FP16 GEMM throughput from about 530 to 630 TFLOP/s. The
 random
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>±</mi><mn>1</mn></mrow><annotation encoding="application/x-tex">\pm1</annotation></semantics></math>
 integers in the CUTLASS Hopper examples affected power throttling.</p>
-<p>Compare that with changing just the schedule on an H100 PCIe
+<p>On H100 PCIe, switching from multistage to warp-specialized execution
+alone moved an
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>8192</mn><mn>3</mn></msup><annotation encoding="application/x-tex">8192^3</annotation></semantics></math>
-FP16 GEMM. Moving from multistage to warp-specialized execution raised
-throughput from 531 to 536 TFLOP/s with FP16 accumulation and from 477
-to 485 with FP32 accumulation. The best CUTLASS profiler kernel reached
-about 630 TFLOP/s, 84% of the 750 TFLOP/s peak. Check for differences in
-<code>setmaxnreg</code>, ping-pong scheduling and persistence before
-attributing that gap to warp specialization.</p>
+FP16 GEMM from 531 to 536 TFLOP/s with FP16 accumulation and from 477 to
+485 with FP32 accumulation. The best CUTLASS profiler kernel reached
+about 630 TFLOP/s, or 84% of the 750 TFLOP/s peak. When comparing
+schedules, check whether they also change <code>setmaxnreg</code>,
+ping-pong scheduling or persistence.</p>
 </div>
 </section>
 <section id="ch07:quiz" class="level2">
@@ -2887,7 +2891,7 @@ initial condition.</p>
 <div class="quiz-option wrong">
 <p>(d) The test succeeds for either parity because <code>tx</code> is
 zero.</p>
-<p><em>Not correct.</em> Try parity 0. The test would see the same bit
+<p><em>Not correct.</em> Testing parity 0 would compare two equal bits
 and fail. The byte count is zero, but the pending arrival keeps phase 0
 open.</p>
 </div>
@@ -2937,8 +2941,8 @@ load, and how long will 50 tiles take?</strong></p>
 </div>
 <div class="quiz-option wrong">
 <p>(a) S = 4, total 162 units.</p>
-<p><em>Not correct.</em> Try issuing tile 4 into slot 0. To start its
-multiply at time 24, we need to issue it at 12. The first multiply still
+<p><em>Not correct.</em> With four slots, tile 4 reuses slot 0. To start
+its multiply at time 24, it must issue at 12. The first multiply still
 occupies that slot until time 15.</p>
 </div>
 <div class="quiz-option correct">
@@ -3050,8 +3054,8 @@ one through five dimensions.</p>
 <p>(c) globalDim 4100 is over the limit.</p>
 <p><em>Not correct.</em> A dimension may contain up to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>32</mn></msup><annotation encoding="application/x-tex">2^{32}</annotation></semantics></math>
-values. Convert the width to bytes and check the distance to the next
-row.</p>
+values. The alignment rule applies to the distance between rows in
+bytes.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(d) 4100 is not divisible by the box size 64.</p>
@@ -3105,15 +3109,14 @@ an NVIDIA B300 SXM6 (SM103, CC 10.3, <code>sm_103a</code>, 148 SMs,
 CUDA 13.4 (<code>ptxas</code> V13.4.92), Python 3.13, PyTorch
 2.13.0+cu130 and <code>nvidia-cutlass-dsl 4.9.0</code>.</p>
 </div>
-<p>Take the
+<p>The two persistent copy kernels in
+<code>labs/ch07_tma_pipeline_cute_b300.py</code> copy the same
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8192</mn><mo>×</mo><mn>8192</mn></mrow><annotation encoding="application/x-tex">8192\times8192</annotation></semantics></math>
-BF16 matrix (128 MiB) from the persistent copy kernel. In
-<code>labs/ch07_tma_pipeline_cute_b300.py</code>, both versions launch
-148 CTAs. Both load
+BF16 matrix (128 MiB). Both launch 148 CTAs and load
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>64</mn><mo>×</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">64\times64</annotation></semantics></math>
 tiles with <code>PipelineTmaAsync</code> and a 128 B swizzle
-(<code>make_swizzle(3, 4, 3)</code>). Follow one tile back to global
-memory.</p>
+(<code>make_swizzle(3, 4, 3)</code>). They differ in how they write each
+tile back to global memory.</p>
 <ul>
 <li>In <code>[07_persistent_stages_sweep]</code>, four consumer warps
 issue 128-bit vector stores with <code>CopyUniversalOp</code>. Including
@@ -3125,10 +3128,10 @@ the CTA down to 64 threads. Before it releases the slot,
 to finish reading shared memory. A final full wait covers the
 stores.</li>
 </ul>
-<p>Here TMA itself filled shared memory. If you insert an epilogue in
-which threads change those values, remember to publish their writes with
-<code>arch.fence_proxy("async.shared", space="cta")</code> and
-synchronize before the TMA store.</p>
+<p>Here TMA itself filled shared memory. If an epilogue changes those
+values, each writer must publish its stores with
+<code>arch.fence_proxy("async.shared", space="cta")</code> and the block
+must synchronize before the TMA store.</p>
 <div class="code-block">
 <div class="code-title">
 <p>shell (run on B300, from the book root)</p>
@@ -3158,23 +3161,21 @@ device: NVIDIA B300 SXM6 PC, 148 SMs; TMA G2S + TMA S2G (CopyBulkTensorTileS2GOp
   speed-up of STAGES=4 over STAGES=1 (median): x2.11
 ALL CH07 CUTE PYTHON CHECKS PASSED</code></pre>
 </div>
-<p>Read down the vector-store results first. Going from one to four
-stages raised throughput by 2.03×. The same change with TMA stores gave
-2.11×. Now compare the two eight-stage rows. With
+<p>Both paths copied all 67,108,864 elements without a mismatch. Going
+from one stage to four improved throughput by 2.03× with vector stores
+and 2.11× with TMA stores. At eight stages the TMA store kernel used
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>64</mn><mi>/</mi><mn>160</mn><mo>=</mo><mn>40</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">64/160=40\%</annotation></semantics></math>
-as many threads per CTA, the TMA store kernel sustained 4,897.0 GB/s
-versus 5,020.1 GB/s for vector stores. Both copied all 67,108,864
-elements correctly. For the unswizzled inline PTX comparison, see
+as many threads per CTA and reached 4,897.0 GB/s, compared with 5,020.1
+GB/s for vector stores. The unswizzled inline PTX comparison is in
 <code>labs/ch07_tma_mbarrier_b300.cu</code>.</p>
 <div id="ch07:p08" class="practice quickdrill">
 <div class="practice-title">
 <p><strong>Quick Drill 6 · ★★★</strong> Can you recover the median time
 from the bandwidth?</p>
 </div>
-<p>Hide the timing column in the <a href="#ch07:labs-drills">stage
-sweep</a>. The eight-stage vector-store kernel reaches 5,020.1 GB/s on
-148 SMs. The matrix occupies 128 MiB and the reported bandwidth includes
-both reads and writes.</p>
+<p>In the <a href="#ch07:labs-drills">stage sweep</a>, the eight-stage
+vector-store kernel reaches 5,020.1 GB/s on 148 SMs. The matrix occupies
+128 MiB and the reported bandwidth includes both reads and writes.</p>
 <ul>
 <li>(a) How many bytes move per copy? Use
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> MiB</mtext></mrow><mo>=</mo><mn>1</mn><mo>,</mo><mn>048</mn><mo>,</mo><mn>576</mn></mrow><annotation encoding="application/x-tex">1\text{ MiB}=1{,}048{,}576</annotation></semantics></math>
@@ -3199,8 +3200,7 @@ ms.</p>
 <p><strong>(c)</strong> Dividing 5020.1 GB/s by 148 gives <strong>33.9
 GB/s per SM</strong> on average. The aggregate measurement cannot tell
 us how much each individual SM moved.</p>
-<p>Check the units against the one-stage run. At 2056.5 GB/s the same
-copy takes
+<p>For the one-stage run at 2056.5 GB/s, the same copy takes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>268</mn><mo>,</mo><mn>435</mn><mo>,</mo><mn>456</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>2056.5</mn><mo>×</mo><msup><mn>10</mn><mn>9</mn></msup><mo stretchy="false" form="postfix">)</mo><mo>≈</mo><mn>0.0001305</mn></mrow><annotation encoding="application/x-tex">268{,}435{,}456/(2056.5\times10^9)\approx0.0001305</annotation></semantics></math>
 <strong>seconds</strong>, or 0.1305 ms.</p>
 </details>
@@ -3216,7 +3216,7 @@ memory per CTA.</p>
 <div class="callout-title">
 <p><strong>How to run the practice tests</strong></p>
 </div>
-<p>Run these tests from the book root. They need no GPU.</p>
+<p>Run the CPU-only tests from the book root.</p>
 <div class="code-block">
 <div class="code-title">
 <p>from the book root</p>
@@ -3233,8 +3233,8 @@ cause a hang or a stale read?</p>
 <p>A pipeline passes with one shape and fails with another. Simulate two
 barriers per slot, each expecting one arrival, and keep separate
 producer and consumer <a
-href="#ch07:pipelinestate-and-why-the-producer-s">cursors</a>. Try ten
-tiles with four slots for the first two reports.</p>
+href="#ch07:pipelinestate-and-why-the-producer-s">cursors</a>. Use four
+slots and ten tiles for the first two reports.</p>
 <ul>
 <li><strong>Report 1.</strong> The producer stalls before its first
 issue.</li>
@@ -3244,7 +3244,8 @@ issue.</li>
 cursors at each output. It works with four K slices per output but fails
 with three.</li>
 </ul>
-<p>Before introducing a fault, check the cursors themselves.</p>
+<p>Part (a) establishes the expected cursor state for the fault
+tests.</p>
 <ul>
 <li>(a) With
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>S</mi><mo>=</mo><mn>3</mn></mrow><annotation encoding="application/x-tex">S=3</annotation></semantics></math>,
@@ -3260,16 +3261,15 @@ Why does changing <code>k_tiles</code> hide the race?</li>
 a consumer reads a slot with no new data.</li>
 </ul>
 <details class="solution"><summary>Solution</summary>
-<p><strong>(a)</strong> Try
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">k=5</annotation></semantics></math>.
-Since
+<p><strong>(a)</strong> At
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">k=5</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5</mn><mo>=</mo><mn>1</mn><mo>×</mo><mn>3</mn><mo>+</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">5=1\times3+2</annotation></semantics></math>,
-one lap has finished and the cursor points at slot 2. The consumer tests
-the lap’s low bit, 1, and the producer tests 0. In general use
+so one lap has finished and the cursor points at slot 2. The consumer
+tests the lap’s low bit, 1, and the producer tests 0. In general the
+slot is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mi>S</mi></mrow></mrow><annotation encoding="application/x-tex">k\bmod S</annotation></semantics></math>
-for the slot and the low bit of
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mi>k</mi><mi>/</mi><mi>S</mi><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">\lfloor k/S\rfloor</annotation></semantics></math>
-for the consumer.</p>
+and the consumer parity is the low bit of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mi>k</mi><mi>/</mi><mi>S</mi><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">\lfloor k/S\rfloor</annotation></semantics></math>.</p>
 <div class="tablewrap">
 <table>
 <thead>
@@ -3318,15 +3318,16 @@ for the consumer.</p>
 </tbody>
 </table>
 </div>
-<p><strong>(b)</strong> Set producer parity to 0. The first
-<code>empty[0]</code> test compares 0 with 0, so the producer cannot
-start. The consumer is also waiting. The simulator reports zero issued
-and zero consumed. With producer parity 1 all ten pass.</p>
-<p><strong>(c)</strong> The consumer tests 1. Let it go first and the 0
-in <code>full[0]</code> lets it read an empty slot. Let all four copies
-finish first and every full bit becomes 1. The consumer is now waiting
-for a flip that requires the next load, while the producer needs the
-consumer to free slot 0 before that load. The trace stops at
+<p><strong>(b)</strong> With producer parity 0 the first wait on
+<code>empty[0]</code> blocks because the barrier bit is also 0. The
+consumer waits for a tile that can never be issued. The simulator
+reports zero issued and zero consumed. Starting the producer at parity 1
+lets all ten tiles through.</p>
+<p><strong>(c)</strong> If the consumer tests 1 before the first
+transfer, the 0 in <code>full[0]</code> lets it read an empty slot. If
+all four copies finish first, every full bit becomes 1. The consumer
+waits for a flip that requires the next load, while the producer needs
+the consumer to free slot 0 before that load. The trace stops at
 <strong>four issued and zero consumed</strong>.</p>
 <p><strong>(d)</strong> Three input slices use slots 0, 1, 0, leaving
 full bits <code>[0, 1]</code>. A reset consumer may correctly read the
@@ -3338,12 +3339,12 @@ four. The first restores both bits and index, the second restores only
 the index. Multiples of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mi>S</mi></mrow><annotation encoding="application/x-tex">2S</annotation></semantics></math>
 hide the reset bug.</p>
-<p><strong>(e)</strong> In the listing, <code>moved</code> tells us
-whether either side advanced in a round. Check <code>filled</code>
-independently of the wait so that a faulty barrier can’t certify its own
-result. The two calls reproduce the baseline and report 1. For report 2
-change the starting parity and event order. For report 3 reset only the
-cursors at each output boundary.</p>
+<p><strong>(e)</strong> The variable <code>moved</code> records whether
+either side advanced in a round. The separate <code>filled</code> flag
+detects a read of an empty slot even if the wait succeeds. The two calls
+reproduce the baseline and report 1. For report 2, change the starting
+parity and event order. For report 3, reset only the cursors at each
+output boundary.</p>
 <div class="code-block">
 <div class="code-title">
 <p>Simulator (plain Python, runs as is)</p>
@@ -3409,15 +3410,15 @@ persistent loop</a>. Four slices can hide the reset bug.</p>
 <p><strong>Practice 8 · ★★★★</strong> Would smaller input tiles finish
 the same GEMM sooner?</p>
 </div>
-<p>We need to reduce over
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>=</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">K=4096</annotation></semantics></math>.
-Keep
+<p>A GEMM reduces over
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>=</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">K=4096</annotation></semantics></math>
+with
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>b</mi><mi>M</mi></msub><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">b_M=128</annotation></semantics></math>
 and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>b</mi><mi>N</mi></msub><mo>=</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">b_N=256</annotation></semantics></math>
-fixed. Set aside 32,768 B of the <a
-href="#ch07:fitting-the-smem-budget">227 KiB per CTA</a> for the
-epilogue. Each slot needs two BF16 tiles and 16 B of barriers. Assume
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>b</mi><mi>N</mi></msub><mo>=</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">b_N=256</annotation></semantics></math>.
+The epilogue takes 32,768 B of the <a
+href="#ch07:fitting-the-smem-budget">227 KiB per CTA</a>. Each slot
+needs two BF16 tiles and 16 B of barriers. Assume
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>t</mi><mrow><mi mathvariant="normal">x</mi><mi mathvariant="normal">f</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">r</mi></mrow></msub><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">t_{\mathrm{xfer}}=0</annotation></semantics></math>
 in <a href="#ch07:timing-model">simulator units</a>.</p>
 <ul>
@@ -3460,11 +3461,11 @@ href="#ch07:derivation-of-the-minimum-stage-coun">minimum depth</a> is
 That would give
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1800</mn><mo>+</mo><mn>64</mn><mo>×</mo><mn>500</mn><mo>=</mo><mn>33</mn><mo>,</mo><mn>800</mn></mrow><annotation encoding="application/x-tex">1800+64\times500=33{,}800</annotation></semantics></math>
 units.</p>
-<p>Follow slot 3 with four slots. Its first multiply ends at
+<p>With four slots, the first multiply in slot 3 ends at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2300</mn><mo>+</mo><mn>3</mn><mo>×</mo><mn>500</mn><mo>=</mo><mn>3800</mn></mrow><annotation encoding="application/x-tex">2300+3\times500=3800</annotation></semantics></math>.
-While the slot refills, the other three multiplies occupy 1,500 units.
-Its load takes 1,800, so the consumer has to wait 300. Every reuse adds
-2,300 units. Tile 63 lands in slot 3 after 15 reuses because
+While that slot refills, the other three multiplies occupy 1,500 units.
+The load takes 1,800, leaving the consumer idle for 300. Every reuse
+adds 2,300 units. Tile 63 lands in slot 3 after 15 reuses because
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>63</mn><mo>=</mo><mn>15</mn><mo>×</mo><mn>4</mn><mo>+</mo><mn>3</mn></mrow><annotation encoding="application/x-tex">63=15\times4+3</annotation></semantics></math>.
 The same calculation works for
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>S</mi><mo>≤</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">S\le4</annotation></semantics></math>
@@ -3539,9 +3540,10 @@ reuses.</p>
 </div>
 <p>The multiplies occupy
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>64</mn><mo>×</mo><mn>500</mn><mo>=</mo><mn>32</mn><mo>,</mo><mn>000</mn></mrow><annotation encoding="application/x-tex">64\times500=32{,}000</annotation></semantics></math>
-units. Divide by 38,300 for <strong>83.6%</strong> utilization at four
-stages and by 33,800 for <strong>94.7%</strong> at five. The 15 waits of
-300 units add 4,500 units, or 13.3% of the ideal time.</p>
+units. Dividing by the total time gives <strong>83.6%</strong>
+utilization at four stages (38,300 units) and <strong>94.7%</strong> at
+five (33,800 units). The 15 waits of 300 units add 4,500 units, or 13.3%
+of the ideal time.</p>
 <p><strong>(c)</strong> Eight narrower slots cost
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mo stretchy="false" form="prefix">(</mo><mn>24</mn><mo>,</mo><mn>576</mn><mo>+</mo><mn>16</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>196</mn><mo>,</mo><mn>736</mn></mrow><annotation encoding="application/x-tex">8(24{,}576+16)=196{,}736</annotation></semantics></math>
 B. The required depth is
@@ -3643,19 +3645,20 @@ complete clusters. We get 74 pairs, 37 groups of four or 18 groups of
 eight, giving <strong>148, 148 and 144 CTAs</strong>. Check
 <code>HardwareInfo().get_max_active_clusters(cluster_size)</code> for
 GPC placement limits.</p>
-<p><strong>(d)</strong> Try smaller tiles. Recompute the wave fill and
-check how much input reuse you lose. A persistent loop alone still
-assigns whole tiles. For a long reduction, compare Stream-K including
-the cost of adding partial sums.</p>
+<p><strong>(d)</strong> The persistent loop still processes whole output
+tiles. Smaller tiles can fill the last wave more evenly at the cost of
+some input reuse. For a long reduction, compare Stream-K including the
+cost of combining partial sums.</p>
 </details>
 </div>
 </section>
 <section id="ch07:summary" class="level2">
 <h2>15. Tracing a stalled pipeline</h2>
-<p>Return to float 28 in our first kernel. Thread 1 needs proof that
-thread 7 has finished copying it. Thread 7 needs proof that thread 1 has
-finished reading it. Those two block synchronizations became two signals
-per slot in the <a href="#ch07:ring">TMA ring</a>.</p>
+<p>In the first kernel, thread 1 can read float 28 once thread 7 has
+finished copying it. Thread 7 can overwrite that float only after thread
+1 has finished reading it. The two block synchronizations enforce the
+same ordering as the two signals per slot in the <a
+href="#ch07:ring">TMA ring</a>.</p>
 <p>To debug tile
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math>,
 divide by the stage count
@@ -3677,9 +3680,10 @@ slot, the extra slots only delay the first hang.</p>
 <p><strong>What is still live after the slot is free?</strong></p>
 </div>
 <p>A multiply can finish with the first input pair long before the last
-pair arrives. We can reuse the inputs’ storage. Where do we keep the
-running sum? <a href="ch09.html#ch08">Chapter 9</a> follows that sum through
-<code>tcgen05.mma</code> and the epilogue on Blackwell SM100/SM103.</p>
+pair arrives. The storage for those inputs is free again, but the
+running sum has to survive. <a href="ch09.html#ch08">Chapter 9</a> describes
+where that sum lives during <code>tcgen05.mma</code> and the epilogue on
+Blackwell SM100/SM103.</p>
 </div>
 </section>
 <section id="ch07:further" class="level2">
@@ -3689,10 +3693,9 @@ running sum? <a href="ch09.html#ch08">Chapter 9</a> follows that sum through
 <p><a
 href="https://research.colfax-intl.com/tutorial-hopper-tma/"><strong>Hopper
 TMA tutorial</strong></a> (Colfax Research)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-research-colfax-intl-com-tutorial-hopper-tma">In References &rarr;</a></p>
-<p>Compare <a href="#ch07:tma">the TMA copy</a> with the tutorial’s CuTe
-code. Follow <code>make_tma_copy</code>, <code>expect_tx</code> and the
-wait on phase 0, then check how the multicast mask selects
-recipients.</p>
+<p>The CuTe equivalent of <a href="#ch07:tma">the TMA copy</a> uses
+<code>make_tma_copy</code>, <code>expect_tx</code> and a wait on phase
+0. The multicast example shows how the mask selects recipients.</p>
 </div>
 <div class="refentry">
 <p><a
@@ -3738,9 +3741,9 @@ warp-specialized and ping-pong kernels used in sections 4, 5, and 7.</p>
 <p><a
 href="https://research.colfax-intl.com/cutlass-tutorial-wgmma-hopper/"><strong>CUTLASS
 Tutorial: WGMMA on Hopper</strong></a> (Colfax Research)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-research-colfax-intl-com-cutlass-tut-072aa7">In References &rarr;</a></p>
-<p>Follow the consumer warpgroup from its shared-memory descriptor and
-fence through the multiply. See how <code>warpgroup.wait_group</code>
-tells the consumer when it can release a stage.</p>
+<p>The tutorial covers the consumer warpgroup’s shared-memory descriptor
+and fence, the multiply and the <code>warpgroup.wait_group</code> that
+lets the consumer release a stage.</p>
 </div>
 <div class="refentry">
 <p><a href="https://arxiv.org/abs/2407.08608"><strong>FlashAttention-3
@@ -3754,8 +3757,8 @@ scheduling apply to <a href="ch11.html#ch09:memory-bound">attention in Chapter
 <p><a
 href="https://github.com/Dao-AILab/flash-attention/tree/main/hopper"><strong>flash-attention:
 hopper/ directory</strong></a> (Dao-AILab)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-github-com-dao-ailab-flash-attention-875391">In References &rarr;</a></p>
-<p>In the Hopper implementation of FlashAttention-3, trace which
-warpgroup produces and consumes each tile as it moves through several
+<p>The Hopper implementation of FlashAttention-3 shows which warpgroup
+produces and consumes each tile as it moves through several
 <code>mbarrier</code> pipelines.</p>
 </div>
 </div>

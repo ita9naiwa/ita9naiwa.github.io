@@ -14,14 +14,14 @@ class="chapter-title">Profiling and Debugging Kernels</span></h1>
 <p><em>Timing kernels with Nsight, tracing memory errors, and testing
 determinism</em></p>
 <div class="chapterlead">
-<p>Your simulation stores a particle as three FP32 numbers,
-<code>x</code>, <code>y</code> and <code>z</code>. You need the
-<code>x</code> coordinates in a vector. A warp reads 32 floats and
-writes 32 floats. Why does the profiler count <strong>three times as
-many sectors for the read as for the write</strong>?</p>
-<p>We’ll follow one particle through the B300 lab, change how we store
-it and time the result. Then we’ll add up the values. That second change
-will force us to decide what counts as the same answer.</p>
+<p>A simulation stores each particle as three FP32 numbers,
+<code>x</code>, <code>y</code> and <code>z</code>. A kernel copies the
+<code>x</code> coordinates into a vector. Each warp reads 32 floats and
+writes 32 floats, yet the profiler counts <strong>three times as many
+sectors for the read as for the write</strong>.</p>
+<p>The B300 lab changes the layout and times the copy again. It also
+compares two ways of summing the values. Changing the order of the
+additions can change the result, even when both kernels are correct.</p>
 </div>
 <div class="objectives">
 <p><strong>After this chapter you can</strong></p>
@@ -38,56 +38,54 @@ the output is repeatable.</p></li>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
-<p><strong>Where does thread 2 find its particle?</strong></p>
+<p><strong>The first eight floats of each array</strong></p>
 </div>
-<p>Open <code>get_x_aos_kernel</code> in
-<code>labs/ch11_cute_python_b300.py</code>. Its assignment is
-<code>gOut[i] = gP[i, 0]</code>. Each row of <code>gP</code> holds one
-particle. Suppose both arrays start on a 32-byte boundary. Here are
-their first eight slots.</p>
+<p>In <code>labs/ch11_cute_python_b300.py</code>, each row of
+<code>gP</code> holds one particle. The assignment in
+<code>get_x_aos_kernel</code> is <code>gOut[i] = gP[i, 0]</code>. With
+both arrays aligned to 32 bytes, the first sector of each contains eight
+floats.</p>
 <pre class="text"><code>float slot       0   1   2   3   4   5   6   7
 input           x0  y0  z0  x1  y1  z1  x2  y2
 output          x0  x1  x2  x3  x4  x5  x6  x7</code></pre>
-<p>Thread 2 reads slot 6 and writes slot 2. Thread 3 already has to read
-the next <a href="ch03.html#ch02:transactions">sector</a>, at slot 9. If we keep
-the <code>x</code> values together, the first eight threads can all read
-from the same sector. The first layout is an <strong>array of
-structures</strong> (AoS). Keeping one array per field gives a
-<strong>structure of arrays</strong> (SoA), the layout in
-<code>get_x_soa_kernel</code>.</p>
+<p>In this <strong>array of structures</strong> (AoS), thread 2 reads
+slot 6 and writes slot 2. Thread 3 reads slot 9, already in the next <a
+href="ch03.html#ch02:transactions">sector</a>. The <strong>structure of
+arrays</strong> (SoA) in <code>get_x_soa_kernel</code> gives each field
+its own array. All eight threads can then read <code>x</code> from the
+same sector.</p>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
-<p><strong>A prediction we can check</strong></p>
+<p><strong>Predicting the sector count</strong></p>
 </div>
 <p>With the new <a href="ch02.html#ch05">layout</a>, the last lane reads slot 31.
-At four bytes per slot, the warp fits into four sectors. Shift the base
-by one float and the last lane reaches slot 32, the first word of a
-fifth sector. We can look for that change on the <a
-href="ch04.html#ch03:sass">load instruction</a>.</p>
+At four bytes per slot, the warp fits into four sectors. Starting one
+float later shifts the last word to slot 32, in a fifth sector. The
+extra sector should show up on the <a href="ch04.html#ch03:sass">load
+instruction</a>.</p>
 <p>The <a href="#ch11:b300">B300 profiles</a> confirm the count for the
-aligned arrays. The old layout took 224.2 µs and the new one took 190.0
-µs in a separate timing run with
+aligned arrays. In a separate timing run with
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>26</mn></msup><annotation encoding="application/x-tex">2^{26}</annotation></semantics></math>
-particles. Why did cutting the load sector count from twelve sectors to
-four save just 34.2 µs? Start by checking <a href="#ch11:tools">which
-work the timer includes</a>.</p>
+particles, the copy took 224.2 µs with AoS and 190.0 µs with SoA. Why
+did a drop from twelve load sectors to four save just 34.2 µs? The
+answer depends in part on <a href="#ch11:tools">which work the timer
+includes</a>.</p>
 </div>
 <section id="ch11:measure" class="level2">
 <h2>1. What did the timer measure?</h2>
-<p>Suppose we time <code>fn()</code>, the Python call that launches our
-copy. We read the clock just before the call and again when Python
-returns. The difference is 0.1 ms. A consumer on the GPU gets the answer
-8 ms after we started. Both observations can be right.</p>
+<p>A Python timer around <code>fn()</code>, the call that launches the
+copy, reports 0.1 ms. The result is available to a GPU consumer 8 ms
+after the timer started. Both measurements can be accurate.</p>
 <pre class="text"><code>host clock       0             0.1 ms                         8 ms
 Python           | queue work  | free to run other code         |
 GPU stream              |----------- work completes -----------&gt;|</code></pre>
-<p>The host can return as soon as it has queued the work. To time the
-operation we need a stopping point that depends on the GPU
-finishing.</p>
+<p>The first interval ends as soon as Python returns. At that point the
+host has queued the work and the GPU may still have most of it to
+do.</p>
 <div class="callout callout-info">
 <div class="callout-title">
-<p><strong>Two places to put the clock</strong></p>
+<p><strong>The host call and the stream timeline</strong></p>
 </div>
 <p><strong>On the host.</strong> Synchronize before reading
 <code>time.monotonic()</code>, call <code>fn()</code>, synchronize again
@@ -100,12 +98,12 @@ when the stream reaches it. If the first event runs before the host has
 queued the kernel, the interval includes a gap. A timeline will show
 it.</p>
 </div>
-<p>Find <code>start.record()</code> and <code>end.record()</code> in
-<code>bench</code>. The optional L2 sweep comes before the start event
-and the host waits after the end event. If <code>fn</code> uses other
-streams, make them rejoin the measured stream before the end event. For
-a training step, put the whole step inside <code>fn</code>. Waiting
-after each operation would break the overlap we want to measure.</p>
+<p>In <code>bench</code>, the optional L2 sweep precedes
+<code>start.record()</code> and the host waits after
+<code>end.record()</code>. If <code>fn</code> uses other streams, make
+them rejoin the measured stream before the end event. For a training
+step, put the whole step inside <code>fn</code>. Waiting after each
+operation can destroy the overlap between operations.</p>
 <div class="code-block">
 <div class="code-title">
 <p>bench_cute_torch.py · stream-ordered Event timing with optional L2
@@ -132,9 +130,8 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb159-1"><a 
 <span id="cb159-18"><a href="#cb159-18" aria-hidden="true" tabindex="-1"></a><span class="co"># Note: a synchronize in every loop breaks the overlap between operations. Use this code to time one operation.</span></span>
 <span id="cb159-19"><a href="#cb159-19" aria-hidden="true" tabindex="-1"></a><span class="co">#       A real step with overlap must be timed as one whole region.</span></span></code></pre></div>
 </div>
-<p>If you use Triton’s <code>do_bench</code>, watch the units. A warm-up
-of 10 in <code>bench</code> means ten calls. In <code>do_bench</code>
-the warm-up budget is in milliseconds.</p>
+<p>A warm-up of 10 in <code>bench</code> means ten calls. Triton’s
+<code>do_bench</code> measures the warm-up budget in milliseconds.</p>
 <div class="code-block">
 <div class="code-title">
 <p>bench_triton.py · triton.testing.do_bench (warmup and rep are time
@@ -151,7 +148,7 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb160-1"><a 
 <span id="cb160-8"><a href="#cb160-8" aria-hidden="true" tabindex="-1"></a><span class="co"># When you report: the median, the quantiles, the run count, and the same input and timed region. Do not compare A to B only once.</span></span>
 <span id="cb160-9"><a href="#cb160-9" aria-hidden="true" tabindex="-1"></a><span class="co"># Run A, B, then A again, to check drift in clocks and shared load.</span></span></code></pre></div>
 </div>
-<p>How much would the answer change if we kept only one average?</p>
+<p>The first call and a single slow run can each skew the mean.</p>
 <ul>
 <li><p><strong>Warm-up.</strong> A first call may initialize the CUDA
 context, load modules, create a cuBLAS handle, set up the allocator or
@@ -184,12 +181,12 @@ baseline moved by 2% during the comparison. A clock change as the GPU
 warms up could also explain a rise from 70.0 to 71.0 TFLOP/s. To see
 this drift, warm up both versions and interleave A–B–A on the same
 shapes and inputs.</p>
-<p>There are two kinds of variation here. The 4% gap between A’s median
-and p90 describes individual calls. It gives no confidence interval for
-the difference between medians. Even a smaller gain can repeat reliably.
-Save the paired samples, report the trial count, median, p90 and p95
-(the 90th and 95th percentiles), and estimate uncertainty in the
-difference, for example by bootstrapping independent pairs. The <a
+<p>The 4% gap between A’s median and p90 describes the spread of
+individual calls. It gives no confidence interval for the difference
+between medians. Even a smaller gain can repeat reliably. Save the
+paired samples, report the trial count, median, p90 and p95 (the 90th
+and 95th percentiles), and estimate uncertainty in the difference, for
+example by bootstrapping independent pairs. The <a
 href="#ch11:p01">review exercise</a> uses a simpler screen.</p>
 <figure id="c05-timing-spread" class="visual">
 <img src="../figures/c05-timing-spread.png"
@@ -205,7 +202,7 @@ cost of dispatching each operation from Python. Match the execution mode
 of the application and time it again with the profiler detached.</p>
 <div class="callout callout-info">
 <div class="callout-title">
-<p><strong>What went into that 190.0 µs?</strong></p>
+<p><strong>Reproducing the 190.0 µs timing</strong></p>
 </div>
 <p>State whether the L2 data was warm or flushed, whether the call ran
 eagerly or in a CUDA Graph, and where you synchronized. Otherwise the
@@ -297,7 +294,7 @@ clears neither the 2% drift threshold nor the 4% spread threshold.</p>
 <strong>below 0.96 ms</strong>. This cutoff is specific to the review
 rule. Individual timings can overlap even when a smaller change in the
 median is reproducible.</p>
-<p><strong>(e)</strong> I’d leave this comment on the pull request.</p>
+<p><strong>(e)</strong> One possible review comment follows.</p>
 <blockquote>
 <p>The 0.07 ms timer stops before the GPU finishes. Please use CUDA
 events after warm-up, run 100–200 interleaved trials on identical
@@ -311,10 +308,9 @@ so we can estimate an interval for the median difference.</p>
 </section>
 <section id="ch11:tools" class="level2">
 <h2>2. From wall time to a kernel trace</h2>
-<p>Our copy saves 34.2 µs in isolation. Would you spend a day improving
-it further? Suppose the simulation also adds up the values, with every
-thread updating the same sum. Time the step, then see how much of it the
-copy occupies.</p>
+<p>The new layout saves 34.2 µs per copy in isolation. How much does
+that save per simulation step? If every thread also adds its value to
+the same sum, the reduction can take nearly all the time.</p>
 <div class="tablewrap" data-widths="0,25,25">
 <table style="width:70%;">
 <colgroup>
@@ -367,10 +363,9 @@ without the profiler. <code>labs/ch11_ncu_profile_playbook.sh</code>
 prints the commands when the tools are absent.</p>
 <p>The B300 trace below runs four CuTe Python kernels four times each on
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mn>2</mn><mn>24</mn></msup><mo>=</mo><mn>16</mn><mo>,</mo><mn>777</mn><mo>,</mo><mn>216</mn></mrow><annotation encoding="application/x-tex">2^{24}=16{,}777{,}216</annotation></semantics></math>
-elements. This is a smaller input than the timing in the opening
-example, and the trace includes <strong>both</strong> alternatives for
-each operation. Find <code>get_x_aos</code> in the total time column,
-then look one row above it and two rows above it.</p>
+elements. The input is smaller than in the opening example. The trace
+includes <strong>both</strong> versions of the copy and
+<strong>both</strong> versions of the reduction.</p>
 <p>Run <code>python labs/ch11_cute_python_b300.py --mode trace</code> or
 capture the profile with
 <code>nsys profile --stats=true python labs/ch11_cute_python_b300.py --mode profile</code>.
@@ -395,11 +390,11 @@ Self CUDA time total: 102.811ms</code></pre>
 102.089 <strong>ms</strong>, or <strong>99.30%</strong> of all the
 recorded GPU time. Even removing the copy entirely would barely change
 this trace.</p>
-<p>Look at the other sum. Dividing 25.522 ms by 71.336 µs gives
-<strong>357.8×</strong>. Before claiming that speedup, ask what each
-kernel leaves in memory. The atomic kernel produces one number. The tree
-leaves one number <strong>per block</strong>. We still have to combine
-those numbers, include that time and check the final sum.</p>
+<p>The ratio of the two reduction times is 25.522 ms divided by 71.336
+µs, or <strong>357.8×</strong>. The atomic kernel produces one number,
+whereas the tree leaves one number <strong>per block</strong>. A fair
+comparison includes the time to combine those partial sums and a check
+of the final result.</p>
 <figure id="ch11-fig01">
 <img src="../web/color/ch11-fig01.svg" class="colorfig"
 alt="Figure 1. After changing the kernel, time the step with the profiler detached. Trace the new version to see which operation now accounts for most of the time." />
@@ -408,9 +403,9 @@ the kernel, time the step with the profiler detached. Trace the new
 version to see which operation now accounts for most of the
 time.</figcaption>
 </figure>
-<p>Suppose a real serial step takes 10 ms and the kernel we want to
-change takes 4 ms. Halving that kernel saves 2 ms. The other 6 ms stay
-put, so the whole step shrinks by 20%.</p>
+<p>In a serial step of 10 ms, halving the time of a 4 ms kernel saves 2
+ms. The remaining 6 ms are unchanged, so the step takes 20% less
+time.</p>
 <p>More generally, if the kernel’s share is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>p</mi><annotation encoding="application/x-tex">p</annotation></semantics></math>
 and it runs
@@ -454,17 +449,16 @@ reduction in step time.</p></li>
 </section>
 <section id="ch11:ncu" class="level2">
 <h2>3. Reading Nsight Compute throughput counters</h2>
-<p>Look up the <a href="#ch11:b300">block tree</a> in the B300 profile.
-It reports <strong>82.56% Memory Throughput</strong> and <strong>7.52%
-DRAM Throughput</strong>. Can both be right? The first number can
-reflect a busy cache close to the SM. The second measures the traffic
-that made it all the way to HBM. A block that repeatedly exchanges
-partial sums in shared memory gives us a reason to check L1/TEX.</p>
-<p>To read a counter name, take
-<code>sm__throughput.avg.pct_of_peak_sustained_elapsed</code> apart. The
-prefix says we’re measuring SM throughput. The <code>.avg</code> takes
-the average over the B300’s 148 SMs. A <code>.sum</code> would add their
-values. Read the last word before comparing percentages.</p>
+<p>The B300 profile of the <a href="#ch11:b300">block tree</a> reports
+<strong>82.56% Memory Throughput</strong> and just <strong>7.52% DRAM
+Throughput</strong>. The first number can reflect a busy cache close to
+the SM. The second measures traffic that reached HBM. Since the block
+repeatedly exchanges partial sums in shared memory, L1/TEX is worth
+checking.</p>
+<p>In <code>sm__throughput.avg.pct_of_peak_sustained_elapsed</code>, the
+prefix identifies SM throughput. The <code>.avg</code> averages over the
+B300’s 148 SMs. A <code>.sum</code> would add their values. The suffix
+determines which cycles count.</p>
 <p>Suppose an SM runs at 80% of peak for 500 cycles, then sits idle for
 500 more. Over the cycles it worked, it reached 80%. Over the whole
 interval it reached
@@ -472,9 +466,9 @@ interval it reached
 Those are the <code>_active</code> and <code>_elapsed</code> readings.
 Use elapsed cycles for both SM and DRAM throughput when comparing
 them.</p>
-<p>Use the table to find the section that answers your question. Request
-one <code>ncu --section</code> at a time and check the names on your GPU
-with <code>ncu --query-metrics</code>.</p>
+<p>Request one section at a time with <code>ncu --section</code>.
+Counter names can vary by GPU. Check them with
+<code>ncu --query-metrics</code>.</p>
 <div class="tablewrap" data-widths="25,0,25">
 <table style="width:70%;">
 <colgroup>
@@ -599,8 +593,8 @@ throughput</strong></p>
 </div>
 <p>Suppose each of 148 B300 SMs runs one CTA at a time. Each CTA takes
 1,000 cycles at 80% of peak. With 148 CTAs all the SMs start and finish
-together. Add just one CTA. Now one SM works for another 1,000 cycles
-while the other 147 wait.</p>
+together. A 149th CTA keeps one SM busy for another 1,000 cycles while
+the other 147 wait.</p>
 <pre class="text"><code>                  cycles 0–999       cycles 1000–1999
 one SM            first CTA          last CTA
 147 other SMs     one CTA each       idle</code></pre>
@@ -663,10 +657,9 @@ reading.</p>
 </div>
 <section id="ch11:first-question-what-is-saturated-spe" class="level3">
 <h3>3.1 Which resource should we inspect first?</h3>
-<p>Open <code>SpeedOfLight</code> for kernel A in the figure below. It
-reports 8% SM throughput and 91% DRAM throughput. We know the memory
-system is moving bytes quickly. We still have to find out how many of
-those bytes the kernel uses.</p>
+<p>For kernel A in the figure, <code>SpeedOfLight</code> reports 8% SM
+throughput and 91% DRAM throughput. HBM is transferring data close to
+its peak rate. How many of those bytes does A use?</p>
 <p>The lab uses this table to decide what to inspect. Read each pair as
 (SM, DRAM), both as percentages of peak, and take the first matching
 row. The 40% and 60% cutoffs are workload-dependent starting points.</p>
@@ -714,11 +707,11 @@ row. The 40% and 60% cutoffs are workload-dependent starting points.</p>
 </tbody>
 </table>
 </div>
-<p>Find B and C in the lower left. B has 35% SM and 30% DRAM throughput.
-It runs for 900 µs, long enough to look for dependencies, barriers and a
-shortage of ready warps. C runs for just 3.2 µs. Check for gaps around
-it on the <code>nsys</code> timeline first. A tiny grid can also leave
-both percentages low. Check the wave count and overall
+<p>Kernels B and C both fall in the lower left. B has 35% SM and 30%
+DRAM throughput. Its 900 µs duration warrants checking dependencies,
+barriers and the number of ready warps. C runs for just 3.2 µs, so check
+for gaps around it on the <code>nsys</code> timeline first. A tiny grid
+can also leave both percentages low. Check the wave count and overall
 <code>Memory Throughput</code> in case L1 or L2 is busy.</p>
 <figure id="c05-triage" class="visual">
 <img src="../figures/c05-triage.png"
@@ -763,17 +756,17 @@ reduction in HBM traffic can be smaller. Check DRAM bytes
 separately.</p>
 </details>
 </div>
-<p>Return to thread 2. With the original three-float records it reads
-bytes 24–27. Thread 3 reads bytes 36–39. Divide the starting byte by 32
-and discard the remainder to see exactly where the sector changes.</p>
+<p>In the original three-float particle layout, thread 2 reads bytes
+24–27 and thread 3 reads bytes 36–39. Integer division of the starting
+byte by 32 gives the sector number.</p>
 <pre class="text"><code>lane            0    1    2    3    4    5    6    7   ...   31
 x byte          0   12   24   36   48   60   72   84   ...  372
 sector          0    0    0    1    1    1    2    2   ...   11</code></pre>
-<p>No step skips an entire sector. From sector 0 through sector 11 the
-warp therefore touches <strong>twelve</strong>. Packing the 32 floats
-together takes only four. We use
+<p>The 12-byte stride never skips a whole sector, so the warp touches
+<strong>twelve</strong> sectors, numbered 0 through 11. The 32 floats
+fit in four sectors, so only
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mi>/</mi><mn>12</mn><mo>=</mo><mn>33.3</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">4/12=33.3\%</annotation></semantics></math>
-of the bytes we requested.</p>
+of the requested bytes carry useful data.</p>
 <p>To try a different <a href="ch02.html#ch05">layout</a>, write the access as
 <code>gA[tidx * stride]</code> with
 <code>tidx = cute.arch.thread_idx()[0]</code>. Lane
@@ -852,9 +845,9 @@ them by the number touched to get the sector efficiency,
 </tbody>
 </table>
 </div>
-<p>The last row explains why we counted <em>distinct</em> sectors. The
-first and last lanes span 125 sectors, but only 32 contain a requested
-word.</p>
+<p>At stride 32 the first and last lanes span 125 sectors, but only 32
+contain a requested word. This is why the count includes only
+<em>distinct sectors touched</em>.</p>
 <p>For 32 active lanes loading one FP32 value each, the lab flags an
 average above 4.5 sectors per request. Check the base alignment and <a
 href="ch03.html#ch02:transactions">stride</a>. Near four, look for <a
@@ -863,9 +856,9 @@ href="#ch11:p03">check how many reach HBM</a>. Recalculate the minimum
 if the instruction width changes. Eight bytes per lane require eight
 sectors. A 16-byte <code>CopyUniversalOp</code> needs sixteen even with
 perfect packing.</p>
-<p><strong>What if the same addresses were in shared memory?</strong>
-Now count distinct words per bank. At stride four, starting at word
-zero, the bank indices run
+<p><strong>In shared memory</strong>, the same addresses call for a
+count of distinct words per bank. At stride four, starting at word zero,
+the bank indices run
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mo>,</mo><mn>4</mn><mo>,</mo><mn>8</mn><mo>,</mo><mi>…</mi><mo>,</mo><mn>28</mn></mrow><annotation encoding="application/x-tex">0,4,8,\ldots,28</annotation></semantics></math>
 and wrap back to zero at lane 8. Lanes 0, 8, 16 and 24 need four
 different words from bank zero. That bank needs four wavefronts.</p>
@@ -882,8 +875,8 @@ lanes, where
 A full warp needs
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>n</mi><annotation encoding="application/x-tex">n</annotation></semantics></math>
 wavefronts. Strides 1, 2, 3, 4 and 32 give 1, 2, 1, 4 and 32
-respectively. Notice that stride three wastes global sectors yet visits
-every shared bank once.</p>
+respectively. Stride three wastes global sectors yet visits every shared
+bank once.</p>
 <p>For 8-byte and 16-byte accesses, count conflicts within each phase of
 16 or 8 lanes. At stride 32, lab panel B gives 16-way and 8-way
 conflicts respectively. <a href="ch06.html#ch06">Chapter 6</a> shows how padding
@@ -891,16 +884,15 @@ and <code>make_swizzle</code> change the bank sequence.</p>
 </section>
 <section id="ch11:stalls" class="level3">
 <h3>3.3 Why does the profiler blame the add?</h3>
-<p>Suppose a warp loads a partial sum, computes the address of the next
-row, then adds the loaded value to an accumulator. Look at a possible
-instruction order.</p>
+<p>A warp loads a partial sum, computes the next row address and adds
+the partial sum to an accumulator. Only the last instruction depends on
+the load.</p>
 <pre class="text"><code>load     x = input[i]          request x
 address  next = i + stride     independent of x
 add      sum = sum + x         needs x here</code></pre>
-<p>The warp can issue the address calculation while the load is in
-flight. The add has to wait if <code>x</code> hasn’t arrived. The
-hardware tracks this dependency in a <strong>scoreboard</strong>. That’s
-why the stall can appear beside the add in the source view.</p>
+<p>The hardware <strong>scoreboard</strong> tracks the dependency on
+<code>x</code>. If the load is still in flight when the warp reaches the
+add, the source view can show the stall beside the add.</p>
 <p>During the wait, the scheduler can issue a different warp’s
 instruction. Check how often it runs out of eligible warps before trying
 to shorten a wait. Then use <code>WarpStateStats</code> to find out what
@@ -1011,8 +1003,8 @@ elsewhere for the dependency.</td>
 </tbody>
 </table>
 </div>
-<p>Look back from the add to the operation that produced <code>x</code>.
-A global or local load through L1TEX can show up as
+<p>The stall reason depends on the operation that produced
+<code>x</code>. A global or local load through L1TEX can show up as
 <code>long_scoreboard</code>. A shared load or special math operation
 such as <code>sin</code> or <code>exp</code> can give
 <code>short_scoreboard</code>. Check the definitions for your version in
@@ -1021,17 +1013,17 @@ the Nsight Compute Profiling Guide.</p>
 <code>barrier</code>, 10% <code>short_scoreboard</code>, 12%
 <code>not_selected</code> and 3% <code>wait</code>. Did the SM sit idle
 for 55% of the time?</p>
-<p>Read the denominator in
-<code>smsp__average_warps_issue_stalled_reason_per_issue_active</code>.
-With 20 stalled warps per issue-active cycle,
+<p>If
+<code>smsp__average_warps_issue_stalled_reason_per_issue_active</code>
+reports 20 stalled warps per issue-active cycle,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0.55</mn><mo>×</mo><mn>20</mn><mo>=</mo><mn>11</mn></mrow><annotation encoding="application/x-tex">0.55\times20=11</annotation></semantics></math>
 warps on average waited on a long scoreboard <strong>during cycles when
 instructions issued</strong>. Other <a
 href="#ch11:occupancy-compare-the-theoretical-va">resident warps</a> did
 work. Exclude <code>selected</code> and <code>not_selected</code> when
-looking for a dependency. If the scheduler often has nobody to run, try
-issuing the loads earlier, using <code>cp.async</code> or reusing data
-before changing barriers.</p>
+looking for a dependency. If the scheduler often runs out of work, test
+earlier loads, <code>cp.async</code> or more reuse before changing the
+barriers.</p>
 <p>A different report shows 62% <code>math_pipe_throttle</code>, 25%
 <code>not_selected</code> and 13% <code>wait</code>. Check which
 arithmetic pipe is busy and whether Tensor Cores or lower precision
@@ -1041,8 +1033,8 @@ could handle some of that work.</p>
 <h3>3.4 How many warps can take a waiting warp’s place?</h3>
 <p>A 256-thread block contains eight warps. Suppose each thread uses 128
 registers and each block needs 48 KiB of shared memory. On B300, the
-2,048-thread limit leaves room for eight blocks. Shared memory fits
-four. How many can actually run together?</p>
+2,048-thread limit leaves room for eight blocks and shared memory for
+four. Registers impose a tighter limit.</p>
 <p>The first block takes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mo>×</mo><mn>128</mn><mo>=</mo><mn>32</mn><mo>,</mo><mn>768</mn></mrow><annotation encoding="application/x-tex">256\times128=32{,}768</annotation></semantics></math>
 registers. A second block takes the other 32,768. A third would need
@@ -1064,10 +1056,9 @@ href="ch01.html#ch01:pitfalls">utilization</a> is low, check how many of those
 warps are ready to issue.</p>
 <p>At two CTAs per SM, a full wave on 148 SMs holds
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mtext mathvariant="normal">wave</mtext></msub><mo>=</mo><mn>2</mn><mo>×</mo><mn>148</mn><mo>=</mo><mn>296</mn></mrow><annotation encoding="application/x-tex">C_{\text{wave}}=2\times148=296</annotation></semantics></math>
-CTAs. How many slots will a grid of 1,000 CTAs leave empty? Three waves
-finish 888 CTAs. That leaves 112 for wave four, filling 37.8% of its
-slots. Even spread across as many SMs as possible, those CTAs leave 36
-SMs idle.</p>
+CTAs. In a grid of 1,000 CTAs, the first three waves finish 888 CTAs.
+The remaining 112 fill 37.8% of the slots in the fourth wave. Even
+spread across as many SMs as possible, those CTAs leave 36 SMs idle.</p>
 <p>For equal-duration CTAs, divide the grid size by the slots in
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>N</mi><mtext mathvariant="normal">waves</mtext></msub><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><msub><mi>N</mi><mtext mathvariant="normal">CTA</mtext></msub><mi>/</mi><msub><mi>C</mi><mtext mathvariant="normal">wave</mtext></msub><mo stretchy="false" form="postfix">⌉</mo></mrow><annotation encoding="application/x-tex">N_{\text{waves}}=\lceil N_{\text{CTA}}/C_{\text{wave}}\rceil</annotation></semantics></math>
 waves. Here
@@ -1091,8 +1082,8 @@ the spill report from <code>-Xptxas -v</code>. For CuTe, set
 (<code>LDL</code> and <code>STL</code>) in the hot loop.</p>
 <div id="ch11:p04" class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 3 · ★★★</strong> Can a register cap take us from
-25% occupancy to 100%?</p>
+<p><strong>Quick Drill 3 · ★★★</strong> Can a register cap raise
+occupancy from 25% to 100%?</p>
 </div>
 <p>A CuTe Python kernel loads 16 B per thread
 (<code>CopyUniversalOp</code>, four FP32 values). Each CTA has 256
@@ -1195,11 +1186,10 @@ never binds here.</p>
 <p>C fits twice as many CTAs as B, but each CTA has half as many warps.
 D also reduces shared memory to 16 KiB. Capping A at 32 registers alone
 would leave the four-block shared-memory limit in place.</p>
-<p><strong>(b)</strong> Imagine issuing the first load. Before its bytes
-return, the memory system needs enough other requests to keep
-transferring data at the target rate. The number of bytes in flight in
-steady state is the transfer rate times the time each request spends in
-flight. This is Little’s law,
+<p><strong>(b)</strong> While the first load waits for its data, other
+requests must keep the memory system busy. The number of bytes in flight
+in steady state is the transfer rate times the time each request spends
+in flight. This is Little’s law,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mtext mathvariant="normal">Bytes</mtext><mtext mathvariant="normal">flight</mtext></msub><mo>=</mo><msub><mi>B</mi><mtext mathvariant="normal">peak</mtext></msub><mo>×</mo><mi>L</mi></mrow><annotation encoding="application/x-tex">\text{Bytes}_{\text{flight}}=B_{\text{peak}}\times L</annotation></semantics></math>.</p>
 <p>The latency is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>600</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> cycles</mtext></mrow><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>2.032</mn><mo>×</mo><msup><mn>10</mn><mn>9</mn></msup><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> cycles/s</mtext></mrow><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>2.953</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>7</mn></mrow></msup><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> s</mtext></mrow></mrow><annotation encoding="application/x-tex">600\text{ cycles} / (2.032 \times 10^{9}\text{ cycles/s}) = 2.953 \times 10^{-7}\text{ s}</annotation></semantics></math>,
@@ -1208,9 +1198,10 @@ or 295.3 ns. The GPU needs
 in flight.</p>
 <p>At the 2.032 GHz maximum SM clock, 295.3 ns gives a lower bound on
 the bytes needed (a lower running clock makes the latency longer).</p>
-<p>Divide the unrounded GPU total by the 148 SMs. Each needs
+<p>Dividing the unrounded GPU total by the 148 SMs gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>13</mn><mo>,</mo><mn>408.5</mn></mrow><annotation encoding="application/x-tex">13{,}408.5</annotation></semantics></math>
-B in flight. How many threads can supply them?</p>
+B in flight per SM. With one outstanding load per thread, the thread
+count depends on the load width.</p>
 <div class="tablewrap">
 <table>
 <thead>
@@ -1248,10 +1239,10 @@ supplies 103%, so the conclusion holds for both bandwidth values.</p>
 <p><strong>(c)</strong> In A, four full waves cover
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><mn>296</mn><mo>=</mo><mn>1</mn><mo>,</mo><mn>184</mn></mrow><annotation encoding="application/x-tex">4\times296=1{,}184</annotation></semantics></math>
 blocks. The last 16 cost another full wave in this equal-duration model.
-We filled
+The grid uses
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1</mn><mo>,</mo><mn>200</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>5</mn><mo>×</mo><mn>296</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>81.1</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">1{,}200/(5\times296)=81.1\%</annotation></semantics></math>
-of the available slots. For the other rows use the same two
-calculations,
+of the available slots. The same calculation applies to the other rows
+with
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>N</mi><mtext mathvariant="normal">waves</mtext></msub><mo>=</mo><mo stretchy="false" form="prefix">⌈</mo><msub><mi>N</mi><mtext mathvariant="normal">CTA</mtext></msub><mi>/</mi><msub><mi>C</mi><mtext mathvariant="normal">wave</mtext></msub><mo stretchy="false" form="postfix">⌉</mo></mrow><annotation encoding="application/x-tex">N_{\text{waves}}=\lceil N_{\text{CTA}}/C_{\text{wave}}\rceil</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>η</mi><mtext mathvariant="normal">wave</mtext></msub><mo>=</mo><msub><mi>N</mi><mtext mathvariant="normal">CTA</mtext></msub><mi>/</mi><mo stretchy="false" form="prefix">(</mo><msub><mi>N</mi><mtext mathvariant="normal">waves</mtext></msub><mo>⋅</mo><msub><mi>C</mi><mtext mathvariant="normal">wave</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\eta_{\text{wave}}=N_{\text{CTA}}/(N_{\text{waves}}\cdot C_{\text{wave}})</annotation></semantics></math>.</p>
@@ -1314,11 +1305,11 @@ and
 <p>D has the highest occupancy but leaves almost an entire wave empty. C
 doubles both the grid size and capacity per wave relative to B, so they
 tie.</p>
-<p><strong>(d)</strong> B and C both meet the estimated demand. I’d time
-<strong>B</strong> first because it keeps the original block size. D
-risks spills. A needs more independent work per thread to hide
-latency.</p>
-<p>Try reducing live fragment sizes. In C++,
+<p><strong>(d)</strong> B and C both meet the estimated demand.
+<strong>B</strong> is a useful first timing because it keeps the
+original block size. D risks spills. A needs more independent work per
+thread to hide latency.</p>
+<p>Smaller live fragments can reduce register pressure. In C++,
 <code>__launch_bounds__(256, 4)</code> targets four 256-thread blocks
 per SM, a budget of 64 registers per thread here. Check the actual
 allocation and spill report with <code>ptxas -v</code>. Inspect any
@@ -1330,16 +1321,16 @@ change without <code>ncu</code>.</p>
 </section>
 <section id="ch11:triage" class="level2">
 <h2>4. Choosing the next measurement</h2>
-<p>Suppose the profiler reports 4 µs, 12% SM throughput and 9% DRAM
-throughput. Here are two possible <a href="#ch11:tools">timelines</a>
-for three calls. Each character stands for one microsecond.</p>
+<p>A kernel with a 4 µs duration, 12% SM throughput and 9% DRAM
+throughput can produce either of these <a
+href="#ch11:tools">timelines</a> over three calls. Each character stands
+for one microsecond.</p>
 <pre class="text"><code>                     0      7      14
 host falls behind    ####...####...####
 work already queued  ############</code></pre>
 <p>The GPU spends 12 µs executing kernels in either case. Faster
-dispatch could recover the six dots in the first run. In the second run,
-there are no gaps to close. That difference tells us what to try
-first.</p>
+dispatch could recover the 6 µs between launches in the first run. In
+the second run there are no gaps to close.</p>
 <ol type="1">
 <li><strong>Check dispatch.</strong> Below 10 µs with SM and DRAM both
 below 40%, look for gaps in <code>nsys</code>. Compare eager execution
@@ -1363,10 +1354,10 @@ alt="Dispatching a 3.2-microsecond kernel every 5 microseconds leaves a 1.8-micr
 every 5 microseconds leaves a 1.8-microsecond gap. The modeled idle
 share is 35.9% over 300 kernels.</figcaption>
 </figure>
-<p>Take kernel C below. Start it at 0 µs and let it finish at 3.2 µs. If
-the next launch arrives at 5 µs, we wait 1.8 µs. With a graph that can
-supply a node every 1.5 µs, the next kernel is ready before the first
-finishes. The starts now lie 3.2 µs apart.</p>
+<p>Kernel C starts at 0 µs and finishes at 3.2 µs. If the next launch
+arrives at 5 µs, the GPU sits idle for 1.8 µs. A graph that supplies a
+node every 1.5 µs has the next kernel ready before the first finishes,
+so consecutive starts are 3.2 µs apart.</p>
 <p>In this model the slower of execution and dispatch sets the period
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mo>=</mo><mrow><mi>max</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><msub><mi>t</mi><mi>k</mi></msub><mo>,</mo><msub><mi>t</mi><mtext mathvariant="normal">launch</mtext></msub><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">P=\max(t_k,t_{\text{launch}})</annotation></semantics></math>.
 Three kernels have two intervals between starts and one final execution.
@@ -1379,15 +1370,15 @@ kernels that gives</p>
 is the one-time launch cost, zero for the eager interval measured from
 the first kernel start. The numerator
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><msub><mi>t</mi><mi>k</mi></msub></mrow><annotation encoding="application/x-tex">Nt_k</annotation></semantics></math>
-counts the time spent doing GPU work. <a href="#ch11:p02">Try reducing
+counts the time spent doing GPU work. <a href="#ch11:p02">Fusing kernels
+reduces
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>N</mi><annotation encoding="application/x-tex">N</annotation></semantics></math>
-itself</a> by fusing kernels.</p>
-<p>Now imagine a sixth kernel F with 9% SM throughput, 74% DRAM
-throughput and <code>long_scoreboard</code> as its top stall. At 250 µs
-it skips step 1. Its high DRAM use points to memory traffic, and its
-four sectors per request already pack the scalar FP32 loads perfectly.
-Try reducing the bytes transferred through fusion, compression or lower
-precision.</p>
+itself</a>.</p>
+<p>A sixth kernel F has 9% SM throughput, 74% DRAM throughput and
+<code>long_scoreboard</code> as its top stall. At 250 µs it skips step
+1. Its high DRAM use points to memory traffic, and its four sectors per
+request already pack the scalar FP32 loads perfectly. Fusion,
+compression or lower precision could reduce the bytes transferred.</p>
 <div class="tablewrap" data-widths="0,0,0,0,0,0,0,34">
 <table>
 <colgroup>
@@ -1468,11 +1459,11 @@ mapping)</td>
 </tbody>
 </table>
 </div>
-<p>Compare A and D. Both keep DRAM busy. A already packs a warp’s FP32
-loads into four sectors. D requests sixteen, so changing the lane
-mapping could cut its sector count by a factor of four. Now compare B
-and C. At 900 µs, B is worth inspecting for load dependencies. For C,
-check the timeline for gaps around its 3.2 µs launch.</p>
+<p>A and D both keep DRAM busy. A already packs a warp’s FP32 loads into
+four sectors. D requests sixteen, so changing the lane mapping could cut
+its sector count by a factor of four. At 900 µs, B is worth inspecting
+for load dependencies. For C, check the timeline for gaps around its 3.2
+µs launch.</p>
 <p>Here is a <a href="#ch11:b300">B300 example</a> where the faster
 kernel uses less bandwidth. At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><msup><mn>2</mn><mn>24</mn></msup></mrow><annotation encoding="application/x-tex">N = 2^{24}</annotation></semantics></math>,
@@ -1492,8 +1483,8 @@ and the kernel finishes in
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>82.56</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">82.56\%</annotation></semantics></math>
 Memory Throughput and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>76.03</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">76.03\%</annotation></semantics></math>
-SM Throughput. Open <code>MemoryWorkloadAnalysis</code> to see which
-level is busy. L1/TEX reaches
+SM Throughput. <code>MemoryWorkloadAnalysis</code> identifies the busy
+level. L1/TEX reaches
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>86.03</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">86.03\%</annotation></semantics></math>.</p>
 <div class="callout callout-danger">
 <div class="callout-title">
@@ -1509,18 +1500,19 @@ prefill.</p>
 <section id="ch11:sanitizer" class="level2">
 <h2>5. Finding memory and synchronization bugs with Compute
 Sanitizer</h2>
-<p>We timed copies at powers of two. With 256 threads per block every
-thread had a particle to read. Now try 1,000 particles. To make a bad
-access easy to spot, the lab’s <code>scale_kernel</code> doubles each
-element in place.</p>
+<p>At the powers of two used for the copy timings, each thread in each
+256-thread block had a particle to read. With 1,000 particles, only 232
+threads in the last block have valid indices. The lab’s
+<code>scale_kernel</code> doubles each element in place so the bad
+access is easy to locate.</p>
 <pre class="text"><code>block 3, thread      230     231      232      ...     255
 array index          998     999    1,000      ...   1,023
                       valid   valid    outside the array</code></pre>
-<p><strong>Follow thread 232.</strong> In <code>gX[i] = gX[i] * 2</code>
-it has to read element 1,000 before it can write it. The first error can
+<p><strong>Thread 232 in block 3</strong> reads element 1,000 before
+writing it in <code>gX[i] = gX[i] * 2</code>. The first error can
 therefore be a load even though the line looks like a store. If the
-address happens to be mapped, the program may finish. All 1,000 values
-we inspect can even be correct.</p>
+address happens to be mapped, the program may finish with all 1,000
+valid values correct.</p>
 <p>Run <code>memcheck</code> first. Once the addresses are valid, the
 other tools help distinguish a data hazard, an uninitialized read and a
 synchronization error.</p>
@@ -1573,12 +1565,12 @@ such as a barrier inside a branch or a wrong warp mask</td>
 </tbody>
 </table>
 </div>
-<p>Look at <code>shift_kernel</code> in the second example. Thread 31
-writes <code>s[31]</code>, then reads <code>s[32]</code>. The writer of
-<code>s[32]</code> is thread 32 in a different warp. If that warp gets
-there first, the answer can look fine. Without the barrier, either warp
-could get there first. <code>racecheck</code> checks the order of
-shared-memory accesses and distinguishes three hazards.</p>
+<p>In the second example, <code>shift_kernel</code>, thread 31 writes
+<code>s[31]</code>, then reads <code>s[32]</code>. Thread 32 writes
+<code>s[32]</code> from a different warp. The result can be correct if
+thread 32 writes first, but without a barrier either warp can get there
+first. <code>racecheck</code> distinguishes three hazards in shared
+memory.</p>
 <ul>
 <li><strong>RAW</strong> (read after write). The reader needs a value
 the producer may still be writing.</li>
@@ -1623,11 +1615,12 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb169-1"><a 
 <code>PYTORCH_NO_CUDA_MEMORY_CACHING=1</code> too. The caching allocator
 can hand out a small tensor inside a larger CUDA allocation, leaving
 index 1,000 inside the region the tool knows about.</p>
-<p>Look for the block and thread we predicted in
-<code>labs/ch11_evidence/ch11_cute_sanitizer_b300.log</code>. The B300
-harness suppresses API errors with <code>--report-api-errors no</code>.
-The C++ harness counts the later synchronization error too, so it
-reports 25 errors for the same 24 offending threads.</p>
+<p>The first report in
+<code>labs/ch11_evidence/ch11_cute_sanitizer_b300.log</code> identifies
+thread 232 in block 3. The B300 harness suppresses API errors with
+<code>--report-api-errors no</code>. The C++ harness counts the later
+synchronization error too, so it reports 25 errors for the same 24
+offending threads.</p>
 <div class="code-block">
 <div class="code-title">
 <p>shell · B300 CuTe Python sanitizer log
@@ -1655,8 +1648,8 @@ scale_fixed n=1000: 0 of 1000 elements != 2.0 -&gt; PASS
 Its thread 232 lands exactly at index 1,000, and every thread through
 255 also reads out of bounds. Restoring <code>if i &lt; n</code> takes
 the count from 24 to zero. In this run, omitting
-<code>PYTORCH_NO_CUDA_MEMORY_CACHING=1</code> also made the report go
-quiet, as did running <code>racecheck</code> on a global load. Only the
+<code>PYTORCH_NO_CUDA_MEMORY_CACHING=1</code> also produced a clean
+report, as did running <code>racecheck</code> on a global load. Only the
 guard changed what thread 232 did.</p>
 <p>The script <code>labs/ch11_ncu_profile_playbook.sh sanitize</code>
 uses three checks.</p>
@@ -1674,11 +1667,11 @@ paths and schedules it exercised.</p></li>
 </section>
 <section id="ch11:numerics" class="level2">
 <h2>6. Choosing a numerical tolerance</h2>
-<p>For a copy of finite FP32 coordinates we expect the same values back.
-For a sum, even three coordinates can cause trouble. Try
-<code>[1e8, 1, -1e8]</code>. In FP32 the expression
-<code>(1e8 + 1) - 1e8</code> gives zero. Add the two large terms first
-and you get one. Both orders used every element exactly once.</p>
+<p>Copying finite FP32 coordinates preserves their values. Summing just
+three of them, <code>[1e8, 1, -1e8]</code>, can give two different
+results. In FP32, <code>(1e8 + 1) - 1e8</code> gives zero. Adding the
+two large terms first gives one. Both orders use every element exactly
+once.</p>
 <p>Suppose the sum differs from a trusted <code>float64</code> result by
 0.012. Should the test pass? With <code>atol = 0.002</code> we’ve
 allowed the first 0.002 of error. That leaves 0.010 to cover. If
@@ -1707,9 +1700,9 @@ higher. At zero only atol contributes.</figcaption>
 </figure>
 <section id="ch11:where-the-tolerance-for-each-dtype-c" class="level3">
 <h3>6.1 Where the tolerance for each dtype comes from</h3>
-<p>Try storing 1.00390625 in BF16. It lies exactly halfway between 1 and
-1.0078125. The low bit at 1 is even, so round-to-nearest-even gives 1.
-We lost half the spacing in a single rounding.</p>
+<p>In BF16, 1.00390625 lies exactly halfway between 1 and 1.0078125. The
+low bit at 1 is even, so round-to-nearest-even gives 1. The error in
+that single rounding is half the spacing.</p>
 <p>The gap above 1 is <strong>machine epsilon</strong>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>ε</mi><mo>=</mo><msup><mn>2</mn><mrow><mi>−</mi><mi>p</mi></mrow></msup></mrow><annotation encoding="application/x-tex">\varepsilon=2^{-p}</annotation></semantics></math>
 for
@@ -1785,10 +1778,10 @@ style="text-align: left;"><math display="inline" xmlns="http://www.w3.org/1998/M
 </tbody>
 </table>
 </div>
-<p>Now follow the first input through a sum of a million numbers. A
-running sum rounds its contribution again and again as the other 999,999
-values arrive. A balanced tree pairs it with a neighbor, then pairs
-their sum with another pair’s sum. After 20 levels we have room for
+<p>In a running sum of a million numbers, the first input contributes to
+999,999 successive rounded additions. A balanced tree pairs it with a
+neighbor, then pairs their sum with another pair’s sum. A tree with 20
+levels can accommodate
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mn>2</mn><mn>20</mn></msup><mo>=</mo><mn>1</mn><mo>,</mo><mn>048</mn><mo>,</mo><mn>576</mn></mrow><annotation encoding="application/x-tex">2^{20}=1{,}048{,}576</annotation></semantics></math>
 inputs.</p>
 <p>The number of additions along the longest path is the depth
@@ -1818,9 +1811,9 @@ gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>5.96</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>5</mn></mrow></msup></mrow><annotation encoding="application/x-tex">5.96\times10^{-5}</annotation></semantics></math>
 for a million FP32 terms. It assumes independent, centered rounding
 noise. Adding <a href="ch03.html#ch02:p07">the same small number</a> over and
-over can push every rounding in the same direction. In the BF16 GEMM
-exercise we’ll use that behavior to check whether a tolerance catches
-the wrong accumulator.</p>
+over can push every rounding in the same direction. The BF16 GEMM
+exercise uses that behavior to test whether a tolerance catches the
+wrong accumulator.</p>
 </section>
 <section id="ch11:ulp-measuring-error-as-a-distance-in" class="level3">
 <h3>6.2 How many representable floats lie between two answers?</h3>
@@ -1847,11 +1840,12 @@ just below 2.0. At 2.0 the spacing doubles, bringing the relative step
 back to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.2</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>7</mn></mrow></msup></mrow><annotation encoding="application/x-tex">1.2 \times 10^{-7}</annotation></semantics></math>.</p>
 <p>A change in FMA grouping or warp-shuffle order may move the answer by
-just 1–2 ULP when there is little cancellation. Try summing
-<code>[1e8, 1, -1e8]</code> in FP32. The spacing at <code>1e8</code> is
-8, so adding 1 leaves the first term unchanged. Subtracting
-<code>1e8</code> then gives zero. Cancel the large terms first and you
-get 1. The distance between 0 and 1 is 1,065,353,216 ULP.</p>
+just 1–2 ULP when there is little cancellation. Cancellation in the FP32
+sum of <code>[1e8, 1, -1e8]</code> gives a much larger difference. The
+spacing at <code>1e8</code> is 8, so adding 1 leaves the first term
+unchanged. Subtracting <code>1e8</code> then gives zero. Cancel the
+large terms first and you get 1. The distance between 0 and 1 is
+1,065,353,216 ULP.</p>
 <p>Even the <a href="#ch11:reproduce-it-yourself">20,000-term
 experiment</a> spans 97 ULP. For long reductions choose a <a
 href="#ch11:where-the-tolerance-for-each-dtype-c">tolerance based on the
@@ -1878,8 +1872,8 @@ for both.</p>
 <p><strong>(b)</strong> Compare the sequential, pairwise and
 random-rounding factors over 4,096 terms. Where does the first-order
 estimate break down?</p>
-<p><strong>(c)</strong> Follow the running BF16 sum from 255 through the
-next two additions. Does the test catch the error?</p>
+<p><strong>(c)</strong> What are the next two values of the running BF16
+sum after 255? Does the test catch the error?</p>
 <p><strong>(d)</strong> Include the final BF16 cast and use the
 random-rounding estimate for the intended FP32 sum. With a safety factor
 of two, what <code>rtol</code> would you try? Does it catch the bad
@@ -1946,9 +1940,9 @@ style="text-align: right;"><math display="inline" xmlns="http://www.w3.org/1998/
 </tbody>
 </table>
 </div>
-<p>The BF16 sequential factor exceeds one. The first-order approximation
-has broken down. The value 0.25 in the next column is a heuristic, so we
-still need a test input.</p>
+<p>The BF16 sequential factor exceeds one, so the first-order
+approximation breaks down. The random-rounding estimate of 0.25 assumes
+independent errors, an assumption the input in part (c) violates.</p>
 <p><strong>(c)</strong> The sum reaches 256 exactly. Its next
 representable neighbor is 258. Adding one gives 257, a tie that rounds
 back to 256. The next addition does exactly the same thing. We lose all
@@ -1991,16 +1985,16 @@ Dividing gives a relative L2 error of <strong>0.00797</strong> (about
 </section>
 <section id="ch11:determinism" class="level2">
 <h2>7. Why identical inputs can give different bits</h2>
-<p>Return to the two sums in our trace. Imagine only three threads have
-nonzero values to add. One has
+<p>Suppose only three threads in the atomic reduction have nonzero
+values to add. One has
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mo>=</mo><msup><mn>2</mn><mn>24</mn></msup><mo>=</mo><mn>16</mn><mo>,</mo><mn>777</mn><mo>,</mo><mn>216</mn></mrow><annotation encoding="application/x-tex">a=2^{24}=16{,}777{,}216</annotation></semantics></math>
 and the other two have 1. The next FP32 number above
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>a</mi><annotation encoding="application/x-tex">a</annotation></semantics></math>
 is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>a</mi><mo>+</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">a+2</annotation></semantics></math>.
-What happens if the thread carrying
+The final sum depends on when the thread carrying
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>a</mi><annotation encoding="application/x-tex">a</annotation></semantics></math>
-gets there first?</p>
+arrives.</p>
 <pre class="text"><code>arrival order          after one       after two      after three
 a, 1, 1                    a               a               a
 1, 1, a                    1               2             a + 2</code></pre>
@@ -2014,8 +2008,8 @@ gives exactly 16,777,218.</p>
 <p>All three updates took effect in each row.
 <code>cute.arch.atomic_add</code> (<code>atom.global.add.f32</code> in
 PTX) guarantees that much. The order in which warps and blocks arrive
-can change across runs. <a href="#ch11:practice-p6">Try sixteen ones</a>
-and you can get five distinct sums.</p>
+can change across runs. With <a href="#ch11:practice-p6">sixteen
+ones</a>, five distinct sums are possible.</p>
 <figure>
 <img src="../web/ch11-fp-order.gif"
 alt="Three FP32 inputs in two orders. In (a+b)+c each addition of one rounds back to 16,777,216. In a+(b+c) the two ones add to two, giving 16,777,218. The HTML edition animates the steps." />
@@ -2045,20 +2039,19 @@ when <code>cudnn.benchmark = True</code>.</li>
 after changing any of them.</p>
 <section id="ch11:reproduce-it-yourself" class="level3">
 <h3>7.1 Giving each partial sum a fixed destination</h3>
-<p>To model different arrival orders for
-<code>cute.arch.atomic_add</code>, generate 20,000 log-scaled random
-FP32 values with seed 0. Keep those values fixed and sum them in 30
-random orders. We got 25 distinct results spanning 97 ULP, with about
+<p>An experiment modeled different arrival orders for
+<code>cute.arch.atomic_add</code> by summing the same 20,000 log-scaled
+random FP32 values (seed 0) in 30 random orders. The sums gave 25
+distinct results spanning 97 ULP, with about
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>7.8</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>6</mn></mrow></msup></mrow><annotation encoding="application/x-tex">7.8 \times 10^{-6}</annotation></semantics></math>
 relative error against <code>float64</code>. Repeating the same pairwise
 tree gave identical bits on every call and about
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8.2</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>8</mn></mrow></msup></mrow><annotation encoding="application/x-tex">8.2 \times 10^{-8}</annotation></semantics></math>
 relative error.</p>
-<p>Look at <code>gOut.iterator</code> in the first kernel below. Every
-thread targets that same address. In the second kernel, block 3 always
-writes <code>gPartial[3]</code>, even if it finishes before block 0.
-That gives the next stage a way to read the sums in the same order every
-time.</p>
+<p>Every thread in the first kernel targets the same address,
+<code>gOut.iterator</code>. In the second kernel, block 3 always writes
+<code>gPartial[3]</code>, even if it finishes before block 0. The next
+stage can read the partial sums in the same order on every run.</p>
 <div class="code-block">
 <div class="code-title">
 <p>reduce_det.py · CuTe Python (verified on B300 in
@@ -2099,12 +2092,12 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb173-1"><a 
 <span id="cb173-32"><a href="#cb173-32" aria-hidden="true" tabindex="-1"></a><span class="co"># Note: forcing an order with a semaphore can hang when it conflicts with the CTA schedule.</span></span>
 <span id="cb173-33"><a href="#cb173-33" aria-hidden="true" tabindex="-1"></a><span class="co">#       Do not invent a global spin order without a forward progress argument.</span></span></code></pre></div>
 </div>
-<p>Follow <code>s[0]</code> in the tree. It first absorbs
-<code>s[128]</code>. Meanwhile thread 64 adds <code>s[192]</code> into
+<p>At offset 128, thread 0 adds <code>s[128]</code> into
+<code>s[0]</code> while thread 64 adds <code>s[192]</code> into
 <code>s[64]</code>. After the barrier, thread 0 adds that updated
 <code>s[64]</code> to <code>s[0]</code>. Its partial sum now covers
-inputs 0, 128, 64 and 192 in a fixed grouping. The last offset is one.
-Thread 0 writes the result and a second stage combines the blocks in a
+inputs 0, 128, 64 and 192 in a fixed grouping. After the last offset of
+one, thread 0 writes the result. A second stage combines the blocks in a
 fixed order.</p>
 <p>For a million inputs over 30 B300 runs, the atomic kernel produced
 <strong>29 distinct bit patterns</strong>. The tree followed by the host
@@ -2119,10 +2112,9 @@ block tree took 0.0615 ms. The <a href="#ch11:tools">CuTe Python
 trace</a> shows 0.0713 ms for the block tree and 25.52 ms for the atomic
 sum. Those tree timings cover only the first stage.</p>
 <p>To run the bitwise test in PyTorch, set the workspace policy before
-creating a CUDA context. Look at the final line of
-<code>bit_equal</code>. Viewing both tensors as bytes lets us
-distinguish <code>0.0</code> from <code>-0.0</code> and compare the
-stored bits of NaNs.</p>
+creating a CUDA context. The final line of <code>bit_equal</code>
+compares both tensors as bytes, distinguishing <code>0.0</code> from
+<code>-0.0</code> and comparing the stored bits of NaNs.</p>
 <div class="code-block">
 <div class="code-title">
 <p>determinism_flags.py · PyTorch settings</p>
@@ -2152,45 +2144,45 @@ order inside our custom atomic kernel. Test custom kernels directly, and
 seed Python and NumPy separately if they also generate inputs.</p>
 <figure>
 <img src="../web/ch11-tree-reduce.gif"
-alt="The loop of sum_block_tree_kernel on s = [1, …, 8]: offsets 4, 2, and 1 give [6, 8, 10, 12], then [16, 20], then [36], guarded by cute.arch.sync_threads() before tidx 0 writes gPartial[bidx] = s[0]." />
-<figcaption aria-hidden="true">The loop of
-<code>sum_block_tree_kernel</code> on <code>s = [1, …, 8]</code>:
+alt="For s = [1, …, 8], the offsets 4, 2, and 1 give [6, 8, 10, 12], then [16, 20], then [36] in sum_block_tree_kernel. After cute.arch.sync_threads(), thread 0 writes gPartial[bidx] = s[0]." />
+<figcaption aria-hidden="true">For <code>s = [1, …, 8]</code>, the
 offsets 4, 2, and 1 give <code>[6, 8, 10, 12]</code>, then
-<code>[16, 20]</code>, then <code>[36]</code>, guarded by
-<code>cute.arch.sync_threads()</code> before <code>tidx 0</code> writes
+<code>[16, 20]</code>, then <code>[36]</code> in
+<code>sum_block_tree_kernel</code>. After
+<code>cute.arch.sync_threads()</code>, thread 0 writes
 <code>gPartial[bidx] = s[0]</code>.</figcaption>
 </figure>
 </section>
 <section id="ch11:determinism-is-an-ordered-accumulati" class="level3">
 <h3>7.2 Ordering updates to the same gradient tile</h3>
-<p>In <a href="ch11.html#ch09">FlashAttention backward</a>, pick one row of
+<p>In <a href="ch11.html#ch09">FlashAttention backward</a>, several blocks
+process different key-value tiles for the same row of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mi>Q</mi></mrow><annotation encoding="application/x-tex">dQ</annotation></semantics></math>.
-Several blocks process different key-value tiles for that row. If each
-adds its contribution with <code>cute.arch.atomic_add</code>, we have
-the same arrival-order problem as in our three-thread sum.</p>
+If each block adds its contribution with
+<code>cute.arch.atomic_add</code>, the result depends on arrival order
+just as in the three-thread sum.</p>
 <p>Deterministic mode gives the tile a turn counter in global memory, a
 <strong>semaphore</strong>. A block waits for its turn, updates the tile
-and signals the next contributor. There’s a scheduling constraint here.
-If all resident blocks wait for a predecessor that has no slot to run,
-nobody can advance the counter. Check the tile shapes, scheduling order
-and <a href="ch11.html#ch09:nsa-learn-which-blocks-to-pick">head mapping</a> when
+and signals the next contributor. If all resident blocks wait for a
+predecessor that has no slot to run, nobody can advance the counter.
+Check the tile shapes, scheduling order and <a
+href="ch11.html#ch09:nsa-learn-which-blocks-to-pick">head mapping</a> when
 reproducing a run.</p>
-<p>What will the next call find in the counter and scratch buffer? Make
-one part of the program responsible for clearing both. Fill scratch with
-NaNs, run the same shape twice and check that the results match the
-reference. Then compare the two results with <code>bit_equal</code>.
-Ordinary <code>torch.equal</code> accepts equal values of different
-dtypes and signed zeros, and rejects matching NaNs.</p>
+<p>Assign responsibility for clearing the counter and scratch buffer to
+one part of the program. Fill scratch with NaNs, run the same shape
+twice and check that the results match the reference. Then compare the
+two results with <code>bit_equal</code>. Ordinary
+<code>torch.equal</code> accepts equal values of different dtypes and
+signed zeros, and rejects matching NaNs.</p>
 <p>Run both tests for forward and backward on each architecture path.
 Report an error if a path cannot provide the requested determinism.
 Include the clearing time in the benchmark.</p>
 <div class="workedexample callout-tip">
 <div class="callout-title">
-<p><strong>Worked example: What do we have to clear on
-B300?</strong></p>
+<p><strong>Worked example: Clearing semaphores and scratch storage on
+B300</strong></p>
 </div>
-<p>How much do we have to clear before each backward pass? In the <a
-href="ch11.html#ch09">FlashAttention</a>-4 BF16 run,
+<p>In the <a href="ch11.html#ch09">FlashAttention</a>-4 BF16 run,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>B</mi><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">B=4</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>H</mi><mo>=</mo><mn>32</mn></mrow><annotation encoding="application/x-tex">H=32</annotation></semantics></math>,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mn>8192</mn></mrow><annotation encoding="application/x-tex">N=8192</annotation></semantics></math>
@@ -2230,15 +2222,13 @@ See <code>labs/ch09_evidence/raw/ch09_fa4_fwd_bwd_b300.log</code>.</p>
 </section>
 <section id="ch11:lab" class="level2">
 <h2>8. Interactive lab · Coalescing and repeatability</h2>
-<p>Start with the particle copy in panel B. Predict the sector count for
-stride three, then for stride one. Keep stride three and look at shared
-memory. The same addresses that waste two thirds of the requested sector
-bytes visit every bank once.</p>
-<p>Panel A lets you choose the next measurement. Start with the 900 µs
-kernel and compare your choices with <a href="#ch11:triage">presets
-A–E</a>. The controls use the thresholds in
-<code>exercises/problems/ex11_ncu_triage.md</code> (40% and 60%
-throughput, 4.5 sectors per request and 10 µs). In panel C,
+<p>Panel B compares sector counts at strides three and one for the
+particle copy. At stride three, the same addresses that waste two thirds
+of the requested sector bytes visit every shared memory bank once.</p>
+<p>In panel A, compare the next measurement for the 900 µs kernel with
+the choices for <a href="#ch11:triage">presets A–E</a>. The controls use
+the thresholds in <code>exercises/problems/ex11_ncu_triage.md</code>
+(40% and 60% throughput, 4.5 sectors per request and 10 µs). In panel C,
 <code>Math.fround</code> rounds each FP32 addition. Keep the values
 fixed and vary their order to model <code>cute.arch.atomic_add</code>,
 then compare with the fixed <code>sum_block_tree</code> order.</p>
@@ -2319,8 +2309,9 @@ also looks for DRAM throughput of at least 60%. Here it reaches only
 <div class="quiz-option wrong">
 <p>(c) Look for a saturated arithmetic pipe because the kernel runs for
 nearly a millisecond.</p>
-<p><em>Not correct.</em> Duration tells us how much time is at stake. SM
-throughput of 18% falls well short of the 60% compute threshold.</p>
+<p><em>Not correct.</em> A long duration alone says little about which
+pipe is busy. SM throughput of 18% falls well short of the 60% compute
+threshold.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(d) Reduce dispatch overhead because both throughput numbers are
@@ -2338,12 +2329,12 @@ shares are <code>long_scoreboard</code> 55%, <code>barrier</code> 20%,
 first?</strong></p>
 </div>
 <div class="quiz-option correct">
-<p>(a) Follow the operands of the instruction stalled on
-<code>long_scoreboard</code> back to the load.</p>
-<p><em>Correct.</em> At 55%, <code>long_scoreboard</code> is the largest
-share. Find the load whose result the warp needs. Can you issue it
-earlier with <code>cp.async</code>, reuse the data in a tile or reduce
-the number of sectors it touches?</p>
+<p>(a) Identify the load that supplies the operands of the instruction
+stalled on <code>long_scoreboard</code>.</p>
+<p><em>Correct.</em> At 55%, <code>long_scoreboard</code> accounts for
+the largest share of stalls. Issuing a copy earlier with
+<code>cp.async</code>, reusing data in a tile or reducing the number of
+sectors touched can shorten the wait.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(b) Try to eliminate the 12% of stalls labeled
@@ -2459,9 +2450,9 @@ threads.</p>
 </div>
 <div class="quiz">
 <div class="quiz-q">
-<p><strong>Q6. You repeat an FP32 reduction using
-<code>cute.arch.atomic_add</code> with the same input and seed. The last
-few bits change. What could explain it?</strong></p>
+<p><strong>Q6. An FP32 reduction using <code>cute.arch.atomic_add</code>
+gives different low bits on repeated runs with the same input and seed.
+What could explain it?</strong></p>
 </div>
 <div class="quiz-option correct">
 <p>(a) The order of the updates can change. Try a fixed-order
@@ -2495,10 +2486,11 @@ a <code>uint8</code> view.</p>
 </section>
 <section id="ch11:drills" class="level2">
 <h2>11. Labs and exercises</h2>
-<p>Before launching <code>labs/ch11_cute_python_b300.py</code>, write
-down three predictions. The particle loads should touch twelve sectors
-and four sectors. The first bad thread should be 232 in block 3. The
-tree sum should give one bit pattern across repeated runs.</p>
+<p>Three predictions are testable in
+<code>labs/ch11_cute_python_b300.py</code>. AoS and SoA particle loads
+should touch twelve and four sectors respectively. The first invalid
+access should come from thread 232 in block 3, and the tree sum should
+give one bit pattern across repeated runs.</p>
 <p>Use the default <code>all</code> mode for event timings,
 <code>shift_kernel</code> and the repeatability check. Run
 <code>trace</code> to find the atomic and tree sums. Use
@@ -2555,8 +2547,8 @@ reported 0% utilization and 0 MiB used.</p>
 (<code>-arch=sm_103a</code>). The profiling tools were Nsight Compute
 2025.3.1.0, Compute Sanitizer 2025.3 and Nsight Systems 2026.6.1.</p>
 </div>
-<p>Read the first two rows across the two <code>get_x</code> columns.
-This Nsight Compute capture of
+<p>The first two rows compare the load and store counts for both
+<code>get_x</code> layouts. The Nsight Compute capture of
 <code>labs/ch11_cute_python_b300.py</code> uses
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>65</mn><mo>,</mo><mn>536</mn></mrow><annotation encoding="application/x-tex">65{,}536</annotation></semantics></math>
 blocks of 256 threads, or
@@ -2675,10 +2667,10 @@ kernel_cutlass_get_x_soa_kernel_... (65536, 1, 1)x(256, 1, 1), CC 10.3
   l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_ld.ratio  sector   4
   l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_st.ratio  sector   4</code></pre>
 </div>
-<p>Changing <code>gP[i, 0]</code> to <code>gPx[i]</code> gives the <a
-href="#ch11:p03">twelve-to-four drop</a> we predicted. Each warp still
-writes four sectors. Counting loads and stores together, the number of
-requested sectors falls from
+<p>Changing <code>gP[i, 0]</code> to <code>gPx[i]</code> reduces the
+load count <a href="#ch11:p03">from twelve sectors to four</a> as
+predicted. Each warp still writes four sectors. Counting loads and
+stores together, the number of requested sectors falls from
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>12</mn><mo>+</mo><mn>4</mn><mo>=</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">12+4=16</annotation></semantics></math>
 to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>+</mo><mn>4</mn><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">4+4=8</annotation></semantics></math>.
@@ -2688,9 +2680,9 @@ DRAM bandwidth falls too, from
 to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.54</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> TB/s</mtext></mrow></mrow><annotation encoding="application/x-tex">1.54\text{ TB/s}</annotation></semantics></math>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>20.10</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">20.10\%</annotation></semantics></math>).</p>
-<p>Now switch to the event timings for
+<p>In the separate event timings at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><msup><mn>2</mn><mn>26</mn></msup></mrow><annotation encoding="application/x-tex">N=2^{26}</annotation></semantics></math>
-without the profiler. The new layout takes
+without the profiler, the new layout takes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>190.0</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs</mtext></mrow></mrow><annotation encoding="application/x-tex">190.0\text{ µs}</annotation></semantics></math>
 against
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>224.2</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs</mtext></mrow></mrow><annotation encoding="application/x-tex">224.2\text{ µs}</annotation></semantics></math>,
@@ -2702,8 +2694,9 @@ speedup. After flushing L2 it takes
 Halving the requested bytes would halve the time only if the transfer
 rate stayed the same and transfers determined the time.</p>
 <p>Two replay launches of the <a href="ch03.html#ch02:vector">scalar copy</a>
-used 1,184 CTAs of 256 threads at 1.08 and 1.09 GHz. Watch the DRAM
-percentage as it crosses the screening threshold.</p>
+used 1,184 CTAs of 256 threads at 1.08 and 1.09 GHz. Their DRAM
+throughput readings fell on opposite sides of the screening
+threshold.</p>
 <div class="tablewrap">
 <table>
 <thead>
@@ -2771,8 +2764,8 @@ because it waited through replay. Use a separate run without the
 profiler to measure the distribution.</p>
 <p>The C++ version in <code>labs/ch11_aos_soa_b300.cu</code> checks all
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>26</mn></msup><annotation encoding="application/x-tex">2^{26}</annotation></semantics></math>
-particles against the CPU result. Look at the two bandwidth numbers on
-the <code>get_x</code> line. <a href="#ch11:p03">Practice 3</a> and
+particles against the CPU result. The <code>get_x</code> line reports
+two bandwidths for one timing. <a href="#ch11:p03">Practice 3</a> and
 <code>ex11</code> ask why one is twice the other.</p>
 <div class="code-block">
 <div class="code-title">
@@ -2784,10 +2777,10 @@ get_x      median 217.4 us [min 217.3, max 217.5] (11 trials x 20 launches)  247
 get_x_soa  median 183.5 us [min 183.3, max 183.8] (11 trials x 20 launches)  2926 GB/s useful
 PASS</code></pre>
 </div>
-<p><strong>Timing the complete sum.</strong> Our first trace left us
-with one partial sum per block. The B300 test in
-<code>labs/ch11_det_overhead_fair_b300.cu</code> times three complete
-reductions of
+<p><strong>Timing the complete sum.</strong> The first trace timed the
+tree only up to the point where each block wrote its partial sum. The
+B300 test in <code>labs/ch11_det_overhead_fair_b300.cu</code> times
+three complete reductions of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>26</mn></msup><annotation encoding="application/x-tex">2^{26}</annotation></semantics></math>
 floats (256 MiB) with a grid of 1,184 blocks. Its atomic kernel uses 16
 B vector loads. Seven of ten runs differ in the low bits. Both
@@ -2830,11 +2823,11 @@ fixed-order versions repeat exactly.</p>
 </tbody>
 </table>
 </div>
-<p>Here repeatability costs only 0.0003 ms with the single-pass version.
-See <code>labs/pass_c1_evidence/ch11_det_overhead_fair_b300.log</code>.
-The framework can also switch algorithms when you request determinism,
-and the profiler can change the clock. The next two measurements
-separate those effects.</p>
+<p>The single-pass version adds just 0.0003 ms. See
+<code>labs/pass_c1_evidence/ch11_det_overhead_fair_b300.log</code>. Two
+effects can complicate this comparison. A request for determinism can
+change the framework’s choice of algorithm, and profiling can change the
+clock frequency.</p>
 <ul>
 <li><p><strong>PyTorch operations.</strong> Enabling
 <code>use_deterministic_algorithms(True)</code> added
@@ -2873,8 +2866,8 @@ See <code>labs/ch11_det_pytorch_b300.py</code> and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>4096</mn><mn>3</mn></msup><annotation encoding="application/x-tex">4096^3</annotation></semantics></math>
 BF16 GEMM from 76.29 to 132.45 µs (<strong>1.74×</strong>), even though
 SM throughput stayed near 79% (78.46% vs. 79.59%).</p>
-<p>Compare the transposes at the same unlocked setting. Swizzling
-reduced <code>short_scoreboard</code> stalls from <strong>24.93% to
+<p>With clocks unlocked for both transposes, swizzling reduced
+<code>short_scoreboard</code> stalls from <strong>24.93% to
 6.53%</strong> and runtime from 113.92 to 65.95 µs. See
 <code>labs/ch11_ncu_clock_and_stalls_b300.cu</code> and
 <code>labs/pass_c1_evidence/ch11_ncu_clock_and_stalls_b300.log</code>.</p></li>
@@ -2976,10 +2969,9 @@ per-kernel SM percentage cannot show the gaps between launches.</p>
 <p><strong>Practice 6 · ★★★</strong> Can a copy at 83% of peak DRAM
 throughput run twice as fast?</p>
 </div>
-<p>Return to <code>get_x</code>. Your team lead thinks the copy is
-already close to the limit because <code>ncu</code> reports 83% DRAM
-throughput. Use this hypothetical report to estimate how much time the
-<code>y</code> and <code>z</code> fields might be costing us. Assume
+<p>A hypothetical <code>ncu</code> report puts <code>get_x</code> at 83%
+of peak DRAM throughput. How much time could the copy still save by
+avoiding the <code>y</code> and <code>z</code> fields? Assume
 sector-aligned arrays and full warps.</p>
 <div class="code-block">
 <div class="code-title">
@@ -3107,8 +3099,8 @@ GB/s for AoS, twice its useful rate of 2,395 GB/s. SoA uses every byte
 it requests, making both rates 2,826 GB/s. The time ratio is therefore
 about
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>×</mo><mn>2</mn><mo>,</mo><mn>826</mn><mi>/</mi><mn>4</mn><mo>,</mo><mn>790</mn><mo>=</mo><mn>1.18</mn></mrow><annotation encoding="application/x-tex">2\times2{,}826/4{,}790=1.18</annotation></semantics></math>.
-The factor of two from the byte count survives in the calculation. The
-lower transfer rate offsets much of it.</p>
+The lower transfer rate offsets much of the saving from halving the byte
+count.</p>
 </details>
 </div>
 <div id="ch11:practice-p6" class="practice">
@@ -3153,11 +3145,10 @@ addition first loses a unit? Do we get it back?</p>
 <p><strong>(e)</strong> Rewrite the excerpt for bitwise
 reproducibility.</p>
 <details class="solution"><summary>Solution</summary>
-<p><strong>(a)</strong> Start with the order of operations.
-<code>out.index_add_</code> runs <strong>after</strong>
-<code>crit(y, t)</code>, so it cannot explain the loss already computed
-here. It could affect a later step if that step reads
-<code>out</code>.</p>
+<p><strong>(a)</strong> <code>out.index_add_</code> runs
+<strong>after</strong> <code>crit(y, t)</code>, so it cannot explain the
+loss already computed here. It could affect a later step if that step
+reads <code>out</code>.</p>
 <ul>
 <li>No seed is shown before <code>Net()</code>. The initial weights may
 already differ.</li>
@@ -3234,7 +3225,7 @@ with the first one gives the exact intermediate 16,777,217, halfway
 between two FP32 numbers. It rounds down to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>a</mi><annotation encoding="application/x-tex">a</annotation></semantics></math>.
 Seven other pairs produce 2 each, and the sixteenth one has no partner.
-Follow that last one down the right edge.</p>
+That last one carries over unchanged until level 5.</p>
 <pre class="text"><code>level   rounded values left after pairing
   1     a      2  2  2  2  2  2  2    1
   2     a+2    4  4  4                1
@@ -3283,7 +3274,7 @@ errors?</p>
 </div>
 <p>CI passes, yet the kernel sometimes produces NaNs at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>n</mi><mo>=</mo><mn>1</mn><mo>,</mo><mn>000</mn></mrow><annotation encoding="application/x-tex">n=1{,}000</annotation></semantics></math>.
-Read the <code>compute-sanitizer</code> log. The
+In this <code>compute-sanitizer</code> log, the
 <code>Invalid __global__</code> and <code>cudaDeviceSynchronize</code>
 diagnostics are the same for a standalone binary and for CuTe Python
 with <code>--target-processes all</code>.</p>
@@ -3333,8 +3324,8 @@ out of bounds.</p>
 so a reported error fails the job even when the application exits
 successfully. Keep the summary with the CI artifacts.</p>
 <p><strong>(c)</strong> The three rows contain 0–3, 4–7 and 8–11. Their
-sums are 6, 22 and 38. Follow the middle row through
-<code>+=</code>.</p>
+sums are 6, 22 and 38. For the middle row, <code>+=</code> adds 22 to
+whatever the buffer already contains.</p>
 <div class="tablewrap">
 <table>
 <thead>
@@ -3398,17 +3389,15 @@ Check two consecutive calls against the same reference.</p>
 </section>
 <section id="ch11:summary" class="level2">
 <h2>13. Checking a prediction against a profile</h2>
-<p>Thread 2 still copies the same <code>x</code> value. We moved its
-source from slot 6 to slot 2. Across the warp that saved eight load
-sectors, and the four store sectors stayed put. The profiler confirmed
-both predictions. The separate event timing showed how much we saved on
-B300, <strong>34.2 µs</strong> for
+<p>Changing the layout moves thread 2’s <code>x</code> value from slot 6
+to slot 2. As predicted, the profiler counts eight fewer load sectors
+per warp and the same four store sectors. With
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>26</mn></msup><annotation encoding="application/x-tex">2^{26}</annotation></semantics></math>
-particles. A workload whose loads hit in cache could see a smaller gain
-or none at all.</p>
-<p>When you try another stride, compare these two counts for a full warp
-starting at a sector boundary. Each lane reads one distinct 4 B
-word.</p>
+particles, the separate B300 event timings show a saving of <strong>34.2
+µs</strong>. A workload whose loads hit in cache could see a smaller
+gain or none at all.</p>
+<p>The sector and wavefront counts below assume a full warp starting at
+a sector boundary, with each lane reading one distinct 4 B word.</p>
 <div class="tablewrap">
 <table>
 <colgroup>
@@ -3470,12 +3459,12 @@ ULP apart. The fixed tree gave one. Time the step that combines block
 results too.</p>
 <div class="callout callout-info">
 <div class="callout-title">
-<p><strong>Four sectors in, 32 passes out?</strong></p>
+<p><strong>Four global sectors and 32 shared memory passes</strong></p>
 </div>
 <p>A warp can load a row of 32 FP32 values from global memory in four
 sectors. Suppose it writes that row into a shared tile. Why might a
 later read down a column take 32 passes? <a
-href="ch06.html#ch06:row-vs-col">Chapter 6</a> follows the same words through a
+href="ch06.html#ch06:row-vs-col">Chapter 6</a> explains the difference with a
 transpose.</p>
 </div>
 </section>

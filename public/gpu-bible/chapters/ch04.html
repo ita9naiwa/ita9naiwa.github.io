@@ -14,15 +14,14 @@ class="chapter-title">From CuTe Python to Machine Code</span></h1>
 <p><em>Lowering through MLIR to PTX and SASS, and how memory ordering
 survives</em></p>
 <div class="chapterlead">
-<p>Add two vectors of 1,000 floats. We launch four blocks of 256
-threads, so 24 threads have no work. In the last warp, lane 7 should
-write the last float and lane 8 should leave memory alone. Where can we
-see that decision in the code the GPU runs?</p>
-<p>We’ll follow those lanes from a CuTe Python <code>if</code> to a pair
-of machine instructions on Blackwell. Then we’ll let the lanes share
-data. If lane 8 needs a value that lane 7 is still copying, finding the
-load is only the beginning. We need to find out what makes lane 8
-wait.</p>
+<p>The vector addition kernel launches four blocks of 256 threads for
+1,000 floats, leaving 24 threads with no work. In the last warp, lane 7
+writes the last float. Lane 8 must skip both loads and the store. How
+does the GPU tell them apart?</p>
+<p>On Blackwell, the CuTe Python <code>if</code> that separates the two
+lanes compiles to a pair of machine instructions. When lanes share data,
+the order of the instructions matters too. If lane 7 starts an
+asynchronous copy, what makes it safe for lane 8 to read the result?</p>
 </div>
 <div class="objectives">
 <p><strong>After this chapter you can</strong></p>
@@ -39,36 +38,39 @@ reuse its storage.</li>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
-<p><strong>Following along on B300</strong></p>
+<p><strong>B300 examples and notation</strong></p>
 </div>
-<p>Open <code>labs/ch03_vec_add_cute_b300.py</code> and
-<code>labs/ch03_ptx_inline_fence.cu</code> for the <a
-href="#ch03:labs-drills">lab runs</a> on <code>sm_103a</code>. The
-Python examples use <code>cutlass.cute</code> and
+<p>The Python examples use <code>cutlass.cute</code> and
 <code>cutlass.cute.arch</code> from
-<code>nvidia-cutlass-dsl 4.9.0</code>. The inline assembly follows the
-PTX ISA. Tags such as <code>[CUTLASS]</code>, <code>[ISA]</code> and
-<code>[LOCAL]</code> identify the source of a listing.</p>
+<code>nvidia-cutlass-dsl 4.9.0</code>. The inline PTX listings use PTX
+ISA syntax and mark the source of each example with
+<code>[CUTLASS]</code>, <code>[ISA]</code> or <code>[LOCAL]</code>. The
+<a href="#ch03:labs-drills">labs</a> reproduce the B300
+(<code>sm_103a</code>) dumps and measurements with
+<code>labs/ch03_vec_add_cute_b300.py</code> and
+<code>labs/ch03_ptx_inline_fence.cu</code>.</p>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
 <p><strong>What does “128 bits” count?</strong></p>
 </div>
-<p>In Chapter 3 we counted sectors for a whole warp. Here start with
-<strong>one lane</strong>. A 128-bit load puts 16 bytes into that lane’s
-<a href="ch01.html#ch01:memory-hierarchy">registers</a>. With FP32 data that
-means four adjacent values. If all 32 lanes request four different
-floats each, the warp asks for 512 useful bytes.</p>
-<p>Check both the <a href="ch02.html#ch05">layout</a> and the address. A 128-bit
-<a href="ch03.html#ch02:vector"><code>CopyUniversalOp</code></a> can read floats
-0 through 3 from a 16 B-aligned base. Slide the same group one float to
-the right and it starts four bytes past the boundary. Passing
-<code>assumed_align=16</code> would now make a false promise.</p>
+<p>Chapter 3 counted the sectors a warp requests. The width of a load
+tells us how much <strong>each active lane</strong> reads into its <a
+href="ch01.html#ch01:memory-hierarchy">registers</a>. A 128-bit load fetches 16
+bytes per lane, enough for four adjacent FP32 values. If all 32 lanes
+read distinct groups of four, the warp requests 512 useful bytes.</p>
+<p>The <a href="ch02.html#ch05">layout</a> determines whether the four values
+assigned to a lane are adjacent. A 128-bit <a
+href="ch03.html#ch02:vector"><code>CopyUniversalOp</code></a> can read floats 0
+through 3 from a 16 B-aligned base. Floats 1 through 4 are also
+adjacent, but their starting address is four bytes past the boundary.
+Passing <code>assumed_align=16</code> for that address would make a
+false promise.</p>
 </div>
 <section id="ch03:pipeline" class="level2">
 <h2>1. From CuTe Python to machine code</h2>
-<p>Here is the part of <code>vec_add_kernel</code> that matters for the
-last warp.</p>
+<p>In <code>vec_add_kernel</code>, a single test guards both reads and
+the write.</p>
 <div class="code-block">
 <div class="code-title">
 <p>Inside vec_add_kernel</p>
@@ -80,20 +82,19 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb122-1"><a 
 </div>
 <p>Block 3 starts at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mo>×</mo><mn>256</mn><mo>=</mo><mn>768</mn></mrow><annotation encoding="application/x-tex">3\times256=768</annotation></semantics></math>.
-Its last warp starts 224 threads later, at 992. Write the index under
-each lane and put a mark where the condition changes.</p>
+Its last warp starts 224 threads later, at 992. The condition changes
+between lanes 7 and 8.</p>
 <pre class="text"><code>lane        0     1   ...     7  |    8   ...    31
 tidx      224   225   ...   231  |  232   ...   255
 i         992   993   ...   999  | 1000   ...  1023
 i &lt; n     yes   yes   ...   yes  |   no   ...    no</code></pre>
-<p>Search the generated code for <code>i &lt; n</code> and you might
-miss the check. The B300 compiler tests <strong>the opposite
-condition</strong>. A lane with
+<p>On B300 the compiler tests <strong>the opposite condition</strong>. A
+lane with
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>i</mi><mo>≥</mo><mi>n</mi></mrow><annotation encoding="application/x-tex">i\ge n</annotation></semantics></math>
-exits. The other lanes continue to the loads. In
-<code>labs/ch03_evidence/ch03_vec_add_cute_b300.log</code>, find
-<code>VEC_ADD</code> and follow the first input, <code>gA[i]</code>,
-across these three excerpts.</p>
+exits, leaving the other lanes to execute the loads. These three lines
+from <code>VEC_ADD</code> in
+<code>labs/ch03_evidence/ch03_vec_add_cute_b300.log</code> all refer to
+the same input, <code>gA[i]</code>.</p>
 <div class="code-block">
 <div class="code-title">
 <p>One input, three representations from the B300 log</p>
@@ -102,28 +103,28 @@ across these three excerpts.</p>
 PTX   46    ld.global.b32 %r6, [%rd5];
 SASS  00c0  LDG.E R2, desc[UR4][R2.64] ;</code></pre>
 </div>
-<p>The log comes from a run with 1,048,576 elements. We use 1,000 to
-expose the boundary by hand. In the first line we still have a tensor
-and a coordinate. The second has an address and a 32-bit load. The last
-names a physical register, <code>R2</code>. NVIDIA calls the machine
-instructions <strong>SASS</strong> and the virtual assembly in the
-middle <strong>PTX</strong>.</p>
-<p>Here’s how the compiler gets from one to the next.</p>
+<p>The logged run used 1,048,576 elements. The smaller example with
+1,000 elements puts the boundary inside a warp. In MLIR the load still
+names a tensor and a coordinate. The virtual assembly,
+<strong>PTX</strong>, specifies an address and a 32-bit load. The
+architecture-specific machine instruction, <strong>SASS</strong>, names
+a physical register, <code>R2</code>.</p>
+<p>The CuTe Python compiler produces these representations in five
+stages.</p>
 <ol type="1">
 <li>Tracing the <code>@cute.jit</code> host launcher and
 <code>@cute.kernel</code> device code gives <strong>CuTe MLIR</strong>.
 A type such as <code>!cute.memref</code> records where a tensor lives. A
 <code>!cute.layout</code> describes how to find its elements.</li>
-<li>As the compiler lowers CuTe operations into <strong>NVVM
-MLIR</strong>, GPU-specific operations become visible. Later we’ll look
-for <code>nvvm.cp.async.*</code>, <code>nvvm.mbarrier.*</code> and
-<code>nvvm.fence.proxy</code> here.</li>
+<li>Lowering CuTe operations to <strong>NVVM MLIR</strong> introduces
+GPU-specific operations such as <code>nvvm.cp.async.*</code>,
+<code>nvvm.mbarrier.*</code> and <code>nvvm.fence.proxy</code>.</li>
 <li>The compiler emits <strong>NVVM IR</strong>, a form of LLVM
 intermediate representation, and runs LLVM optimizations. Device C++
 compiled with <code>nvcc</code> joins the path here.</li>
-<li>In <strong>PTX</strong> we can see the memory space
-(<code>.global</code>) and virtual register names (<code>%r6</code>).
-The compiler can introduce as many names as it needs.</li>
+<li><strong>PTX</strong> specifies the memory space
+(<code>.global</code>) and uses virtual registers (<code>%r6</code>).
+The compiler can introduce as many register names as it needs.</li>
 <li>The assembler <code>ptxas</code> assigns physical registers,
 schedules instructions and records dependencies in a
 <strong>cubin</strong>, a binary for a particular GPU target. A hardware
@@ -136,22 +137,21 @@ for the values it reads.</li>
 together. For a single <code>cute.compile</code> call, you can request
 PTX and SASS with
 <code>options="--gpu-arch sm_103a --keep-ptx --keep-sass --dump-dir ./tmp"</code>.</p>
-<p>A prebuilt program can bundle several cubins and PTX images in one
-<strong>fatbin</strong>. The driver normally loads a compatible cubin.
-If it finds only compatible PTX, it can compile that PTX for the
-installed GPU just in time (JIT). This happens long after the Python
-tracing we called <code>@cute.jit</code>.</p>
+<p>A precompiled <strong>fatbin</strong> can carry several cubins and
+one or more PTX images. The driver normally loads a compatible cubin
+directly. If none fits, it can compile compatible PTX just in time
+(JIT). This driver step is separate from the Python tracing done by
+<code>@cute.jit</code>.</p>
 <figure id="ch03-fig01">
 <img src="../web/color/ch03-fig01.svg" class="colorfig"
-alt="Figure 1. Follow the Python path to the point where CUDA C++ joins it. A compatible cubin lets the driver skip PTX compilation." />
-<figcaption aria-hidden="true"><strong>Figure 1.</strong> Follow the
-Python path to the point where CUDA C++ joins it. A compatible cubin
-lets the driver skip PTX compilation.</figcaption>
+alt="Figure 1. CUDA C++ joins the CuTe Python compilation path at NVVM IR. A compatible cubin lets the driver skip PTX compilation." />
+<figcaption aria-hidden="true"><strong>Figure 1.</strong> CUDA C++ joins
+the CuTe Python compilation path at NVVM IR. A compatible cubin lets the
+driver skip PTX compilation.</figcaption>
 </figure>
-<p><strong>Moving the wheel to another GPU.</strong> Suppose you package
-the kernel on a B200 (compute capability 10.0) and install it on a B300
-(10.3). The later number alone won’t tell you whether the kernel runs.
-Read the suffix of each image.</p>
+<p><strong>Moving a Python wheel from B200 to B300.</strong> The B200
+has compute capability 10.0 and the B300 has 10.3. Whether a kernel
+built for the B200 runs on the B300 depends on the target suffix.</p>
 <ul>
 <li><strong>Plain PTX</strong>, such as <code>compute_100</code>, can
 run on compute capability 10.0 or later if the driver understands that
@@ -169,13 +169,14 @@ href="ch08.html#ch07">Chapter 8</a> and <a href="ch09.html#ch08:tcgen05">Chapter
 <code>tcgen05.mma.kind::i8</code> because <code>sm_100a</code> supports
 it and <code>sm_103a</code> does not.</li>
 </ul>
-<p>With <code>nvcc</code>, read
-<code>-gencode arch=compute_XX,code=YY</code> in two parts. The
-<code>arch</code> field chooses what features compilation may assume.
-The <code>code</code> field tells you what you will ship. Each single
-<code>code=sm_XX</code> contributes one cubin and each
-<code>code=compute_XX</code> contributes one PTX image. The shorthand
-<code>-arch=sm_80</code> gives you both.</p>
+<p>In <code>nvcc</code>, each
+<code>-gencode arch=compute_XX,code=YY</code> with a single
+<code>YY</code> adds one image to the fatbin. The <code>arch</code>
+field sets the virtual target and determines which features the compiler
+may assume. The <code>code</code> field selects a cubin
+(<code>sm_XX</code>) or PTX (<code>compute_XX</code>). The shorthand
+<code>-arch=sm_80</code> packages both an <code>sm_80</code> cubin and
+<code>compute_80</code> PTX.</p>
 <div class="tablewrap" data-widths="23,0,27">
 <table style="width:70%;">
 <colgroup>
@@ -219,9 +220,9 @@ gets slower</td>
 </tbody>
 </table>
 </div>
-<p>Try the same exercise with <code>-arch=sm_80</code>. Cross out the
-cubin if the major version changes or the GPU’s minor version is too
-low. If you cross it out, see whether the PTX still works.</p>
+<p>For a build with <code>-arch=sm_80</code>, the driver can use the
+cubin if the major version matches and the GPU’s minor version is at
+least the cubin’s. Otherwise it needs compatible PTX.</p>
 <ul>
 <li><strong>A100 (8.0)</strong> loads the matching <code>sm_80</code>
 cubin directly.</li>
@@ -236,14 +237,14 @@ compiled for 8.0.</li>
 8.0. The launch fails with
 <code>no kernel image is available for execution on the device</code>.</li>
 </ul>
-<p>In <code>labs/ch03_vec_add_cute_b300.py</code>, we wait until the
-program knows the active GPU to choose a target. On B300,
-<code>torch.cuda.get_device_capability()</code> returns
-<code>(10, 3)</code>, so <code>cute.compile</code> sees
-<code>--gpu-arch sm_103a</code>. The assertion rejects devices below
-9.0. To check that the body actually ran, initialize <code>ran</code> to
-zero and let thread 0 set it to one. The B300 log reports
-<code>ran=1</code>.</p>
+<p>In CuTe Python the program can choose the target after checking the
+active GPU. On B300, <code>torch.cuda.get_device_capability()</code>
+returns <code>(10, 3)</code>, so
+<code>labs/ch03_vec_add_cute_b300.py</code> passes
+<code>--gpu-arch sm_103a</code> to <code>cute.compile</code>. The
+assertion rejects devices below 9.0. The host initializes
+<code>ran</code> to zero and thread 0 sets it to one, confirming that
+the kernel body ran. The B300 log reports <code>ran=1</code>.</p>
 <div class="code-block">
 <div class="code-title">
 <p>arch_guard_cute.py · host capability check + explicit CuTe Python
@@ -273,12 +274,12 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb125-1"><a 
 <div class="callout-title">
 <p><strong>A successful launch with no output</strong></p>
 </div>
-<p>Try the C++ kernel below with <code>-arch=sm_80</code> and run it on
-an H100. Predict the value of <code>ran</code>. During the device
-compilation pass <code>__CUDA_ARCH__</code> was 800, so the preprocessor
-kept only the empty <code>#else</code>. The driver can compile that PTX
-for the H100 and launch it successfully. After the launch,
-<code>ran</code> is still zero.</p>
+<p><code>__CUDA_ARCH__</code> describes the device compilation pass.
+Under <code>-arch=sm_80</code> its value is 800, so the preprocessor
+keeps only the empty <code>#else</code> in the C++ kernel below. The
+driver can compile the resulting PTX for an H100 and launch it
+successfully. The host still finds <code>ran</code> at its initial value
+of zero.</p>
 </div>
 <div class="code-block">
 <div class="code-title">
@@ -299,8 +300,8 @@ class="sourceCode cpp"><code class="sourceCode cpp"><span id="cb126-1"><a href="
 <div class="practice-title">
 <p><strong>Quick Drill 1 · ★★</strong> The binary that fails on A100</p>
 </div>
-<p>The same executable finishes on H100 and fails before its first store
-on A100. Start with the build line.</p>
+<p>A CUDA extension runs on H100 but fails before its first store on
+A100. The build and launch log shows the error.</p>
 <div class="code-block">
 <div class="code-title">
 <p>app.log (example)</p>
@@ -319,8 +320,8 @@ generic path for the kernel.</p>
 <li><p>Build B: <code>-arch=sm_90a</code></p></li>
 <li><p>Build C: <code>-arch=sm_90</code></p></li>
 </ul>
-<p>Make one decision per GPU for each build. Can the driver load a
-cubin, must it compile PTX, or does the launch fail?</p>
+<p>For each build, the driver either loads a compatible cubin, compiles
+PTX or fails to launch the kernel.</p>
 <ul>
 <li><p>(a) Give the verdict for each build and each GPU.</p></li>
 <li><p>(b) Explain why the log appeared.</p></li>
@@ -330,11 +331,10 @@ instruction that runs across a warpgroup. The same binary must also run
 on A100. Write the build line.</p></li>
 </ul>
 <details class="solution"><summary>Solution</summary>
-<p><strong>(a)</strong> Start with the RTX 4090. It can load A’s
-<code>sm_80</code> cubin because 8.9 shares its major version and has a
-higher minor version. B and C start at 9.0, so even their PTX is too
-new. Now try B300. All three builds need PTX there. Where does build B
-get its fallback?</p>
+<p><strong>(a)</strong> The RTX 4090 can run A’s <code>sm_80</code>
+cubin because 8.9 and 8.0 share a major version and the device minor
+version is higher. Builds B and C require at least 9.0, even for PTX. On
+B300 all three builds need PTX.</p>
 <p>The <a
 href="https://docs.nvidia.com/cuda/archive/13.0.0/cuda-compiler-driver-nvcc/index.html#gpu-architecture-arch">CUDA
 13.0 <code>nvcc</code> shorthand</a> <code>-arch=sm_90a</code> adds
@@ -400,10 +400,10 @@ compilation. Explicitly listing just the two specialized images with
 </tbody>
 </table>
 </div>
-<p><strong>(b)</strong> Inspect the failed binary with
-<code>cuobjdump -lelf</code> and <code>cuobjdump -lptx</code>. Every
-image in build B requires at least 9.0. Even the newest driver cannot
-turn that PTX into code for an 8.0 GPU.</p>
+<p><strong>(b)</strong> Build B fails on A100 because all three images
+require at least compute capability 9.0. A newer driver cannot compile
+the PTX down to 8.0. Inspect the actual binary with
+<code>cuobjdump -lelf</code> and <code>cuobjdump -lptx</code>.</p>
 <p><strong>(c)</strong> Only <strong>build A</strong> covers the five
 deployment targets. The 8.0 cubin serves both A100 and RTX 4090. The 9.0
 cubin serves H100. B200 and B300 pay the initial JIT cost.</p>
@@ -428,51 +428,48 @@ untouched.</p>
 </section>
 <section id="ch03:ptx-anatomy" class="level2">
 <h2>2. Reading a PTX instruction</h2>
-<p>Put lane 7 back at the end of our 1,000-element vector. We want it to
-read <code>gA[999]</code>. Assume the first byte of <code>gA</code> is
-at <code>0x1000</code>. With four bytes per float, the address is
+<p>In the last warp of the 1,000-element vector, lane 7 reads
+<code>gA[999]</code>. If <code>gA</code> starts at <code>0x1000</code>,
+the address of this four-byte float is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4096</mn><mo>+</mo><mn>4</mn><mo>×</mo><mn>999</mn><mo>=</mo><mn>8092</mn></mrow><annotation encoding="application/x-tex">4096+4\times999=8092</annotation></semantics></math>,
 or <code>0x1F9C</code>.</p>
-<p>Suppose <code>%rd5</code> holds that address. Read
-<code>ld.global.b32 %r6, [%rd5];</code> from right to left. Brackets
-mean “read the memory at this address.” The <code>.b32</code> suffix
-selects 32 bits, <code>.global</code> tells us where to look and
-<code>ld</code> brings the bits into <code>%r6</code>. In a store the
-brackets move to the left because memory is now the destination. The
-general form puts the destination first.</p>
+<p>In <code>ld.global.b32 %r6, [%rd5];</code>, <code>%rd5</code> holds
+that address. The brackets denote a memory operand. The instruction
+loads 32 bits (<code>.b32</code>) from global memory
+(<code>.global</code>) into <code>%r6</code>. PTX generally puts the
+destination first, so in a store the bracketed address moves to the
+left.</p>
 <div class="formula">
 <p><code>[@%p] opcode[.modifier…].type dst, src1[, src2[, src3]];</code></p>
 </div>
-<p><strong>Who executes it?</strong> A guard like <code>@%p</code>
-enables the instruction in active lanes where the predicate is true.
-<code>@!%p</code> reverses that choice. Skipping a guarded load leaves
-the old destination contents intact. In our kernel the guard is on the
+<p><strong>Predicate.</strong> An active lane executes the instruction
+when <code>@%p</code> is true, or when <code>@!%p</code> is used and the
+predicate is false. A lane that skips a guarded load keeps its previous
+destination values. In <code>vec_add_kernel</code> the guard is on the
 <strong>branch</strong>. Lane 8 takes it and skips both loads and the
 store.</p>
-<p><strong>What operation runs?</strong> Compare <code>ld</code> and
-<code>st</code> with <code>add</code> and <code>mad</code>. The same
-reading order also works for longer names such as
-<code>cp.async.bulk.tensor</code> (<a href="ch08.html#ch07:tma">Chapter 8,
-section 4</a>) and <code>tcgen05.mma</code> (<a
-href="ch09.html#ch08:tcgen05">Chapter 9, section 2</a>).</p>
-<p><strong>Which details change the result?</strong> Read the modifiers
-one at a time. The state space (<code>.global</code> or
-<code>.shared::cta</code>) tells you where the address points. Cache
-operators such as <code>.ca</code> and <code>.cg</code> influence
-caching. A release orders earlier accesses and an acquire orders later
-ones. On an arithmetic instruction, <code>.rn</code> requests rounding
-to nearest, with ties to even.</p>
-<p><strong>Where did the operands come from?</strong> A declaration such
-as <code>.reg .b32 %r&lt;6&gt;;</code> provides six virtual names,
+<p><strong>Opcode.</strong> The operation can be as simple as
+<code>add</code>, <code>mad</code>, <code>ld</code> or <code>st</code>,
+or as specialized as <code>cp.async.bulk.tensor</code> (<a
+href="ch08.html#ch07:tma">Chapter 8, section 4</a>) and <code>tcgen05.mma</code>
+(<a href="ch09.html#ch08:tcgen05">Chapter 9, section 2</a>).</p>
+<p><strong>Modifiers.</strong> The state space (<code>.global</code> or
+<code>.shared::cta</code>) specifies where the address points. Cache
+operators such as <code>.ca</code> and <code>.cg</code> affect caching.
+A release orders earlier accesses and an acquire orders later ones. On
+an arithmetic instruction, <code>.rn</code> requests rounding to
+nearest, with ties to even.</p>
+<p><strong>Registers and types.</strong> The declaration
+<code>.reg .b32 %r&lt;6&gt;;</code> reserves six virtual names,
 <code>%r0</code> through <code>%r5</code>, even if <code>%r0</code> goes
 unused. By convention, <code>%r</code> names a 32-bit integer,
 <code>%rd</code> a 64-bit pointer, <code>%f</code> an FP32 value and
-<code>%p</code> a predicate. For the actual operation read the type
-suffix. Each of <code>.b32</code>, <code>.u32</code>, <code>.s32</code>
-and <code>.f32</code> takes four bytes, while <code>.f16</code> and
-<code>.bf16</code> take two.</p>
-<p>Our lane needs three read-only special registers to calculate
-999.</p>
+<code>%p</code> a predicate. The type suffix gives the width of one
+component. Each of <code>.b32</code>, <code>.u32</code>,
+<code>.s32</code> and <code>.f32</code> takes four bytes, while
+<code>.f16</code> and <code>.bf16</code> take two.</p>
+<p>Lane 7 calculates its index from three read-only special
+registers.</p>
 <div class="tablewrap">
 <table>
 <thead>
@@ -505,42 +502,42 @@ and <code>.f32</code> takes four bytes, while <code>.f16</code> and
 </tbody>
 </table>
 </div>
-<p>Use the <strong>thread index in the block</strong>, 231, in
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mo>×</mo><mn>256</mn><mo>+</mo><mn>231</mn></mrow><annotation encoding="application/x-tex">3\times256+231</annotation></semantics></math>.
-Using the lane number 7 would send us to element 775.</p>
+<p>In
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mo>×</mo><mn>256</mn><mo>+</mo><mn>231</mn></mrow><annotation encoding="application/x-tex">3\times256+231</annotation></semantics></math>,
+the last term is the <strong>thread index in the block</strong>.
+Substituting the lane number 7 would give element 775.</p>
 <figure id="ch03-fig02">
 <img src="../web/color/ch03-fig02.svg" class="colorfig"
-alt="Figure 2. Read the guard first. For a lane that executes ld.global.nc.v4.f32, the address in %rd1 supplies four consecutive 4 B words, one per destination register. The 16 B width applies to one lane." />
-<figcaption aria-hidden="true"><strong>Figure 2.</strong> Read the guard
-first. For a lane that executes <code>ld.global.nc.v4.f32</code>, the
-address in <code>%rd1</code> supplies four consecutive 4 B words, one
+alt="Figure 2. Each lane enabled by the guard on ld.global.nc.v4.f32 reads four consecutive 4 B words starting at the address in %rd1, one per destination register. The 16 B width applies to one lane." />
+<figcaption aria-hidden="true"><strong>Figure 2.</strong> Each lane
+enabled by the guard on <code>ld.global.nc.v4.f32</code> reads four
+consecutive 4 B words starting at the address in <code>%rd1</code>, one
 per destination register. The 16 B width applies to one
 lane.</figcaption>
 </figure>
-<p>A single lane can receive several values. Multiply the component
-count by the component width.</p>
+<p>To find the bytes loaded per lane, multiply the width of one
+component by the number of components.</p>
 <ul>
 <li><code>ld.global.f32 %f1, [%rd1]</code> reads one 4 B float.</li>
 <li><code>ld.shared.v4.b16 {%h0..}, [%r2]</code> reads four 16-bit
 values, 8 B in all. The bits could hold BF16 data.</li>
 <li><code>ld.global.nc.v4.f32</code> reads four floats, 16 B in all.
-Could lane 7 start that load at <code>0x1F9C</code>? The address is only
-four bytes short of the end of the array and is misaligned for a 16 B
-load. We’d need to change the thread assignment.</li>
+Lane 7 cannot start that load at <code>0x1F9C</code>. The address is
+misaligned and only four bytes remain in the array. A vector load
+requires a different assignment of elements to threads.</li>
 </ul>
-<p>Keep the load width separate from the declaration count.
-<code>.reg .b64 %rd&lt;6&gt;;</code> gives six 64-bit names, equivalent
-to twelve virtual 32-bit slots. If only <code>%rd1</code> and
-<code>%rd2</code> occur in the instructions, the other four need no
-storage. We’ll check the physical registers in SASS.</p>
+<p>The declaration <code>.reg .b64 %rd&lt;6&gt;;</code> reserves six
+64-bit names, equivalent to twelve virtual 32-bit slots. If only
+<code>%rd1</code> and <code>%rd2</code> appear in the instructions, the
+other four names need no storage. The SASS shows which physical
+registers hold the live values.</p>
 <section id="ch03:state-space-memory-is-not-one-thing" class="level3">
 <h3>2.1 Where each address points</h3>
-<p>The kernel needs two reads before it can add <code>gA[999]</code>.
-First it fetches the pointer passed by the caller. Then it uses that
-pointer to fetch the float. In PTX the first load says
-<code>.param</code> and the second says <code>.global</code>. Each
-<strong>state space</strong> has its own sharing rules, pointer
-representation, latency and <a href="#ch03:proxy">visibility</a>.</p>
+<p>Two loads supply <code>gA[999]</code>. The first reads the pointer
+passed by the caller from <code>.param</code>. The second uses that
+pointer to fetch the float from <code>.global</code>. Each <strong>state
+space</strong> has its own sharing rules, pointer representation,
+latency and <a href="#ch03:proxy">visibility</a>.</p>
 <div class="tablewrap" data-widths="0,25,0,25">
 <table style="width:83%;">
 <colgroup>
@@ -624,7 +621,8 @@ B/GPU).</td>
 </tbody>
 </table>
 </div>
-<p>Follow a pointer as the data moves toward the thread.</p>
+<p>The state space also determines how the compiler represents each
+address.</p>
 <ol type="1">
 <li><code>ld.param.u64 %rd1, [p]</code> reads the argument. If it points
 into global memory, we can add the byte offset and issue
@@ -632,18 +630,16 @@ into global memory, we can add the byte offset and issue
 four. An unqualified <code>ld.f32 %f2, [%rd4]</code> instead uses a
 64-bit generic address. Unless the compiler resolves it earlier, the
 hardware selects the space at run time.</li>
-<li>To share a float with a neighbor we can write it with
-<code>st.shared.f32 [%r2], %f1</code>. B300 has at most 228 KiB of
-shared memory per SM. A 32-bit address suffices for CTA shared memory
-and for cluster access. CuTe’s <code>SmemAllocator</code> produces
-<code>!llvm.ptr&lt;3&gt;</code> directly. In <a
-href="#ch03:inline-ptx">inline PTX from C++</a>, use
-<code>__cvta_generic_to_shared</code> to convert a generic pointer and
-<code>mapa.shared::cluster</code> to address a peer CTA.</li>
-<li>If a thread runs short of registers, a value may take a trip through
-<code>.local</code> memory. Only that thread can address it, but a miss
-in both L1 and L2 reaches HBM. A private value can still be expensive to
-fetch.</li>
+<li><code>st.shared.f32 [%r2], %f1</code> makes a float available to
+other threads through shared memory. With at most 228 KiB per SM on
+B300, 32-bit offsets suffice for CTA shared memory and cluster access.
+CuTe’s <code>SmemAllocator</code> emits <code>!llvm.ptr&lt;3&gt;</code>
+directly. In <a href="#ch03:inline-ptx">inline PTX from C++</a>,
+<code>__cvta_generic_to_shared</code> converts a generic pointer and
+<code>mapa.shared::cluster</code> addresses a peer CTA.</li>
+<li>If a thread runs short of registers, the compiler may spill a value
+to <code>.local</code> memory. Only that thread can address it, but a
+miss in both L1 and L2 reaches HBM.</li>
 </ol>
 <p>Blackwell has another place for accumulators, <a href="ch09.html#ch08">Tensor
 Memory</a>. Operations such as
@@ -652,12 +648,11 @@ Ordinary <code>ld</code> and <code>st</code> cannot reach it.</p>
 </section>
 <section id="ch03:reading-vec-by-hand-12-b-1-flop-30-s" class="level3">
 <h3>2.2 Reading vec_add by hand: 12 B, 1 FLOP, 30 slots</h3>
-<p>Find the condition that separates lanes 7 and 8 in each listing. The
-first two express the same kernel in CuTe Python and CUDA C++. The third
-spells out a PTX implementation so we can count every instruction. The
-<a href="#ch03:labs-drills">B300 lab</a> saved 87 lines of MLIR, 60 of
-PTX and 65 of SASS for the CuTe build. The shorter PTX here is
-handwritten.</p>
+<p>The CuTe Python and CUDA C++ kernels use the same test to separate
+lanes 7 and 8. The <a href="#ch03:labs-drills">B300 lab</a> saved 87
+lines of MLIR, 60 of PTX and 65 of SASS for the CuTe build. The shorter
+PTX listing below is handwritten so we can account for every
+instruction. The counts apply to that listing.</p>
 <div class="code-block">
 <div class="code-title">
 <p>vec_add_cute.py · CuTe Python (dumped via CUTE_DSL_KEEP=ptx,sass on
@@ -733,26 +728,25 @@ EXIT:
   ret;
 }</code></pre>
 </div>
-<p><strong>Stop at the branch.</strong> The four <code>ld.param</code>
-instructions bring in three pointers and the length. The three
-<code>mov</code> instructions read the special registers. The next
-instruction, <code>mad.lo.s32</code>, computes
-<code>bidx * bdim + tidx</code> and puts the low 32 bits into
-<code>%r5</code>. Here is what happens in the two neighboring lanes.</p>
+<p>Four <code>ld.param</code> instructions load the three pointers and
+the length. Three <code>mov</code> instructions read the special
+registers, and <code>mad.lo.s32</code> puts the low 32 bits of
+<code>bidx * bdim + tidx</code> into <code>%r5</code>. The comparison
+sets <code>%p1</code> in lane 8 and clears it in lane 7.</p>
 <pre class="text"><code>                                   lane 7         lane 8
 %r5 = 3 * 256 + tidx                  999           1000
 setp.ge.s32  %p1, %r5, %r1          false           true
 @%p1 bra EXIT                    continue      go to ret
 mul.wide.s32 %rd4, %r5, 4            3996              -
 first read, base 0x1000            0x1F9C              -</code></pre>
-<p><strong>Follow lane 7 to the store.</strong>
-<code>mul.wide.s32</code> widens the product to 64 bits. All three
-arrays hold FP32 values, so the kernel adds the same 3,996 bytes to each
-base. With <code>gA[999] = 2</code> and <code>gB[999] = 5</code>, the
-two loads define <code>%f1 = 2</code> and <code>%f2 = 5</code>. The
-addition gives <code>%f3 = 7</code> and <code>st.global.f32</code>
-writes that 7 to <code>gC[999]</code>.</p>
-<p>Now compare three counts with the PTX inspector.</p>
+<p>Only lane 7 of the pair reaches <code>mul.wide.s32</code>, which
+widens the product to 64 bits. Since all three arrays hold FP32 values,
+the kernel adds the same 3,996 bytes to each base. With
+<code>gA[999] = 2</code> and <code>gB[999] = 5</code>, the loads give
+<code>%f1 = 2</code> and <code>%f2 = 5</code>. The addition gives
+<code>%f3 = 7</code> and <code>st.global.f32</code> writes 7 to
+<code>gC[999]</code>.</p>
+<p>The PTX inspector gives three counts for the in-bounds path.</p>
 <ul>
 <li><strong>Instructions.</strong> Both lanes reach the branch after
 four parameter loads, three moves, one multiply-add and one comparison.
@@ -773,9 +767,9 @@ program, so the counts are the same for both lanes. Count one slot per
 slots plus two predicates. <code>ptxas -v</code> reports the physical
 count after considering which values are live together.</li>
 </ul>
-<p>Try thread 5 of block 3 next. Index 773 gives byte offset 3,092 and
-address <code>0x1C14</code> at the same base. Thread 237 gets index
-1,005 and exits. Keep 773 handy for the next exercise.</p>
+<p>Thread 5 of block 3 has index 773, so its byte offset is 3,092 and
+its address at the same base is <code>0x1C14</code>. Thread 237 in that
+block has index 1,005 and exits before computing an address.</p>
 <p>To run the handwritten file through the driver API on B300 we
 prepended <code>.version 9.0</code>, <code>.target sm_103a</code> and
 <code>.address_size 64</code>. Driver 580 accepted PTX 9.0 and the
@@ -786,12 +780,12 @@ load the PTX 9.4 from <code>nvcc</code> 13.4.</p>
 <p><strong>Quick Drill 2 · ★★</strong> Read a vectorized SAXPY in
 PTX</p>
 </div>
-<p>Give the same thread four adjacent elements and change the operation
-to SAXPY,
+<p>SAXPY updates
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>y</mi><mi>i</mi></msub><mo>←</mo><mi>a</mi><msub><mi>x</mi><mi>i</mi></msub><mo>+</mo><msub><mi>y</mi><mi>i</mi></msub></mrow><annotation encoding="application/x-tex">y_i\leftarrow ax_i+y_i</annotation></semantics></math>.
-A group now occupies 16 B in each array. The argument <code>n</code>
-counts <strong>groups</strong>. Find the instruction where this change
-first affects an address.</p>
+Each thread in this listing handles four adjacent FP32 elements, or 16 B
+in each array. The argument <code>n</code> counts
+<strong>groups</strong>. Which instruction first reflects the change in
+address calculation?</p>
 <div class="code-block">
 <div class="code-title">
 <p>saxpy4.ptx, the PTX from the review</p>
@@ -826,9 +820,9 @@ EXIT:
   ret;
 }</code></pre>
 </div>
-<p>Keep <code>ctaid = 3</code>, <code>ntid = 256</code>,
-<code>tid = 5</code> and <code>n = 1000</code>. The index is still 773.
-This time it identifies a group of four.</p>
+<p>With <code>ctaid = 3</code>, <code>ntid = 256</code>,
+<code>tid = 5</code> and <code>n = 1000</code>, the index is still 773.
+It now identifies a group of four.</p>
 <ul>
 <li>(a) How many instructions of each kind does this thread execute on
 the in-bounds path?</li>
@@ -844,10 +838,10 @@ vector loads and store?</li>
 reading?</li>
 </ul>
 <details class="solution"><summary>Solution</summary>
-<p><strong>(a)</strong> Follow the <a
-href="#ch03:reading-vec-by-hand-12-b-1-flop-30-s">same sequence as for
-vector addition</a>. Count the instructions, skipping declarations,
-braces and the <code>EXIT:</code> label.</p>
+<p><strong>(a)</strong> As in <a
+href="#ch03:reading-vec-by-hand-12-b-1-flop-30-s">vector addition</a>,
+the instruction count excludes declarations, braces and the
+<code>EXIT:</code> label.</p>
 <div class="tablewrap" data-widths="0,0,34">
 <table style="width:34%;">
 <colgroup>
@@ -922,10 +916,10 @@ braces and the <code>EXIT:</code> label.</p>
 </tbody>
 </table>
 </div>
-<p>The branch falls through for group 773. We count <strong>21
-instructions</strong> including that branch. Seven work on the data (two
-loads, four FMAs and one store). The other fourteen fetch arguments,
-form the index, check the bounds, calculate addresses and return.</p>
+<p>The branch falls through for group 773. Including the branch gives
+<strong>21 instructions</strong>. Seven perform the two global loads,
+four FMAs and one global store. The other fourteen handle arguments,
+indexing, bounds, addresses and return.</p>
 <p><strong>(b)</strong> Each <code>.v4.f32</code> load or store
 transfers 16 B per lane. Two reads and one write give <strong>48 B per
 thread</strong>. The four <code>ld.param</code> instructions read
@@ -936,11 +930,11 @@ in 1,536 B, or <strong>1/6 FLOP/B</strong>.</p>
 element. For four elements that is twelve memory instructions. <a
 href="ch03.html#ch02:vector">Vectorizing</a> reduces the count to three. Both
 versions move the same 48 B and do the same eight FLOP.</p>
-<p><strong>(d)</strong> Look for two <code>LDG.E.128</code> loads, one
-<code>STG.E.128</code> store and four <code>FFMA</code> instructions. If
-the PTX already has vector loads but SASS contains eight 32-bit loads,
-the split happened during assembly. If PTX is scalar, inspect the source
-types, layout and alignment first.</p>
+<p><strong>(d)</strong> Two <code>LDG.E.128</code> loads, one
+<code>STG.E.128</code> store and four <code>FFMA</code> instructions
+confirm the vectorized path. If the PTX already has vector loads but
+SASS contains eight 32-bit loads, the split happened during assembly. If
+PTX is scalar, inspect the source types, layout and alignment first.</p>
 <p><strong>(e)</strong> The kernel may use the <a
 href="#ch03:ld-nc">noncoherent read-only path</a> for <code>x</code> if
 no writer, including one using an alias, modifies it. The kernel updates
@@ -951,11 +945,12 @@ nothing about who can write to that storage.</p>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mo>×</mo><mn>256</mn><mo>+</mo><mn>5</mn><mo>=</mo><mn>773</mn></mrow><annotation encoding="application/x-tex">3\times256+5=773</annotation></semantics></math>
 begins at scalar element
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><mn>773</mn><mo>=</mo><mn>3</mn><mo>,</mo><mn>092</mn></mrow><annotation encoding="application/x-tex">4\times773=3{,}092</annotation></semantics></math>.
-Multiply by four bytes per float to get <strong>12,368 B</strong> past
-<code>px</code>, just as <code>mul.wide.s32</code> does with a
-multiplier of 16. The old byte offset, 3,092, is now the <strong>element
-index</strong>. Passing a scalar count for <code>n</code> would also put
-the bounds check in the wrong units.</p>
+At four bytes per float the offset is <strong>12,368 B</strong> past
+<code>px</code>. The <code>mul.wide.s32</code> instruction gets the same
+result by multiplying 773 by 16. The old byte offset, 3,092, is now the
+<strong>element index</strong>. Passing a scalar count for
+<code>n</code> would let threads beyond the last group pass the bounds
+check.</p>
 <p>The declarations reserve
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>14</mn><mo>+</mo><mn>6</mn><mo>+</mo><mn>8</mn><mo>×</mo><mn>2</mn><mo>=</mo><mn>36</mn></mrow><annotation encoding="application/x-tex">14+6+8\times2=36</annotation></semantics></math>
 virtual 32-bit slots. Use <code>ptxas -v</code> to find the physical
@@ -966,11 +961,10 @@ allocation.</p>
 </section>
 <section id="ch03:sass" class="level2">
 <h2>3. Checking the generated SASS</h2>
-<p>Search for <code>@P0 EXIT</code>. We’ve predicted exactly which eight
-lanes should continue. Now we can check what happens after the branch.
-Does each lane get one float or four? Does a value take a detour through
-<a href="#ch03:state-space-memory-is-not-one-thing">local
-memory</a>?</p>
+<p>In the last warp of <code>vec_add</code>, eight lanes continue past
+<code>@P0 EXIT</code>. The SASS shows whether each lane loads one float
+or four and whether the assembler spills any values to <a
+href="#ch03:state-space-memory-is-not-one-thing">local memory</a>.</p>
 <p>On B300, save the CuTe Python MLIR, PTX, cubin and SM103 disassembly
 from the same build. For an existing cubin use <code>cuobjdump</code> or
 <code>nvdisasm</code>. When compiling with <code>nvcc</code>, add
@@ -992,21 +986,21 @@ class="sourceCode bash"><code class="sourceCode bash"><span id="cb133-1"><a href
 <span id="cb133-9"><a href="#cb133-9" aria-hidden="true" tabindex="-1"></a><span class="co"># 3) Standalone PTX/C++ ptxas register &amp; spill report (-Xptxas -v)</span></span>
 <span id="cb133-10"><a href="#cb133-10" aria-hidden="true" tabindex="-1"></a><span class="ex">nvcc</span> <span class="at">-arch</span><span class="op">=</span>sm_103a <span class="at">-lineinfo</span> <span class="at">-Xptxas</span> <span class="at">-v</span> <span class="at">-cubin</span> vec_add.cu <span class="at">-o</span> vec_add.cubin</span></code></pre></div>
 </div>
-<p>Save all the files from one build so the instructions and register
-counts belong to the same kernel. <code>CUTE_DSL_LINEINFO=1</code> and
-<code>nvcc -lineinfo</code> emit <code>.loc</code> tables that let
-Nsight Compute connect instructions to source lines. The B300 assembler
-report here reads <code>Used 12 registers, used 0 barriers</code> and
+<p><code>CUTE_DSL_LINEINFO=1</code>, like <code>nvcc -lineinfo</code>,
+emits <code>.loc</code> tables so Nsight Compute can connect
+instructions to source lines. For this B300 build, <code>ptxas -v</code>
+reports <code>Used 12 registers, used 0 barriers</code> and
 <code>0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads</code>.
-If spill counts are nonzero, locate the accesses before judging their
-cost. A spill inside the main loop can repeat thousands of times.</p>
-<p>In the first excerpt from
-<code>labs/ch03_evidence/ch03_vec_add_cute_b300.log</code>, some setup
-instructions have been left out of the 65-line dump. In particular,
-<code>R9</code> changes from the thread index to the array index between
-<code>S2R</code> and <code>ISETP</code>. Find that calculation
-explicitly in the C++ companion at <code>IMAD R9, R9, UR4, R0</code>. In
-both listings, stop at the first <code>LDG.E</code>.</p>
+When spills occur, their location matters. A spill inside the main loop
+can repeat thousands of times.</p>
+<p>The first excerpt from
+<code>labs/ch03_evidence/ch03_vec_add_cute_b300.log</code> omits some
+setup from the 65-line CuTe dump, including the instruction that turns
+the thread index in <code>R9</code> into the array index between
+<code>S2R</code> and <code>ISETP</code>. The C++ listing shows this
+calculation explicitly at <code>IMAD R9, R9, UR4, R0</code>. Both
+excerpts include the address calculation and the first
+<code>LDG.E</code>.</p>
 <div class="code-block">
 <div class="code-title">
 <p>vec_add_kernel SM103 SASS core
@@ -1052,15 +1046,16 @@ alt="For n = 1000, the last warp in CTA 3 starts at index 992. Lane 7 loads elem
 starts at index 992. Lane 7 loads element 999 at byte offset 3996 while
 lanes 8 through 31 exit.</figcaption>
 </figure>
-<p>At <code>ISETP.GE.AND</code>, lane 7 compares 999 with 1,000. Its
-predicate <code>P0</code> is false. Lane 8 compares 1,000 with 1,000 and
-exits. In lane 7, <code>IMAD.WIDE</code> adds
+<p>At <code>ISETP.GE.AND</code>, lane 7 compares 999 with 1,000,
+clearing <code>P0</code>. Lane 8 compares 1,000 with 1,000 and exits. In
+lane 7, <code>IMAD.WIDE</code> adds
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>999</mn><mo>×</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">999\times4</annotation></semantics></math>
-to the base, and <code>LDG.E</code> reads one float. In the CuTe listing
-the two inputs meet in <code>FADD R9, R2, R5</code>. We can now account
-for the source assignment all the way through <code>STG.E</code>.</p>
-<p><strong>How did the assembler fit the values into 12
-registers?</strong> Trace two names in the C++ listing.</p>
+to the base and <code>LDG.E</code> reads one float. In the CuTe listing,
+<code>FADD R9, R2, R5</code> adds the two inputs and <code>STG.E</code>
+stores the result.</p>
+<p><strong>Register reuse.</strong> Two examples in the C++ listing
+illustrate why the virtual register count in PTX can differ from the
+physical count of 12.</p>
 <ul>
 <li><code>UR4</code> is uniform across a warp. <code>S2UR</code> first
 puts the block index there. Once <code>IMAD</code> has used it,
@@ -1073,9 +1068,8 @@ kernel parameters and block dimensions.</li>
 overwrite <code>R2</code>. The two virtual names in PTX no longer need
 separate physical slots.</li>
 </ul>
-<p>Use the following table when the next kernel has more than a load and
-an add. The exact spellings can change with the target GPU and
-toolchain.</p>
+<p>The same PTX operation can have different SASS spellings depending on
+the target GPU and toolchain.</p>
 <div class="tablewrap" data-widths="23,19,24">
 <table style="width:66%;">
 <colgroup>
@@ -1158,12 +1152,12 @@ participate</a>.</td>
 </tbody>
 </table>
 </div>
-<p>Suppose you rewrote the copy with <code>TiledCopy</code> to move four
-floats per lane. Look for <code>ld.global.v4</code> in PTX and
-<code>LDG.E.128</code> in SASS. If both appear but the time barely
-changes, count the bytes. The vectorized SAXPY still moved 48 B per
-lane. Divide measured bytes by elapsed time and compare with the <a
-href="ch01.html#ch01:roofline">bandwidth limit</a>.</p>
+<p>For a <code>TiledCopy</code> that moves four floats per lane,
+<code>ld.global.v4</code> in PTX and <code>LDG.E.128</code> in SASS
+confirm that the vector load survived compilation. The vectorized SAXPY
+still moves 48 B per lane. If the time barely changes, dividing the
+measured bytes by elapsed time shows how close the kernel already is to
+the <a href="ch01.html#ch01:roofline">bandwidth limit</a>.</p>
 <div class="callout callout-info">
 <div class="callout-title">
 <p><strong>Inspecting PTX/SASS locally vs. Godbolt</strong></p>
@@ -1180,24 +1174,23 @@ instruction count may change even though each active thread still moves
 <p><strong>Worked example: What changes between 64 and 65
 registers?</strong></p>
 </div>
-<p>Imagine two GEMM builds for B300 with 256 threads per CTA. One
-reports 64 registers per thread, the other 65. Four CTAs of the first
-kernel use
+<p>With 256 threads per CTA and 64 registers per thread, four GEMM
+blocks use
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><mn>256</mn><mo>×</mo><mn>64</mn><mo>=</mo><mn>65</mn><mo>,</mo><mn>536</mn></mrow><annotation encoding="application/x-tex">4\times256\times64=65{,}536</annotation></semantics></math>
-registers. That fills the entire SM. Even one extra register per thread
-puts the fourth CTA out of reach.</p>
-<p>How much does the second kernel actually reserve? The SM allocates
-registers in groups of 256 per warp. At 32 lanes per warp each group
-buys eight registers per lane. Round up to a multiple of eight, so the
-request for 65 becomes 72. One CTA now takes
+registers, the entire register file of a B300 SM. A second build that
+uses 65 registers per thread loses the fourth block.</p>
+<p>The SM allocates registers in groups of 256 per warp, equivalent to
+eight per thread. Rounding 65 up to the next multiple of eight gives 72.
+Each CTA reserves
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mo>×</mo><mn>72</mn><mo>=</mo><mn>18</mn><mo>,</mo><mn>432</mn></mrow><annotation encoding="application/x-tex">256\times72=18{,}432</annotation></semantics></math>
-registers. Three fit. Four would need 73,728.</p>
-<p>There’s also a thread limit. A B300 SM has 64 warp slots, or 2,048
-threads. Each block here uses eight warps. For a rounded count
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>R</mi><mtext mathvariant="normal">alloc</mtext></msub><annotation encoding="application/x-tex">R_{\text{alloc}}</annotation></semantics></math>,
-at most
+registers, so three fit. Four would need 73,728.</p>
+<p>A B300 SM also has a limit of 64 warps, or 2,048 threads. At eight
+warps per block, the thread limit alone allows eight CTAs. Combining the
+two limits for a rounded count
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>R</mi><mtext mathvariant="normal">alloc</mtext></msub><annotation encoding="application/x-tex">R_{\text{alloc}}</annotation></semantics></math>
+gives at most
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>min</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mn>8</mn><mo>,</mo><mo stretchy="false" form="prefix">⌊</mo><mn>65</mn><mo>,</mo><mn>536</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mn>256</mn><mo>⋅</mo><msub><mi>R</mi><mtext mathvariant="normal">alloc</mtext></msub><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">⌋</mo><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\min(8,\lfloor65{,}536/(256\cdot R_{\text{alloc}})\rfloor)</annotation></semantics></math>
-CTAs fit before other resource limits.</p>
+CTAs, assuming no other resource limits residency.</p>
 <ul>
 <li><code>vec_add</code> uses 12 registers per thread. Rounding to 16
 gives 4,096 registers per CTA. Registers could support 16 CTAs, but
@@ -1205,49 +1198,46 @@ eight fill all 2,048 thread slots (<strong>100%</strong>).</li>
 <li>At 64 registers, four GEMM blocks occupy 1,024 slots
 (<strong>50%</strong>).</li>
 <li>At 65 registers, three blocks occupy 768 slots
-(<strong>37.5%</strong>). The allocation granularity also means that
-reducing 72 to 65 won’t recover the fourth block. You have to get back
-to 64.</li>
+(<strong>37.5%</strong>). Reducing register use from 72 to 65 leaves the
+allocation unchanged. The fourth block fits again at 64.</li>
 </ul>
 </div>
 </section>
 <section id="ch03:inline-ptx" class="level2">
 <h2>4. When to use inline PTX</h2>
-<p>Suppose we want to copy four floats to shared memory and start
-working on another tile before the copy finishes. We’ll use
-<code>cp.async</code>. In CuTe Python start with <a
-href="ch07.html#ch04:step8"><code>cpasync.CopyG2SOp</code></a>. For a bulk tensor
-transfer there’s <a
-href="ch08.html#ch07:tma"><code>CopyBulkTensorTileG2SOp</code></a>. To commit and
-wait for the copies, <code>cutlass.cute.arch</code> provides
+<p>A thread can start a <code>cp.async</code> copy of four floats into
+shared memory and work on another tile while the copy runs. CuTe Python
+exposes this copy through <a
+href="ch07.html#ch04:step8"><code>cpasync.CopyG2SOp</code></a> and bulk tensor
+transfers through <a
+href="ch08.html#ch07:tma"><code>CopyBulkTensorTileG2SOp</code></a>. For
+individual instructions, <code>cutlass.cute.arch</code> provides
 <code>cp_async_commit_group</code>, <code>cp_async_wait_group</code>,
 <code>mbarrier_*</code>, <code>fence_view_async_shared</code> and <a
 href="ch08.html#ch07:mbarrier"><code>elect_one</code></a>.</p>
-<p>Sometimes you need a particular instruction spelling for a C++
-extension or a microbenchmark. The register names in a dump, say
-<code>%rd3</code>, belong to that build. How do we give the same
-instruction a pointer from our own program? In a GCC-style
-<code>asm</code> statement we leave numbered slots in the PTX and tell
-the compiler what to put in them.</p>
+<p>A C++ extension or microbenchmark may require a particular PTX
+instruction that C++ cannot express directly. A register name such as
+<code>%rd3</code> in a dump belongs to that build. GCC-style
+<code>asm</code> statements use numbered operands in its place, letting
+the compiler supply the registers for the current build.</p>
 <div class="formula">
 <p><code>asm volatile("PTX template %0, %1, %2;" : "=r"(output) : "r"(input1), "l"(pointer) : "memory");</code></p>
 </div>
-<p>In this template <code>%0</code> gets the output. The <code>=</code>
-says the instruction writes it and <code>r</code> asks for a 32-bit
-integer register. The first input, <code>%1</code>, is another 32-bit
-integer. The pointer in <code>%2</code> needs a 64-bit register, hence
-<code>"l"</code>. Other common choices are <code>"h"</code> for a 16-bit
-integer, <code>"f"</code> for FP32 and <code>"n"</code> for an integer
-known at compile time. Change <code>=</code> to <code>+</code> if the
-instruction also needs the old output.</p>
-<p>Read <code>cp_async_16B</code> below first. Its destination is in
-shared memory, so we need a 32-bit <strong>address</strong> as an input
-and no register output. Follow how the operand numbers shift. CUDA C++
-lets us see the address conversion and the <code>"memory"</code> clobber
-directly. In <code>nvidia-cutlass-dsl 4.9.0</code>,
-<code>cute.arch.inline_ptx</code> rewrites <code>%</code> to
-<code>$</code>, which can break special names such as
-<code>%laneid</code>.</p>
+<p>In this template <code>"=r"</code> means the instruction writes a
+32-bit integer result to <code>%0</code>. The first input,
+<code>%1</code>, uses the same register class (<code>"r"</code>), and
+the global pointer in <code>%2</code> needs a 64-bit register
+(<code>"l"</code>). Other common constraints include <code>"h"</code>
+for a 16-bit integer, <code>"f"</code> for FP32 and <code>"n"</code> for
+an integer constant known at compile time. Replace <code>=</code> with
+<code>+</code> when the instruction also reads the old output value.</p>
+<p>In <code>cp_async_16B</code> the destination is shared memory, so the
+instruction takes a 32-bit <strong>address</strong> as its first input
+and has no register output. CUDA C++ makes the shared-pointer conversion
+and the <code>"memory"</code> clobber explicit. In
+<code>nvidia-cutlass-dsl 4.9.0</code>, <code>cute.arch.inline_ptx</code>
+rewrites <code>%</code> to <code>$</code>, which can break special
+register names such as <code>%laneid</code>.</p>
 <div class="code-block">
 <div class="code-title">
 <p>inline_ptx_basics.cu · CUTLASS spelling · runs on Hopper and
@@ -1292,9 +1282,9 @@ class="sourceCode cpp"><code class="sourceCode cpp"><span id="cb136-1"><a href="
 <span id="cb136-36"><a href="#cb136-36" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> pred<span class="op">;</span></span>
 <span id="cb136-37"><a href="#cb136-37" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
 </div>
-<p>Imagine copying the four floats that start at byte 32 of a global
-array into the shared tile at byte 64. Here is how the compiler fills
-the template.</p>
+<p>For a copy of four floats from byte 32 of a global array to byte 64
+of the shared tile, the compiler binds the three operands as
+follows.</p>
 <pre class="text"><code>slot  constraint   cp_async_16B
 %0       &quot;r&quot;       shared offset 64, after smem_u32
 %1       &quot;l&quot;       global base + 32 bytes
@@ -1303,32 +1293,32 @@ the template.</p>
 <code>ld_nc_f32</code> the result <code>"=f"(v)</code> takes that slot
 instead. The pointer moves to <code>%1</code> and a possible result is
 <code>ld.global.nc.f32 %f7, [%rd3];</code>.</p>
-<p>In <code>elect_one_sync</code> all 32 lanes participate. Only the
-elected lane writes 1. The others keep the zero they started with, so
-<code>"+r"(pred)</code> describes one operand that is both read and
-written. Count it once. Keep the separators in
-<code>asm volatile("template" : outputs : inputs : clobbers);</code>
-even when a field is empty. The forms <code>::</code> and
-<code>:::</code> leave out outputs, or both outputs and inputs,
+<p>In <code>elect_one_sync</code> all 32 lanes participate. The elected
+lane writes 1 and the others keep their initial zero. The constraint
+<code>"+r"(pred)</code> counts as one operand even though the
+instruction both reads and writes it. In
+<code>asm volatile("template" : outputs : inputs : clobbers);</code>,
+empty fields retain their separators. The forms <code>::</code> and
+<code>:::</code> omit outputs, or both outputs and inputs,
 respectively.</p>
 <section id="ch03:volatile-and-the-memory-clobber-why-" class="level3">
 <h3>4.1 volatile and the “memory” clobber: why you need both</h3>
-<p>Suppose we write <code>tile[7] = x</code> in C++ and then issue a PTX
-fence before the copy engine reads the tile. The fence has no result
-register, and its assembly text never names <code>tile[7]</code>. How
-does the compiler know to keep the fence and leave the store before
-it?</p>
-<p><code>volatile</code> tells the compiler to preserve the side effect
-even if nobody reads a result. The <code>"memory"</code> clobber tells
-it that the assembly may touch memory beyond the operand list. A
-read-only <code>ld.global.nc</code> can omit this clobber when the data
-stays unchanged throughout the kernel.</p>
-<p>Those two constraints govern the compiler. We still need a hardware
-instruction, the <a href="#ch03:proxy">proxy fence</a>, to order the
-accesses.</p>
-<div class="callout callout-info">
+<p>A C++ store such as <code>tile[7] = x</code> must precede the PTX
+fence that makes the data visible to the copy engine. The fence has no
+result register and its assembly text never names <code>tile[7]</code>.
+How does the compiler know to preserve both the fence and the order of
+the two operations?</p>
+<p><code>volatile</code> tells the compiler to preserve a side-effecting
+assembly statement even when its outputs are unused. The
+<code>"memory"</code> clobber tells it that the assembly may access
+memory beyond the listed operands. A read-only <code>ld.global.nc</code>
+can omit this clobber when the data stays unchanged throughout the
+kernel.</p>
+<p>These are compiler constraints. The <a href="#ch03:proxy">proxy
+fence</a> itself orders the hardware accesses.</p>
+<div class="callout callout-warn">
 <div class="callout-title">
-<p><strong>Three checks before you assemble</strong></p>
+<p><strong>Common inline assembly errors</strong></p>
 </div>
 <ul>
 <li><strong>Pointer width.</strong> Convert a generic shared pointer
@@ -1343,12 +1333,10 @@ unreliable here.</li>
 introduces an operand reference.</li>
 </ul>
 </div>
-<p>Compare three wrappers for code that hands work to the copy
-engine.</p>
+<p>The distinction matters for both fences and copy groups.</p>
 <ul>
 <li><code>asm volatile("fence.proxy.async.shared::cta;" ::: "memory");</code>
-preserves the fence and keeps the earlier C++ stores on its input
-side.</li>
+preserves the fence and keeps earlier C++ stores before it.</li>
 <li><code>asm volatile("fence.proxy.async.shared::cta;");</code> can
 leave the fence in the dump while a store moves past it. The engine
 could read the old value.</li>
@@ -1361,11 +1349,11 @@ moved commit would change which copies a later wait covers.</li>
 </section>
 <section id="ch03:ld-nc" class="level2">
 <h2>5. Read-only loads with <code>ld.global.nc</code></h2>
-<p>In the SAXPY exercise we used <code>.nc</code> on <code>x</code>.
-Before copying that choice into a new kernel, draw the regions each
-argument touches. Try <code>step(buf[1:], buf[:-1])</code> with six
-floats. Let <code>gA</code> be the input and <code>gB</code> the
-output.</p>
+<p>The SAXPY kernel uses <code>.nc</code> for <code>x</code> because the
+input stays unchanged. A read-only argument alone gives no such
+guarantee. In <code>step(buf[1:], buf[:-1])</code>, the input
+<code>gA</code> and output <code>gB</code> refer to overlapping slices
+of a six-float buffer.</p>
 <pre class="text"><code>physical index      0    1    2    3    4    5
 thread reading      -    0    1    2    3    4
 thread writing      0    1    2    3    4    -</code></pre>
@@ -1382,9 +1370,9 @@ the 4,096 B FP32 table <code>gW</code> and input <code>gX</code> can use
 reads, so the read-only guarantee fails even without a second
 writer.</p>
 <p>In C++, <code>const __restrict__</code> can help the compiler prove
-the guarantee when the caller honors it. You can also request
-<code>ld.global.nc</code> explicitly. Look for
-<code>LDG.E.CONSTANT</code> in the disassembly.</p>
+the guarantee when the caller honors it. An explicit
+<code>ld.global.nc</code> requests the same path. The corresponding
+instruction in the B300 disassembly is <code>LDG.E.CONSTANT</code>.</p>
 <figure id="c04-alias" class="visual">
 <img src="../figures/c04-alias.png"
 alt="In a six-element example, reading buf[1:] overlaps writing buf[:-1] at indices 1 through 4. Separate names do not imply separate storage." />
@@ -1395,65 +1383,66 @@ imply separate storage.</figcaption>
 </section>
 <section id="ch03:cp-async" class="level2">
 <h2>6. Tracking groups of asynchronous copies</h2>
-<p>Return to the 16 B copy. Lane 7 will supply some data that lane 8
-needs. With a conventional copy, lane 7 loads into registers and stores
-to shared memory. On <code>sm_80</code> and later, <code>cp.async</code>
-sends the data straight from global to shared memory. Lane 7 can issue
-the next copy or do arithmetic while the bytes travel. <a
-href="ch01.html#ch01:latency-hiding">Little’s law</a> relates the amount of data
-in flight to the bandwidth we can sustain.</p>
-<p>Look at <code>cp.async.cg.shared.global.L2::128B</code> in the
-wrapper. The final <code>128B</code> is an L2 prefetch hint. The
-immediate operand 16 determines how many bytes we put in shared memory.
-In <a href="ch07.html#ch04:step8"><code>CopyG2SOp</code></a>, <code>.cg</code>
-copies 16 B and bypasses L1. The <code>.ca</code> variant
+<p>Lane 7 copies 16 B into shared memory for lane 8. A conventional copy
+loads the data into registers and stores it to shared memory. On
+<code>sm_80</code> and later, <code>cp.async</code> copies directly from
+global to shared memory. Lane 7 can issue another copy or do independent
+arithmetic while it waits. <a href="ch01.html#ch01:latency-hiding">Little’s
+law</a> relates the amount of data in flight to the bandwidth the kernel
+can sustain.</p>
+<p><a href="ch07.html#ch04:step8"><code>CopyG2SOp</code></a> exposes two cache
+policies. In the wrapper above,
+<code>cp.async.cg.shared.global.L2::128B</code> bypasses L1. The
+<code>128B</code> suffix is an L2 prefetch hint. The immediate operand
+16 specifies the 16 B copy size required by <code>.cg</code>. The
+<code>.ca</code> variant
 (<code>cp.async.ca.shared.global.L2::128B</code>) can use L1 and L2 and
 accepts 4, 8 or 16 B.</p>
-<p><strong>Filling the end of a row.</strong> Suppose our destination is
-always 16 B, but only three BF16 values remain. We want six bytes from
-memory and ten bytes of zeros. Specify the number of valid source bytes
-with <code>src_size</code>. The destination width stays fixed.</p>
+<p><strong>Filling the end of a row.</strong> When only three BF16
+values remain, a 16 B copy with <code>src_size = 6</code> reads six
+valid bytes and fills the remaining ten with zeros in shared memory. The
+destination width stays fixed.</p>
 <pre class="text"><code>valid source    src_size    copied    zero-filled
 8 BF16                16      16 B            0 B
 3 BF16                 6       6 B           10 B
 1 FP32                 4       4 B           12 B
 none                   0       0 B           16 B</code></pre>
-<p>All four rows assume 16 B-aligned addresses. Even
-<code>src_size = 0</code> needs a suitably aligned source operand. <a
-href="#ch03:p05">Try it on a misaligned row</a>.</p>
-<p><strong>Letting lane 8 read.</strong> A copy instruction by itself
-only starts work. Each thread calls
-<code>cute.arch.cp_async_commit_group()</code> to put its outstanding
-uncommitted copies into a group. Then
-<code>cute.arch.cp_async_wait_group(0)</code> waits for <strong>that
-thread’s</strong> committed groups. If lane 8 waits, it has learned
-nothing about lane 7. Have each lane wait for its own work, then meet at
-<code>cute.arch.sync_threads()</code> (<code>bar.sync</code>) before
-exchanging data.</p>
-<p>Waiting for everything is wasteful if we’re ready to compute on tile
-0 and have already requested tiles 1 and 2. We can leave those two in
-flight.</p>
+<p>All four cases require 16 B-aligned addresses. Even
+<code>src_size = 0</code> needs a suitably aligned source operand, as
+the <a href="#ch03:p05">misaligned row example</a> illustrates.</p>
+<p><strong>When lane 8 can read.</strong> Each thread calls
+<code>cute.arch.cp_async_commit_group()</code> to group its previously
+uncommitted copies. Then <code>cute.arch.cp_async_wait_group(0)</code>
+waits for all of <strong>that thread’s</strong> committed groups. Lane
+8’s wait says nothing about lane 7’s copies. Each lane waits for its own
+work, then the block synchronizes with
+<code>cute.arch.sync_threads()</code> (<code>bar.sync</code>) before any
+lane reads another’s data.</p>
+<p>A thread computing on tile 0 can leave copies for tiles 1 and 2 in
+flight. The argument to <code>wait_group</code> controls how many groups
+may remain unfinished.</p>
 <section id="ch03:do-the-group-arithmetic-by-hand" class="level3">
-<h3>6.1 Do the group arithmetic by hand</h3>
-<p>Give each of three shared-memory slots one tile. In the prologue each
-thread commits its share of tiles 0 and 1 in separate groups. Before
-computing on tile 0, it commits tile 2. At this point two groups are
-younger than the one we need.</p>
+<h3>6.1 Counting completed groups</h3>
+<p>In a three-slot ring, each shared-memory slot holds one tile. During
+the prologue each thread commits its share of tiles 0 and 1 in separate
+groups. It commits tile 2 before computing on tile 0. Only the oldest
+group needs to finish before the computation begins.</p>
 <pre class="text"><code>oldest                         newest
 tile 0          tile 1         tile 2
 must finish  |  may still be in flight
              ^ wait_group 2</code></pre>
 <p>The 2 in <code>wait_group 2</code> counts how many
-<strong>recent</strong> groups may remain unfinished. It does not name a
-group. After three commits, at least the first group must be complete.
-After four commits, at least the first two must be complete.</p>
-<p>At iteration
+<strong>recent</strong> groups may remain unfinished. The groups
+themselves are numbered from zero. After three commits the wait
+guarantees completion of at least the first group, and after four
+commits at least the first two.</p>
+<p>Iteration
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math>
-we commit tile
+commits tile
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>+</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">k+2</annotation></semantics></math>
-before the wait. Tiles keep their numbers, but physical slots wrap every
-three tiles. Before writing tile 3 into slot 0, ensure all threads have
-finished reading tile 0.</p>
+before the wait. The tile numbers increase throughout the loop, but the
+physical slots wrap every three tiles. All threads must finish reading
+tile 0 before any thread writes tile 3 into slot 0.</p>
 <div class="tablewrap" data-widths="21,0,29,0">
 <table style="width:83%;">
 <colgroup>
@@ -1521,19 +1510,19 @@ That gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">k+1</annotation></semantics></math>
 complete groups, just enough to include tile
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math>.</p>
-<p>To choose
+<p>The largest safe
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>N</mi><annotation encoding="application/x-tex">N</annotation></semantics></math>
-in another loop, pause <strong>at the wait</strong> and count the groups
-younger than the tile you need. For this
+is the number of groups <strong>younger than the one needed</strong> at
+the wait. In this
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>S</mi><annotation encoding="application/x-tex">S</annotation></semantics></math>-stage
-pattern we commit first, so
+pattern the wait follows the new commit, so
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mi>S</mi><mo>−</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">N=S-1</annotation></semantics></math>.
 That gives two for three stages and one for the two-stage loop in
-<code>labs/ch03_ptx_inline_fence.cu</code>. If we wait before the
-commit, we see one fewer group, so
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mi>S</mi><mo>−</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">N=S-2</annotation></semantics></math>.
-The <a href="#ch03:p04">four-stage drill</a> and <a
-href="#ch03:lab">calculator</a> let you try both orders.</p>
+<code>labs/ch03_ptx_inline_fence.cu</code>. Waiting before the commit
+leaves one fewer group, so
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><mi>S</mi><mo>−</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">N=S-2</annotation></semantics></math>,
+or two for the <a href="#ch03:p04">four-stage drill</a>. The <a
+href="#ch03:lab">calculator</a> supports both orders.</p>
 <figure>
 <img src="../web/ch03-cp-async.gif"
 alt="A 3-stage cp.async pipeline with wait_group 2 after the commit: after the commit of iteration k there are k + 3 groups, so k + 1 are done and stage k can be consumed." />
@@ -1551,15 +1540,15 @@ can be consumed.</figcaption>
 </figure>
 <div class="callout callout-info">
 <div class="callout-title">
-<p><strong>The last tile has no younger neighbors</strong></p>
+<p><strong>Empty groups at the end of the loop</strong></p>
 </div>
 <p>After eight real commits, <code>wait_group 2</code> guarantees six
-complete groups, through tile 5. Run the same wait again and the
-guarantee still stops at tile 5. How can we keep the same wait
-instruction and finish tiles 6 and 7?</p>
-<p>Commit once with no new copies. The empty group counts as the ninth
-commit, so now seven groups must be done. A second empty commit brings
-us to ten, enough for all eight real groups (Quick Drill <a
+complete groups, through tile 5. Repeating the wait gives the same
+guarantee. How can the loop keep the same wait instruction and still
+finish tiles 6 and 7?</p>
+<p>A commit with no new copies counts as the ninth group, so the next
+wait guarantees seven complete groups. A second empty commit brings the
+count to ten, enough for all eight real groups (Quick Drill <a
 href="#ch03:p04">3</a>(c)). See
 <code>labs/ch03_vec_add_cute_b300.py</code> and
 <code>labs/ch03_ptx_inline_fence.cu</code>. Each thread still has to
@@ -1578,10 +1567,11 @@ ready after wait_group 2.</figcaption>
 <p><strong>Quick Drill 3 · ★★★</strong> Fix a 4-stage cp.async
 pipeline</p>
 </div>
-<p>A GEMM kernel feeds eight tiles through four shared-memory slots. The
-last two results are sometimes wrong. The prologue commits tiles 0, 1
-and 2. Trace the first trip through the loop. Can you even rely on tile
-0?</p>
+<p>A GEMM kernel copies eight tiles through four shared-memory slots.
+The prologue commits one group for each of tiles 0, 1 and 2. Each
+iteration then waits, synchronizes the block, issues another tile if one
+remains and computes on the current tile. The last two results are
+sometimes wrong. Could the first result be wrong too?</p>
 <div class="code-block">
 <div class="code-title">
 <p>pipeline4.py · CuTe Python loop under review</p>
@@ -1610,20 +1600,19 @@ correct? What overlap would it cost?</p></li>
 <li><p>(e) Write the fixed loop.</p></li>
 </ul>
 <details class="solution"><summary>Solution</summary>
-<p><strong>(a)</strong> Stop at the first wait, before
-<code>issue_tile(3)</code>. Groups 1 and 2 are younger than tile 0. We
-can leave both in flight. To check later iterations, assume one commit
-per iteration, including empty ones at the end. There are
+<p><strong>(a)</strong> At the first wait, before
+<code>issue_tile(3)</code>, groups 1 and 2 are younger than tile 0. Both
+can remain in flight. With one commit per iteration, including empty
+commits at the end, there are
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mo>+</mo><mi>k</mi></mrow><annotation encoding="application/x-tex">3+k</annotation></semantics></math>
 commits by the wait in iteration
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math>.
-The oldest
+The first
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>+</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">k+1</annotation></semantics></math>
-groups must be done for us to use tile
+groups must have finished before the block can compute on tile
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math>.</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mo>+</mo><mi>k</mi><mo>−</mo><mi>N</mi><mo>≥</mo><mi>k</mi><mo>+</mo><mn>1</mn><mspace width="1.0em"></mspace><mo>⇒</mo><mspace width="1.0em"></mspace><mi>N</mi><mo>≤</mo><mn>2</mn><mi>.</mi></mrow><annotation encoding="application/x-tex">3+k-N\ge k+1 \quad\Longrightarrow\quad N\le 2.</annotation></semantics></math></p>
-<p>The largest safe wait distance is <strong>2</strong>. Here is the
-trace for the corrected loop.</p>
+<p>The largest safe wait distance is <strong>2</strong>.</p>
 <div class="tablewrap" data-widths="34,0,0,0,0,0,0,0,0">
 <table>
 <colgroup>
@@ -1707,12 +1696,12 @@ the wait sees one fewer group. That changes the safe distance from
 return with all three copies still in flight. The bug can affect tile 0
 even if the first visible error occurs near the end.</p>
 <p><strong>(c)</strong> The first failure with <code>N = 2</code> is
-<strong>iteration 6</strong>. We issued tile 7 at
+<strong>iteration 6</strong>. The loop issues tile 7 at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>=</mo><mn>4</mn></mrow><annotation encoding="application/x-tex">k=4</annotation></semantics></math>.
-Without empty commits the counter sticks at eight, so we can still use
-tile 5. Tile 6 needs seven completed groups and tile 7 needs eight. A
-longer pause may hide the bug but repeating the wait gives the same
-guarantee.</p>
+If commits stop there, the count stays at eight. The wait guarantees six
+completed groups, enough for tile 5. Tile 6 needs seven groups and tile
+7 needs eight. A longer pause may hide the bug, but repeating the wait
+gives the same guarantee.</p>
 <p><strong>(d)</strong> <code>wait_group(0)</code> is safe but drains
 all previously committed work before each computation. Only the new
 issue after the wait can overlap the current computation.</p>
@@ -1752,48 +1741,47 @@ both launches.</p>
 </section>
 <section id="ch03:mbarrier" class="level2">
 <h2>7. How <code>mbarrier</code> tracks arrivals and bytes</h2>
-<p>Let one thread issue both copies for a GEMM step. Tile A and tile B
-each occupy 16,384 B in shared memory. Thread 0 launches them, then
-joins its neighbors at <code>cute.arch.sync_threads()</code>. Every
-thread has arrived. Tile B may still be in flight.</p>
-<p>To tell the two events apart, put an eight-byte object called an
-<strong>mbarrier</strong> at an eight-byte-aligned address in shared
-memory. It tracks two things we’re waiting for.</p>
+<p>For one GEMM step, thread 0 issues two bulk copies. Tiles A and B
+each occupy 16,384 B in shared memory. All threads can reach
+<code>cute.arch.sync_threads()</code> while tile B is still in flight.
+What tells them when both tiles are ready?</p>
+<p>An <strong>mbarrier</strong> in shared memory keeps two counts. It
+occupies eight bytes and requires eight-byte alignment.</p>
 <ul>
-<li><strong>Arrivals.</strong> We expect one producer to register the
-transfers. We can have hundreds of readers and still expect just one
-arrival.</li>
-<li><strong>Bytes.</strong> Together the two tiles will deliver
+<li><strong>Arrivals.</strong> Only one producer registers the
+transfers, so the barrier expects one arrival even if hundreds of
+threads read the tiles.</li>
+<li><strong>Bytes.</strong> The two copies deliver
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>×</mo><mn>16</mn><mo>,</mo><mn>384</mn><mo>=</mo><mn>32</mn><mo>,</mo><mn>768</mn></mrow><annotation encoding="application/x-tex">2\times16{,}384=32{,}768</annotation></semantics></math>
-B. The outstanding balance is the <code>tx-count</code>.</li>
+B. The <code>tx-count</code> records how many bytes are still due.</li>
 </ul>
-<p>On the first use, we’re waiting for phase 0 to finish. As soon as
-<strong>both</strong> counts reach zero, the phase ends, the parity bit
-flips and the arrival count resets. Here is the bulk-copy sequence. The
-B300 example in <code>labs/ch03_vec_add_cute_b300.py</code> shows the
-CuTe initialization and wait operations.</p>
+<p>The first phase has parity 0. When <strong>both</strong> counts reach
+zero, the phase ends, the parity bit flips and the arrival count resets.
+The B300 example in <code>labs/ch03_vec_add_cute_b300.py</code> uses the
+following CuTe initialization and wait operations.</p>
 <ol type="1">
 <li>Thread 0 calls <code>cute.arch.mbarrier_init(mbar, count)</code>
 with <code>count = 1</code>
-(<code>mbarrier.init.shared::cta.b64</code>). Publish the new barrier
-with <code>cute.arch.mbarrier_init_fence()</code>
-(<code>fence.mbarrier_init.release.cluster</code>), then have the block
-call <code>cute.arch.sync_threads()</code>.</li>
+(<code>mbarrier.init.shared::cta.b64</code>). It publishes the
+initialization with <code>cute.arch.mbarrier_init_fence()</code>
+(<code>fence.mbarrier_init.release.cluster</code>). The block then calls
+<code>cute.arch.sync_threads()</code>.</li>
 <li>The producer calls
-<code>cute.arch.mbarrier_arrive_and_expect_tx(mbar, bytes)</code>. One
-instruction, <code>mbarrier.arrive.expect_tx.shared::cta.b64</code>,
-records the producer arrival and adds the expected bytes together. If we
-arrived first with no byte count, both counters could hit zero too
-soon.</li>
-<li>Pass the same barrier address to both <code>cp.async.bulk</code> or
-TMA loads. The copy engine subtracts delivered bytes through
-<code>complete_tx</code>.</li>
+<code>cute.arch.mbarrier_arrive_and_expect_tx(mbar, bytes)</code>. A
+single instruction,
+<code>mbarrier.arrive.expect_tx.shared::cta.b64</code>, records the
+arrival and the expected bytes together. Recording the arrival first in
+a separate instruction could let both counts reach zero too soon.</li>
+<li>The producer passes the same barrier address to both
+<code>cp.async.bulk</code> or TMA loads. As data reaches shared memory,
+the copy engine uses <code>complete_tx</code> to subtract the delivered
+bytes.</li>
 <li>Consumers call <code>cute.arch.mbarrier_wait(mbar, parity)</code>.
-On SM103, look for <code>mbarrier.try_wait.parity.shared.b64</code> with
+On SM103 this uses <code>mbarrier.try_wait.parity.shared.b64</code> with
 a 10,000,000 ns <code>NANOSLEEP.SYNCS</code> hint.</li>
 </ol>
-<p>Watch what happens when A arrives first. For this trace we count each
-tile as a single completion.</p>
+<p>In this example A arrives first, and each tile accounts for one
+completion.</p>
 <div class="tablewrap" data-widths="0,0,34,0">
 <table style="width:94%;">
 <colgroup>
@@ -1841,18 +1829,17 @@ B</td>
 </tbody>
 </table>
 </div>
-<p><strong>What if we register only A?</strong> The first completion
-could then bring the balance to zero and release the readers before B
-arrives. An underestimate can also hang a kernel. If the last
-subtraction skips past zero, neither the readers nor the producer may be
-able to advance. Registering too many bytes leaves an unpaid
-balance.</p>
-<p>A TMA load at a matrix boundary still fills its entire shared-memory
-box. Zeros count toward delivery just like values read from the matrix.
-In <code>labs/ch03_expect_tx_bounded_b300.cu</code> we delivered 32,768
-B but registered 29,696 B. The B300 test hit its limit of one million
-polls. With the full 32,768 B registered, the first poll succeeded in
-that run.</p>
+<p><strong>What if the producer registers only A’s bytes?</strong> The
+first completion could release the readers before B arrives. An
+underestimate can also hang the kernel if the last subtraction skips
+past zero. Registering too many bytes leaves the readers waiting for
+data that will never arrive.</p>
+<p>A TMA load writes the entire destination box, including zeros for
+out-of-bounds coordinates. In
+<code>labs/ch03_expect_tx_bounded_b300.cu</code> the copy delivered
+32,768 B. Registering 29,696 B led to a timeout after one million polls
+on B300. With the full 32,768 B registered, the wait succeeded on the
+first poll in that run.</p>
 <figure>
 <img src="../web/ch03-mbarrier.gif"
 alt="Both tiles share a barrier. If only A’s bytes are registered and completions arrive a tile at a time, A alone can release the consumer while B is still in flight." />
@@ -1860,16 +1847,16 @@ alt="Both tiles share a barrier. If only A’s bytes are registered and completi
 bytes are registered and completions arrive a tile at a time, A alone
 can release the consumer while B is still in flight.</figcaption>
 </figure>
-<p>Now use the <strong>same barrier</strong> again. Its parity is 1. A
-wait that still tests for the end of phase 0 can succeed immediately,
-before the second pair of tiles arrives. Keep a separate sequence of
-expected parities for each barrier, 0, 1, 0, 1. <a
-href="ch08.html#ch07:ring">Chapter 8</a> applies that rule independently to each
+<p>On the second use of the <strong>same barrier</strong>, the parity is
+1. A wait that still tests for the end of phase 0 can succeed
+immediately, before the second pair of tiles arrives. Each barrier has
+its own sequence of expected parities, 0, 1, 0, 1. <a
+href="ch08.html#ch07:ring">Chapter 8</a> applies this rule independently to each
 slot of a pipeline.</p>
-<p>For a complete round trip, use just one tile of 1,024 floats. Find
-both occurrences of 4,096 on the load path. One declares the expected
-bytes and the other requests the copy. Then follow <code>tile[77]</code>
-through the update and back out to global memory.</p>
+<p>The following kernel copies one tile of 1,024 floats into shared
+memory, updates it and copies it back to global memory. The load path
+specifies 4,096 twice, once for the expected byte count and once for the
+copy size.</p>
 <div class="code-block">
 <div class="code-title">
 <p>mbarrier_tma_pattern.cu · CUTLASS spelling · runs on Hopper and
@@ -1918,15 +1905,12 @@ class="sourceCode cpp"><code class="sourceCode cpp"><span id="cb143-1"><a href="
 <span id="cb143-40"><a href="#cb143-40" aria-hidden="true" tabindex="-1"></a>    <span class="kw">asm</span> <span class="at">volatile</span><span class="op">(</span><span class="st">&quot;cp.async.bulk.wait_group.read 0;&quot;</span> <span class="op">:::</span> <span class="st">&quot;memory&quot;</span><span class="op">);</span>       <span class="co">// until the SMEM read is done (prevents WAR)</span></span>
 <span id="cb143-41"><a href="#cb143-41" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
 </div>
-<p>With 256 threads, thread 77 updates positions 77, 333, 589 and 845.
-It can start after its wait for phase 0 succeeds. Thread 0 launches the
-outgoing copy, so it needs a way to tell when thread 77 and all the
-other writers have finished. That’s why the example puts
-<strong>two</strong> operations between the loop and the
-<code>if</code>. We’ll trace them next. The last
-<code>wait_group.read 0</code> tells thread 0 when the engine is done
-reading the shared tile. Before other threads reuse it they must
-synchronize with thread 0.</p>
+<p>With 256 threads, thread 77 updates positions 77, 333, 589 and 845
+after its wait for phase 0 succeeds. Each writer fences its own stores
+and the block synchronizes before thread 0 issues the outgoing copy. The
+final <code>wait_group.read 0</code> tells thread 0 when the engine has
+finished reading the shared tile. Other threads must synchronize with
+thread 0 before reusing it.</p>
 <figure id="c04-tma-fill" class="visual">
 <img src="../figures/c04-tma-fill.png"
 alt="At M = 1000, TMA zero-fills 24 rows in the last A box. Counting only valid data underestimates the 32,768 B delivered to the barrier by 3,072 B." />
@@ -1938,11 +1922,11 @@ delivered to the barrier by 3,072 B.</figcaption>
 <div class="practice-title">
 <p><strong>Quick Drill 4 · ★★★★</strong> Fix a TMA hang at M = 1000</p>
 </div>
-<p>A BF16 GEMM runs at M = 1,024 and 2,048 but hangs at 1,000. The code
-review shows only one change. Instead of counting two whole 128×64 TMA
-boxes, the producer now subtracts the invalid rows of A before
-registering the total on a shared barrier. Find the first row for which
-the producer and the engine count different bytes.</p>
+<p>A BF16 GEMM loads two 128×64 tiles per stage through TMA. Both copies
+share one barrier. A change to <code>expect_tx</code> counts only the
+valid rows of the final A tile. The kernel still works at M = 1,024 and
+2,048 but hangs at M = 1,000. At which row do the producer and the copy
+engine first disagree about the byte count?</p>
 <div class="code-block">
 <div class="code-title">
 <p>expect_tx_pr.py · CuTe Python host/kernel logic under review</p>
@@ -1967,9 +1951,10 @@ code.</p></li>
 <li><p>(e) Give the fix, and name ways to find this bug faster.</p></li>
 </ul>
 <details class="solution"><summary>Solution</summary>
-<p>Trace one producer arrival and two tile completions. Group the bytes
-by box to make the arithmetic visible. Hardware can report smaller
-pieces, so this is one possible sequence of intermediate balances.</p>
+<p>A phase completes when both the pending arrival count and the
+expected byte balance reach zero. Here the producer makes one arrival.
+For the trace, group the transaction completions by box. Hardware can
+report smaller pieces, so intermediate balances may differ.</p>
 <p><strong>(a)</strong> Seven full tiles cover rows 0 through 895. Tile
 7 starts at row 896, leaving
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1000</mn><mo>−</mo><mn>896</mn><mo>=</mo><mn>104</mn></mrow><annotation encoding="application/x-tex">1000-896=104</annotation></semantics></math>
@@ -1989,10 +1974,10 @@ B for A and 16,384 B for B. That registers 29,696 B. The shortfall is
 exactly the size of the zero-filled rows,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>24</mn><mo>×</mo><mn>64</mn><mo>×</mo><mn>2</mn><mo>=</mo><mn>3</mn><mo>,</mo><mn>072</mn></mrow><annotation encoding="application/x-tex">24\times64\times2=3{,}072</annotation></semantics></math>
 B.</p>
-<p><strong>(c)</strong> Begin at <code>init(1)</code> with one arrival
-pending and no bytes due. The producer arrives once and registers its
-estimate. For each tile, subtract the <strong>delivered</strong> bytes
-on both sides, then test whether both counts are zero.</p>
+<p><strong>(c)</strong> At <code>init(1)</code> one arrival is pending
+and no bytes are due. The producer arrives once and registers its
+estimate. Both versions subtract the <strong>delivered</strong> bytes
+for each tile. A phase ends only when both counts reach zero.</p>
 <div class="tablewrap">
 <table style="width:100%;">
 <colgroup>
@@ -2080,19 +2065,18 @@ bad phase reports a timeout.</p>
 </section>
 <section id="ch03:proxy" class="level2">
 <h2>8. Visibility between ordinary accesses and asynchronous copies</h2>
-<p>Put 6 in position 77 of the input to the 4 KiB example. The load
-brings 6 into shared memory, thread 77 adds one and thread 0 issues a
-bulk store. We expect <code>gmem_out[77]</code> to hold
-<strong>7</strong>. Which operation gives the copy engine permission to
-read the new value?</p>
+<p>In the 4 KiB example, the load brings 6 into <code>tile[77]</code>.
+Thread 77 adds one and thread 0 issues a bulk store. What makes the new
+value, <strong>7</strong>, visible to the copy engine so it reaches
+<code>gmem_out[77]</code>?</p>
 <p>PTX calls the path an instruction uses to access memory a
 <em>proxy</em>. Thread 77 writes with <code>st.shared</code> through the
 <strong>generic proxy</strong>. The copy engine reads through the
-<strong>async proxy</strong>. Getting all the threads to the same line
-of code solves only half the problem. We need to order those two
-accesses as well.</p>
-<p>Try swapping the fence and block barrier in the <a
-href="#ch03:lab">simulator</a>. Here is one possible schedule. Time
+<strong>async proxy</strong>. A CTA barrier lets thread 0 wait for the
+other writers, but it cannot by itself make their writes visible across
+the two proxies.</p>
+<p>With the block barrier before the fence, the <a
+href="#ch03:lab">simulator</a> allows the following schedule. Time
 advances down the page.</p>
 <div class="code-block">
 <div class="code-title">
@@ -2105,32 +2089,32 @@ arrive at barrier            arrive at barrier
                              issue store   -------&gt;  may still see 6
 fence</code></pre>
 </div>
-<p>Both threads waited at the barrier, but thread 0 only executed
-<strong>its own</strong> fence. The engine could start reading the tile
-while thread 77 was still waiting to run. Now put
+<p>Thread 0 can leave the barrier, execute <strong>its own</strong>
+fence and issue the store before thread 77 executes its fence. The copy
+engine may still read 6. In the correct order, each writer executes
 <code>cute.arch.fence_view_async_shared()</code>
-(<code>fence.proxy.async.shared::cta</code>) immediately after each
-writer’s store, before <code>bar.sync</code>. Thread 0 cannot get past
-the barrier until every writer has executed its fence.</p>
-<p>Trace the whole round trip to see why the incoming and outgoing paths
-use different instructions.</p>
+(<code>fence.proxy.async.shared::cta</code>) after its store and before
+<code>bar.sync</code>. Thread 0 cannot leave the barrier until every
+writer has executed its fence.</p>
+<p>The incoming copy and outgoing copy cross the same two proxies in
+opposite directions.</p>
 <ol type="1">
 <li>Thread 0 registers the expected bytes with
 <code>mbarrier.arrive.expect_tx</code> and issues the load.</li>
 <li>The copy engine writes shared memory and subtracts delivered bytes
 with <code>complete_tx</code>.</li>
-<li>The last arrival or byte completes the phase. Once
-<code>try_wait.parity</code> succeeds, thread 77 can read the 6. The
-successful wait already covers visibility in this direction.</li>
+<li>Once all arrivals and bytes are accounted for, the phase changes. A
+successful <code>try_wait.parity</code> lets thread 77 read the 6
+without an extra proxy fence.</li>
 <li>Thread 77 reads with <code>ld.shared</code> and writes 7 with
 <code>st.shared</code>.</li>
 <li>Each writer executes
 <code>fence.proxy.async.shared::cta</code>.</li>
 <li>All threads meet at <code>bar.sync</code>. Thread 0 issues the
 outgoing bulk store and commits the group.</li>
-<li>Before reusing the source, thread 0 waits with
-<code>cp.async.bulk.wait_group.read 0</code>. Synchronize the block
-again so thread 77 knows it can overwrite the 7.</li>
+<li>Thread 0 waits for the engine to finish reading the source with
+<code>cp.async.bulk.wait_group.read 0</code>. The block synchronizes
+again before thread 77 can overwrite the 7.</li>
 </ol>
 <figure id="c04-proxies" class="visual">
 <img src="../figures/c04-proxies.png"
@@ -2149,18 +2133,19 @@ tile, with directional ordering rules.</figcaption>
 </figure>
 <figure id="ch03-fig04">
 <img src="../web/ch03-fig04.gif"
-alt="Figure 4. The 7-step round-trip across async and generic proxies on a 4,096 B SMEM tile: mbarrier (complete_tx + try_wait.parity) orders async to generic, while fence.proxy.async.shared::cta + bar.sync orders generic to async." />
-<figcaption aria-hidden="true"><strong>Figure 4.</strong> The 7-step
-round-trip across async and generic proxies on a 4,096 B SMEM tile:
-<code>mbarrier</code> (<code>complete_tx</code> +
-<code>try_wait.parity</code>) orders async to generic, while
-<code>fence.proxy.async.shared::cta</code> + <code>bar.sync</code>
-orders generic to async.</figcaption>
+alt="Figure 4. A 4,096 B tile crosses proxies twice in seven steps. The mbarrier (complete_tx and try_wait.parity) orders async writes before generic reads. The proxy fence (fence.proxy.async.shared::cta) and bar.sync order generic writes before the async read." />
+<figcaption aria-hidden="true"><strong>Figure 4.</strong> A 4,096 B tile
+crosses proxies twice in seven steps. The <code>mbarrier</code>
+(<code>complete_tx</code> and <code>try_wait.parity</code>) orders async
+writes before generic reads. The proxy fence
+(<code>fence.proxy.async.shared::cta</code>) and <code>bar.sync</code>
+order generic writes before the async read.</figcaption>
 </figure>
 <p>In the B300 <code>sm_103a</code> <a
-href="#ch03:b300-measured">dump</a>, find the inbound copy
-(<code>UBLKCP.S.G</code>) first. Then locate the consumer’s phase check,
-the writers’ fences and the final wait for the outbound read.</p>
+href="#ch03:b300-measured">dump</a>, the incoming copy
+(<code>UBLKCP.S.G</code>), the consumer’s phase check, the writers’
+fences and the final wait for the outgoing read each have distinct SASS
+instructions.</p>
 <div class="tablewrap" data-widths="30,20,0">
 <table style="width:70%;">
 <colgroup>
@@ -2271,39 +2256,38 @@ path. This chapter only mentions it</td>
 </tbody>
 </table>
 </div>
-<p>Imagine deleting one wait from the example. Lose the phase wait and
-thread 77 might read before the 6 arrives. Lose the final read wait and
-it might overwrite the 7 too soon. In <a href="ch08.html#ch07:ring">Chapter 8</a>
-we’ll use a separate empty barrier to tell producers that a slot is
-free.</p>
+<p>Without the phase wait, thread 77 might read before the 6 arrives.
+Without the final read wait, it might overwrite the 7 too soon. <a
+href="ch08.html#ch07:ring">Chapter 8</a> uses a separate empty barrier to tell
+producers when they can reuse each slot.</p>
 </section>
 </section>
 <section id="ch03:lab" class="level2">
 <h2>9. Interactive lab · PTX, SASS and proxy fences</h2>
 <p><strong>A. Change the byte count.</strong> Load <code>vec_add</code>
-in the inspector. Trace each of the two global loads into SM103 SASS.
-For one active thread, check that you find 19 PTX instructions, 30
-virtual register slots and two predicates. The two reads and one write
-give 12 global bytes per FLOP (0.083 FLOP/B).</p>
+in the inspector and compare the two global loads in PTX and SM103 SASS.
+Each active thread executes 19 PTX instructions, with 30 virtual
+register slots and two predicates. The two reads and one write give 12
+global bytes per FLOP (0.083 FLOP/B).</p>
 <p>Replace both <code>ld.global.f32</code> lines with
 <code>ld.global.v4.f32 {%f0,%f1,%f2,%f3}, [%rd5];</code>. Leave the
 scalar store unchanged. Predict the new count before running the
 inspector. Two loads now bring in 32 B and the store adds 4 B, for
 <strong>36 B</strong>. This edit changes the calculation and can read
 past the array. Use it only in the simulator.</p>
-<p><strong>B. Make one writer late.</strong> Start “Missing fence
-(unsafe)” in the <a href="#ch03:proxy">proxy example</a>. Follow the
-four threads. Insert a fence for just one writer and see which values
-become visible. Clicking <code>+ FENCE all</code> appends a fence
-<em>after</em> <code>BULK_STORE</code>. Move it between
-<code>ST all</code> and <code>BAR</code>. Now compare “Fence but no
-barrier” with “Only T0 writes and issues”. In which case is thread 0
-waiting for anyone else?</p>
+<p><strong>B. Make one writer late.</strong> Run “Missing fence
+(unsafe)” in the <a href="#ch03:proxy">proxy example</a> with four
+threads. Insert a fence for one writer. Which values become visible?
+Clicking <code>+ FENCE all</code> appends the fence <em>after</em>
+<code>BULK_STORE</code>, too late to help. Move it between
+<code>ST all</code> and <code>BAR</code>. Compare “Fence but no barrier”
+with “Only T0 writes and issues”. Why can thread 0 dispense with
+<code>BAR</code> in the second case?</p>
 <p><strong>C. Change one count.</strong> Three commits followed by
-<code>wait_group 2</code> guarantee one completion. Try four commits
-with <code>N = 1</code>. You should now see three. Move <code>N</code>
-back to 2 and compare with <a href="#ch03:quiz">the second quiz
-question</a>. In the <code>expect_tx</code> panel switch two
+<code>wait_group 2</code> guarantee one completion. With four commits
+and <code>N = 1</code>, three groups must finish. Change <code>N</code>
+to 2 and compare with <a href="#ch03:quiz">the second quiz question</a>.
+In the <code>expect_tx</code> panel switch two
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">128\times64</annotation></semantics></math>
 boxes from FP16 to FP8. The element count stays fixed, so the byte count
 halves.</p>
@@ -2318,11 +2302,10 @@ timeline</figcaption>
 <section id="ch03:pitfalls" class="level2">
 <h2>10. Diagnosing instruction and synchronization errors</h2>
 <ul>
-<li><strong>The first wrong value appears only at some timings.</strong>
-Pick one wrong element and trace <a href="#ch03:proxy">each writer</a>
-up to the launch of the store. Even a clean <a
-href="ch05.html#ch11:sanitizer">Racecheck</a> run can miss a missing proxy
-fence.</li>
+<li><strong>A timing change exposes stale data.</strong> For the first
+wrong element, check whether <a href="#ch03:proxy">each writer</a>
+issued its proxy fence before the store launched, even if <a
+href="ch05.html#ch11:sanitizer">Racecheck</a> reports no error.</li>
 <li><strong>The kernel launches but leaves the output
 untouched.</strong> Have thread 0 set a flag inside the guarded body. If
 it stays zero, inspect the images in the <a
@@ -2345,10 +2328,10 @@ tile.</li>
 <h2>11. Self-check</h2>
 <div class="quiz">
 <div class="quiz-q">
-<p><strong>Build a C++ extension with <code>nvcc</code> 13.0 and only
-<code>-arch=sm_80</code>. On B300 the launch succeeds but the flag
-inside <code>#if __CUDA_ARCH__ &gt;= 900</code> stays zero. The TMA path
-produced no output. Which step explains the result?</strong></p>
+<p><strong>A C++ extension built with <code>nvcc</code> 13.0 and only
+<code>-arch=sm_80</code> launches successfully on B300. The flag inside
+<code>#if __CUDA_ARCH__ &gt;= 900</code> stays zero and the TMA path
+produces no output. Which step explains the result?</strong></p>
 </div>
 <div class="quiz-option correct">
 <p>(a) The device compilation pass removed the guarded code.</p>
@@ -2363,7 +2346,8 @@ so that’s all the driver could compile for B300.</p>
 program reached B300.</p>
 </div>
 <div class="quiz-option wrong">
-<p>(c) cudaGetLastError reports success, so the body must have run.</p>
+<p>(c) <code>cudaGetLastError</code> reports success, so the body must
+have run.</p>
 <p><em>Not correct.</em> A successful launch can execute an empty
 kernel. The flag lets us distinguish that case from one that actually
 ran the TMA body.</p>
@@ -2399,9 +2383,8 @@ allowance of two. The oldest two must be complete.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(d) 3 groups</p>
-<p><em>Not correct.</em> To guarantee completion through group 2 you
-would have to leave only group 3 outstanding. That takes
-<code>wait_group 1</code>.</p>
+<p><em>Not correct.</em> With <code>wait_group 1</code>, only group 3
+could remain outstanding, guaranteeing completion through group 2.</p>
 </div>
 </div>
 <div class="quiz">
@@ -2410,22 +2393,24 @@ would have to leave only group 3 outstanding. That takes
 the write and the read of shared memory?</strong></p>
 </div>
 <div class="quiz-option correct">
-<p>(a) Many threads wrote a tile with st.shared, and one thread sends it
-out with a bulk store.</p>
-<p><em>Correct.</em> Each writer must make its generic store visible to
-the async reader. A <code>bar.sync</code> after the fences keeps the
-issuer from getting ahead.</p>
+<p>(a) Many threads write a tile with <code>st.shared</code> and one
+thread sends it out with a bulk store.</p>
+<p><em>Correct.</em> The writers use the generic proxy and the bulk
+store reads through the async proxy. A <code>bar.sync</code> after the
+fences ensures that every writer has fenced its stores before the issuer
+starts the copy.</p>
 </div>
 <div class="quiz-option wrong">
-<p>(b) A TMA load finished, the mbarrier try_wait.parity succeeded, and
-a thread reads the tile with ld.shared.</p>
-<p><em>Not correct.</em> The consumer has already observed completion
-through <code>complete_tx</code> and a successful
-<code>try_wait.parity</code>. It can read the tile now.</p>
+<p>(b) A TMA load finished, <code>mbarrier.try_wait.parity</code>
+succeeded and a thread reads the tile with <code>ld.shared</code>.</p>
+<p><em>Not correct.</em> For an async write followed by a generic read,
+<code>complete_tx</code> and a successful <code>try_wait.parity</code>
+already guarantee visibility to the waiting thread.</p>
 </div>
 <div class="quiz-option wrong">
-<p>(c) Thread A writes with st.shared, and thread B reads with ld.shared
-after cute.arch.sync_threads() (bar.sync).</p>
+<p>(c) Thread A writes with <code>st.shared</code> and thread B reads
+with <code>ld.shared</code> after <code>cute.arch.sync_threads()</code>
+(<code>bar.sync</code>).</p>
 <p><em>Not correct.</em> Both instructions use the generic proxy. The
 block synchronization orders these writes and reads.</p>
 </div>
@@ -2448,14 +2433,15 @@ supplies it in a 32-bit register. A global pointer uses the 64-bit
 <code>"l"</code> constraint.</p>
 </div>
 <div class="quiz-option wrong">
-<p>(b) Pass the generic pointer as it is, with the l constraint.</p>
+<p>(b) Pass the generic pointer unchanged with the <code>"l"</code>
+constraint.</p>
 <p><em>Not correct.</em> The <code>"l"</code> constraint supplies a
 64-bit value. The shared operand here needs an offset in the shared
 address space. Change the address representation before choosing its
 register width.</p>
 </div>
 <div class="quiz-option wrong">
-<p>(c) Pass it with the n constraint.</p>
+<p>(c) Pass it with the <code>"n"</code> constraint.</p>
 <p><em>Not correct.</em> Use <code>"n"</code> for the constant 16 in
 this copy. The address can vary at run time.</p>
 </div>
@@ -2473,9 +2459,9 @@ register in one <code>arrive.expect_tx</code>?</strong></p>
 </div>
 <div class="quiz-option correct">
 <p>(a) 32,768 B</p>
-<p><em>Correct.</em> Each row accounts for 128 B. Multiply by 128 rows
-to get 16,384 B per box, then double it. Both loads report completion to
-the same barrier.</p>
+<p><em>Correct.</em> Each box has 128 rows of 128 B, or 16,384 B. Both
+loads report completion to the same barrier, so the total is 32,768
+B.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(b) 16,384 B</p>
@@ -2489,13 +2475,13 @@ value uses only two bytes.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(d) 8,192</p>
-<p><em>Not correct.</em> You have counted the elements in one tile.
-Allow two bytes per element and two tiles per phase.</p>
+<p><em>Not correct.</em> 8,192 is the element count of one tile. Each
+element takes two bytes and the phase includes two tiles.</p>
 </div>
 </div>
 <div class="quiz">
 <div class="quiz-q">
-<p><strong>In our last warp, lane 7 executes two
+<p><strong>In the last warp of <code>vec_add</code>, lane 7 executes two
 <code>ld.global.f32</code> instructions, one <code>add.f32</code> and
 one <code>st.global.f32</code>. How many useful global bytes does that
 lane transfer, and what is its arithmetic intensity?</strong></p>
@@ -2520,19 +2506,18 @@ parameter space. Count only <code>ld.global</code> and
 </div>
 <div class="quiz-option wrong">
 <p>(d) 12 B/thread, AI = 1 FLOP/B</p>
-<p><em>Not correct.</em> One is the number of FLOPs. The intensity
-divides that number by all twelve bytes.</p>
+<p><em>Not correct.</em> The addition counts as one FLOP. Dividing by
+the twelve bytes read and written gives the intensity in FLOP/B.</p>
 </div>
 </div>
 </section>
 <section id="ch03:labs-drills" class="level2">
 <h2>12. Labs and exercises</h2>
-<p>First reproduce one line of the trace. Run
-<code>labs/ch03_vec_add_cute_b300.py</code> and search for the load of
-<code>%arg0</code> in the vector-add MLIR. Use the PTX, cubin and SASS
-from the same run to find its address calculation and its machine
-instruction. The script also checks the architecture guard and the
-barrier demo.</p>
+<p>Run <code>labs/ch03_vec_add_cute_b300.py</code> to check the
+architecture guard, vector addition and the barrier example. Find the
+load of <code>%arg0</code> in the vector-add MLIR. Use the PTX, cubin
+and SASS from the same run to identify its address calculation and
+machine instruction.</p>
 <div class="code-block">
 <div class="code-title">
 <p>shell (B300 GPU machine, primary CuTe Python lab)</p>
@@ -2541,10 +2526,10 @@ barrier demo.</p>
 class="sourceCode bash"><code class="sourceCode bash"><span id="cb146-1"><a href="#cb146-1" aria-hidden="true" tabindex="-1"></a><span class="va">CUTE_DSL_KEEP</span><span class="op">=</span>ir,ptx,cubin,sass <span class="va">CUTE_DSL_LINEINFO</span><span class="op">=</span>1 <span class="va">CUTE_DSL_DUMP_DIR</span><span class="op">=</span>./tmp_ch03_dump <span class="dt">\</span></span>
 <span id="cb146-2"><a href="#cb146-2" aria-hidden="true" tabindex="-1"></a>    <span class="ex">python</span> labs/ch03_vec_add_cute_b300.py</span></code></pre></div>
 </div>
-<p>For the outgoing store, use the CUDA C++ companion below. Its inline
-PTX makes the order of the fence and the bulk transfer easy to inspect.
-Separate companions cover the bounded <code>expect_tx</code> test and
-dependent loops timed with <code>clock64()</code>.</p>
+<p>The CUDA C++ companion uses inline PTX to control the order of the
+fence and the outgoing bulk transfer. Separate companions cover the
+bounded <code>expect_tx</code> test and dependent loops timed with
+<code>clock64()</code>.</p>
 <div class="code-block">
 <div class="code-title">
 <p>shell (GPU machine)</p>
@@ -2583,15 +2568,15 @@ and CUDA 13.0
 it with <code>cuobjdump</code> 13.5.37.</li>
 </ul>
 </div>
-<p>All three CuTe kernels passed. The log resolves a small discrepancy
-with our handwritten listing. Where we wrote <code>ld.global.f32</code>,
-the generated code says <code>ld.global.b32</code>. Both read four
-bytes. The <code>add.f32</code> tells you how the kernel interprets the
-bits. Match <code>ld.global.b32</code>, <code>add.f32</code> and
+<p>All three CuTe kernels passed. The generated PTX uses
+<code>ld.global.b32</code> where the handwritten listing uses
+<code>ld.global.f32</code>. Both read four bytes, which
+<code>add.f32</code> interprets as a float. The vector-add dump maps
+<code>ld.global.b32</code>, <code>add.f32</code> and
 <code>st.global.b32</code> to <code>LDG.E</code>, <code>FADD</code> and
-<code>STG.E</code>. In the barrier dump find the arrival
-(<code>SYNCS.ARRIVE</code>) and the phase check
-(<code>SYNCS.PHASECHK</code>) separately.</p>
+<code>STG.E</code>. The barrier dump shows separate instructions for
+arrival (<code>SYNCS.ARRIVE</code>) and the phase check
+(<code>SYNCS.PHASECHK</code>).</p>
 <div class="code-block">
 <div class="code-title">
 <p>B300 CuTe Python run &amp; dump log
@@ -2611,9 +2596,10 @@ cutlass-dsl: 4.9.0, torch: 2.13.0+cu130
       mbarrier.try_wait.parity        -&gt; SYNCS.PHASECHK.TRANS64.TRYWAIT + NANOSLEEP.SYNCS 0x989680
 ALL CHECKS PASSED</code></pre>
 </div>
-<p>The CuTe demo checks the barrier operations with 32 lanes. To see a
-bulk copy actually deliver bytes to a barrier, switch to test C/D in the
-inline PTX companion. We ran it in two independent B300 processes.</p>
+<p>The CuTe example checks the barrier operations with 32 lanes. Test
+C/D in the inline PTX companion checks a bulk copy that delivers bytes
+to a barrier. We ran the companion in two independent B300
+processes.</p>
 <div class="tablewrap" data-widths="0,22,28,0">
 <table style="width:83%;">
 <colgroup>
@@ -2666,15 +2652,15 @@ device: NVIDIA B300 SXM6 PC (sm_103)
 ALL CHECKS PASSED
 [exit=0]</code></pre>
 </div>
-<p>Compare the two dumps with the <a href="#ch03:sass">SM103 mnemonic
-table</a>. In <code>ch03.ptx</code> (304 lines from
-<code>nvcc -ptx</code>), find
-<code>fence.mbarrier_init.release.cluster;</code> on line 188 and
-<code>cp.async.bulk.commit_group;</code> on line 296. In
-<code>ch03.sass</code> (547 lines from <code>cuobjdump -sass</code>),
-look at line 87. The operand in <code>NANOSLEEP.SYNCS 0x989680</code> is
-the <code>ticks = 0x989680</code> argument from <a
-href="#ch03:mbarrier">the barrier example</a>.</p>
+<p>The two dumps give concrete examples of the <a
+href="#ch03:sass">SM103 mnemonics</a>. In <code>ch03.ptx</code> (304
+lines from <code>nvcc -ptx</code>),
+<code>fence.mbarrier_init.release.cluster;</code> appears on line 188
+and <code>cp.async.bulk.commit_group;</code> on line 296. Line 87 of
+<code>ch03.sass</code> (547 lines from <code>cuobjdump -sass</code>)
+contains <code>NANOSLEEP.SYNCS 0x989680</code>. Its operand is the
+<code>ticks = 0x989680</code> argument from <a href="#ch03:mbarrier">the
+barrier example</a>.</p>
 <div class="tablewrap" data-widths="25,25">
 <table style="width:50%;">
 <colgroup>
@@ -2772,21 +2758,21 @@ style="text-align: left;"><code>cp.async.bulk.wait_group.read 0;</code>
 </tbody>
 </table>
 </div>
-<p><strong>Did one <code>FFMA</code> take 23 cycles?</strong> Open the
-<a href="#ch03:labs-drills">B300 harness</a> in
-<code>labs/ch03_sass_latency_copy_b300.cu</code>. The two
-<code>clock64()</code> readings surround <strong>4,096 dependent
-iterations</strong> with unrolling disabled. Divide the difference by
-4,096 and you still include the loop control and the rest of the
-dependency chain. Over five runs the median cost per iteration was 23.00
-cycles for both <code>FFMA</code> and <code>IMAD</code>, 24.01 for
+<p><strong>What does 23 cycles measure?</strong> The <a
+href="#ch03:labs-drills">B300 harness</a> in
+<code>labs/ch03_sass_latency_copy_b300.cu</code> takes two
+<code>clock64()</code> readings around <strong>4,096 dependent
+iterations</strong> with unrolling disabled. Dividing the difference by
+4,096 gives the time per iteration, including loop control and the rest
+of the dependency chain. Over five runs the median was 23.00 cycles for
+both <code>FFMA</code> and <code>IMAD</code>, 24.01 for
 <code>SHFL.DOWN</code>, 35.01 for the shared-memory loop and 62.00 for a
-barrier arrival and wait.</p>
-<p><strong>Did bypassing registers pay off?</strong> The same harness
-copied 256 MiB through shared memory with 592 blocks of 256 threads and
-16 KiB tiles. Use
-<code>labs/pass_c1_evidence/ch03_sass_latency_copy_b300.log</code> to
-compare the four paths.</p>
+barrier arrival and wait. These times cannot isolate the latency of one
+instruction.</p>
+<p><strong>Copy bandwidth.</strong> The same harness copied 256 MiB
+through shared memory with 592 blocks of 256 threads and 16 KiB tiles.
+The full log for the four paths is
+<code>labs/pass_c1_evidence/ch03_sass_latency_copy_b300.log</code>.</p>
 <div class="tablewrap">
 <table>
 <thead>
@@ -2823,13 +2809,12 @@ compare the four paths.</p>
 <p>The fastest rate is about 3% above the slowest. This kernel has
 little arithmetic for the copies to overlap. To measure overlap, keep
 the arithmetic in the loop and compare the copy paths there.</p>
-<p>Compare <code>LDG.E.CONSTANT</code> with
-<code>LDGSTS.E.BYPASS.LTC128B.128</code> in the table. The qualifiers
-distinguish a read-only load from a copy into shared memory. A single
-PTX operation can also take two instructions. For
-<code>fence.proxy.async</code>, look for both
-<code>MEMBAR.ALL.CTA</code> and <code>FENCE.VIEW.ASYNC.S</code>. On
-B300, build the <code>__CUDA_ARCH__</code> test with only
+<p>In the disassembly, <code>LDG.E.CONSTANT</code> denotes a read-only
+load and <code>LDGSTS.E.BYPASS.LTC128B.128</code> a copy into shared
+memory. A single PTX operation can also produce two instructions. Here
+<code>fence.proxy.async</code> emits both <code>MEMBAR.ALL.CTA</code>
+and <code>FENCE.VIEW.ASYNC.S</code>. The first build of the
+<code>__CUDA_ARCH__</code> test on B300 contained only
 <code>compute_80</code> PTX. We used <code>nvcc</code> 13.0 because
 driver 580 rejects the PTX from <code>nvcc</code> 13.4 with
 <code>the provided PTX was compiled with an unsupported toolchain</code>.</p>
@@ -2845,19 +2830,17 @@ driver has no way to recover it at launch. Rebuilding with
 </section>
 <section id="ch03:practice" class="level2">
 <h2>13. Practice problems</h2>
-<p>A template can fail before it reaches the assembler. A perfectly
-assembled copy can still use a misaligned address. And a correctly
-aligned transfer can read a buffer too early. In each exercise, first
-identify which instruction runs using the <a
-href="#ch03:pipeline">fatbin rules</a>. For shared data, trace both
-sides of the handoff in the <a href="#ch03:proxy">proxy visibility
-table</a>.</p>
+<p>The <a href="#ch03:pipeline">fatbin rules</a> determine which code
+runs. A template error can stop compilation before assembly, while a
+misaligned address can fail at run time. Even an aligned transfer can
+read a buffer too early. The <a href="#ch03:proxy">proxy visibility
+table</a> gives the ordering requirements for readers and writers.</p>
 <div class="callout callout-tip">
 <div class="callout-title">
 <p><strong>How to run the checks</strong></p>
 </div>
-<p>Run the CPU-only verification suite for all Chapter 4 practice
-problems from the repository root:</p>
+<p>Run the CPU-only checks for all Chapter 4 practice problems from the
+repository root.</p>
 <div class="code-block">
 <div class="code-title">
 <p>shell, from the book root</p>
@@ -2870,11 +2853,10 @@ class="sourceCode bash"><code class="sourceCode bash"><span id="cb151-1"><a href
 <div class="practice-title">
 <p><strong>Practice 5 · ★★★</strong> Find eleven bugs in inline PTX</p>
 </div>
-<p>Review this one-dimensional bulk-copy helper in two passes. First,
-match the three diagnostics to the C++ operands. Then assume the
-compiler has accepted those operands. The kernel still gives
-intermittent wrong results. Follow the barrier address from the arrival
-through the wait.</p>
+<p>The inline PTX below starts a one-dimensional bulk copy. The first
+build reports three errors in the C++ operands. Fixing those errors
+still leaves intermittent wrong results. Do the arrival, copy and wait
+instructions all use the same barrier address?</p>
 <div class="code-block">
 <div class="code-title">
 <p>tma_helpers.cu, with bugs</p>
@@ -2921,10 +2903,10 @@ the result?</li>
 output?</li>
 </ul>
 <details class="solution"><summary>Solution</summary>
-<p><strong>(a) and (b)</strong> The first error points to issue 2. The
-two identical width errors come from different arguments, issues 5 and
-6. The compiler never got as far as assembling the loop, which is why
-the first log tells us nothing about its predicate or labels.</p>
+<p><strong>(a) and (b)</strong> The first diagnostic points to bug 2.
+The two identical width errors refer to different arguments, bugs 5 and
+6. Compilation stopped before PTX assembly, so the log reports no errors
+in the loop predicate or labels.</p>
 <p><strong>A. Register the expected bytes.</strong></p>
 <ol type="1">
 <li><code>"l"(bar)</code> passes a generic pointer. Convert it to the
@@ -2961,9 +2943,9 @@ above the wait.</li>
 <li>A percent sign introduces an operand in the template. Escape the
 literal register name as <code>%%laneid</code>.</li>
 </ol>
-<p><strong>(c)</strong> In the corrected helpers, follow
-<code>smem_u32(bar)</code>. All three operations now use the same shared
-address. Each inlined wait also has its own predicate and labels.</p>
+<p><strong>(c)</strong> In the corrected helpers,
+<code>smem_u32(bar)</code> supplies the same shared address to all three
+operations. Each inlined wait has its own predicate and labels.</p>
 <div class="code-block">
 <div class="code-title">
 <p>tma_helpers_fixed.cu, fixed</p>
@@ -2999,8 +2981,8 @@ for consistency. Escaping the register name fixes the template.</p>
 use 32-bit registers and that the wait labels are inside braces. Compile
 a kernel that inlines the wait at two sites to expose label collisions.
 Then check the output on the GPU and run Compute Sanitizer’s memory and
-race checks. Review <a href="#ch03:pitfalls">proxy visibility</a>
-separately, since a clean run can miss a missing fence.</p>
+race checks. A clean run can miss a proxy fence error, so check <a
+href="#ch03:pitfalls">proxy visibility</a> separately.</p>
 </details>
 </div>
 <div id="ch03:p05" class="practice">
@@ -3008,11 +2990,11 @@ separately, since a clean run can miss a missing fence.</p>
 <p><strong>Practice 6 · ★★★★</strong> Find the misaligned copy at K =
 1004</p>
 </div>
-<p>The first row starts aligned at both widths. The matrix is row-major
-BF16 and its base is 256 B-aligned. A tile row contains 32 values,
-copied in four 16 B <code>cp.async.cg</code> pieces. With K = 1,000 the
-B300 run passes. Add just four columns and it reports the error below.
-Which row would you inspect first?</p>
+<p>A row-major BF16 matrix starts on a 256 B boundary. Each
+<code>cp.async.cg</code> transfers 16 B, so one tile row of 32 values
+takes four copies. The B300 run passes at K = 1,000. At K = 1,004 the
+first row is still aligned, yet the kernel reports the error below.
+Which row fails first?</p>
 <div class="code-block">
 <div class="code-title">
 <p>B300 run log (excerpt)</p>
@@ -3106,11 +3088,11 @@ that work overlaps computation.</p>
 <p><strong>Practice 7 · ★★★★</strong> Budget a double-buffered
 epilogue</p>
 </div>
-<p>You want to write tile 1 while TMA is still reading tile 0. Can the
-CTA afford a second output buffer? The GEMM main loop already holds four
-pairs of BF16 tiles in shared memory. Each pair uses 16,384 B for A
-(128×64) and 32,768 B for B (256×64). Each 64×128 BF16 output tile costs
-another 16,384 B.</p>
+<p>A GEMM kernel stages four pairs of BF16 tiles in shared memory. Each
+pair uses 16,384 B for A (128×64) and 32,768 B for B (256×64). Each
+64×128 BF16 output tile costs another 16,384 B. Can the CTA afford a
+second output buffer so the epilogue can write tile 1 while TMA is still
+reading tile 0?</p>
 <p>Assume the mainloop and epilogue storage must coexist. On both B300
 and H100 the opt-in shared-memory limit is 232,448 B (227 KiB) per CTA.
 Budget the tiles first and leave room for barriers and alignment.</p>
@@ -3133,10 +3115,10 @@ is still being read, and explain what each step does.</p></li>
 B. The remaining 35,840 B fit <strong>two buffers</strong> with 3,072 B
 to spare. A third would exceed the limit by 13,312 B. Five stages with
 two buffers would exceed it by 46,080 B.</p>
-<p>It’s easier to count in units of one output buffer. A takes one unit,
-B takes two and the 227 KiB budget fits fourteen whole units. Four
-stages use twelve. Every stage we give up frees another three units for
-outputs.</p>
+<p>In units of one output buffer, A costs one unit and B costs two. The
+227 KiB budget holds fourteen whole units, of which four stages use
+twelve. Removing one stage frees space for three more output
+buffers.</p>
 <div class="tablewrap">
 <table>
 <colgroup>
@@ -3187,10 +3169,10 @@ outputs.</p>
 <code>invalid argument</code>. A request for 232,448 B succeeded.</p>
 <p><strong>(b)</strong> Tile
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>t</mi><annotation encoding="application/x-tex">t</annotation></semantics></math>
-writes buffer <code>t % 2</code>. At
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>t</mi><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">t=2</annotation></semantics></math>
-we return to buffer 0 for the first time. The store for tile 0 must have
-finished reading that buffer. Tile 1 can still be in flight.</p>
+writes buffer <code>t % 2</code>. The first reuse of buffer 0 occurs at
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>t</mi><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">t=2</annotation></semantics></math>.
+The store for tile 0 must have finished reading the buffer, but tile 1
+can still be in flight.</p>
 <p>In general, of the
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>t</mi><annotation encoding="application/x-tex">t</annotation></semantics></math>
 committed groups we need the oldest
@@ -3255,8 +3237,8 @@ distance.</p>
 <p><code>N = 0</code> waits for both buffers’ reads and loses overlap.
 <code>N = 2</code> allows both to remain in flight, so tile 2 could
 overwrite buffer 0 while the engine is reading it.</p>
-<p><strong>(c)</strong> Follow buffer 0 through tiles 0 and 2 using the
-<a href="#ch03:proxy">proxy rules</a>.</p>
+<p><strong>(c)</strong> Buffer 0 has two distinct ordering requirements
+under the <a href="#ch03:proxy">proxy rules</a>.</p>
 <ul>
 <li><strong>Before the store</strong>, each writer publishes its
 shared-memory writes with <code>fence.proxy.async.shared::cta</code>. A
@@ -3271,12 +3253,12 @@ overwriting the buffer until the issuer has finished waiting.</li>
 the engine may read stale data. Before repeating that sequence for tile
 2, insert <code>WAIT_READ, SYNC</code>. Otherwise tile 2 can overwrite
 tile 0 while the engine still reads it.</p>
-<p><strong>(d)</strong> Read the two block barriers in the loop from
-thread 77’s point of view. The first gives it permission to write over
-the previous tile. At the second it tells thread 0 that its own writes
-and fence are complete. Thread 0 handles all the store issues and waits.
-<a href="ch08.html#ch07:tma">Chapter 8</a> expresses the transfer with
-<code>CopyBulkTensorTileS2GOp</code>.</p>
+<p><strong>(d)</strong> Thread 0 issues the stores and waits on its own
+groups. All threads participate in both barriers. The first lets thread
+77 overwrite the previous tile. The second ensures that thread 77 has
+completed its stores and fence before thread 0 issues the next transfer.
+<a href="ch08.html#ch07:tma">Chapter 8</a> uses
+<code>CopyBulkTensorTileS2GOp</code> for the transfer.</p>
 <div class="code-block">
 <div class="code-title">
 <p>epilogue_double_buffer.cu · runs on Hopper and Blackwell (sm_90a,
@@ -3311,35 +3293,33 @@ be stronger than needed for source reuse.</p>
 </section>
 <section id="ch03:summary" class="level2">
 <h2>14. Reading the evidence in a dump</h2>
-<p>Go back to indices 999 and 1,000. The first difference between the
-lanes appears at the comparison. <code>@P0 EXIT</code> takes lane 8 out
-of the calculation. Lane 7 reaches two <code>LDG.E</code> instructions,
-an <code>FADD</code> and a <code>STG.E</code>. We can point to the
-bounds check and account for all twelve bytes. If we change the source
-to handle four floats per lane, we’ll check the PTX for the requested
-width and the SASS for the width that survived assembly.</p>
-<p>When the same lanes cooperate on a tile, trace <strong>who can read
-it next</strong>. After four <code>cp.async</code> commits,
-<code>wait_group 2</code> covers the issuing thread’s first two groups.
-A block barrier passes that guarantee to its neighbors. A TMA load into
-two
+<p>The bounds check in <code>vec_add</code> gives different results for
+indices 999 and 1,000. Lane 8 exits at <code>@P0 EXIT</code>. Lane 7
+executes two <code>LDG.E</code> instructions, an <code>FADD</code> and a
+<code>STG.E</code>, accounting for twelve bytes of global traffic. For a
+version that handles four floats per lane, PTX shows the load width
+passed to the assembler and SASS shows which loads survived.</p>
+<p>After four <code>cp.async</code> commits, <code>wait_group 2</code>
+guarantees that the issuing thread’s oldest two groups have finished. A
+block barrier passes that guarantee to its neighbors. A TMA load of two
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">128\times64</annotation></semantics></math>
-BF16 boxes needs 32,768 B on the barrier as well as the producer
-arrival. Going back out, find each writer’s proxy fence before the CTA
-barrier. Before writing over the tile, find the issuer’s read wait.</p>
+BF16 tiles requires the barrier to account for 32,768 B as well as the
+producer arrival. On the return trip each writer fences its stores
+before the CTA barrier. The issuer waits for the copy engine to finish
+reading the tile before the block reuses it.</p>
 <div class="callout callout-info">
 <div class="callout-title">
 <p><strong>How much time did the wider load save?</strong></p>
 </div>
-<p>In the SAXPY example, replacing twelve scalar memory instructions
-with three vector instructions left the byte count unchanged. Finding
-<code>LDG.E.128</code> confirms the width. <a href="ch05.html#ch11">Chapter 5</a>
-uses event timings, timelines and hardware counters to find out what the
-change bought us. We’ll use those measurements again for <a
-href="ch07.html#ch04:step4-5">register tiling in Chapter 7</a>. Chapter 8 will
-give each tile its own place in a <a href="ch08.html#ch07:ring">barrier ring</a>
-so <a href="ch08.html#ch07:warp-spec">producer and consumer warps</a> can work on
-different tiles.</p>
+<p>In SAXPY, replacing twelve scalar memory instructions with three
+vector instructions leaves the byte count unchanged. Finding
+<code>LDG.E.128</code> confirms the width. To see whether the kernel ran
+faster, <a href="ch05.html#ch11">Chapter 5</a> compares event timings, timelines
+and hardware counters. The same measurements help evaluate <a
+href="ch07.html#ch04:step4-5">register tiling in Chapter 7</a>. Chapter 8 uses a
+<a href="ch08.html#ch07:ring">barrier ring</a> to let <a
+href="ch08.html#ch07:warp-spec">producer and consumer warps</a> work on different
+tiles.</p>
 </div>
 </section>
 <section id="ch03:further" class="level2">
@@ -3394,9 +3374,9 @@ Hopper Architecture In-Depth</strong></a> (NVIDIA)<span class="ref-sep">&middot;
 <p><a
 href="https://research.colfax-intl.com/tutorial-hopper-tma/"><strong>Tutorial:
 Hopper TMA</strong></a> (Colfax Research)<span class="ref-sep">&middot;</span><a class="ref-lib-link" href="../references.html#ref-research-colfax-intl-com-tutorial-hopper-tma">In References &rarr;</a></p>
-<p>Follow the CuTe code for TMA loads and stores to see where the
-authors put the barrier and the fence. The multicast example sends one
-loaded tile to several CTAs in a cluster.</p>
+<p>Shows where CuTe code for TMA loads and stores places the barrier and
+proxy fence. The multicast example sends one loaded tile to several CTAs
+in a cluster.</p>
 </div>
 <div class="refentry">
 <p><a href="https://www.aleksagordic.com/blog/matmul"><strong>Inside
