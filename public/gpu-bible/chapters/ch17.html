@@ -14,81 +14,116 @@ class="chapter-title">Inside GPU Compilers</span></h1>
 <p><em>Tracing Triton, CuTe, and cuTile lowering to NVIDIA machine
 code</em></p>
 <div class="chapterlead">
-<p>Eight adjacent BF16 values occupy 16 bytes. Why does one kernel fetch
-them with a single 128-bit load while another issues eight 16-bit loads?
-First check who owns the values. If eight lanes each need one value, no
-single lane has eight values to load. Even if all eight belong to one
-lane, the compiler needs to know how the address is aligned. We’ll trace
-those two decisions through Triton, CuTe DSL and cuTile on B300
-(<code>sm_103a</code>). Then we’ll see how a later instruction waits for
-the loaded values. In the 128-bit SASS encoding, register operands name
-physical registers and six wait bits tell us which scoreboard
-dependencies to check.</p>
+<p>Two builds of a Triton kernel read the same BF16 array and multiply
+every element by 1.125. On B300 one build takes 82.05 µs and the other
+takes 92.50 µs. Both return the right answer. In the source there is a
+single <code>tl.load</code>. In the machine code we find one load in the
+faster build and eight in the slower one.</p>
+<p>Follow element 9. Which lane reads it, what else can that lane fetch
+with it, and when can the multiply use the result? We’ll trace those
+decisions through Triton, CuTe DSL and cuTile on B300
+(<code>sm_103a</code>), down to six dependency bits in a 128-bit machine
+instruction.</p>
 </div>
 <div class="objectives">
 <p><strong>After this chapter you can</strong></p>
 <ul>
-<li>Trace the same load through Triton, CuTe and cuTile.</li>
-<li>Use a layout conversion to predict which values have to move between
-threads.</li>
-<li>Find the first compiler stage that loses alignment or address-space
-information.</li>
-<li>Explain a register spike using the generated instructions and test a
-change against the original kernel.</li>
+<li>Trace a load from a tile program to the instruction that reads
+memory.</li>
+<li>Predict which values must cross lanes or warps when the layout
+changes.</li>
+<li>Identify the first compilation step where an alignment or
+address-space guarantee disappears.</li>
+<li>Locate peak register use and test a change against the original
+binary’s output and timing.</li>
 </ul>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
-<p><strong>Tracing one load through the compiler</strong></p>
+<p><strong>Finding element 9</strong></p>
 </div>
-<p>Pick one group of eight BF16 values and write down the address and
-owner of each. Check the <a href="ch02.html#ch05:function">layout</a> for gaps.
-If a single thread owns all eight consecutive values and the first byte
-is 16 B-aligned, look for a <a href="ch03.html#ch02:vector">128-bit load</a>.</p>
-<p>Follow the load from the <a href="ch12.html#ch13:compile">Python kernel</a> or
-<a href="ch13.html#ch14:cutile">tile program</a> through <a
-href="ch04.html#ch03:ptx-anatomy">PTX</a> to the machine instruction. A thread
-that keeps all eight values live needs room for them. More live values
-can push a kernel past a <a href="ch16.html#ch16:register-cliff">register
-threshold</a> and reduce <a href="ch01.html#ch01:occupancy">resident warps</a>. A
-<a href="ch05.html#ch11:stalls">scoreboard stall</a> tells us a warp is waiting
-for a dependency.</p>
-<p>The same questions apply to larger transfers. In <a
+<p>In a contiguous BF16 array, the <a href="ch02.html#ch05:function">layout</a>
+puts element 9 at byte 18. That address is a poor place to
+<em>start</em> a <a href="ch03.html#ch02:vector">128-bit load</a>. But a thread
+that owns elements 8 through 15 can start at byte 16 and get element 9
+as its second value. The base of the array must also be 16
+B-aligned.</p>
+<p>Keep track of the other seven values. If they stay live together, the
+kernel can cross a <a href="ch16.html#ch16:register-cliff">register threshold</a>
+and lose <a href="ch01.html#ch01:occupancy">resident warps</a>. If the next
+instruction needs element 9 before it arrives, look for a <a
+href="ch05.html#ch11:stalls">scoreboard stall</a>. Follow the <a
+href="ch12.html#ch13:compile">Python kernel</a> or <a href="ch13.html#ch14:cutile">tile
+program</a> into the binary, using <a href="ch04.html#ch03:ptx-anatomy">PTX</a>
+where available.</p>
+<p>The same method works on a whole tile. In <a
 href="ch11.html#ch09:fa4">FlashAttention-4</a> and <a
-href="ch15.html#ch15:sm103-ultra">NVFP4 matrix multiplies</a>, follow the <a
-href="ch06.html#ch06:cute-swizzle">shared-memory addresses</a>, identify the <a
-href="ch08.html#ch07:warp-spec">warp responsible for the copy</a>, and find where
-the result leaves <a href="ch09.html#ch08:tcgen05">Tensor Memory</a>.</p>
+href="ch15.html#ch15:sm103-ultra">NVFP4 matrix multiplies</a>, follow one cell
+through its <a href="ch06.html#ch06:cute-swizzle">shared-memory address</a>, find
+the <a href="ch08.html#ch07:warp-spec">warp responsible for the copy</a> and see
+where the result leaves <a href="ch09.html#ch08:tcgen05">Tensor Memory</a>.</p>
 </div>
 <section id="ch17:three-stacks" class="level2">
 <h2>1. How three compilers target the same GPU</h2>
-<p>The <a href="ch12.html#ch13:compile">CuTe examples</a> and <a
-href="ch13.html#ch14:cutile">cuTile comparison</a> gave us timings and resource
-counts. Now follow one design decision through compilation. Who decides
-which lane holds each element?</p>
-<p>All three compilers target the same B300. Each SM has 65,536
-general-purpose registers and 256 KiB of combined L1 and shared memory.
-The names of the intermediate operations differ, but in the final
-machine code we can look for the same SM103 instructions, including
-<code>UTCHMMA</code>, <code>UTMALDG</code>, <code>UTMASTG</code> and
-<code>LDTM</code>.</p>
+<p>Open <code>triton_scale_bf16</code> in
+<code>labs/ch17/exp4_llvm_addrspace_align_vectorize_b300.py</code>. Here
+is the computation we timed.</p>
+<div class="code-block">
+<div class="code-title">
+<p>Experiment 4B · Triton kernel</p>
+</div>
+<div class="sourceCode" id="cb571"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb571-1"><a href="#cb571-1" aria-hidden="true" tabindex="-1"></a><span class="at">@triton.jit</span></span>
+<span id="cb571-2"><a href="#cb571-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> triton_scale_bf16(in_ptr, out_ptr, n_el, BLOCK: tl.constexpr):</span>
+<span id="cb571-3"><a href="#cb571-3" aria-hidden="true" tabindex="-1"></a>    pid <span class="op">=</span> tl.program_id(<span class="dv">0</span>)</span>
+<span id="cb571-4"><a href="#cb571-4" aria-hidden="true" tabindex="-1"></a>    offs <span class="op">=</span> pid <span class="op">*</span> BLOCK <span class="op">+</span> tl.arange(<span class="dv">0</span>, BLOCK)</span>
+<span id="cb571-5"><a href="#cb571-5" aria-hidden="true" tabindex="-1"></a>    m <span class="op">=</span> offs <span class="op">&lt;</span> n_el</span>
+<span id="cb571-6"><a href="#cb571-6" aria-hidden="true" tabindex="-1"></a>    v <span class="op">=</span> tl.load(in_ptr <span class="op">+</span> offs, mask<span class="op">=</span>m).to(tl.float32) <span class="op">*</span> <span class="fl">1.125</span></span>
+<span id="cb571-7"><a href="#cb571-7" aria-hidden="true" tabindex="-1"></a>    tl.store(out_ptr <span class="op">+</span> offs, v.to(tl.bfloat16), mask<span class="op">=</span>m)</span></code></pre></div>
+</div>
+<p>The lab sets <code>BLOCK=1024</code> and uses four warps. Program 0
+handles elements 0–1,023. Dividing by 128 threads gives eight elements
+per thread. That still leaves a choice. Write down two ways to share the
+first block.</p>
+<pre class="text"><code>               eight together        one per pass, eight passes
+thread 0       0  1 ...  7            0  128 ...  896
+thread 1       8  9 ... 15            1  129 ...  897
+thread 9      72 73 ... 79            9  137 ...  905</code></pre>
+<p>On the left, thread 1 can fetch element 9 along with its seven
+neighbors. On the right, thread 9 gets it in the first pass. Its next
+value is 256 bytes away. Both mappings honor every index in the
+kernel.</p>
+<p>Where do we find out which mapping the compiler chose? Return to the
+<a href="ch12.html#ch13:compile">CuTe examples</a> and the <a
+href="ch13.html#ch14:cutile">cuTile comparison</a>. We’ll use the same B300
+throughout, with 65,536 general-purpose registers per SM and 256 KiB of
+combined L1 and shared memory.</p>
 <section id="ch17:who-decides" class="level3">
 <h3>1.1 Where the thread mapping comes from</h3>
-<p><strong>Triton.</strong> Write the arithmetic on a block of values.
-Triton IR (TTIR) records the operations before assigning values to
-lanes. TritonGPU IR (TTGIR) adds layouts and scheduling decisions. LLVM
-IR and PTX then expose the instructions that reach
-<code>ptxas</code>.</p>
-<p><strong>CuTe DSL.</strong> Specify the <a href="ch02.html#ch05:function">shape
-and stride</a>, <a href="ch06.html#ch06:cute-swizzle">swizzle</a> and copy or MMA
-atom. Look for these choices in MLIR types such as
-<code>!cute.memref</code>. Static coordinates can disappear during
-compilation. Check the cubin to see which loads survived.</p>
-<p><strong>cuTile.</strong> Write tile operations and optional hints
-such as <code>occupancy=4</code>. Memory operations in Tile IR carry
-ordering tokens. Our tools expose the <code>.tileirbc</code> input to
-<code>tileiras</code> and the resulting cubin. We can compare the two
-ends of that step.</p>
+<p><strong>Triton.</strong> In the kernel above, <code>tl.arange</code>
+supplies 1,024 offsets at once. Triton IR (TTIR) records the operations
+without naming an owner. In TritonGPU IR (TTGIR) inspect the layout on
+the load. In our two builds, <code>sizePerThread = [8]</code> and
+<code>[1]</code> distinguish the two columns of the diagram. TTGIR also
+records scheduling choices. Follow the result through LLVM IR and PTX
+into <code>ptxas</code>.</p>
+<p><strong>CuTe DSL.</strong> If we want to assign each thread its own
+run of eight, we can specify the <a href="ch02.html#ch05:function">shape and
+stride</a> and the copy atom. For a matrix multiply we can also choose
+the <a href="ch06.html#ch06:cute-swizzle">swizzle</a> and MMA atom. Look for
+those choices in MLIR types such as <code>!cute.memref</code>. A fixed
+coordinate may have disappeared by the time we inspect the cubin, but
+the load width will still be visible.</p>
+<p><strong>cuTile.</strong> Write the operations on a tile and
+optionally supply a hint like <code>occupancy=4</code>. The Tile IR uses
+tokens to order memory operations. The tools here expose the
+<code>.tileirbc</code> input to <code>tileiras</code> and the cubin it
+produces. We can check whether a hint changed the resulting instructions
+or just the resource counts.</p>
+<p>For a GEMM, all three paths can end in the same SM103 instructions.
+Look for <code>UTMALDG</code> on the way in, <code>UTCHMMA</code> for
+the multiply, <code>LDTM</code> to read accumulators and
+<code>UTMASTG</code> on the way out.</p>
 <figure id="ch17-fig01">
 <img src="../figures/ch17-fig01.png"
 alt="Figure 1. Trace a Python load to the cubin. Triton exposes the inferred layout, CuTe carries the supplied layout into MLIR, and cuTile exposes tile operations before assembly." />
@@ -157,51 +192,54 @@ linear)</td>
 </section>
 <section id="ch17:dump-hooks" class="level3">
 <h3>1.2 Saving and comparing intermediate results</h3>
-<p>Start with the last stage where the load still looks right. Save the
-next stage and look for the first change in width, layout or alignment.
-The Triton example below assumes a compiled kernel and a matching
-<code>ASTSource</code> and target. Experiment 2 shows how to construct
-them and recompile with edited TTGIR.</p>
+<p>Keep the files from each build in separate directories. If one binary
+uses scalar loads, work backward until you reach the first file in which
+the two builds agree. For example, identical TTGIR layouts with
+different PTX load widths would narrow the search to the steps between
+those files.</p>
+<p>The first few lines below save a compiled Triton kernel. The override
+also needs a matching <code>ASTSource</code> and target. Experiment 2
+constructs both and shows how to rebuild after editing TTGIR. For CuTe
+and cuTile, use the switches in the comments.</p>
 <div class="code-block">
 <div class="code-title">
 <p>ch17_dump_hooks.py · Inspecting and overriding Triton, CuTe DSL, and
 cuTile IR</p>
 </div>
-<div class="sourceCode" id="cb417"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb417-1"><a href="#cb417-1" aria-hidden="true" tabindex="-1"></a><span class="co"># 1. Triton: inspect every compiled stage &amp; inject an edited TTGIR file</span></span>
-<span id="cb417-2"><a href="#cb417-2" aria-hidden="true" tabindex="-1"></a>cc <span class="op">=</span> kernel[(grid,)](<span class="op">*</span>args, BLOCK<span class="op">=</span><span class="dv">4096</span>, num_warps<span class="op">=</span><span class="dv">4</span>)</span>
-<span id="cb417-3"><a href="#cb417-3" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> stage <span class="kw">in</span> (<span class="st">&quot;ttir&quot;</span>, <span class="st">&quot;ttgir&quot;</span>, <span class="st">&quot;llir&quot;</span>, <span class="st">&quot;ptx&quot;</span>):</span>
-<span id="cb417-4"><a href="#cb417-4" aria-hidden="true" tabindex="-1"></a>    <span class="bu">open</span>(<span class="ss">f&quot;dump.</span><span class="sc">{</span>stage<span class="sc">}</span><span class="ss">&quot;</span>, <span class="st">&quot;w&quot;</span>).write(cc.asm[stage])</span>
-<span id="cb417-5"><a href="#cb417-5" aria-hidden="true" tabindex="-1"></a><span class="bu">open</span>(<span class="st">&quot;dump.cubin&quot;</span>, <span class="st">&quot;wb&quot;</span>).write(cc.asm[<span class="st">&quot;cubin&quot;</span>])</span>
-<span id="cb417-6"><a href="#cb417-6" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb417-7"><a href="#cb417-7" aria-hidden="true" tabindex="-1"></a><span class="co"># Surgical override: recompile ASTSource from an edited .ttgir file</span></span>
-<span id="cb417-8"><a href="#cb417-8" aria-hidden="true" tabindex="-1"></a>cc_patched <span class="op">=</span> triton.<span class="bu">compile</span>(</span>
-<span id="cb417-9"><a href="#cb417-9" aria-hidden="true" tabindex="-1"></a>    src_ast, target<span class="op">=</span>target,</span>
-<span id="cb417-10"><a href="#cb417-10" aria-hidden="true" tabindex="-1"></a>    options<span class="op">=</span>{<span class="st">&quot;num_warps&quot;</span>: <span class="dv">4</span>, <span class="st">&quot;num_stages&quot;</span>: <span class="dv">1</span>, <span class="st">&quot;ir_override&quot;</span>: <span class="st">&quot;edited.ttgir&quot;</span>},</span>
-<span id="cb417-11"><a href="#cb417-11" aria-hidden="true" tabindex="-1"></a>)</span>
-<span id="cb417-12"><a href="#cb417-12" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb417-13"><a href="#cb417-13" aria-hidden="true" tabindex="-1"></a><span class="co"># 2. CuTe DSL: keep MLIR, PTX, CUBIN, and SASS via compile options or env vars</span></span>
-<span id="cb417-14"><a href="#cb417-14" aria-hidden="true" tabindex="-1"></a><span class="co">#    cute.compile(fn, ..., options=&quot;--keep-ptx --keep-cubin --keep-sass --dump-dir ./cute_dumps&quot;)</span></span>
-<span id="cb417-15"><a href="#cb417-15" aria-hidden="true" tabindex="-1"></a><span class="co">#    CUTE_DSL_KEEP=ir-debug,ir,ptx,cubin,sass CUTE_DSL_DUMP_DIR=./cute_dumps python3 run.py</span></span>
-<span id="cb417-16"><a href="#cb417-16" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb417-17"><a href="#cb417-17" aria-hidden="true" tabindex="-1"></a><span class="co"># 3. cuTile: dump CuTile MLIR text and .tileirbc bytecode, then inspect SASS</span></span>
-<span id="cb417-18"><a href="#cb417-18" aria-hidden="true" tabindex="-1"></a><span class="co">#    CUDA_TILE_DUMP_TILEIR=./cutile_dumps CUDA_TILE_DUMP_BYTECODE=./cutile_dumps python3 run.py</span></span>
-<span id="cb417-19"><a href="#cb417-19" aria-hidden="true" tabindex="-1"></a><span class="co">#    cuobjdump -res-usage -sass dump.cubin  &amp;&amp;  nvdisasm -plr -lrm count dump.cubin</span></span></code></pre></div>
+<div class="sourceCode" id="cb573"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb573-1"><a href="#cb573-1" aria-hidden="true" tabindex="-1"></a><span class="co"># 1. Triton: inspect every compiled stage &amp; inject an edited TTGIR file</span></span>
+<span id="cb573-2"><a href="#cb573-2" aria-hidden="true" tabindex="-1"></a>cc <span class="op">=</span> kernel[(grid,)](<span class="op">*</span>args, BLOCK<span class="op">=</span><span class="dv">4096</span>, num_warps<span class="op">=</span><span class="dv">4</span>)</span>
+<span id="cb573-3"><a href="#cb573-3" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> stage <span class="kw">in</span> (<span class="st">&quot;ttir&quot;</span>, <span class="st">&quot;ttgir&quot;</span>, <span class="st">&quot;llir&quot;</span>, <span class="st">&quot;ptx&quot;</span>):</span>
+<span id="cb573-4"><a href="#cb573-4" aria-hidden="true" tabindex="-1"></a>    <span class="bu">open</span>(<span class="ss">f&quot;dump.</span><span class="sc">{</span>stage<span class="sc">}</span><span class="ss">&quot;</span>, <span class="st">&quot;w&quot;</span>).write(cc.asm[stage])</span>
+<span id="cb573-5"><a href="#cb573-5" aria-hidden="true" tabindex="-1"></a><span class="bu">open</span>(<span class="st">&quot;dump.cubin&quot;</span>, <span class="st">&quot;wb&quot;</span>).write(cc.asm[<span class="st">&quot;cubin&quot;</span>])</span>
+<span id="cb573-6"><a href="#cb573-6" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb573-7"><a href="#cb573-7" aria-hidden="true" tabindex="-1"></a><span class="co"># Surgical override: recompile ASTSource from an edited .ttgir file</span></span>
+<span id="cb573-8"><a href="#cb573-8" aria-hidden="true" tabindex="-1"></a>cc_patched <span class="op">=</span> triton.<span class="bu">compile</span>(</span>
+<span id="cb573-9"><a href="#cb573-9" aria-hidden="true" tabindex="-1"></a>    src_ast, target<span class="op">=</span>target,</span>
+<span id="cb573-10"><a href="#cb573-10" aria-hidden="true" tabindex="-1"></a>    options<span class="op">=</span>{<span class="st">&quot;num_warps&quot;</span>: <span class="dv">4</span>, <span class="st">&quot;num_stages&quot;</span>: <span class="dv">1</span>, <span class="st">&quot;ir_override&quot;</span>: <span class="st">&quot;edited.ttgir&quot;</span>},</span>
+<span id="cb573-11"><a href="#cb573-11" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb573-12"><a href="#cb573-12" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb573-13"><a href="#cb573-13" aria-hidden="true" tabindex="-1"></a><span class="co"># 2. CuTe DSL: keep MLIR, PTX, CUBIN, and SASS via compile options or env vars</span></span>
+<span id="cb573-14"><a href="#cb573-14" aria-hidden="true" tabindex="-1"></a><span class="co">#    cute.compile(fn, ..., options=&quot;--keep-ptx --keep-cubin --keep-sass --dump-dir ./cute_dumps&quot;)</span></span>
+<span id="cb573-15"><a href="#cb573-15" aria-hidden="true" tabindex="-1"></a><span class="co">#    CUTE_DSL_KEEP=ir-debug,ir,ptx,cubin,sass CUTE_DSL_DUMP_DIR=./cute_dumps python3 run.py</span></span>
+<span id="cb573-16"><a href="#cb573-16" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb573-17"><a href="#cb573-17" aria-hidden="true" tabindex="-1"></a><span class="co"># 3. cuTile: dump CuTile MLIR text and .tileirbc bytecode, then inspect SASS</span></span>
+<span id="cb573-18"><a href="#cb573-18" aria-hidden="true" tabindex="-1"></a><span class="co">#    CUDA_TILE_DUMP_TILEIR=./cutile_dumps CUDA_TILE_DUMP_BYTECODE=./cutile_dumps python3 run.py</span></span>
+<span id="cb573-19"><a href="#cb573-19" aria-hidden="true" tabindex="-1"></a><span class="co">#    cuobjdump -res-usage -sass dump.cubin  &amp;&amp;  nvdisasm -plr -lrm count dump.cubin</span></span></code></pre></div>
 </div>
 <figure>
 <img src="../web/ch17-triton-stages.gif"
-alt="Six-stage IR and SASS dump hooks side by side for CuTe Python (@cute.kernel, CUTE_DSL_KEEP=ir-debug,ir,ptx,sass) and Triton (@triton.jit, cc.asm[&quot;ttir&quot;..&quot;cubin&quot;]). The HTML edition animates each stage." />
-<figcaption aria-hidden="true">Six-stage IR and SASS dump hooks side by
-side for CuTe Python (<code>@cute.kernel</code>,
-<code>CUTE_DSL_KEEP=ir-debug,ir,ptx,sass</code>) and Triton
-(<code>@triton.jit</code>, <code>cc.asm["ttir".."cubin"]</code>). The
-HTML edition animates each stage.</figcaption>
+alt="The HTML animation pauses at each of six stages. Compare the dumps from CuTe Python (@cute.kernel) with the entries in Triton’s cc.asm dictionary." />
+<figcaption aria-hidden="true">The HTML animation pauses at each of six
+stages. Compare the dumps from CuTe Python (<code>@cute.kernel</code>)
+with the entries in Triton’s <code>cc.asm</code>
+dictionary.</figcaption>
 </figure>
-<p>To isolate the lower half of the pipeline, Experiment 3 starts with a
-29-line MLIR scale-bias kernel and uses the standalone LLVM 23.1.7
-tools. The comparison changes the optimization level at
-<strong>three</strong> stages, <code>opt</code>, <code>llc</code> and
-<code>ptxas</code>. It measures their combined effect.</p>
+<p><strong>How much can change after the layout is fixed?</strong>
+Experiment 3 skips the Python front end. It starts both builds with the
+same 29-line MLIR scale-bias kernel and uses standalone LLVM 23.1.7
+tools. We change the optimization level at <code>opt</code>,
+<code>llc</code> and <code>ptxas</code> together.</p>
 <div class="tablewrap">
 <table>
 <thead>
@@ -228,8 +266,13 @@ tools. The comparison changes the optimization level at
 </tbody>
 </table>
 </div>
-<p>The optimized kernel ran <strong>1.26×</strong> faster and reached
-87.7% of the measured STREAM triad rate. See
+<p>The instruction count falls by a factor of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>144</mn><mi>/</mi><mn>40</mn><mo>=</mo><mn>3.6</mn></mrow><annotation encoding="application/x-tex">144/40=3.6</annotation></semantics></math>.
+The measured speedup is much smaller,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>114.50</mn><mi>/</mi><mn>91.07</mn><mo>≈</mo><mn>1.26</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">114.50/91.07\approx1.26\times</annotation></semantics></math>.
+The optimized kernel already reaches 87.7% of the measured STREAM triad
+rate. To attribute the gain to any one of the three tools we’d need to
+change its options alone. See
 <code>labs/ch17/logs/exp3_cli_pipeline.log</code>.</p>
 <figure>
 <img src="../web/ch17-cli-lowering.gif"
@@ -245,72 +288,86 @@ instead. The optimized kernel has 40.</figcaption>
 <p><strong>Worked example: Where should you look first?</strong></p>
 </div>
 <ul>
-<li><strong>Scalar BF16 loads in Triton.</strong> In
-<code>cc.asm["ttir"]</code>, check the pointer alignment and offsets. In
-TTGIR, look for <code>sizePerThread = [8]</code> and check whether the
-mask can split those eight elements.</li>
-<li><strong>Unexpected register use in CuTe.</strong> Set
-<code>CUTE_DSL_KEEP=ir,ptx,cubin</code>. Run <code>nvdisasm -plr</code>
-on the cubin and find the program counter with the most live
-registers.</li>
-<li><strong>One resident CTA in cuTile.</strong> Check the register and
-shared-memory counts with <code>cuobjdump -res-usage</code>. For the
-RMSNorm example, compare the default with
-<code>@ct.kernel(occupancy=4)</code> and check which counts actually
-change.</li>
+<li><strong>Triton loads one BF16 at a time.</strong> In
+<code>cc.asm["ttir"]</code> follow the input pointer and offsets. If
+TTGIR says <code>sizePerThread = [8]</code>, check whether the mask
+could cut through a group of eight.</li>
+<li><strong>CuTe uses more registers than expected.</strong> Keep
+<code>CUTE_DSL_KEEP=ir,ptx,cubin</code> and run
+<code>nvdisasm -plr</code> on the cubin. Locate the peak. Is it inside
+the loop or in the code that stores the result?</li>
+<li><strong>cuTile fits only one CTA.</strong> Use
+<code>cuobjdump -res-usage</code> on both the default RMSNorm binary and
+the <code>@ct.kernel(occupancy=4)</code> build. Compare shared memory
+and registers before looking for a different copy instruction.</li>
 </ul>
 </div>
 </section>
 </section>
 <section id="ch17:mlir-ttir" class="level2">
 <h2>2. What Triton keeps in its intermediate representation</h2>
-<p>A compiler deciding whether to vectorize a load needs to know the
-tile shape and the address alignment. Once an operation has been split
-into scalar loads, that information can be hard to recover.</p>
-<p>MLIR (Multi-Level Intermediate Representation) lets one
-<code>builtin.module</code> contain several <em>dialects</em>. Each
-dialect defines operations and types for a particular task. For
-instance, a Triton load can still describe a whole tile. As the compiler
-rewrites that load into simpler operations, each pass can use the shape,
-layout and alignment information available at that stage.</p>
-<p>MLIR names each result once. In this <em>static single
-assignment</em> (SSA) form, you can trace a value back to the operation
-that produced it or to an argument.</p>
+<p>In <code>triton_scale_bf16</code> the value of <code>offs</code> at
+position 9 is 9 when <code>pid = 0</code>. Follow that position from
+<code>tl.load</code> to the multiply. If the input is 8, the new value
+is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mo>×</mo><mn>1.125</mn><mo>=</mo><mn>9</mn></mrow><annotation encoding="application/x-tex">8\times1.125=9</annotation></semantics></math>.
+Another use of the original load would still get 8.</p>
+<p>The compiler gives each result its own name. A name has a single
+definition, so you can follow it back to an operation or a function
+argument. This is <strong>static single assignment</strong> (SSA). Even
+when a compiler pass rewrites the load, we can trace the inputs of the
+multiply in the new listing.</p>
+<p>The listing uses MLIR (Multi-Level Intermediate Representation). One
+<code>builtin.module</code> can contain several <em>dialects</em>, each
+with its own operations and types. A Triton operation can still describe
+the whole tile. Later dialects might show only a sequence of scalar
+instructions. A pass choosing vector width needs the shape, alignment
+and layout while those facts are still available.</p>
 <section id="ch17:mlir-anatomy" class="level3">
 <h3>2.1 Reading an MLIR operation</h3>
-<p>In <code>%0 = tt.load ...</code>, <code>%0</code> names the result
-and <code>tt</code> identifies the dialect that defines
-<code>load</code>. Read the operands to find the pointer and mask. Look
-at the result type for an encoding such as <code>#blocked</code>.
-Compile-time attributes like <code>tt.divisibility</code> may sit on the
-function argument that supplied the pointer.</p>
-<p>Source locations (<code>#loc</code>) can survive as PTX
-<code>.loc</code> directives and SASS file annotations when line
-information is enabled. A pass that combines operations can also combine
-their locations.</p>
-<p>A pass manager runs transformations on a module or on nested
-operations such as functions. Experiment 3 runs several passes in one
-<code>mlir-opt</code> invocation. The result still uses MLIR syntax, now
-in the <code>llvm</code> dialect. Only
-<code>mlir-translate --mlir-to-llvmir</code> produces the LLVM IR that
-<code>opt</code> reads.</p>
+<p>Open
+<code>labs/ch17/exp2_convert_layout_tiers_ir_override_b300.py</code> and
+find <code>%x_b = tt.load %pin</code>. This experiment uses a 128×256
+tile. The same reading order works for the one-dimensional scale
+kernel.</p>
+<ul>
+<li><code>%x_b</code> is the result. Search for its next use to see
+where the values go.</li>
+<li><code>tt</code> names the dialect that defines <code>load</code>.
+Its operand <code>%pin</code> comes from <code>tt.addptr</code>. Trace
+that back to the base pointer and the offsets. For a masked load, follow
+the mask too.</li>
+<li>Look at the tensor type. An encoding such as <code>#blocked</code>
+specifies the distribution. A guarantee such as
+<code>tt.divisibility</code> can be much farther up the file, on the
+argument supplying the pointer.</li>
+</ul>
+<p>If line information is enabled, <code>#loc</code> can survive as PTX
+<code>.loc</code> and a SASS file annotation. Several source locations
+can end up on one operation when a pass combines them.</p>
+<p>A pass manager can transform a whole module or work on functions
+inside it. In Experiment 3 a single <code>mlir-opt</code> invocation
+runs several passes. Open <code>02_scale_bias_llvm_dialect.mlir</code>.
+You’ll see <code>llvm</code> operations, but the file still uses MLIR
+syntax. The next command, <code>mlir-translate --mlir-to-llvmir</code>,
+produces the <code>.ll</code> file that <code>opt</code> reads.</p>
 </section>
 <section id="ch17:ast-to-ttir" class="level3">
 <h3>2.2 From Python AST to layout-free TTIR</h3>
-<p>Triton’s <code>CodeGenerator</code> walks the Python AST of a
-<code>@triton.jit</code> function and emits layout-free TTIR. The
-compiler can fold <code>tl.constexpr</code> arguments immediately. For
-runtime arguments the launcher can still supply facts such as
-<code>tt.divisibility = 16 : i32</code>. The units depend on the
-argument. For a pointer, 16 means a multiple of 16 bytes. For a row
-stride in BF16 elements, 16 means a multiple of 16 elements, or 32
-bytes.</p>
-<p>Follow one entry through the SSA values below. The pointer determines
-where the load reads. Multiplication defines a new value, so another use
-of the load still sees the original element. No step here assigns a
-physical lane. A tensor descriptor can likewise survive as a typed
-<code>!tt.tensordesc</code> value. Look for the corresponding TMA load
-or store later in the pipeline.</p>
+<p>When Triton’s <code>CodeGenerator</code> walks the Python syntax tree
+(AST) of our <code>@triton.jit</code> function, it already knows
+<code>BLOCK</code>. The <code>tl.constexpr</code> annotation lets it
+fold that argument immediately. The input pointer is a run-time
+argument. In one of our builds the launcher still supplies a useful fact
+about it, <code>tt.divisibility = 16 : i32</code>.</p>
+<p>Read the units from the argument. A pointer divisible by 16 starts on
+a 16-byte boundary. A BF16 row stride divisible by 16 advances by a
+multiple of 16 <strong>elements</strong>, or 32 bytes.</p>
+<p>In the smaller calculation below, follow the third entry. The load
+gives 3, the multiply gives 6 and the add gives 7. All three results
+have names before any one lane owns that entry. A tensor descriptor can
+also survive here as a typed <code>!tt.tensordesc</code>. Follow it
+later to a TMA load or store.</p>
 <figure id="c17-ttir-values" class="visual">
 <img src="../figures/c17-ttir-values.png"
 alt="The load produces the four values 1, 2, 3 and 4. Multiplication creates a new value with doubled elements. Addition then yields 3, 5, 7 and 9." />
@@ -318,27 +375,34 @@ alt="The load produces the four values 1, 2, 3 and 4. Multiplication creates a n
 and 4. Multiplication creates a new value with doubled elements.
 Addition then yields 3, 5, 7 and 9.</figcaption>
 </figure>
-<p>Before the GPU layout passes, Triton can inline calls, simplify
-broadcasts, remove common subexpressions and unroll loops. For the
-contiguous examples below, let
+<p>Before assigning lanes, Triton can inline calls, simplify broadcasts,
+remove common subexpressions and unroll loops. Now consider the first
+group that could contain element 9. Its start, element 8, adds 16 bytes
+to the address in the argument. With a 16 B-aligned base that leaves us
+aligned for eight BF16 elements. With only a two-byte guarantee, adding
+16 still guarantees just two bytes.</p>
+<p>Let
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>d</mi><mtext mathvariant="normal">div</mtext></msub><annotation encoding="application/x-tex">d_{\text{div}}</annotation></semantics></math>
-be the guaranteed alignment in elements after accounting for offsets. A
-16 B aligned BF16 address gives eight elements of alignment. With
+count the guaranteed alignment in <strong>elements after adding the
+offset</strong>. Multiply by
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>b</mi><annotation encoding="application/x-tex">b</annotation></semantics></math>
-bytes per element and a 16 B cap, the following model gives an upper
-bound on vector width. The layout and active mask must also allow that
-many consecutive elements per thread.</p>
+bytes per element and cap the result at 16 B. For these contiguous
+examples we get the following upper bound on the group size. A layout
+that splits the group across threads or a mask that cuts through it can
+force a smaller load.</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>W</mi><mtext mathvariant="normal">bytes</mtext></msub><mo>=</mo><mrow><mi>min</mi><mo>&#8289;</mo></mrow><mo minsize="120%" maxsize="120%" stretchy="true" form="prefix">(</mo><mn>16</mn><mo>,</mo><mspace width="0.278em"></mspace><msub><mi>d</mi><mtext mathvariant="normal">div</mtext></msub><mo>⋅</mo><mi>b</mi><mo minsize="120%" maxsize="120%" stretchy="true" form="postfix">)</mo><mo>,</mo><mspace width="2.0em"></mspace><mtext mathvariant="normal">sizePerThread</mtext><mo>=</mo><mfrac><msub><mi>W</mi><mtext mathvariant="normal">bytes</mtext></msub><mi>b</mi></mfrac><mi>.</mi></mrow><annotation encoding="application/x-tex">\begin{equation}
 W_{\text{bytes}} = \min\bigl(16,\; d_{\text{div}} \cdot b\bigr), \qquad \text{sizePerThread} = \frac{W_{\text{bytes}}}{b}.
 \end{equation}</annotation></semantics></math></p>
 <ul>
-<li>For BF16, alignment to eight elements allows 16 bytes per thread.
-Experiment 4 produced <code>sizePerThread = [8]</code> and
+<li>With eight BF16 elements of alignment,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mo>×</mo><mn>2</mn><mo>=</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">8\times2=16</annotation></semantics></math>
+B. Experiment 4 emitted <code>sizePerThread = [8]</code> and
 <code>LDG.E.128</code>.</li>
-<li>With only element alignment guaranteed, the same BF16 code produced
+<li>With just one, the bound falls to 2 B. The same source produced
 <code>sizePerThread = [1]</code> and <code>LDG.E.U16</code>.</li>
-<li>For FP32, alignment to two elements permits eight bytes per thread,
-enough for <code>LDG.E.64</code>.</li>
+<li>Try FP32 with two elements of alignment. That gives
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>×</mo><mn>4</mn><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">2\times4=8</annotation></semantics></math>
+B, enough for <code>LDG.E.64</code>.</li>
 </ul>
 <figure id="c17-width" class="visual">
 <img src="../figures/c17-width.png"
@@ -354,111 +418,132 @@ and scalarized loads</p>
 </div>
 <p>Experiment 4 compiles the <strong>same contiguous buffer</strong>
 twice. The first build supplies <code>tt.divisibility = 16</code> on
-both pointers and the length. The second omits those attributes. What
-width can each build justify? How could an odd row stride lose a similar
-guarantee in a two-dimensional kernel?</p>
+both pointers and the length. The second omits those attributes. Predict
+the two load widths. Then lay the data out as a matrix with 1,025 BF16
+values per row. If row 0 starts on a 16 B boundary, which row next
+starts on one?</p>
 <details class="solution"><summary>Solution</summary>
-<p>The aligned pointers allow eight BF16 elements at a time. The length
-guarantee keeps the mask from splitting an eight-element group. In
-<code>labs/ch17/logs/exp4_llvm_nvptx.log</code>, look for
-<code>Triton BF16 div=16</code>. This build emitted one
-<code>LDG.E.128</code>. The next line, <code>div=1</code>, shows eight
-<code>LDG.E.U16</code> instructions after removing the guarantees. We’ll
-compare their timings with a separate FP32 experiment below.</p>
-<p>For the two-dimensional case, let
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>s</mi><annotation encoding="application/x-tex">s</annotation></semantics></math>
-be an odd stride in BF16 elements. With an aligned base, row
+<p>In <code>labs/ch17/logs/exp4_llvm_nvptx.log</code>, compare
+<code>Triton BF16 div=16</code> with <code>div=1</code>. The pointer
+guarantees allow one 16 B <code>LDG.E.128</code>. The length guarantee
+keeps the mask from splitting a group of eight. Without those guarantees
+we see eight 2 B <code>LDG.E.U16</code> loads.</p>
+<p>For the matrix, a step down one row advances
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>×</mo><mn>1</mn><mo>,</mo><mn>025</mn><mo>=</mo><mn>2</mn><mo>,</mo><mn>050</mn></mrow><annotation encoding="application/x-tex">2\times1{,}025=2{,}050</annotation></semantics></math>
+bytes. That’s 128 complete 16 B intervals plus two bytes. Row 1 starts
+two bytes past a boundary, row 2 starts four bytes past one and
+<strong>row 8</strong> starts aligned again.</p>
+<p>For any odd BF16 stride
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>s</mi><annotation encoding="application/x-tex">s</annotation></semantics></math>,
+row
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>r</mi><annotation encoding="application/x-tex">r</annotation></semantics></math>
 starts
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mi>r</mi><mi>s</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>16</mn></mrow></mrow><annotation encoding="application/x-tex">2rs\bmod16</annotation></semantics></math>
-bytes past a 16-byte boundary. Only every eighth row starts aligned.</p>
-<p>A stride divisible by <strong>eight BF16 elements</strong> preserves
-16-byte alignment across rows. Use <code>tl.multiple_of(offs, 8)</code>
-only when the corresponding groups really start at those multiples. A
-hint cannot move a row.</p>
+bytes into an interval. Only every eighth row starts aligned. A stride
+divisible by eight BF16 elements keeps every row aligned. Use
+<code>tl.multiple_of(offs, 8)</code> only when the groups really start
+at those multiples.</p>
 </details>
 </div>
 </section>
 </section>
 <section id="ch17:linear-layouts" class="level2">
 <h2>3. What does <code>convert_layout</code> cost?</h2>
-<p>Suppose a matrix multiply leaves a row split across lanes, but a
-store wants one lane to hold eight consecutive elements. Follow one
-element from the multiply to the store. Does it stay in the same thread,
-or must it cross a lane, warp or block boundary?</p>
-<p>In TTGIR the tensor’s encoding tells us where to look. You’ll see
-names such as <code>#ttg.blocked</code>, <code>#ttg.linear</code>,
+<p>Suppose the multiply left us with the <strong>right</strong> column
+of the opening diagram, one element per thread per pass. To store eight
+BF16 values together we’d like the <strong>left</strong> column instead.
+Element 9 belongs to thread 9 now. To join elements 8 through 15 it must
+get to thread 1.</p>
+<p>That move stays within warp 0. Try element 129 in the same
+1,024-element example. Thread 1 holds it on its second pass. The new
+owner is thread
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>129</mn><mi>/</mi><mn>8</mn><mo stretchy="false" form="postfix">⌋</mo><mo>=</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">\lfloor129/8\rfloor=16</annotation></semantics></math>,
+also in warp 0. But element 40 has to leave thread 40 in warp 1 for
+thread 5 in warp 0. The cost of converting the whole tile depends on the
+farthest exchange any element needs.</p>
+<p>In TTGIR look for a change in the tensor encoding, with names such as
+<code>#ttg.blocked</code>, <code>#ttg.linear</code>,
 <code>#ttg.nvmma_shared</code> and
-<code>#ttng.tensor_memory_encoding</code>.</p>
-<p>Triton 3.x expresses these mappings over
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>𝔽</mi><mn>2</mn></msub><mo>=</mo><mo stretchy="false" form="prefix">{</mo><mn>0</mn><mo>,</mo><mn>1</mn><mo stretchy="false" form="postfix">}</mo></mrow><annotation encoding="application/x-tex">\mathbb{F}_2=\{0,1\}</annotation></semantics></math>.
-Addition is XOR and multiplication is AND. That lets us follow the
-contribution of each index bit separately.</p>
+<code>#ttng.tensor_memory_encoding</code>. We can work out the movement
+by tracing individual bits of the indices.</p>
 <section id="ch17:gf2-layouts" class="level3">
 <h3>3.1 From a hardware slot to a tensor coordinate</h3>
-<p>Start with a tile of
+<p>Return to element 40. In binary, 40 has the bits for 32 and 8 set. In
+the original layout, bit 5 selects warp 1 and bit 3 selects lane 8. In
+the new layout both bits help select the thread
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>40</mn><mi>/</mi><mn>8</mn><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">40/8=5</annotation></semantics></math>).
+The warp bit has become a lane bit.</p>
+<p>Triton 3.x represents these mappings with linear algebra over
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>𝔽</mi><mn>2</mn></msub><mo>=</mo><mo stretchy="false" form="prefix">{</mo><mn>0</mn><mo>,</mo><mn>1</mn><mo stretchy="false" form="postfix">}</mo></mrow><annotation encoding="application/x-tex">\mathbb{F}_2=\{0,1\}</annotation></semantics></math>.
+Addition is XOR and multiplication is AND. Each column of the matrix
+tells us what happens when we turn on a single input bit. To trace 40,
+combine the columns for 32 and 8 with XOR.</p>
+<p>First describe one layout. For a tile of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mi>n</mi></msup><annotation encoding="application/x-tex">2^n</annotation></semantics></math>
-elements, each held in exactly one hardware slot. Put the row and column
-bits into a vector
+elements, collect the row and column bits into
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>x</mi><annotation encoding="application/x-tex">x</annotation></semantics></math>.
-Put the bits of the register index, lane and warp into
+Call a particular register in a particular lane and warp a
+<em>slot</em>. Put the bits of those three numbers into
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>h</mi><mo>=</mo><mo stretchy="false" form="prefix">[</mo><mi>r</mi><mo>,</mo><mi>ℓ</mi><mo>,</mo><mi>w</mi><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">h=[r,\ell,w]</annotation></semantics></math>.
-In this example both vectors have
+For now give each element exactly one slot, so
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>h</mi><annotation encoding="application/x-tex">h</annotation></semantics></math>
+also has
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>n</mi><annotation encoding="application/x-tex">n</annotation></semantics></math>
-bits.</p>
-<p>For a <strong>bijective</strong> linear layout, an invertible binary
-matrix
+bits. The layout matrix
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>L</mi><annotation encoding="application/x-tex">L</annotation></semantics></math>
-maps hardware slots to tensor coordinates. Replicated layouts can have
-several slots per value. The ordinary inverse used below then need not
-exist.</p>
+takes us from a slot to its cell.</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>x</mi><mo>=</mo><mi>L</mi><mspace width="0.167em"></mspace><mi>h</mi><mrow><mspace width="0.222em"></mspace><mo stretchy="false" form="prefix">(</mo><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow><mi>.</mi></mrow><annotation encoding="application/x-tex">\begin{equation}
 x = L\,h \pmod{2}.
 \end{equation}</annotation></semantics></math></p>
-<p>For example, a <a href="ch06.html#ch06:cute-swizzle">shared-memory swizzle</a>
-that XORs a row bit into a column bit adds a one off the diagonal of the
-identity matrix. The column bit now flips whenever that row bit is
-one.</p>
-<p>A layout conversion keeps the value at row 2, column 3 in that same
-cell. Which hardware slot holds it now? Apply
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>L</mi><mtext mathvariant="normal">src</mtext></msub><annotation encoding="application/x-tex">L_{\text{src}}</annotation></semantics></math>
-to the original slot to find the cell. Then run
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>L</mi><mtext mathvariant="normal">dst</mtext></msub><annotation encoding="application/x-tex">L_{\text{dst}}</annotation></semantics></math>
-backward to find the new slot. Both mappings must give the same
-coordinate, so
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>L</mi><mtext mathvariant="normal">src</mtext></msub><msub><mi>h</mi><mtext mathvariant="normal">src</mtext></msub><mo>=</mo><msub><mi>L</mi><mtext mathvariant="normal">dst</mtext></msub><msub><mi>h</mi><mtext mathvariant="normal">dst</mtext></msub></mrow><annotation encoding="application/x-tex">L_{\text{src}}h_{\text{src}}=L_{\text{dst}}h_{\text{dst}}</annotation></semantics></math>.</p>
+<p>In the identity layout each bit passes straight through. A <a
+href="ch06.html#ch06:cute-swizzle">shared-memory swizzle</a> can also XOR one row
+bit into a column bit. To encode that, add a one in the output
+column-bit row of the matrix, under the input row bit. When the row bit
+is set, that column bit flips.</p>
+<p>Now hold the cell fixed. Starting at the old slot, follow the old
+layout to the cell. To find the new slot for that same cell, follow the
+new layout <strong>backward</strong>.</p>
+<pre class="text"><code>old slot  -- source layout --&gt;  cell  &lt;-- destination layout --  new slot</code></pre>
+<p>Both sides give
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>L</mi><mtext mathvariant="normal">src</mtext></msub><msub><mi>h</mi><mtext mathvariant="normal">src</mtext></msub><mo>=</mo><msub><mi>L</mi><mtext mathvariant="normal">dst</mtext></msub><msub><mi>h</mi><mtext mathvariant="normal">dst</mtext></msub></mrow><annotation encoding="application/x-tex">L_{\text{src}}h_{\text{src}}=L_{\text{dst}}h_{\text{dst}}</annotation></semantics></math>.
+For a one-to-one mapping that covers the tile (a
+<strong>bijection</strong>), we can invert the destination matrix. A
+replicated layout may put one value in several slots, in which case this
+ordinary inverse need not exist.</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>h</mi><mtext mathvariant="normal">dst</mtext></msub><mo>=</mo><mi>C</mi><mspace width="0.167em"></mspace><msub><mi>h</mi><mtext mathvariant="normal">src</mtext></msub><mrow><mspace width="0.222em"></mspace><mo stretchy="false" form="prefix">(</mo><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow><mo>,</mo><mspace width="2.0em"></mspace><mi>C</mi><mo>=</mo><msubsup><mi>L</mi><mtext mathvariant="normal">dst</mtext><mrow><mi>−</mi><mn>1</mn></mrow></msubsup><msub><mi>L</mi><mtext mathvariant="normal">src</mtext></msub><mrow><mspace width="0.222em"></mspace><mo stretchy="false" form="prefix">(</mo><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow><mi>.</mi></mrow><annotation encoding="application/x-tex">\begin{equation}
 h_{\text{dst}} = C\,h_{\text{src}} \pmod{2}, \qquad C = L_{\text{dst}}^{-1} L_{\text{src}} \pmod{2}.
 \end{equation}</annotation></semantics></math></p>
-<p>To read
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>C</mi><annotation encoding="application/x-tex">C</annotation></semantics></math>,
-inspect its output rows from the widest scope inward. Does any warp bit
-change? If the warp is unchanged, does any lane bit change? Only then
-look at registers.</p>
+<p>The conversion matrix
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>C</mi><annotation encoding="application/x-tex">C</annotation></semantics></math>
+goes directly from the old slot to the new one. Check its output warp
+bits first. If each one simply copies its original warp bit, every value
+stays in its warp. Then check the lane bits and finally the
+registers.</p>
 </section>
 <section id="ch17:convert-layout-tiers" class="level3">
 <h3>3.2 The four lowering tiers of <code>ttg.convert_layout</code></h3>
-<p>When two operations disagree on the encoding of a tensor, TTGIR can
-insert <code>ttg.convert_layout</code>. We classify the resulting
-movement within a CTA into four tiers. These names describe the examples
-in the lab. The compiler may simplify a conversion or choose a different
-instruction sequence.</p>
+<p>TTGIR can insert <code>ttg.convert_layout</code> where two operations
+need different encodings. Experiment 2A varies the encoding, converts to
+it and back inside a loop, and does arithmetic between conversions.
+Predict which instructions should appear before you read the dump. These
+four tiers describe movement within a CTA in this lab. The compiler can
+simplify a conversion or choose a different sequence.</p>
 <ol type="1">
-<li><strong>Tier 0, same slot.</strong> If
+<li><strong>Tier 0.</strong> If
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><mi>I</mi></mrow><annotation encoding="application/x-tex">C=I</annotation></semantics></math>,
-there is no data movement.</li>
-<li><strong>Tier 1, same thread.</strong> The compiler can often change
-which SSA value the next operation reads. Packed subwords may still need
-rearranging.</li>
-<li><strong>Tier 2, same warp.</strong> A <a
-href="ch03.html#ch02:shuffle">shuffle</a> can bring the value from another lane.
-In this example <code>SHFL.BFLY</code> moves words and <code>PRMT</code>
-rearranges bytes.</li>
-<li><strong>Tier 3, different warps.</strong> The source warps store to
-shared memory. After a barrier the destination warps load in the new
-order. Inspect <code>STS</code>, <code>BAR.SYNC</code> and
-<code>LDSM</code> or <code>LDS</code>, then check the scratch layout for
-bank conflicts.</li>
+each value already sits in its destination slot. Nothing moves.</li>
+<li><strong>Tier 1.</strong> Different register, same thread. The
+compiler can often give the next operation a different SSA operand. It
+may still need instructions to rearrange packed subwords.</li>
+<li><strong>Tier 2.</strong> Different lane, same warp. Think of moving
+element 9 from lane 9 to lane 1. In this run a <a
+href="ch03.html#ch02:shuffle">shuffle</a> (<code>SHFL.BFLY</code>) exchanges
+words and <code>PRMT</code> rearranges bytes.</li>
+<li><strong>Tier 3.</strong> Different warps, as for element 40. A
+shuffle can’t reach the source. Look for source warps writing shared
+memory (<code>STS</code>), a barrier (<code>BAR.SYNC</code>), then
+destination warps reading in the new order (<code>LDSM</code> or
+<code>LDS</code>). Check the scratch layout for bank conflicts.</li>
 </ol>
 <figure id="ch17-fig02">
 <img src="../web/ch17-fig02.gif"
@@ -474,49 +559,46 @@ exchange 424 µs and the shared-memory exchange 1,021 µs.</figcaption>
 <p><strong>Worked example: Following a value into a GEMM
 epilogue</strong></p>
 </div>
-<p><strong>A six-bit example.</strong> Number the 64 slots of an
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mo>×</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">8\times8</annotation></semantics></math>
-tile by
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><msub><mi>r</mi><mn>0</mn></msub><mo>,</mo><msub><mi>r</mi><mn>1</mn></msub><mo>,</mo><msub><mi>r</mi><mn>2</mn></msub><mo>,</mo><msub><mi>ℓ</mi><mn>0</mn></msub><mo>,</mo><msub><mi>ℓ</mi><mn>1</mn></msub><mo>,</mo><msub><mi>w</mi><mn>0</mn></msub><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[r_0,r_1,r_2,\ell_0,\ell_1,w_0]</annotation></semantics></math>.
-This toy model has two warps with four lanes each. Start with the
-identity layout and follow the value in register 1 of lane 0 in warp 0.
-Only
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>r</mi><mn>0</mn></msub><annotation encoding="application/x-tex">r_0</annotation></semantics></math>
-is set.</p>
-<p>Swap
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>r</mi><mn>0</mn></msub><annotation encoding="application/x-tex">r_0</annotation></semantics></math>
-and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>ℓ</mi><mn>0</mn></msub><annotation encoding="application/x-tex">\ell_0</annotation></semantics></math>.
-Now only
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>ℓ</mi><mn>0</mn></msub><annotation encoding="application/x-tex">\ell_0</annotation></semantics></math>
-is set, so the value goes to register 0 of lane 1 in the same warp. In
+<p><strong>A swap you can do on paper.</strong> Shrink the tile to
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mo>×</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">8\times8</annotation></semantics></math>.
+Use two model warps of four lanes each and eight slots per lane. Write
+the six bits of a slot in the order
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><msub><mi>r</mi><mn>0</mn></msub><mo>,</mo><msub><mi>r</mi><mn>1</mn></msub><mo>,</mo><msub><mi>r</mi><mn>2</mn></msub><mo>,</mo><msub><mi>ℓ</mi><mn>0</mn></msub><mo>,</mo><msub><mi>ℓ</mi><mn>1</mn></msub><mo>,</mo><msub><mi>w</mi><mn>0</mn></msub><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[r_0,r_1,r_2,\ell_0,\ell_1,w_0]</annotation></semantics></math>,
+low bit first in each field.</p>
+<pre class="text"><code>                             register     lane    warp
+register 1, lane 0, warp 0    1  0  0      0  0      0
+swap r0 with lane bit 0       0  0  0      1  0      0</code></pre>
+<p>The value goes to register 0 of lane 1 in the same warp. In
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>C</mi><annotation encoding="application/x-tex">C</annotation></semantics></math>,
-the ones at
+move the ones at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>0</mn><mo>,</mo><mn>0</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(0,0)</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>3</mn><mo>,</mo><mn>3</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(3,3)</annotation></semantics></math>
-move to
+to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>0</mn><mo>,</mo><mn>3</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(0,3)</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>3</mn><mo>,</mo><mn>0</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(3,0)</annotation></semantics></math>.
-A lane exchange suffices (Tier 2). If we swap
+No warp bit changes, so a lane exchange suffices (Tier 2). If we swap
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>ℓ</mi><mn>0</mn></msub><annotation encoding="application/x-tex">\ell_0</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>w</mi><mn>0</mn></msub><annotation encoding="application/x-tex">w_0</annotation></semantics></math>
-instead, values whose lane and warp bits differ must cross warps (Tier
-3).</p>
-<p><strong>A B300 epilogue.</strong> In Experiment 1, the pointer-store
-path receives results from TMEM in a <code>#linear</code> layout. The
-coalesced store wants eight adjacent BF16 values per lane. A full
+instead, this particular value stays still because both bits are zero.
+Try a value in lane 1 of warp 0. It moves to warp 1, making the
+conversion Tier 3.</p>
+<p><strong>Where that cost shows up in GEMM.</strong> Experiment 1 reads
+a <code>#linear</code> layout from TMEM. The pointer store needs eight
+neighboring BF16 values per lane. A
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">128\times256</annotation></semantics></math>
-tile takes 64 KiB. The exchange uses four passes through 16 KiB of
-shared scratch. The disassembly contains 16 <code>STS.128</code> and 16
-<code>LDSM</code> instructions.</p>
-<p>With a TMA descriptor store, all 16 <code>STS.128</code> instructions
-remain. The <code>LDSM</code> instructions disappear and one
-<code>UTMASTG</code> writes the tile. Registers fall from 170 to 137 per
-thread and throughput rises from 1,133.8 to 1,389.4 TFLOP/s. The cost is
-more dynamic shared memory, 196,656 bytes versus 147,472.</p>
+BF16 tile occupies 64 KiB, so the kernel exchanges it in four passes
+through 16 KiB of shared scratch. Count 16 <code>STS.128</code> and 16
+<code>LDSM</code> instructions in the dump.</p>
+<p>Switch the store to a TMA descriptor. The 16 <code>STS.128</code>
+remain. Now the engine can read shared memory directly, so all the
+<code>LDSM</code> instructions disappear and one <code>UTMASTG</code>
+sends out the tile. Registers drop from 170 to 137 per thread and
+throughput rises from 1,133.8 to 1,389.4 TFLOP/s. The new path uses
+<strong>more</strong> dynamic shared memory, 196,656 bytes up from
+147,472.</p>
 </div>
 <figure id="c17-bit-ownership" class="visual">
 <img src="../figures/c17-bit-ownership.png"
@@ -527,8 +609,8 @@ warp stays the same.</figcaption>
 </figure>
 <div id="ch17:prac3" class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 2 · ★★</strong> GF(2) linear layout tier
-classification</p>
+<p><strong>Quick Drill 2 · ★★</strong> Which swap needs another
+warp?</p>
 </div>
 <p>Model a
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><mo>×</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">16\times16</annotation></semantics></math>
@@ -555,24 +637,21 @@ and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>w</mi><mn>0</mn></msub><annotation encoding="application/x-tex">w_0</annotation></semantics></math>.</li>
 </ul>
 <details class="solution"><summary>Solution</summary>
-<p>Each of these <strong>single swaps</strong> is its own inverse. Since
-the source is the identity,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><msub><mi>L</mi><mtext mathvariant="normal">dst</mtext></msub></mrow><annotation encoding="application/x-tex">C=L_{\text{dst}}</annotation></semantics></math>
-here.</p>
+<p>Each single swap undoes itself. With an identity source,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><msub><mi>L</mi><mtext mathvariant="normal">dst</mtext></msub></mrow><annotation encoding="application/x-tex">C=L_{\text{dst}}</annotation></semantics></math>.
+To see what changes, choose a slot where one of the two bits is 1 and
+the other is 0.</p>
 <ul>
-<li><strong>A.</strong> Swapping
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>r</mi><mn>0</mn></msub><mo>,</mo><msub><mi>r</mi><mn>1</mn></msub></mrow><annotation encoding="application/x-tex">r_0,r_1</annotation></semantics></math>
-keeps both lane and warp fixed (Tier 1).</li>
-<li><strong>B.</strong> Swapping
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>r</mi><mn>0</mn></msub><mo>,</mo><msub><mi>ℓ</mi><mn>0</mn></msub></mrow><annotation encoding="application/x-tex">r_0,\ell_0</annotation></semantics></math>
-changes the lane within a warp (Tier 2).</li>
-<li><strong>C.</strong> Swapping
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>ℓ</mi><mn>0</mn></msub><mo>,</mo><msub><mi>w</mi><mn>0</mn></msub></mrow><annotation encoding="application/x-tex">\ell_0,w_0</annotation></semantics></math>
-puts ones at
+<li><strong>A.</strong> Register 1 becomes register 2 in the same lane.
+This is Tier 1.</li>
+<li><strong>B.</strong> Register 1 in lane 0 becomes register 0 in lane
+1, still in the same warp. This is Tier 2.</li>
+<li><strong>C.</strong> Lane 1 of warp 0 becomes lane 0 of warp 1.
+You’ll find ones at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>2</mn><mo>,</mo><mn>6</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(2,6)</annotation></semantics></math>
 and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>6</mn><mo>,</mo><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(6,2)</annotation></semantics></math>,
-so some values change warps (Tier 3).</li>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>6</mn><mo>,</mo><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(6,2)</annotation></semantics></math>
+in the matrix. This is Tier 3.</li>
 </ul>
 </details>
 </div>
@@ -581,44 +660,47 @@ so some values change warps (Tier 3).</li>
 <section id="ch17:blackwell-mlir" class="level2">
 <h2>4. Lowering Blackwell operations in TTGIR, CuTe MLIR and cuTile
 IR</h2>
-<p>The three stacks expose different parts of <a
-href="ch09.html#ch08:tcgen05">matrix multiplication</a>. Follow the operands into
-shared memory, the accumulators into <a href="ch09.html#ch08:tmem">TMEM</a> and
-the result back to a store.</p>
+<p>The TMA epilogue saved a trip back to registers. To spot a similar
+opportunity in another <a href="ch09.html#ch08:tcgen05">matrix multiply</a>, pick
+an output cell and trace it backward from the store. Where did it leave
+<a href="ch09.html#ch08:tmem">TMEM</a>? Did it have to leave at that point?</p>
 <section id="ch17:triton-sm103-passes" class="level3">
 <h3>4.1 Finding a transformation in Triton's GPU passes</h3>
-<p>A pass can run several times, and some passes apply only to certain
-shapes. Use the transformation you are investigating to narrow the
-search.</p>
-<ul>
-<li><strong>Global loads.</strong> <code>Coalesce</code> chooses a
-distributed layout using contiguity, divisibility and mask information.
-Check <code>sizePerThread</code> before and after.</li>
-<li><strong>Matrix multiplication.</strong>
-<code>AccelerateMatmul</code> can replace an eligible
-<code>tt.dot</code> with a TMEM allocation and
-<code>ttng.tc_gen5_mma</code>. The <a href="ch15.html#ch15:sm103-ultra">NVFP4</a>
-path uses a scaled MMA. <code>OptimizeDotOperands</code> can fold a
-transpose into a shared-memory descriptor.</li>
-<li><strong>Lifetimes.</strong> <code>HoistTMEMAlloc</code> can move an
-allocation outside the
+<p>Take an attention score. After a dot product we need its row maximum,
+then probabilities for a second multiply. In principle we can compute
+the maximum while reading scores and keep the probabilities in TMEM.
+Here is where to check those decisions. A pass can run several times,
+and some passes accept only certain shapes.</p>
+<ol type="1">
+<li><strong>Find the multiply.</strong> Search for <code>tt.dot</code>.
+For an eligible shape, <code>AccelerateMatmul</code> can replace it with
+a TMEM allocation and <code>ttng.tc_gen5_mma</code>. The <a
+href="ch15.html#ch15:sm103-ultra">NVFP4</a> path uses a scaled MMA. If an input
+transpose disappears, check whether <code>OptimizeDotOperands</code>
+folded it into a shared-memory descriptor.</li>
+<li><strong>Follow the scores out.</strong> On <a
+href="ch09.html#ch08:sm103">SM103</a>, <code>FuseTMEMLoadReduce</code> can
+combine a supported reduction with a TMEM load. Look for
+<code>LDTM.STAT</code>. Experiment 2 tests this with an explicit TTGIR
+edit.</li>
+<li><strong>Follow the next operand in.</strong>
+<code>PromoteLHSToTMem</code> can keep the <a href="ch11.html#ch09:fa4">attention
+probabilities</a> in TMEM for the next multiply.
+<code>HoistTMEMAlloc</code> can move an allocation outside the
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
-loop. <code>PromoteLHSToTMem</code> can keep a left operand such as the
-<a href="ch11.html#ch09:fa4">attention probabilities</a> in TMEM for the next
-multiply.</li>
-<li><strong>Overlap.</strong> Look for separate producer and consumer
-warps and for <a href="ch08.html#ch07:ring">barrier stages</a> protecting the
-input buffers. Compare the number of live tiles before and after
-pipelining.</li>
-<li><strong>Reductions.</strong> On <a href="ch09.html#ch08:sm103">SM103</a>,
-<code>FuseTMEMLoadReduce</code> can combine a TMEM load with a supported
-reduction. Experiment 2 tests an explicit TTGIR edit and looks for
-<code>LDTM.STAT</code>.</li>
-<li><strong>Storage and ordering.</strong> Check shared-memory offsets
-and TMEM column ranges against the lifetimes below. Where generic stores
-feed asynchronous operations, look for the required <a
+loop. Check how long each tile now stays live.</li>
+<li><strong>Check the inputs.</strong> For global loads, compare
+<code>sizePerThread</code> before and after <code>Coalesce</code> uses
+contiguity, divisibility and masks to choose the distribution. Look for
+separate producer and consumer warps and the <a
+href="ch08.html#ch07:ring">barriers</a> that protect each stage. Where ordinary
+stores feed an asynchronous operation, find the <a
 href="ch04.html#ch03:proxy">proxy fence</a>.</li>
-</ul>
+</ol>
+<p>Pipelining can leave several tiles live together. Check the shared
+offsets and TMEM column ranges before and after the transformation. If
+one tile dies in step 3 and the next begins in step 4, both can use the
+same storage.</p>
 <figure id="c17-lifetime" class="visual">
 <img src="../figures/c17-lifetime.png"
 alt="In this toy schedule, A is live through step 3 and B starts at step 4. Matching 16 KiB regions can overlap in space because the tile lifetimes do not overlap in time." />
@@ -628,8 +710,8 @@ space because the tile lifetimes do not overlap in time.</figcaption>
 </figure>
 <div id="ch17:prac8" class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 3 · ★★★</strong> Accounting for 2D shared and
-Tensor Memory allocation</p>
+<p><strong>Quick Drill 3 · ★★★</strong> Can we reuse the score tile’s
+columns?</p>
 </div>
 <p>An attention kernel uses four shared-memory buffers of 32 KiB each.
 <code>Q_smem</code> stays live through steps 0–10, <code>K_stage0</code>
@@ -639,130 +721,149 @@ lifetime.</p>
 <p>In TMEM, <code>O_acc</code> needs 256 columns for steps 0–10. Two
 smaller tiles each need 128 columns, <code>S_acc</code> for steps 1–4
 and <code>P_tmem</code> for steps 4–7.</p>
-<p>Pack the buffers in order of first use. Give each one the first free
-range large enough to hold it. Find the peak usage in each memory and
-compare it with the B300 limits of 232,448 B of shared memory per CTA
-and 512 TMEM columns. If the first use of <code>P_tmem</code> moves from
-step 4 to step 5 with the same end step, how does the TMEM peak
-change?</p>
+<p>Place each buffer in the first free range that fits, in order of
+first use. Can the CTA stay within 232,448 B of shared memory and 512
+TMEM columns on B300? Try delaying the first use of <code>P_tmem</code>
+to step 5 while keeping the same end step. What does this save?</p>
 <details class="solution"><summary>Solution</summary>
-<p>The first three shared buffers start at offsets 0, 32 and 64 KiB.
-<code>K_stage0</code> ends at step 5, so <code>K_stage1</code> can take
-its place at step 6. The peak is <strong>96 KiB</strong>, or 98,304 B,
-well within the per-CTA limit.</p>
-<p><code>O_acc</code> occupies columns
+<p>At step 3, <code>Q_smem</code>, <code>K_stage0</code> and
+<code>V_stage0</code> occupy offsets 0, 32 and 64 KiB. Step 5 is the
+last use of <code>K_stage0</code>. At step 6 we can place
+<code>K_stage1</code> back at 32 KiB. Three buffers suffice, so the peak
+is <strong>96 KiB</strong> (98,304 B).</p>
+<p>In TMEM, pause at step 4. <code>O_acc</code> owns columns
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>0</mn><mo>,</mo><mn>256</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">[0,256)</annotation></semantics></math>
-and <code>S_acc</code> takes
+and <code>S_acc</code> owns
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>256</mn><mo>,</mo><mn>384</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">[256,384)</annotation></semantics></math>.
-The lifetime intervals include both endpoints, so at step 4
-<code>S_acc</code> is still live when <code>P_tmem</code> arrives. The
-latter must take
+We’re still using <code>S_acc</code> on the very step that
+<code>P_tmem</code> arrives. The new tile takes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>384</mn><mo>,</mo><mn>512</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">[384,512)</annotation></semantics></math>,
 reaching the <strong>512-column limit</strong>.</p>
-<p>Delay <code>P_tmem</code> to step 5 and it can take the columns just
-released by <code>S_acc</code>. The live footprint drops to <strong>384
-columns</strong>. The hardware allocation can still round up to 512.</p>
+<p>Delay that first use by one step and <code>P_tmem</code> can take
+<code>S_acc</code>’s old columns. The live footprint falls by 128
+columns to <strong>384</strong>. Check the allocation separately.
+Rounding to a power of two still reserves 512.</p>
 </details>
 </div>
 </section>
 <section id="ch17:cute-mlir" class="level3">
 <h3>4.2 How CuTe carries a layout through MLIR</h3>
-<p>Find the <a href="ch12.html#ch13:ledger">shape, stride and swizzle</a> in the
-<code>!cute.memref</code> and <code>!cute.layout</code> types after
-<code>lir-to-cute-dsl</code>. <code>cute-fold-static</code> can evaluate
-<a href="ch02.html#ch05:composition">layout composition</a> and <a
-href="ch02.html#ch05:coalesce">coalescing</a> for known dimensions. Dynamic
-offsets still need code as the pipeline lowers toward NVVM.</p>
-<p>In the RMSNorm kernel, change only <code>num_bits_per_copy</code> on
-<code>CopyUniversalOp</code>. At 128 bits the disassembly contains 12
-wide loads and eight wide stores. At 16 bits it contains 96 scalar loads
-and 64 scalar stores. The narrower version used 79 registers per thread
-instead of 64 and took 29.00 µs instead of 22.86 µs.</p>
+<p>Back in the BF16 array, eight neighbors fit in a 128-bit copy. In
+CuTe DSL we can ask for exactly that width with
+<code>num_bits_per_copy</code> on <code>CopyUniversalOp</code>. Try
+predicting the count in the RMSNorm kernel. If the binary has 12 wide
+loads and eight wide stores, how many would we need at 16 bits?</p>
+<p>Each wide instruction covers eight BF16 values. In Experiment 1 the
+narrower copy gave exactly
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>12</mn><mo>×</mo><mn>8</mn><mo>=</mo><mn>96</mn></mrow><annotation encoding="application/x-tex">12\times8=96</annotation></semantics></math>
+scalar loads and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mo>×</mo><mn>8</mn><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">8\times8=64</annotation></semantics></math>
+scalar stores. It also raised register use from 64 to 79 per thread. The
+median rose from 22.86 to 29.00 µs.</p>
+<p>The copy width tells us how much to read. To find the address,
+inspect the <code>!cute.memref</code> and <code>!cute.layout</code>
+types after <code>lir-to-cute-dsl</code> for the <a
+href="ch12.html#ch13:ledger">shape, stride and swizzle</a>. With known
+dimensions, <code>cute-fold-static</code> can evaluate <a
+href="ch02.html#ch05:composition">layout composition</a> and <a
+href="ch02.html#ch05:coalesce">coalescing</a>. Watch which offsets still depend
+on a runtime index as the program lowers toward NVVM.</p>
 <div class="workedexample callout-tip">
 <div class="callout-title">
-<p><strong>Worked example: CuTe TMEM <code>(128,128):(65536,1)</code>
-offset algebra and <code>cute-fold-static</code></strong></p>
+<p><strong>Worked example: Why does a 128-column tile have a stride of
+65,536?</strong></p>
 </div>
-<p>Recall the <a href="ch09.html#ch08:tmem">TMEM address</a> from Chapter 9. Each
-half of the 32-bit address holds one coordinate. Blackwell needs seven
-bits for 128 rows (bits
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>22</mn><mo>:</mo><mn>16</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[22:16]</annotation></semantics></math>)
-and nine for 512 columns (bits
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>8</mn><mo>:</mo><mn>0</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[8:0]</annotation></semantics></math>).
+<p>In
+<code>!cute.memref&lt;f32, tmem, align&lt;16&gt;, "(128,128):(65536,1)"&gt;</code>,
+move from column 95 to 96. The <a href="ch09.html#ch08:tmem">TMEM address</a>
+increases by one. Now stay in column 96 and move from TMEM lane 36 to
+37. The low half of the address must stay at <code>0x0060</code>.</p>
+<pre class="text"><code>                  lane    column
+lane 36, col 96   0024     0060
+lane 37, col 96   0025     0060
+difference        0001     0000   = 0x00010000</code></pre>
+<p>Moving one lane adds
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mn>2</mn><mn>16</mn></msup><mo>=</mo><mn>65</mn><mo>,</mo><mn>536</mn></mrow><annotation encoding="application/x-tex">2^{16}=65{,}536</annotation></semantics></math>.
+Blackwell uses seven bits
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>22</mn><mo>:</mo><mn>16</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[22:16]</annotation></semantics></math>
+for 128 lanes and nine bits
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">[</mo><mn>8</mn><mo>:</mo><mn>0</mn><mo stretchy="false" form="postfix">]</mo></mrow><annotation encoding="application/x-tex">[8:0]</annotation></semantics></math>
+for up to 512 columns. For our
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">128\times128</annotation></semantics></math>
+FP32 tile the offset is
 <math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">tmem_addr</mtext><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">lane</mtext><mo>,</mo><mtext mathvariant="normal">col</mtext><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">lane</mtext><mo>≪</mo><mn>16</mn><mo stretchy="false" form="postfix">)</mo><mo>∣</mo><mtext mathvariant="normal">col</mtext><mo>=</mo><mn>65</mn><mo>,</mo><mn>536</mn><mo>⋅</mo><mtext mathvariant="normal">lane</mtext><mo>+</mo><mn>1</mn><mo>⋅</mo><mtext mathvariant="normal">col</mtext><mi>.</mi></mrow><annotation encoding="application/x-tex">\begin{equation}
 \text{tmem\_addr}(\text{lane}, \text{col}) = (\text{lane} \ll 16) \mid \text{col} = 65{,}536 \cdot \text{lane} + 1 \cdot \text{col}.
-\end{equation}</annotation></semantics></math> CuTe DSL therefore
-declares a
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">128 \times 128</annotation></semantics></math>
-FP32 TMEM tile as
-<code>!cute.memref&lt;f32, tmem, align&lt;16&gt;, "(128,128):(65536,1)"&gt;</code>.
-Evaluating at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">lane</mtext><mo>=</mo><mn>37</mn><mo>,</mo><mtext mathvariant="normal">col</mtext><mo>=</mo><mn>96</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(\text{lane} = 37, \text{col} = 96)</annotation></semantics></math>
-gives:
+\end{equation}</annotation></semantics></math> With the tile starting at
+zero, lane 37 and column 96 give
 <math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>37</mn><mo>×</mo><mn>65</mn><mo>,</mo><mn>536</mn><mo>+</mo><mn>96</mn><mo>=</mo><mn>2</mn><mo>,</mo><mn>424</mn><mo>,</mo><mn>928</mn><mo>=</mo><mtext mathvariant="monospace">𝟶𝚡𝟶𝟶𝟸𝟻𝟶𝟶𝟼𝟶</mtext><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="monospace">𝟶𝚡𝟸𝟻</mtext><mo>≪</mo><mn>16</mn><mo stretchy="false" form="postfix">)</mo><mo>∣</mo><mtext mathvariant="monospace">𝟶𝚡𝟼𝟶</mtext><mi>.</mi></mrow><annotation encoding="application/x-tex">37 \times 65{,}536 + 96 = 2{,}424{,}928 = \texttt{0x00250060} = (\texttt{0x25} \ll 16) \mid \texttt{0x60}.</annotation></semantics></math>
-If the column is known at compile time, the compiler can replace its
-contribution with 96. It still needs the lane and allocation base at run
-time if those vary.</p>
+If the column is fixed, <code>cute-fold-static</code> can evaluate its
+contribution as 96. The lane and allocation base may still vary at run
+time.</p>
 </div>
 <div id="ch17:prac5" class="practice quickdrill">
 <div class="practice-title">
-<p><strong>Quick Drill 4 · ★★</strong> CuTe TMEM layout stride
-derivation</p>
+<p><strong>Quick Drill 4 · ★★</strong> A wider TMEM tile</p>
 </div>
-<p>Evaluate the CuTe TMEM layout
-<code>!cute.memref&lt;f32, tmem, "(128,256):(65536,1)"&gt;</code> at
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="normal">lane</mtext><mo>=</mo><mn>95</mn><mo>,</mo><mtext mathvariant="normal">col</mtext><mo>=</mo><mn>192</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(\text{lane} = 95, \text{col} = 192)</annotation></semantics></math>
-in both decimal and 32-bit hexadecimal, and explain what
-<code>cute-fold-static</code> eliminates when <code>col</code> is a
-compile-time constant.</p>
+<p>Double the tile width to 256 columns. In
+<code>!cute.memref&lt;f32, tmem, "(128,256):(65536,1)"&gt;</code>, find
+the offset of lane 95, column 192 in decimal and 32-bit hexadecimal. Why
+did the lane stride stay the same? Which term can
+<code>cute-fold-static</code> evaluate if only the column is known?</p>
 <details class="solution"><summary>Solution</summary>
-<p>Compute
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">offset</mtext><mo>=</mo><mn>95</mn><mo>×</mo><mn>65</mn><mo>,</mo><mn>536</mn><mo>+</mo><mn>192</mn><mo>=</mo><mn>6</mn><mo>,</mo><mn>225</mn><mo>,</mo><mn>920</mn><mo>+</mo><mn>192</mn><mo>=</mo><mn>6</mn><mo>,</mo><mn>226</mn><mo>,</mo><mn>112</mn></mrow><annotation encoding="application/x-tex">\text{offset} = 95 \times 65{,}536 + 192 = 6{,}225{,}920 + 192 = 6{,}226{,}112</annotation></semantics></math>.
-In hexadecimal,
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>95</mn><mo>=</mo><mtext mathvariant="monospace">𝟶𝚡𝟻𝚏</mtext></mrow><annotation encoding="application/x-tex">95 = \texttt{0x5f}</annotation></semantics></math>
-and
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>192</mn><mo>=</mo><mtext mathvariant="monospace">𝟶𝚡𝚌𝟶</mtext></mrow><annotation encoding="application/x-tex">192 = \texttt{0xc0}</annotation></semantics></math>,
-so
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>95</mn><mo>≪</mo><mn>16</mn><mo stretchy="false" form="postfix">)</mo><mo>∣</mo><mn>192</mn><mo>=</mo><mtext mathvariant="monospace">𝟶𝚡𝟶𝟶𝟻𝚏𝟶𝟶𝚌𝟶</mtext></mrow><annotation encoding="application/x-tex">(95 \ll 16) \mid 192 = \texttt{0x005f00c0}</annotation></semantics></math>.
-The column contributes the constant 192. Folding that term does not tell
-us whether an instruction is needed to add it to a dynamic base. Check
-the disassembly.</p>
+<p>The column still fits in the low half. Put
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>95</mn><mo>=</mo><mtext mathvariant="monospace">𝟶𝚡𝟻𝚏</mtext></mrow><annotation encoding="application/x-tex">95=\texttt{0x5f}</annotation></semantics></math>
+in the high half and
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>192</mn><mo>=</mo><mtext mathvariant="monospace">𝟶𝚡𝚌𝟶</mtext></mrow><annotation encoding="application/x-tex">192=\texttt{0xc0}</annotation></semantics></math>
+in the low half to get <code>0x005f00c0</code>. In decimal this is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>95</mn><mo>×</mo><mn>65</mn><mo>,</mo><mn>536</mn><mo>+</mo><mn>192</mn><mo>=</mo><mn>6</mn><mo>,</mo><mn>226</mn><mo>,</mo><mn>112</mn></mrow><annotation encoding="application/x-tex">95\times65{,}536+192=6{,}226{,}112</annotation></semantics></math>.</p>
+<p>The column term folds to 192. Check the disassembly to see whether
+adding that constant to a dynamic base costs an instruction.</p>
 </details>
 </div>
 </section>
 <section id="ch17:cutile-ir" class="level3">
 <h3>4.3 Why the cuTile occupancy hint helped RMSNorm</h3>
-<p><code>token_order_pass</code> makes dependencies between operations
-such as <code>load_view_tko</code> and <code>store_view_tko</code>
-explicit. The compiler serializes the result as <code>.tileirbc</code>.
-After <code>tileiras</code>, inspect the cubin to see the chosen copy
-path.</p>
-<p>In Experiment 1, cuTile's
+<p>The default cuTile RMSNorm kernel takes 71.86 µs. With
+<code>occupancy=4</code> it takes 28.84 µs. Did we switch to TMA?</p>
+<p>To check, follow <code>load_view_tko</code> and
+<code>store_view_tko</code> through <code>token_order_pass</code>, which
+records their dependencies. The compiler writes <code>.tileirbc</code>.
+After <code>tileiras</code>, inspect the cubin. In Experiment 1 the
+cuTile
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>256</mn><mo>×</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">128\times256\times64</annotation></semantics></math>
-GEMM used TMA loads, Tensor Core instructions and TMA stores. It reached
+GEMM used TMA loads, Tensor Core instructions and TMA stores to reach
 1,226.0 TFLOP/s on
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>4096</mn><mn>3</mn></msup><annotation encoding="application/x-tex">4096^3</annotation></semantics></math>
-BF16. RMSNorm also used TMA loads. To understand its timing, compare the
-resource counts for the <strong>same</strong> kernel with three
-occupancy hints.</p>
+BF16. The default RMSNorm binary <strong>already has</strong> TMA loads.
+Look at what it takes to fit a second CTA.</p>
 <div class="workedexample callout-tip">
 <div class="callout-title">
 <p><strong>Worked example: Register limits for fused add and
 RMSNorm</strong></p>
 </div>
-<p>A B300 SM has 65,536 registers and can host up to 64 warps. Registers
-are allocated in groups of 256 per warp. Spread over 32 lanes, that’s
-eight registers per thread, so a thread using 77 registers costs the SM
-80. Apply this <a href="ch01.html#ch01:occupancy">rounding rule</a> before
-counting how many CTAs fit.
+<p>Start with one warp. The default binary uses 255 registers per
+thread, or
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>32</mn><mo>×</mo><mn>255</mn><mo>=</mo><mn>8</mn><mo>,</mo><mn>160</mn></mrow><annotation encoding="application/x-tex">32\times255=8{,}160</annotation></semantics></math>
+per warp. A B300 SM allocates registers in groups of 256 per warp. The
+last group is only partly used, so the warp reserves 8,192 registers.
+Eight warps in a CTA use <strong>all 65,536 registers</strong>. The SM
+has 64 warp slots, yet just eight can be occupied.</p>
+<p>Each allocation step costs
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mi>/</mi><mn>32</mn><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">256/32=8</annotation></semantics></math>
+registers per thread. That same <a href="ch01.html#ch01:occupancy">rounding
+rule</a> turns Triton’s 77 into 80. For
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>T</mi><mtext mathvariant="normal">CTA</mtext></msub><annotation encoding="application/x-tex">T_{\text{CTA}}</annotation></semantics></math>
+threads per CTA, the register limit gives
 <math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>R</mi><mtext mathvariant="normal">alloc</mtext></msub><mo>=</mo><mn>8</mn><mspace width="0.167em"></mspace><mrow><mo stretchy="true" form="prefix">⌈</mo><mfrac><msub><mi>R</mi><mtext mathvariant="normal">used</mtext></msub><mn>8</mn></mfrac><mo stretchy="true" form="postfix">⌉</mo></mrow><mo>,</mo><mspace width="2.0em"></mspace><msub><mtext mathvariant="normal">CTAs</mtext><mtext mathvariant="normal">reg</mtext></msub><mo>=</mo><mrow><mo stretchy="true" form="prefix">⌊</mo><mfrac><mrow><mn>65</mn><mo>,</mo><mn>536</mn></mrow><mrow><msub><mi>R</mi><mtext mathvariant="normal">alloc</mtext></msub><mo>⋅</mo><msub><mi>T</mi><mtext mathvariant="normal">CTA</mtext></msub></mrow></mfrac><mo stretchy="true" form="postfix">⌋</mo></mrow><mo>,</mo><mspace width="2.0em"></mspace><mtext mathvariant="normal">Occ</mtext><mo>=</mo><mfrac><mrow><mtext mathvariant="normal">CTAs/SM</mtext><mo>⋅</mo><mo stretchy="false" form="prefix">(</mo><msub><mi>T</mi><mtext mathvariant="normal">CTA</mtext></msub><mi>/</mi><mn>32</mn><mo stretchy="false" form="postfix">)</mo></mrow><mn>64</mn></mfrac><mi>.</mi></mrow><annotation encoding="application/x-tex">\begin{equation}
 R_{\text{alloc}} = 8\,\left\lceil \frac{R_{\text{used}}}{8} \right\rceil, \qquad \text{CTAs}_{\text{reg}} = \left\lfloor \frac{65{,}536}{R_{\text{alloc}} \cdot T_{\text{CTA}}} \right\rfloor, \qquad \text{Occ} = \frac{\text{CTAs/SM} \cdot (T_{\text{CTA}} / 32)}{64}.
-\end{equation}</annotation></semantics></math> The benchmark counts two
-BF16 input matrices, two BF16 output matrices, one BF16 weight vector
-and one FP32 inverse RMS per row. That gives 134,242,304 bytes for
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4096</mn><mo>×</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">4096\times4096</annotation></semantics></math>.
-The following occupancy estimates use the register limit alone. See
-<code>exp1_three_stacks.log</code>.</p>
+\end{equation}</annotation></semantics></math> Compare the medians in
+<code>exp1_three_stacks.log</code> with these register-only ceilings.
+The
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4096</mn><mo>×</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">4096\times4096</annotation></semantics></math>
+benchmark counts two BF16 inputs and two BF16 outputs, plus a BF16
+weight per column and an FP32 inverse RMS per row. That’s
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mn>4096</mn><mn>2</mn></msup><mo>×</mo><mn>8</mn><mo>+</mo><mn>4096</mn><mo>×</mo><mo stretchy="false" form="prefix">(</mo><mn>2</mn><mo>+</mo><mn>4</mn><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mn>134</mn><mo>,</mo><mn>242</mn><mo>,</mo><mn>304</mn></mrow><annotation encoding="application/x-tex">4096^2\times8+4096\times(2+4)=134{,}242{,}304</annotation></semantics></math>
+useful bytes in every row of the table.</p>
 <div class="tablewrap">
 <table style="width:100%;">
 <colgroup>
@@ -828,41 +929,44 @@ thread</th>
 </tbody>
 </table>
 </div>
-<p>Start with the allocated register count. The default cuTile kernel
-needs
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mo>×</mo><mn>256</mn><mo>=</mo><mn>65</mn><mo>,</mo><mn>536</mn></mrow><annotation encoding="application/x-tex">256\times256=65{,}536</annotation></semantics></math>
-registers per CTA, the entire SM budget. At <code>occupancy=4</code> the
-same 256 threads need only
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mo>×</mo><mn>64</mn><mo>=</mo><mn>16</mn><mo>,</mo><mn>384</mn></mrow><annotation encoding="application/x-tex">256\times64=16{,}384</annotation></semantics></math>,
-leaving room for three more CTAs. All three cuTile binaries still
-contain 48 <code>UTMALDG</code> instructions. The
+<p>At <code>occupancy=4</code>, one CTA reserves
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mo>×</mo><mn>64</mn><mo>=</mo><mn>16</mn><mo>,</mo><mn>384</mn></mrow><annotation encoding="application/x-tex">256\times64=16{,}384</annotation></semantics></math>
+registers. Four fit, or 32 warps. All three cuTile binaries contain 48
+<code>UTMALDG</code> instructions. The
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2.49</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">2.49\times</annotation></semantics></math>
-speedup came with the change in register allocation while the TMA loads
-remained.</p>
+speedup came with a much smaller register allocation. The next
+experiment shows why we also need to check which memory instructions
+survived compilation.</p>
 </div>
 </section>
 </section>
 <section id="ch17:llvm-nvptx" class="level2">
 <h2>5. How NVPTX uses address spaces and alignment</h2>
-<p>Both Triton and CuTe DSL lower MLIR to LLVM IR for
-<code>nvptx64-nvidia-cuda</code>. The LLVM optimizer and NVPTX backend
-then produce PTX. To inspect those stages separately, use
-<code>opt -O3</code> and
-<code>llc -march=nvptx64 -mcpu=sm_103a</code>.</p>
-<p>Follow the pointer through the IR. A cast can obscure the address
-space, and a missing alignment annotation can prevent the backend from
-choosing a vector load.</p>
+<p>Suppose two pointers both address floats. The first points to a scale
+in shared memory, the second to scratch space. Can we write to scratch
+and keep using the scale we loaded earlier? If scratch is in global
+memory, yes. If all we know is that it points to a float, we need more
+information.</p>
+<p>In Triton and CuTe DSL we can check what the optimizer knows by
+inspecting LLVM IR for <code>nvptx64-nvidia-cuda</code>. Run
+<code>opt -O3</code> to see which loads survive optimization, then
+<code>llc -march=nvptx64 -mcpu=sm_103a</code> to see which PTX
+instructions the NVPTX backend selects. Follow two facts about each
+pointer through those steps. Where can it point? How well aligned is the
+address?</p>
 <section id="ch17:addrspaces" class="level3">
 <h3>5.1 Address spaces in the NVPTX lab</h3>
-<p>Read the module's <code>target datalayout</code> before assigning
-widths to pointers. In Experiment 4, <code>p3:32:32</code> specifies a
-32-bit shared pointer with 32-bit ABI alignment. The same layout
-specifies 32-bit pointers for spaces 4 through 7. This choice can save a
-register per live pointer. It says little about where data is cached.
-For instance, a thread's local stack can use device memory.</p>
-<p>Address spaces also help the optimizer rule out aliasing. A store to
-global memory cannot change a value in shared memory. That fact lets the
-compiler move a load, as the next loop illustrates.</p>
+<p>Read <code>ptr addrspace(3)</code> as a pointer into CTA shared
+memory. In the <code>target datalayout</code> of Experiment 4,
+<code>p3:32:32</code> gives that pointer a width of 32 bits and an ABI
+alignment of 32 bits. The lab uses the same widths for spaces 4 through
+7. A generic pointer takes 64 bits, so keeping the shared type can save
+one register per live address.</p>
+<p>A short pointer tells you little about caching. Space 5 also uses 32
+bits here, and a thread’s local stack can reside in device memory. For
+the scale calculation, look at spaces 1 and 3. Their addresses cannot
+refer to the same word. We say that the pointers <strong>cannot
+alias</strong>.</p>
 <div class="tablewrap" data-widths="0,0,0,0,34">
 <table>
 <colgroup>
@@ -939,40 +1043,68 @@ compiler move a load, as the next loop illustrates.</p>
 <p><strong>Quick Drill 5 · ★</strong> NVPTX address spaces and pointer
 widths</p>
 </div>
-<p>In the lab's data layout, which pointers need two 32-bit registers
-for their address? Give a load instruction for each of the seven spaces
-in the table.</p>
+<p>A loop carries three addresses in registers, one generic, one global
+and one CTA shared. How many 32-bit registers do they occupy with this
+data layout? Give a load instruction for each of the seven spaces.</p>
 <details class="solution"><summary>Solution</summary>
-<p>Generic (0) and global (1) pointers take two registers each. Look for
-<code>LD.E</code> and <code>LDG.E</code>. A pointer into CTA shared
-memory (3), constant memory (4), local memory (5), Tensor Memory (6) or
-cluster shared memory (7) fits in one register here. Examples in order
-are <code>LDS</code>, <code>LDCU</code>, <code>LDL</code>,
-<code>LDTM</code> and <code>LDS</code>. An optimizer can also fold an
-address directly into an instruction.</p>
+<p>Count
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>+</mo><mn>2</mn><mo>+</mo><mn>1</mn><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">2+2+1=5</annotation></semantics></math>.
+Generic (0) and global (1) each need two registers. Look for
+<code>LD.E</code> and <code>LDG.E</code>. CTA shared (3), constant (4),
+local (5), Tensor Memory (6) and cluster shared (7) each fit in one.
+Look for <code>LDS</code>, <code>LDCU</code>, <code>LDL</code>,
+<code>LDTM</code> and <code>LDS</code>, respectively. A folded address
+can disappear from the register count.</p>
 </details>
 </div>
 </section>
 <section id="ch17:addrspacecast-hazard" class="level3">
 <h3>5.2 Can the store change the scale?</h3>
-<p>Each thread reads a scale from shared memory. It multiplies an
-accumulator by the scale, adds 0.125 and stores the result to scratch.
-It repeats that operation 32 times. Could the compiler load the scale
-once? The address of the scale stays fixed. The value at that address
-must also stay fixed.</p>
-<p>What if scratch and the scale refer to the same word? The second
-iteration must then read the result of the first. Reusing the initial
-scale would change the answer.</p>
-<p>In <code>kern_generic</code>, <code>addrspacecast</code> converts
-shared and global pointers to generic pointers. A <code>select</code>
-chooses the store destination. LLVM can rule out a global store changing
-the shared scale, but it cannot rule out the shared store doing so here.
-The choice survives compilation, so the generated loop has to work for
-both destinations.</p>
-<p>Experiment 4 times the global destination in both kernels. Each
-thread owns a separate scratch word indexed by its grid-wide thread ID.
-The benchmark reads 256 MiB and writes 256 MiB of useful data. Effective
-bandwidth excludes scratch traffic.</p>
+<p>Start a thread with <code>acc = 1</code> and a shared scale of 1.25.
+In each of 32 iterations it reads the scale, computes
+<code>acc = acc * scale + 0.125</code> and writes <code>acc</code> to
+scratch. After one iteration scratch contains 1.375. Try the next
+iteration under two assumptions.</p>
+<div class="tablewrap">
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Suppose scratch is…</th>
+<th style="text-align: right;">Scale read next</th>
+<th style="text-align: left;">Second result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">A separate word</td>
+<td style="text-align: right;">1.25</td>
+<td
+style="text-align: left;"><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.375</mn><mo>×</mo><mn>1.25</mn><mo>+</mo><mn>0.125</mn><mo>=</mo><mn>1.84375</mn></mrow><annotation encoding="application/x-tex">1.375\times1.25+0.125=1.84375</annotation></semantics></math></td>
+</tr>
+<tr>
+<td style="text-align: left;">The scale itself</td>
+<td style="text-align: right;">1.375</td>
+<td
+style="text-align: left;"><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.375</mn><mo>×</mo><mn>1.375</mn><mo>+</mo><mn>0.125</mn><mo>=</mo><mn>2.015625</mn></mrow><annotation encoding="application/x-tex">1.375\times1.375+0.125=2.015625</annotation></semantics></math></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>The address of the scale stayed fixed in both cases. Only in the
+first case can we safely reuse its value. Moving that load before the
+loop is called <strong>loop-invariant code motion</strong> (LICM).</p>
+<p>In Experiment 4A the lab keeps scratch separate. In
+<code>kern_generic</code>, thread 9 reads shared word 9. At
+<code>sink_off=256</code> it writes shared word 265. At
+<code>sink_off=0</code> it writes global scratch at its grid-wide thread
+index. But <code>addrspacecast</code> converts both possible
+destinations to generic pointers, and a <code>select</code> chooses
+between them at run time. The compiler has to generate code before it
+sees our choice of offset. In this build it retained every scale
+load.</p>
+<p>We time <strong>global scratch</strong> in both versions. Each thread
+owns a separate word. The effective bandwidth counts 256 MiB read and
+256 MiB written, excluding scratch traffic.</p>
 <div class="tablewrap">
 <table>
 <colgroup>
@@ -1009,42 +1141,44 @@ bandwidth excludes scratch traffic.</p>
 </tbody>
 </table>
 </div>
-<p>In <code>kern_disjoint</code>, the scratch pointer stays in
-<code>addrspace(1)</code>. The compiler can move the shared load out of
-the inner loop and keep only the last scratch store. The
+<p>Now look at <code>kern_disjoint</code>. The scratch pointer stays in
+<code>addrspace(1)</code>, so the compiler can read the shared scale
+once. It can also discard the first 31 scratch stores because only the
+last value is used. Both changes contribute to the comparison. The
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4.74</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">4.74\times</annotation></semantics></math>
-timing ratio includes both changes. The counts are static instruction
-counts from <code>labs/ch17/logs/exp4_llvm_nvptx.log</code>.</p>
+ratio comes from the times, while the counts are static instructions in
+<code>labs/ch17/logs/exp4_llvm_nvptx.log</code>.</p>
 <figure id="c17-loop-alias" class="visual">
 <img src="../figures/c17-loop-alias.png"
-alt="A store back to the shared scale changes every subsequent read. Moving the load outside the loop would incorrectly repeat the first result of 3." />
-<figcaption aria-hidden="true">A store back to the shared scale changes
-every subsequent read. Moving the load outside the loop would
-incorrectly repeat the first result of 3.</figcaption>
+alt="In this separate example each iteration adds 1 to the scale. The first result, 3, becomes the scale for the next iteration. Hoisting the load would repeat the first result." />
+<figcaption aria-hidden="true">In this separate example each iteration
+adds 1 to the scale. The first result, 3, becomes the scale for the next
+iteration. Hoisting the load would repeat the first result.</figcaption>
 </figure>
 <div id="ch17:prac7" class="practice quickdrill">
 <div class="practice-title">
 <p><strong>Quick Drill 6 · ★★★</strong> Moving a load out of a loop</p>
 </div>
-<p>Suppose the global and shared scratch paths are both required. How
-could you expose the independent global path to loop-invariant code
-motion (LICM)? When would the shared path need a separate proof?</p>
+<p>Keep both scratch destinations. Where would you put a branch to let
+LICM work on the global path? For 256 threads and a shared offset of 256
+floats, show why the shared path can also reuse the scale.</p>
 <details class="solution"><summary>Solution</summary>
-<p>Branch once before the loop. In the global branch, keep the store in
-<code>addrspace(1)</code> and the scale load in
-<code>addrspace(3)</code>, as in <code>kern_disjoint</code>. In the
-shared branch both addresses are in space 3. Show that their ranges do
-not overlap before hoisting the load. With 256 threads, an offset of 256
-floats puts the shared scratch just beyond the scales. The figure shows
-what would go wrong if the ranges overlapped.</p>
+<p>Branch once before the loop. Keep the global store in
+<code>addrspace(1)</code> and the load in <code>addrspace(3)</code>, as
+in <code>kern_disjoint</code>. In the shared branch both pointers belong
+to space 3. The scales occupy words 0 through 255 and scratch occupies
+256 through 511. Expose that offset as a constant or a checked
+condition. Knowing only that it’s positive would still allow an offset
+of 1, where thread 0 writes thread 1’s scale.</p>
 </details>
 </div>
 </section>
 <section id="ch17:vectorization-lsr" class="level3">
 <h3>5.3 Alignment and live address registers</h3>
-<p>Experiment 4B starts with a <code>&lt;4 x float&gt;</code> load and
-store in LLVM IR. A vector type describes the values. The alignment
-tells the compiler what it may assume about their address.</p>
+<p>Take four FP32 values at byte offsets 0, 4, 8 and 12. A
+<code>&lt;4 x float&gt;</code> load in LLVM IR requests all four. Can
+the backend issue a single 16 B load? Experiment 4B keeps the vector
+type and changes what the compiler knows about the starting address.</p>
 <ul>
 <li>With <code>align 16</code>, the backend emitted one
 <code>LDG.E.128</code> and one <code>STG.E.128</code>. The kernel used
@@ -1052,59 +1186,72 @@ tells the compiler what it may assume about their address.</p>
 <li>With <code>align 4</code>, it emitted four scalar loads and four
 scalar stores. The kernel used 16 registers and took 87.18 µs.</li>
 </ul>
-<p>The scalar FP32 version was slightly faster. Why did the Triton BF16
-test go the other way? In the FP32 test we started with a fixed vector
-type. In Triton, relaxing <code>tt.divisibility</code> also changed
-which elements each lane owned. One 128-bit load became eight 16-bit
-loads, and bandwidth fell from 6,543.0 to 5,804.2 GB/s. The timing
-combines the effects of ownership and instruction width. Only promise
-alignment that holds for every address the kernel uses.</p>
-<p>Loop strength reduction can replace repeated address calculations
-with pointers that advance each iteration. Each live 64-bit pointer
-costs two 32-bit registers. If <code>nvdisasm -plr</code> shows several
-such pairs live across an unrolled loop, try keeping one base and
-deriving the offsets as needed. Check that the offsets fit before
-narrowing them to 32 bits, then compare register use and timing.</p>
+<p>The scalar FP32 version finished slightly sooner. Now recall BF16
+element 9. Relaxing <code>tt.divisibility</code> moved it from thread 1
+to thread 9, whose next element was 137. That thread could no longer
+fetch its eight values together. One 128-bit load became eight 16-bit
+loads, and bandwidth fell from 6,543.0 to 5,804.2 GB/s. In the Triton
+comparison both ownership and instruction width changed. Promise only
+the alignment every relevant address satisfies.</p>
+<p>Also check what it costs to reach the next group of four floats. The
+compiler can advance a pointer by 16 bytes each iteration instead of
+recomputing an address from the index. This is <strong>loop strength
+reduction</strong>. If <code>nvdisasm -plr</code> shows four live 64-bit
+pointers across an unrolled loop, that’s eight 32-bit registers. Try
+keeping one base and deriving the offsets when needed. Verify the
+offsets fit before narrowing them to 32 bits, then compare register use
+and timing.</p>
 </section>
 </section>
 <section id="ch17:ptxas-sass" class="level2">
 <h2>6. From virtual registers to SASS</h2>
-<p>A <a href="ch04.html#ch03:ptx-anatomy">PTX listing</a> for GEMM or attention
-may declare more than 600 virtual <code>%r</code> and <code>%f</code>
-registers. That number alone tells you little about spilling. Two values
-that are never live together can use the same physical register.</p>
+<p>Suppose a load writes a value to <code>R0</code>. Once the last
+reader has used it, another instruction can write an unrelated value to
+<code>R0</code>. This is how a <a href="ch04.html#ch03:ptx-anatomy">PTX
+listing</a> with more than 600 virtual <code>%r</code> and
+<code>%f</code> registers can fit on a GPU with only 255 general-purpose
+registers per thread. To predict a spill, look for values that have to
+be live <strong>at the same time</strong>.</p>
 <p>On SM103, <code>ptxas</code> assigns values to general-purpose
 registers (<code>R0..R254</code>) and uniform registers
-(<code>UR0..UR62</code>). It also schedules the instructions and encodes
-scoreboard waits in the 128-bit SASS words.</p>
+(<code>UR0..UR62</code>). It must also schedule the readers and writers
+so no one reads a result too soon or overwrites it too early. We can see
+those decisions in the 128-bit SASS instructions.</p>
 <section id="ch17:reg-coloring" class="level3">
 <h3>6.1 Which values can share a uniform register?</h3>
-<p>Consider the base address of a tile. If every lane uses the same
-base, <code>ptxas</code> may keep one copy in a uniform register. Look
-for <code>LDCU</code> or <code>ULEA</code> followed by an operand such
-as <code>gdesc[UR6]</code>. The per-lane offset can still occupy a
+<p>In the first warp of our wide BF16 load, thread 0 starts at byte 0,
+thread 1 at byte 16, thread 2 at byte 32. The offsets differ, but the
+array base is the same across the warp. A uniform register can hold that
+common value. In a tiled kernel, look for <code>LDCU</code> or
+<code>ULEA</code> followed by a descriptor operand such as
+<code>gdesc[UR6]</code>. The per-lane offset can still use a
 general-purpose register.</p>
-<p>A register limit can change the code in two different ways. If you
-set the limit in PTX, the width of each Tensor Memory load is already
-fixed. If you set it when compiling from Triton, the compiler can split
-a wide load into smaller ones. Experiment 5 tests both approaches.</p>
+<p>Now suppose we want a GEMM to fit in 64 registers per thread. The
+epilogue has one <code>tcgen05.ld</code> with <code>.x128</code>. It
+names <strong>128 destinations in one instruction</strong>. No amount of
+register reuse between instructions can make those destinations fit in
+64 registers. To split the load, we need to ask for the limit
+earlier.</p>
 <ol type="1">
-<li>Assemble the RMSNorm PTX containing <code>.reqntid 128</code>. With
-<code>-maxrregcount=32</code> alone, <code>ptxas</code> 13.4.92 reports
-77 registers. Add <code>--override-directive-values</code> and it
-reports 32. You can also specify <code>.maxnreg</code> in the entry
-itself.</li>
-<li>Start with the original GEMM PTX. One <code>tcgen05.ld</code> with
-<code>.x128</code> names 128 destination registers. Insert
-<code>.maxnreg 64</code>, check that the directive appears once in the
-entry, then assemble. The assembler rejects the kernel with
-<code>C7602</code> and suggests at least 146 registers for this program.
-The 170-register binary in Experiment 1 had no such cap.</li>
-<li>Recompile the GEMM from Triton with <code>maxnreg=64</code>. The
-generated PTX now has four <code>.x32</code> loads. It assembles at 64
-registers, with a 240-byte stack frame per thread. With the option set
-to 255 the same sweep produces two <code>.x64</code> loads, uses 142
-registers and needs no stack. See
+<li><strong>Check that the limit took effect.</strong> Experiment 5
+starts with a smaller test, RMSNorm PTX containing
+<code>.reqntid 128</code>. With <code>-maxrregcount=32</code> alone,
+<code>ptxas</code> 13.4.92 reports 77 registers. Add
+<code>--override-directive-values</code> and it reports 32. We can also
+put <code>.maxnreg</code> in the entry itself.</li>
+<li><strong>Set the limit after choosing the load.</strong> Insert
+<code>.maxnreg 64</code> once in the original GEMM PTX entry. The
+<code>.x128</code> is still there. The assembler rejects the program
+with <code>C7602</code> and suggests at least 146 registers for this
+kernel. The uncapped Experiment 1 binary used 170.</li>
+<li><strong>Set the limit while the load can still change.</strong>
+Recompile from Triton with <code>maxnreg=64</code>. The PTX now reads
+the same
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>×</mo><mn>32</mn><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">4\times32=128</annotation></semantics></math>
+values in four <code>.x32</code> loads. The binary uses 64 registers and
+a 240-byte stack frame per thread. In the same sweep,
+<code>maxnreg=255</code> gives two <code>.x64</code> loads, 142
+registers and no stack. See
 <code>labs/ch17/logs/exp5_directives.log</code>.</li>
 </ol>
 <figure id="ch17-fig03">
@@ -1117,13 +1264,16 @@ live registers. Triton's single wide load and layout conversion bring
 </figure>
 <div class="workedexample callout-tip">
 <div class="callout-title">
-<p><strong>Worked example: When a smaller register budget costs
-time</strong></p>
+<p><strong>Worked example: What did we buy with two more
+CTAs?</strong></p>
 </div>
-<p>The
+<p>For the
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4096</mn><mo>×</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">4096\times4096</annotation></semantics></math>
-BF16 fused add and RMSNorm uses 128 threads per CTA. Compare three rows
-of <code>exp5_spills_scoreboards.log</code>.</p>
+BF16 fused add and RMSNorm, 77 registers round to 80. At 128 threads per
+CTA that leaves room for six CTAs. A cap of 64 would let eight fit.
+Before choosing it, read across these rows of
+<code>exp5_spills_scoreboards.log</code> to see where the extra live
+values went.</p>
 <div class="tablewrap">
 <table style="width:100%;">
 <colgroup>
@@ -1177,17 +1327,17 @@ of <code>exp5_spills_scoreboards.log</code>.</p>
 </tbody>
 </table>
 </div>
-<p>At 64 registers the SM can hold two more CTAs, but the disassembly
-now shows five local loads and five local stores. The extra occupancy
-didn’t make up for that cost in this run. At 24 registers the kernel
-takes
+<p>At 64 registers, five local stores (<code>STL</code>) and five local
+loads (<code>LDL</code>) appear in the disassembly. The two extra CTAs
+didn’t make up for the added work. At 24, every warp slot can be
+occupied and the kernel still takes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3.22</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">3.22\times</annotation></semantics></math>
 as long as at 80.</p>
-<p>Separate the size of a stack frame from traffic to HBM. For example,
-256 threads with 1,120 bytes each have a combined footprint of 280 KiB.
-Even the full 256 KiB L1/shared pool could not hold all of it at once.
-The bytes that reach HBM depend on which slots are touched, how often
-they are reused and what L2 retains.</p>
+<p>Can we multiply the stack size by the thread count to estimate HBM
+traffic? Try 256 threads with 1,120 bytes each. That gives 280 KiB of
+<strong>storage</strong>, more than the full 256 KiB L1/shared pool. To
+count bytes reaching HBM we also need to know which slots the kernel
+touches, how often it reuses them and what L2 retains.</p>
 </div>
 <figure id="ch17-fig05">
 <img src="../figures/ch17-fig05.png"
@@ -1202,34 +1352,45 @@ of 24, every warp slot can be occupied and the kernel takes 73.63
 <p><strong>Quick Drill 7 · ★★</strong> Why <code>-maxrregcount</code>
 was ignored</p>
 </div>
-<p>Running <code>ptxas -v --gpu-name=sm_103a -maxrregcount=48</code> on
-a 256-thread kernel still reports <code>Used 92 registers</code>. Which
-entry directives should you check? Find the largest allocation per
-thread that leaves room for three CTAs on an SM with 65,536 registers,
-allocated in groups of 256 per warp.</p>
+<p>You assemble a 256-thread kernel with
+<code>ptxas -v --gpu-name=sm_103a -maxrregcount=48</code> and still see
+<code>Used 92 registers</code>. Which entry directives would you
+inspect?</p>
+<p>You only need three CTAs to fit. How far can you relax the limit on
+an SM with 65,536 registers allocated in groups of 256 per warp?</p>
 <details class="solution"><summary>Solution</summary>
-<p>Check for <code>.reqntid</code> and <code>.maxntid</code>. Verify the
-final count after applying a PTX limit or the command-line override.
-Three CTAs have 768 threads, so the raw budget is
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>65</mn><mo>,</mo><mn>536</mn><mi>/</mi><mn>768</mn><mo>≈</mo><mn>85.33</mn></mrow><annotation encoding="application/x-tex">65{,}536/768 \approx 85.33</annotation></semantics></math>
-registers per thread. A warp's allocation grows in steps of eight
-registers per thread. Choose 80. Three blocks then use 61,440 registers.
-At 88 they would need 67,584. Other resources may still limit
-residency.</p>
+<p>Check <code>.reqntid</code> and <code>.maxntid</code>. Try a PTX
+limit or <code>--override-directive-values</code> and read the final
+count again.</p>
+<p>Three CTAs have 768 threads. That gives each thread
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>65</mn><mo>,</mo><mn>536</mn><mi>/</mi><mn>768</mn><mo>≈</mo><mn>85.33</mn></mrow><annotation encoding="application/x-tex">65{,}536/768\approx85.33</annotation></semantics></math>
+registers. Round <strong>down</strong> to the last allocation step that
+fits, a multiple of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mi>/</mi><mn>32</mn><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">256/32=8</annotation></semantics></math>.
+At 80 registers the three CTAs need 61,440. At 88 they need 67,584. So
+80 suffices by registers alone. Check shared memory and the other
+residency limits separately.</p>
 </details>
 </div>
 </section>
 <section id="ch17:sass-scoreboards" class="level3">
 <h3>6.2 Reading the six dependency barriers in SASS</h3>
-<p>Suppose a load writes <code>R0</code> and a later instruction reads
-it. The scheduler needs to know whether the load has finished. Look for
-a slot number on the load and the matching bit in the reader’s wait
-mask. For instance, slot 2 corresponds to a mask of <code>000100</code>
-if this is the only dependency.</p>
-<p><code>cuobjdump -sass</code> prints two 64-bit words for each SM103
-instruction. The lab decoder reads six fields from bits 41 through 61 of
-the second word. The masks below ignore bits 62 and 63. These positions
-describe the encodings observed in this experiment.</p>
+<p>At <code>0x0010</code> in the Experiment 5 GEMM, <code>S2R</code>
+reads the thread ID into <code>R0</code>. At <code>0x0050</code>,
+<code>ISETP</code> compares <code>R0</code> with 32. If the ID hasn’t
+arrived yet, how does the warp know to wait?</p>
+<pre class="text"><code>0x0010   S2R     writes R0    assigns slot 1
+             ...              other instructions
+0x0050   ISETP   reads  R0    waits on mask 000010</code></pre>
+<p>A slot number names one of six dependency barriers. The reader has a
+<strong>mask</strong> so it can wait on several at once. Count bits from
+the right starting at zero. Slot 1 gives <code>000010</code>, slot 2
+gives <code>000100</code>, and both together give
+<code>000110</code>.</p>
+<p>To check the match, run <code>cuobjdump -sass</code>. Each SM103
+instruction has two 64-bit words. In the encodings observed here, the
+lab decoder extracts six fields from bits 41 through 61 of the second
+word, ignoring bits 62 and 63.</p>
 <div class="formula">
 <p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">stall</mtext><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="monospace">𝚠𝚘𝚛𝚍𝟷</mtext><mo>≫</mo><mn>41</mn><mo stretchy="false" form="postfix">)</mo><mo>&amp;</mo><mtext mathvariant="monospace">𝟶𝚡𝙵</mtext></mrow><annotation encoding="application/x-tex">\text{stall} = (\texttt{word1} \gg 41) \mathbin{\&amp;} \texttt{0xF}</annotation></semantics></math>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">!yield</mtext><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="monospace">𝚠𝚘𝚛𝚍𝟷</mtext><mo>≫</mo><mn>45</mn><mo stretchy="false" form="postfix">)</mo><mo>&amp;</mo><mtext mathvariant="monospace">𝟶𝚡𝟷</mtext></mrow><annotation encoding="application/x-tex">\text{!yield} = (\texttt{word1} \gg 45) \mathbin{\&amp;} \texttt{0x1}</annotation></semantics></math>
@@ -1238,22 +1399,24 @@ describe the encodings observed in this experiment.</p>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">watdb</mtext><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="monospace">𝚠𝚘𝚛𝚍𝟷</mtext><mo>≫</mo><mn>52</mn><mo stretchy="false" form="postfix">)</mo><mo>&amp;</mo><mtext mathvariant="monospace">𝟶𝚡𝟹𝙵</mtext></mrow><annotation encoding="application/x-tex">\text{watdb} = (\texttt{word1} \gg 52) \mathbin{\&amp;} \texttt{0x3F}</annotation></semantics></math>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mtext mathvariant="normal">reuse</mtext><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mtext mathvariant="monospace">𝚠𝚘𝚛𝚍𝟷</mtext><mo>≫</mo><mn>58</mn><mo stretchy="false" form="postfix">)</mo><mo>&amp;</mo><mtext mathvariant="monospace">𝟶𝚡𝙵</mtext></mrow><annotation encoding="application/x-tex">\text{reuse} = (\texttt{word1} \gg 58) \mathbin{\&amp;} \texttt{0xF}</annotation></semantics></math></p>
 </div>
-<p>The four-bit <code>stall</code> field encodes a scheduling delay. A
-zero in <code>!yield</code> hints that the scheduler may switch warps.
-To follow variable-latency dependencies, read the next three fields
-together.</p>
+<p>Read the fields in the order you need them to trace
+<code>R0</code>.</p>
 <ul>
-<li>A write barrier (<code>wrtdb</code>) tracks when a result is
-available to a reader. A read barrier (<code>readb</code>) protects
-source registers until the instruction has read them. The six slots are
-<code>SB0</code> through <code>SB5</code>. A value of 7 in either field
-means no assignment.</li>
-<li>A set bit in <code>watdb</code> tells the warp to wait if that slot
-is still pending. If the work has finished, the wait costs no extra
-cycles. The <a href="ch05.html#ch11:stalls">scoreboard metrics</a> tell you where
-warps actually lost issue opportunities.</li>
-<li>The <code>reuse</code> bits mark source operands for possible reuse.
-For example, bit 0 corresponds to the first source.</li>
+<li><strong>What must finish?</strong> A write barrier
+(<code>wrtdb</code>) tracks a pending result. A read barrier
+(<code>readb</code>) protects an input until the instruction has read
+it, so a later writer can safely reuse its register. Both use slots
+<code>SB0</code> through <code>SB5</code>. The value 7 means no
+assignment.</li>
+<li><strong>Who waits?</strong> Each set bit in <code>watdb</code> tells
+the warp to wait if that slot is pending. If the result is already
+available, the wait adds no delay. Use <a href="ch05.html#ch11:stalls">scoreboard
+metrics</a> to locate actual lost issue opportunities.</li>
+<li><strong>How is the instruction scheduled?</strong> The four-bit
+<code>stall</code> encodes a delay. A zero in <code>!yield</code> hints
+that the scheduler may switch warps. The <code>reuse</code> bits mark
+source operands for possible reuse, starting with bit 0 for the first
+source.</li>
 </ul>
 <figure id="c17-scoreboard" class="visual">
 <img src="../figures/c17-scoreboard.png"
@@ -1275,36 +1438,46 @@ intervening instructions are omitted.</figcaption>
 <p><strong>Worked example: Reading a dependency from the hex
 dump</strong></p>
 </div>
-<p>The linter found 87 candidate dependencies in 864 instructions in
-<code>gemm_mr255.cubin</code>. It scans in disassembly order. To check a
-match, follow the register along the actual control-flow path and check
-whether an intervening instruction reassigns the barrier.</p>
+<p>Here are the two words for our <code>R0</code> dependency, one from
+each instruction. Try decoding the slot and the mask first.</p>
+<div class="sourceCode" id="cb578"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb578-1"><a href="#cb578-1" aria-hidden="true" tabindex="-1"></a>s2r   <span class="op">=</span> <span class="bn">0x000e6e0000002100</span></span>
+<span id="cb578-2"><a href="#cb578-2" aria-hidden="true" tabindex="-1"></a>isetp <span class="op">=</span> <span class="bn">0x002fda0003f26070</span></span>
+<span id="cb578-3"><a href="#cb578-3" aria-hidden="true" tabindex="-1"></a>slot <span class="op">=</span> (s2r <span class="op">&gt;&gt;</span> <span class="dv">46</span>) <span class="op">&amp;</span> <span class="dv">7</span></span>
+<span id="cb578-4"><a href="#cb578-4" aria-hidden="true" tabindex="-1"></a>mask <span class="op">=</span> (isetp <span class="op">&gt;&gt;</span> <span class="dv">52</span>) <span class="op">&amp;</span> <span class="bn">0x3f</span></span>
+<span id="cb578-5"><a href="#cb578-5" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(slot, <span class="bu">format</span>(mask, <span class="st">&quot;06b&quot;</span>), <span class="bu">bool</span>(mask <span class="op">&amp;</span> (<span class="dv">1</span> <span class="op">&lt;&lt;</span> slot)))</span>
+<span id="cb578-6"><a href="#cb578-6" aria-hidden="true" tabindex="-1"></a><span class="co"># 1 000010 True</span></span></code></pre></div>
 <ul>
-<li><p><strong><code>0x0010 S2R R0, SR_TID.X</code>
-(<code>w1 = 0x000e6e0000002100</code>):</strong> <code>stall = 7</code>,
-<code>!yield = 1</code>, <code>wrtdb = 1</code> (<code>SB1</code>),
-<code>readb = 7</code> (none), <code>watdb = 0x00</code>. Sets
-<code>SB1</code> while reading the special thread-ID register.</p></li>
-<li><p><strong><code>0x0050 ISETP.GE.U32.AND P1, PT, R0, 0x20, PT</code>
-(<code>w1 = 0x002fda0003f26070</code>):</strong>
-<code>stall = 13</code>, <code>!yield = 0</code> (<code>YIELD</code>),
-<code>watdb = 0x02</code> (bit 1 set
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>⇒</mo><annotation encoding="application/x-tex">\Rightarrow</annotation></semantics></math>
-waits on <code>SB1</code> from <code>0x0010</code> before testing
-<code>R0</code>).</p></li>
-<li><p><strong><code>0x0660 LOP3.LUT R5, R134.reuse, R19, RZ, 0xfc, !PT</code></strong>
-has <code>w1 = 0x040fe400078efcff</code>. The decoder gives
-<code>stall = 2</code> and <code>reuse = 0x1</code>, consistent with the
-mark on <code>R134</code>.</p></li>
-<li><p><strong><code>0x1150 UTCHMMA gdesc[UR6], gdesc[UR4], tmem[UR9], ...</code>
-(<code>w1 = 0x0203e2000f800009</code>):</strong> <code>stall = 1</code>,
-<code>readb = 1</code> (<code>SB1</code>), <code>watdb = 0x20</code>
-(bit 5 set
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>⇒</mo><annotation encoding="application/x-tex">\Rightarrow</annotation></semantics></math>
-waits on <code>SB5</code> before issuing the SM103 Tensor Core MMA).
-These fields look in opposite directions. The MMA waits for earlier work
-on <code>SB5</code> and assigns <code>SB1</code> to its own source reads
-so a later writer can wait before reusing those registers.</p></li>
+<li>At <code>0x0010</code>, <code>S2R R0, SR_TID.X</code> assigns
+<code>wrtdb = 1</code> for the thread ID. It has <code>stall = 7</code>,
+<code>!yield = 1</code>, <code>readb = 7</code> (none) and
+<code>watdb = 0x00</code>.</li>
+<li>At <code>0x0050</code>,
+<code>ISETP.GE.U32.AND P1, PT, R0, 0x20, PT</code> waits on
+<code>SB1</code> (<code>watdb = 0x02</code>) before testing
+<code>R0</code>. The other scheduling fields give
+<code>stall = 13</code> and <code>!yield = 0</code>
+(<code>YIELD</code>).</li>
+</ul>
+<p>The linter flags 87 candidate matches in the 864 instructions of
+<code>gemm_mr255.cubin</code>. It scans in disassembly order. Before
+trusting a match, follow the register along the actual control-flow path
+and check for a new assignment to that slot. Try two more examples from
+this cubin.</p>
+<ul>
+<li>At <code>0x0660</code>,
+<code>LOP3.LUT R5, R134.reuse, R19, RZ, 0xfc, !PT</code> has
+<code>w1 = 0x040fe400078efcff</code>. We get <code>stall = 2</code> and
+<code>reuse = 0x1</code>. Bit 0 matches the mark on <code>R134</code>,
+the first source.</li>
+<li>At <code>0x1150</code>,
+<code>UTCHMMA gdesc[UR6], gdesc[UR4], tmem[UR9], ...</code> has
+<code>w1 = 0x0203e2000f800009</code>. We get <code>stall = 1</code>,
+<code>readb = 1</code> and <code>watdb = 0x20</code>. Follow the order
+of events. The SM103 Tensor Core MMA waits on earlier work in
+<code>SB5</code>, then assigns <code>SB1</code> to protect its own
+source reads. A later writer can wait on <code>SB1</code> before
+overwriting those sources.</li>
 </ul>
 </div>
 <div id="ch17:prac2" class="practice quickdrill">
@@ -1312,10 +1485,10 @@ so a later writer can wait before reusing those registers.</p></li>
 <p><strong>Quick Drill 8 · ★</strong> Decoding SM103 SASS control words
 by hand</p>
 </div>
-<p>Decode <code>stall</code>, <code>!yield</code>, <code>wrtdb</code>,
-<code>readb</code>, <code>watdb</code> and <code>reuse</code> for the
-two instructions. Which register carries the result, and which
-scoreboard slot tracks it?</p>
+<p>Trace the block ID through the absolute value instruction. Which
+register carries it? Decode <code>stall</code>, <code>!yield</code>,
+<code>wrtdb</code>, <code>readb</code>, <code>watdb</code> and
+<code>reuse</code> for both instructions. Which slot connects them?</p>
 <ul>
 <li>A. <code>0x0210 S2R R11, SR_CTAID.X</code> has
 <code>word1 = 0x000ea20000002500</code>.</li>
@@ -1333,51 +1506,61 @@ scoreboard slot tracks it?</p>
 <li>B reads <code>R11</code> with <code>wrtdb = 7</code> and
 <code>watdb = 0x04</code>. Bit 2 waits on <code>SB2</code>.</li>
 </ul>
-<p>The <code>LDGSTS</code> at <code>0x0bf0</code> also waits on
-<code>SB2</code>. By then the slot has been reassigned. Matching the
-slot number alone would link that later wait to the wrong producer.</p>
+<p>If you keep scanning, <code>LDGSTS</code> at <code>0x0bf0</code> also
+waits on <code>SB2</code>. By then another instruction has claimed that
+slot. Stop tracing this assignment at its first wait.</p>
 </details>
 </div>
 </section>
 </section>
 <section id="ch17:playbook" class="level2">
 <h2>7. Where did the generated code change?</h2>
-<p>Suppose <a href="#ch17:three-stacks">the eight BF16 values</a> you
-expected in one load arrive in several smaller loads. Keep the input,
-launch and compiler flags fixed while you trace that difference
-backwards.</p>
+<p>Imagine opening the slower BF16 binary first. You find eight scalar
+loads. Is the trouble in the source, the layout choice or the backend?
+Keep the input, launch and unrelated flags fixed as you work back to <a
+href="#ch17:three-stacks">element 9</a>.</p>
 <ol type="1">
-<li>Inspect <code>REG</code>, <code>STACK</code> and <code>SHARED</code>
-with <code>cuobjdump -res-usage</code>. A stack frame alone does not
-establish spilling. Look for spill loads and stores in the assembler
-report and local-memory traffic in the instructions.</li>
-<li>Find the load with <code>cuobjdump -sass</code>. If you see scalar
-loads, check <a href="ch02.html#ch05:tv">which values each lane owns</a> and what
-alignment the compiler could prove. Follow the pointer through <a
+<li><strong>Check the binary.</strong> Read <code>REG</code>,
+<code>STACK</code> and <code>SHARED</code> with
+<code>cuobjdump -res-usage</code>. If there is a stack frame, check the
+assembler’s spill report and look for local traffic in
+<code>cuobjdump -sass</code> before attributing time to spills.</li>
+<li><strong>Find the first change in ownership.</strong> Look up <a
+href="ch02.html#ch05:tv">the values assigned to each lane</a>. If thread 9 owns 9
+and 137, we’ve found the problem before PTX. If thread 1 owns 8 through
+15, check alignment and follow the pointer through <a
 href="#ch17:addrspaces">NVPTX address spaces</a>.</li>
-<li>Use <code>nvdisasm -plr</code> to find where register use peaks. A
-loop may use 40 registers while its epilogue needs 170. Check what is
-live across the TMEM load before reducing the tile size throughout the
-loop.</li>
-<li>Once you have isolated a suspected transformation, save the original
-<code>.ttgir</code>, change one operation and rebuild with
-<code>CUDAOptions(ir_override=...)</code>. Compare the outputs before
-timing either version.</li>
+<li><strong>Locate the peak.</strong> Use <code>nvdisasm -plr</code>. If
+a GEMM loop uses 40 registers and its epilogue needs 170, inspect what
+stays live across the TMEM load before shrinking the whole tile.</li>
+<li><strong>Test one change.</strong> Save the original
+<code>.ttgir</code>, edit the operation you suspect and rebuild with
+<code>CUDAOptions(ir_override=...)</code>. Check results on identical
+inputs before timing both versions.</li>
 </ol>
-<p>In Experiment 2B, an attention kernel computed a row maximum after
-<code>ttng.tmem_load</code>. For
+<p>Experiment 2B shows how to test a change at that last step. In
+<code>online_softmax_denom_k</code>, each query row meets 128 keys at a
+time. The kernel needs both the 128 scores and their maximum. The
+original binary loads the scores and uses 64 <code>FMNMX</code>
+instructions in the kernel. Can the load return the maximum too?</p>
+<p>We added <code>redOp = #ttng.redOp&lt;max&gt;</code> to
+<code>ttng.tmem_load</code> and used its second result in place of the
+row reduction. The binary now has <code>LDTM.STAT</code> and just one
+<code>FMNMX</code>. We still need to compare the tile maximum with the
+running maximum. At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mi>B</mi><mo>,</mo><mi>H</mi><mo>,</mo><mi>S</mi><mo>,</mo><mi>d</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mo stretchy="false" form="prefix">(</mo><mn>4</mn><mo>,</mo><mn>32</mn><mo>,</mo><mn>4096</mn><mo>,</mo><mn>128</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(B,H,S,d)=(4,32,4096,128)</annotation></semantics></math>,
-adding <code>redOp = #ttng.redOp&lt;max&gt;</code> to the load let the
-backend use <code>LDTM.STAT</code>. The <code>FMNMX</code> count fell
-from 64 to one. The tested outputs agreed exactly. Latency fell from
-577.37 to 537.83 µs, a 7.4% gain in throughput.</p>
+the tested outputs agreed exactly. Median time fell from 577.37 to
+537.83 µs, a 7.4% gain in throughput.</p>
 </section>
 <section id="ch17:lab" class="level2">
 <h2>8. Interactive lab · Following an instruction from Python to
 SASS</h2>
-<p>Pick a line of CuTe Python or Triton and follow its lowering through
-MLIR, LLVM IR and PTX to SM103 SASS. Use the decoder to find a wait mask
-and the occupancy calculator to check the register budget.</p>
+<p>Choose a load in the CuTe Python RMSNorm kernel and follow it through
+MLIR, LLVM IR and PTX to SM103 SASS. Switch to Triton and find the same
+copy. With 128 threads per CTA, change 77 registers to 64 in the
+calculator. How many more CTAs fit? In the decoder, switch between the
+<code>S2R</code> and <code>ISETP</code> presets to find the two
+encodings of the same dependency.</p>
 <figure id="ch17-fig06" class="lab">
 <iframe class="lab-frame" data-lab="ch17-fig06" src="../web/ch17-fig06.html" title="Figure 6. From a Python statement to the instructions in the cubin." scrolling="no"></iframe>
 <figcaption><strong>Figure 6.</strong> From a Python statement to the
@@ -1388,21 +1571,21 @@ instructions in the cubin.</figcaption>
 <h2>9. Self-check</h2>
 <div class="quiz">
 <div class="quiz-q">
-<p><strong>Q1. In a bijective layout conversion
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><msubsup><mi>L</mi><mrow><mi>d</mi><mi>s</mi><mi>t</mi></mrow><mrow><mi>−</mi><mn>1</mn></mrow></msubsup><msub><mi>L</mi><mrow><mi>s</mi><mi>r</mi><mi>c</mi></mrow></msub><mrow><mspace width="0.222em"></mspace><mo stretchy="false" form="prefix">(</mo><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">C = L_{dst}^{-1} L_{src} \pmod{2}</annotation></semantics></math>,
-a source lane bit changes the destination <strong>warp</strong> ID.
-Which tier can move the value to its new owner within the
-CTA?</strong></p>
+<p><strong>Q1. Two values start in the same warp. Flip one source lane
+bit in the bijection
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><msubsup><mi>L</mi><mtext mathvariant="normal">dst</mtext><mrow><mi>−</mi><mn>1</mn></mrow></msubsup><msub><mi>L</mi><mtext mathvariant="normal">src</mtext></msub><mrow><mspace width="0.222em"></mspace><mo stretchy="false" form="prefix">(</mo><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn><mo stretchy="false" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">C=L_{\text{dst}}^{-1}L_{\text{src}}\pmod{2}</annotation></semantics></math>
+and the destination warp ID changes. Which tier can complete this
+conversion inside a CTA?</strong></p>
 </div>
 <div class="quiz-option wrong">
 <p>(a) Tier 1 (intra-thread SSA rename, 0 instructions)</p>
-<p><em>Not correct.</em> Tier 1 can move a value between registers of
-the same thread. Here the owner changes warps.</p>
+<p><em>Not correct.</em> An SSA rename can change the register slot. It
+leaves both values in their original threads.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(b) Tier 2 (<code>SHFL.BFLY</code> + <code>PRMT</code>, 0 B SMEM)</p>
-<p><em>Not correct.</em> A shuffle can reach another lane in the same
-warp. The new owner is outside that warp.</p>
+<p><em>Not correct.</em> A shuffle can put the values in different lanes
+of the same warp. Here they must end up in different warps.</p>
 </div>
 <div class="quiz-option correct">
 <p>(c) Tier 3 (swizzled SMEM <code>STS.128</code>
@@ -1410,66 +1593,67 @@ warp. The new owner is outside that warp.</p>
 <code>BAR.SYNC</code>
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\to</annotation></semantics></math>
 <code>LDSM</code>)</p>
-<p><em>Correct.</em> A thread in a different warp now owns the value.
-This lowering uses shared memory and a CTA barrier.</p>
+<p><em>Correct.</em> At least one value has to cross a warp boundary.
+Its original owner writes it to shared memory and its new owner reads it
+after the CTA barrier.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(d) Tier 0 (identity elimination)</p>
-<p><em>Not correct.</em> Tier 0 requires
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><msub><mi>I</mi><mi>n</mi></msub></mrow><annotation encoding="application/x-tex">C = I_{n}</annotation></semantics></math>.</p>
+<p><em>Not correct.</em> An identity map
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><msub><mi>I</mi><mi>n</mi></msub></mrow><annotation encoding="application/x-tex">C=I_n</annotation></semantics></math>
+leaves the warp ID unchanged when we flip a lane bit.</p>
 </div>
 </div>
 <div class="quiz">
 <div class="quiz-q">
-<p><strong>Q2. Why did <code>ptxas -maxrregcount=32</code> still
-allocate 77 physical registers on Triton’s <code>.reqntid 128</code>
-RMSNorm kernel in Experiment 5?</strong></p>
+<p><strong>Q2. Experiment 5 assembles Triton RMSNorm PTX with
+<code>.reqntid 128</code>. Why does <code>ptxas -maxrregcount=32</code>
+still report 77 registers per thread?</strong></p>
 </div>
 <div class="quiz-option wrong">
-<p>(a) B300 hardware enforces a 64-register minimum per thread.</p>
-<p><em>Not correct.</em> Experiment 5 produced binaries with 32 and even
-24 registers per thread.</p>
+<p>(a) The B300 requires at least 64 registers per thread.</p>
+<p><em>Not correct.</em> The 24- and 32-register binaries in the same
+sweep rule out that explanation.</p>
 </div>
 <div class="quiz-option correct">
-<p>(b) The launch directive takes precedence over the command-line limit
-in this invocation.</p>
-<p><em>Correct.</em> With <code>.reqntid 128</code> still present,
-adding <code>--override-directive-values</code> gave 32 registers.
-Setting <code>.maxnreg</code> in PTX is another way to express the
-limit.</p>
+<p>(b) In this invocation the entry’s launch directive takes precedence
+over the command-line limit.</p>
+<p><em>Correct.</em> Keep <code>.reqntid 128</code> and add
+<code>--override-directive-values</code>. The report now shows 32. You
+can also specify the limit in PTX with <code>.maxnreg</code>.</p>
 </div>
 <div class="quiz-option wrong">
-<p>(c) Triton strips all CLI flags before invoking
-<code>ptxas</code>.</p>
-<p><em>Not correct.</em> Experiment 5 invoked standalone
-<code>ptxas</code> directly from the shell on the dumped PTX file.</p>
+<p>(c) Triton discarded the register flag.</p>
+<p><em>Not correct.</em> We ran standalone <code>ptxas</code> on the
+saved PTX. Triton never handled this flag.</p>
 </div>
 <div class="quiz-option wrong">
-<p>(d) Uniform registers <code>UR0..UR62</code> count toward
-<code>-maxrregcount</code>.</p>
-<p><em>Not correct.</em> The register report counts general-purpose
-registers separately from uniform registers.</p>
+<p>(d) The extra 45 registers are uniform registers from
+<code>UR0..UR62</code>.</p>
+<p><em>Not correct.</em> The report lists general-purpose registers
+separately. Adding uniform registers to the limit would mix two
+counts.</p>
 </div>
 </div>
 <div class="quiz">
 <div class="quiz-q">
-<p><strong>Q3. Why did the generic scratch version of Experiment 4 take
+<p><strong>Q3. Both runs in Experiment 4A write to global scratch. Which
+observation helps explain why <code>kern_generic</code> still takes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4.74</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">4.74\times</annotation></semantics></math>
-as long as the global-only version?</strong></p>
+as long?</strong></p>
 </div>
 <div class="quiz-option wrong">
-<p>(a) The generic pointer forces the GPU to reduce its clock rate.</p>
-<p><em>Not correct.</em> The disassembly shows a change in the number of
-loads and stores. This comparison gives no evidence of a clock
-change.</p>
+<p>(a) Casting to a generic pointer lowered the GPU clock.</p>
+<p><em>Not correct.</em> We measured instruction counts and time.
+Neither establishes a clock change.</p>
 </div>
 <div class="quiz-option correct">
-<p>(b) The compiler could not rule out a store to the shared scale, so
-it kept the load inside the loop.</p>
-<p><em>Correct.</em> The generic version keeps 32 shared loads
-(<code>LDS</code>) and 32 scratch stores (<code>ST.E</code>). In the
-global-only version the compiler reduces these to one <code>LDS</code>
-and one <code>STG.E</code>.</p>
+<p>(b) The compiler kept the shared scale load in the loop because the
+generic store could target shared memory.</p>
+<p><em>Correct.</em> At compile time the destination still depends on
+<code>sink_off</code>. Count 32 <code>LDS</code> and 32
+<code>ST.E</code> in that binary. With a known global destination we get
+one <code>LDS</code> and one <code>STG.E</code>.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(c) SM103 does not support <code>cvta.shared.u64</code>.</p>
@@ -1478,36 +1662,36 @@ and <code>cvta.global.u64</code>, and the output matched the
 reference.</p>
 </div>
 <div class="quiz-option wrong">
-<p>(d) <code>addrspacecast</code> forces all registers to spill to
+<p>(d) Every <code>addrspacecast</code> spills the register file to
 <code>.local</code> memory.</p>
-<p><em>Not correct.</em> Compare the <code>LDS</code> and
-<code>ST.E</code> counts. Neither instruction accesses the thread's
-local stack.</p>
+<p><em>Not correct.</em> The extra <code>LDS</code> instructions read
+shared memory and the <code>ST.E</code> instructions write scratch. Look
+for <code>LDL</code> and <code>STL</code> if you suspect spills.</p>
 </div>
 </div>
 <div class="quiz">
 <div class="quiz-q">
-<p><strong>Q4. A 128-bit SM103 SASS instruction has
-<code>word1 = 0x002fda0003f26070</code>. What does
-<code>watdb = 0x02</code> mean?</strong></p>
+<p><strong>Q4. The SM103 comparison that reads <code>R0</code> has
+<code>word1 = 0x002fda0003f26070</code>. Its <code>watdb</code> field is
+<code>0x02</code>. What happens if the thread ID in <code>R0</code> is
+already available and its slot is clear?</strong></p>
 </div>
 <div class="quiz-option wrong">
-<p>(a) It sets scoreboard <code>SB2</code> when the instruction
-completes.</p>
-<p><em>Not correct.</em> Write scoreboards are encoded in
-<code>wrtdb</code> (bits <code>[48:46]</code>), not
-<code>watdb</code>.</p>
+<p>(a) The comparison assigns <code>SB2</code> to its result.</p>
+<p><em>Not correct.</em> Slot assignments for results are in
+<code>wrtdb</code> (bits <code>[48:46]</code>). Here we’re decoding a
+wait mask.</p>
 </div>
 <div class="quiz-option correct">
-<p>(b) The warp waits for <code>SB1</code> if the work assigned to that
-slot is still pending.</p>
-<p><em>Correct.</em> Bit 1 is set in <code>0b000010</code>. An already
-cleared slot adds no delay.</p>
+<p>(b) The comparison can proceed without any extra wait for
+<code>SB1</code>.</p>
+<p><em>Correct.</em> The mask <code>000010</code> checks bit 1. Only
+pending work on <code>SB1</code> would delay issue.</p>
 </div>
 <div class="quiz-option wrong">
-<p>(c) The instruction stalls for exactly 2 fixed cycles.</p>
-<p><em>Not correct.</em> Fixed stall cycles are encoded in
-<code>stall</code> (bits <code>[44:41]</code>), which is 13 here.</p>
+<p>(c) It adds exactly two cycles of delay.</p>
+<p><em>Not correct.</em> The fixed delay field is <code>stall</code> in
+bits <code>[44:41]</code>. Its value here is 13.</p>
 </div>
 <div class="quiz-option wrong">
 <p>(d) It reuses operand <code>src1</code> from the operand-collector
@@ -1519,24 +1703,26 @@ latch.</p>
 </section>
 <section id="ch17:labs-drills" class="level2">
 <h2>10. Labs and B300 measurements</h2>
-<p>Run <code>python3 labs/ch17/ch17_inspect_all.py</code> on a CPU to
-check layout conversions, TMEM offsets, occupancy, stack sizes and SASS
-decoding. The <a href="#ch17:linear-layouts">layout examples</a> and <a
-href="#ch17:ptxas-sass">register calculations</a> use the same inputs.
-For the practice solutions, run
-<code>python3 -m pytest -q exercises/test_practice_ch17.py</code>.</p>
-<p>On B300, pass an experiment number from 1 through 5 to
-<code>bash labs/ch17/run_ch17_exp.sh</code>. The script writes to
-<code>labs/ch17/logs/</code>. Save a copy of the published logs first if
-you want to compare runs.</p>
+<p>Start on a CPU with
+<code>python3 labs/ch17/ch17_inspect_all.py</code>. Compare the <a
+href="#ch17:linear-layouts">layout examples</a> and <a
+href="#ch17:ptxas-sass">register calculations</a> with your own numbers,
+then check the TMEM offsets, stack sizes and SASS fields. Run
+<code>python3 -m pytest -q exercises/test_practice_ch17.py</code> for
+the practice solutions.</p>
+<p>To reproduce the opening example on B300, save a copy of
+<code>labs/ch17/logs/</code> and run
+<code>bash labs/ch17/run_ch17_exp.sh 4</code>. Find the two BF16 rows in
+the new log. Compare the load counts before comparing medians. Use
+experiment numbers 1 through 5 with the same script.</p>
 <section id="ch17:b300-measured" class="level3">
 <h3>10.1 Measured on NVIDIA B300</h3>
-<p>All measurements used one B300 SXM6 PC with driver 580.178.04,
+<p>To compare with your run, read <code>REG</code> as registers per
+thread and <code>Occ</code> as the resource ceiling on occupancy. Times
+are medians. We used one B300 SXM6 PC with driver 580.178.04,
 <code>ptxas</code> 13.4.92, LLVM/MLIR 23.1.7, Triton 3.7.1, CuTe DSL
 4.9.0 and cuTile 1.7.0. See <code>labs/ch17/logs/env_ch17.log</code> and
-the header of each run log. Read <code>REG</code> as registers per
-thread and <code>Occ</code> as the occupancy ceiling imposed by
-resources. The time column gives the median.</p>
+the header of each run log.</p>
 <div class="tablewrap">
 <table style="width:100%;">
 <colgroup>
@@ -1846,36 +2032,70 @@ one 128-bit load</td>
 </section>
 <section id="ch17:practice" class="level2">
 <h2>11. Practice problems</h2>
-<p>For each change to the IR, predict which instruction or resource
-count should change. Then check the disassembly. Revisit <a
-href="#ch17:prac3">layout conversion</a>, <a href="#ch17:prac4">register
-limits</a> or <a href="#ch17:prac2">scoreboard fields</a> if the result
-surprises you.</p>
+<p>Cover the timing column above. Use <a href="#ch17:prac3">layout
+conversion</a>, <a href="#ch17:prac4">register limits</a> and <a
+href="#ch17:prac2">scoreboard fields</a> to predict what you’ll find in
+each binary. Then check the disassembly.</p>
 <div id="ch17:prac9" class="practice">
 <div class="practice-title">
 <p><strong>Practice 9 · ★★★</strong> Register use in a GEMM epilogue</p>
 </div>
 <p>A 256-thread CTA converts a
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">128\times256</annotation></semantics></math>
-FP32 accumulator tile to BF16. Compare a wide TMEM load followed by a
-cross-warp conversion (170 registers per thread) with four smaller loads
-and a TMA store path (39 registers). How much BF16 data does each of
-four equal passes handle? Find each register-limited occupancy. If
-shared memory limits both kernels to one CTA, what could still
-change?</p>
+FP32 accumulator tile to BF16. The first epilogue uses one wide TMEM
+load and a cross-warp conversion, costing 170 registers per thread. The
+second uses four smaller loads and a TMA store path, costing 39.</p>
+<p>Count the BF16 bytes in one of four equal passes and find each
+register-limited occupancy. Now suppose shared memory limits
+<strong>both</strong> kernels to one CTA. What could still make the
+times differ?</p>
 <details class="solution"><summary>Solution</summary>
-<p>Each pass handles
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>256</mn><mo>×</mo><mn>2</mn><mi>/</mi><mn>4</mn><mo>=</mo><mn>16</mn><mo>,</mo><mn>384</mn></mrow><annotation encoding="application/x-tex">128\times256\times2/4=16{,}384</annotation></semantics></math>
-bytes. At 170 registers, the allocator rounds up to 176 and reserves
-45,056 registers per CTA. One CTA fits, or 12.5% of the warp slots. At
-39, it rounds to 40 and reserves 10,240 registers. Six CTAs fit by
-registers alone, or 75%.</p>
-<p>With a one-CTA shared-memory limit both run at most eight resident
-warps. Compare the instructions that move the result. The pointer
-epilogue in Experiment 1 uses 16 <code>LDSM</code> instructions for its
-layout conversion. A store path that already has the desired layout can
-avoid that exchange. The timings across compilers also include
-differences in the main loop.</p>
+<p>The BF16 tile occupies
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>256</mn><mo>×</mo><mn>2</mn><mo>=</mo><mn>65</mn><mo>,</mo><mn>536</mn></mrow><annotation encoding="application/x-tex">128\times256\times2=65{,}536</annotation></semantics></math>
+bytes. Each pass handles 16,384 bytes. Round the register counts before
+dividing the SM budget.</p>
+<div class="tablewrap">
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr>
+<th style="text-align: right;">Used per thread</th>
+<th style="text-align: right;">Reserved per CTA</th>
+<th style="text-align: right;">CTAs by registers</th>
+<th style="text-align: right;">Warp slots occupied</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">170</td>
+<td
+style="text-align: right;"><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>176</mn><mo>×</mo><mn>256</mn><mo>=</mo><mn>45</mn><mo>,</mo><mn>056</mn></mrow><annotation encoding="application/x-tex">176\times256=45{,}056</annotation></semantics></math></td>
+<td style="text-align: right;">1</td>
+<td
+style="text-align: right;"><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mi>/</mi><mn>64</mn><mo>=</mo><mn>12.5</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">8/64=12.5\%</annotation></semantics></math></td>
+</tr>
+<tr>
+<td style="text-align: right;">39</td>
+<td
+style="text-align: right;"><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>40</mn><mo>×</mo><mn>256</mn><mo>=</mo><mn>10</mn><mo>,</mo><mn>240</mn></mrow><annotation encoding="application/x-tex">40\times256=10{,}240</annotation></semantics></math></td>
+<td style="text-align: right;">6</td>
+<td
+style="text-align: right;"><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>48</mn><mi>/</mi><mn>64</mn><mo>=</mo><mn>75</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">48/64=75\%</annotation></semantics></math></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>With the shared-memory limit, both ceilings are eight warps. Now
+count exchanges. The Experiment 1 pointer epilogue uses 16
+<code>LDSM</code> instructions during layout conversion. A store path
+that already has the desired layout can skip that exchange. To isolate
+its cost, keep the main loop fixed. The cross-compiler times also
+include main-loop differences.</p>
 </details>
 </div>
 <div id="ch17:prac10" class="practice">
@@ -1883,31 +2103,62 @@ differences in the main loop.</p>
 <p><strong>Practice 10 · ★★★</strong> Matching three binaries to their
 source</p>
 </div>
-<p>Three anonymized B300 binaries run the exact same
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4096</mn><mo>×</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">4096 \times 4096</annotation></semantics></math>
-BF16 Fused Add + RMSNorm workload
-(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128.02</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> MiB</mtext></mrow></mrow><annotation encoding="application/x-tex">128.02\text{ MiB}</annotation></semantics></math>
-traffic):</p>
-<ul>
-<li><p><strong>Binary A:</strong>
-<code>REG=64, STACK=0, LDG.E.128=12, STG.E.128=8</code>, 22.86 µs
-(5,871.5 GB/s).</p></li>
-<li><p><strong>Binary B:</strong>
-<code>REG=77, STACK=0, LDG.E.128=12, SMEM_dyn=16 B</code>, 23.52 µs
-(5,706.5 GB/s).</p></li>
-<li><p><strong>Binary C:</strong>
-<code>REG=255, STACK=0, UTMALDG=48, LDG.E.128=0</code>, 71.86 µs
-(1,868.0 GB/s).</p></li>
-</ul>
-<p>Match each binary to a compiler using the Experiment 1 table. For the
-binary that uses cuTile, which occupancy hint would you try first?</p>
+<p>Three B300 binaries compute the same
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4096</mn><mo>×</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">4096\times4096</annotation></semantics></math>
+BF16 fused add and RMSNorm with 128.02 MiB of useful traffic. Two issue
+exactly 12 wide loads. What else distinguishes them?</p>
+<div class="tablewrap">
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Binary</th>
+<th style="text-align: right;">REG</th>
+<th style="text-align: right;">STACK</th>
+<th style="text-align: left;">Other evidence</th>
+<th style="text-align: right;">Median (µs)</th>
+<th style="text-align: right;">GB/s</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">A</td>
+<td style="text-align: right;">64</td>
+<td style="text-align: right;">0</td>
+<td
+style="text-align: left;"><code>LDG.E.128=12, STG.E.128=8</code></td>
+<td style="text-align: right;">22.86</td>
+<td style="text-align: right;">5,871.5</td>
+</tr>
+<tr>
+<td style="text-align: left;">B</td>
+<td style="text-align: right;">77</td>
+<td style="text-align: right;">0</td>
+<td
+style="text-align: left;"><code>LDG.E.128=12, SMEM_dyn=16 B</code></td>
+<td style="text-align: right;">23.52</td>
+<td style="text-align: right;">5,706.5</td>
+</tr>
+<tr>
+<td style="text-align: left;">C</td>
+<td style="text-align: right;">255</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: left;"><code>UTMALDG=48, LDG.E.128=0</code></td>
+<td style="text-align: right;">71.86</td>
+<td style="text-align: right;">1,868.0</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>Match the binaries to the compilers in Experiment 1. Which occupancy
+hint would you test first for cuTile?</p>
 <details class="solution"><summary>Solution</summary>
-<p>A matches the 128-bit CuTe copy. B matches the four-warp Triton
-reduction, which uses a 16-byte scratch area. C matches the default
-cuTile binary. Its 256 threads reserve the entire register file. In this
-run <code>@ct.kernel(occupancy=4)</code> reduced the count to 64
-registers per thread and the time to 28.84 µs. The TMA loads
-remained.</p>
+<p>A’s eight wide stores and 64 registers match the CuTe 128-bit copy.
+B’s 16-byte reduction scratch and 77 registers match four-warp Triton. C
+uses TMA loads and reserves
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mo>×</mo><mn>256</mn><mo>=</mo><mn>65</mn><mo>,</mo><mn>536</mn></mrow><annotation encoding="application/x-tex">256\times256=65{,}536</annotation></semantics></math>
+registers per CTA, matching default cuTile. Try
+<code>@ct.kernel(occupancy=4)</code>. That run kept the TMA loads, used
+64 registers per thread and finished in 28.84 µs.</p>
 </details>
 </div>
 <div id="ch17:prac11" class="practice">
@@ -1915,25 +2166,29 @@ remained.</p>
 <p><strong>Practice 11 · ★★★★</strong> Matching scoreboard waits in a
 disassembly</p>
 </div>
-<p>Parse <code>cuobjdump -sass</code> output. Decode
-<code>word1[61:41]</code>, track the instruction that most recently
-assigned each slot, and report candidate dependencies and slots still
-pending at the end. Test the parser on the four instructions at
-<code>0x0010</code>, <code>0x0050</code>, <code>0x0210</code> and
-<code>0x0320</code> in <code>practice_ch17.py</code>.</p>
+<p>In <code>exercises/solutions/practice_ch17.py</code>, start with the
+four instructions at <code>0x0010</code>, <code>0x0050</code>,
+<code>0x0210</code> and <code>0x0320</code>. Write a parser for
+<code>cuobjdump -sass</code> that decodes <code>word1[61:41]</code>.
+Track the most recent assignment to each slot. Report candidate matches
+and any slots still pending at the end. If an instruction waits on a
+slot and assigns it again, which event should the parser process
+first?</p>
 <details class="solution"><summary>Solution</summary>
-<p>Read the program counter and the two hex words for each instruction.
-Extract <code>wrtdb = (w1 &gt;&gt; 46) &amp; 7</code>,
+<p>Read each program counter and its two words. Extract
+<code>wrtdb = (w1 &gt;&gt; 46) &amp; 7</code>,
 <code>readb = (w1 &gt;&gt; 49) &amp; 7</code> and
-<code>watdb = (w1 &gt;&gt; 52) &amp; 0x3f</code>. Process waits first.
-For each set bit, record and clear the corresponding producer if one
-exists. Then install any read or write barrier numbered 0 through 5.</p>
-<p>The four lines give two matches, <code>0x0010</code> to
-<code>0x0050</code> on <code>SB1</code> and <code>0x0210</code> to
-<code>0x0320</code> on <code>SB2</code>. No slot remains pending. See
+<code>watdb = (w1 &gt;&gt; 52) &amp; 0x3f</code>. Handle waits
+<strong>first</strong>, or the instruction could appear to wait on
+itself. For each set bit, report and clear the old producer if present.
+Then install any read or write barrier numbered 0 through 5.</p>
+<p>At <code>0x0050</code> we clear the <code>SB1</code> assignment from
+<code>0x0010</code>. At <code>0x0320</code> we clear <code>SB2</code>
+from <code>0x0210</code>. All six slots are now empty. Compare with
 <code>parse_and_lint_sass_scoreboards</code> in
-<code>exercises/solutions/ex17_gpu_compiler_internals.py</code>. A
-straight-line scan cannot determine which branches a warp took.</p>
+<code>exercises/solutions/ex17_gpu_compiler_internals.py</code>. On a
+longer trace, check control flow separately. This scan cannot tell which
+branches a warp took.</p>
 </details>
 </div>
 <div id="ch17:prac12" class="practice">
@@ -1941,23 +2196,28 @@ straight-line scan cannot determine which branches a warp took.</p>
 <p><strong>Practice 12 · ★★★★</strong> Fusing the row maximum into a
 TMEM load</p>
 </div>
-<p>A score kernel loads a TMEM tile and applies <code>tt.reduce</code>
-with <code>arith.maximumf</code> along axis 1. How can you request
-<code>LDTM.STAT</code> without changing the launch signature? What would
-you check before reporting the timing?</p>
+<p>In Experiment 2B the score kernel loads a TMEM tile, then applies
+<code>tt.reduce</code> with <code>arith.maxnumf</code> along axis 1.
+Request <code>LDTM.STAT</code> without changing the launch signature.
+What if a different dump uses <code>arith.maximumf</code>? What would
+you verify before reporting a speedup?</p>
 <details class="solution"><summary>Solution</summary>
-<p>In the saved TTGIR, let <code>ttng.tmem_load</code> return both the
-tile and its row maximum by adding
-<code>{redOp = #ttng.redOp&lt;max&gt;}</code>. Redirect users of the
-reduction to the second result and remove the separate reduction.
-Preserve the types and layouts as in
-<code>fuse_tmem_load_max_in_ttgir</code> in Experiment 2.</p>
-<p>Use
+<p>Keep both results. The online softmax needs each score to compute its
+exponential and the row maximum to update the running maximum. In the
+saved TTGIR, add <code>{redOp = #ttng.redOp&lt;max&gt;}</code> to
+<code>ttng.tmem_load</code>. Give its second result the name, type and
+layout of the former reduction result. Remove the separate
+reduction.</p>
+<p>The lab helper <code>fuse_tmem_load_max_in_ttgir</code> matches
+<code>arith.maxnumf</code>. With one NaN and one number,
+<code>maxnumf</code> prefers the number and <code>maximumf</code>
+propagates the NaN. Check which behavior the kernel requires and which
+the fused instruction provides before extending the rewrite.</p>
+<p>Save the edit as <code>fused.ttgir</code> and use
 <code>triton.compile(src_ast, target=target, options={"num_warps": 4, "num_stages": 1, "ir_override": "fused.ttgir"})</code>.
-Compare both outputs with the original on the same inputs, then look for
-<code>LDTM.STAT</code> and count <code>FMNMX</code> instructions. The <a
-href="#ch17:b300-measured">measured comparison</a> gives a reference for
-this shape.</p>
+Compare the two binaries’ outputs on identical inputs. Then check for
+<code>LDTM.STAT</code>, count <code>FMNMX</code> and check your time
+against the <a href="#ch17:b300-measured">B300 measurements</a>.</p>
 </details>
 </div>
 </section>
@@ -1965,13 +2225,20 @@ this shape.</p>
 <h2>12. Capstone projects and review</h2>
 <section id="ch12:three-capstone-projects" class="level3">
 <h3>12.1 Three capstone projects</h3>
-<p>For each measurement, record the GPU, driver, library versions and a
-command that reproduces the run. Label estimates separately. Without a
-multi-GPU machine, you can still complete the design, sizing and CPU
-checks in <a href="ch14.html#ch12">Chapter 14</a> and set <code>ex12</code>. Mark
-the GPU result as unmeasured.</p>
-<p>The <a href="../exercises.html#three-capstone-projects">workbook</a> gives the
-milestones, deliverables and pass criteria for each project.</p>
+<p>For the first project you can set a time budget before writing a
+kernel. On the
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>4096</mn><mn>3</mn></msup><annotation encoding="application/x-tex">4096^3</annotation></semantics></math>
+case above, cuBLAS took 80.70 µs. At the same amount of work, 80% of its
+throughput means a time of at most
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>80.70</mn><mi>/</mi><mn>0.8</mn><mo>=</mo><mn>100.875</mn></mrow><annotation encoding="application/x-tex">80.70/0.8=100.875</annotation></semantics></math>
+µs. Time your own reference on the same machine and use it to set your
+target.</p>
+<p>The <a href="../exercises.html#three-capstone-projects">workbook</a> gives milestones,
+deliverables and pass criteria. Record the GPU, driver, library versions
+and command for each measurement. Keep estimates separate. Without a
+multi-GPU machine you can still complete the design, sizing and CPU
+checks in <a href="ch14.html#ch12">Chapter 14</a> and exercise set
+<code>ex12</code>. Mark GPU results as unmeasured.</p>
 <div class="tablewrap" data-widths="18,24,0,24">
 <table style="width:80%;">
 <colgroup>
@@ -2022,9 +2289,11 @@ remains exposed.</td>
 </section>
 <section id="ch12:retro" class="level3">
 <h3>12.2 17-chapter review checklist</h3>
-<p>Answer the questions on paper. Check your numbers against the
-examples below the table, then follow the chapter links to revisit any
-steps you missed.</p>
+<p>Work through the table on paper. For each answer, write down one
+intermediate result you could check, such as the first misaligned
+address or the last writer of a register. Compare your numbers with the
+examples below and use the chapter links to revisit any missing
+steps.</p>
 <div class="tablewrap" data-widths="0,58,0">
 <table>
 <colgroup>
@@ -2071,8 +2340,9 @@ holds the full sum after a shuffle-down reduction with offsets 16, 8, 4,
 </tr>
 <tr>
 <td style="text-align: left;">4</td>
-<td style="text-align: left;">What must you do after a generic proxy
-write and before a TMA store?</td>
+<td style="text-align: left;">Thread 77 writes a shared word through the
+generic proxy. Thread 0 issues a TMA store. What must each writer do
+before the CTA barrier?</td>
 <td style="text-align: left;"><a href="ch04.html#ch03">Ch 04</a> · ex03</td>
 </tr>
 <tr>
@@ -2101,8 +2371,9 @@ of 148 slots with 149 CTAs?</td>
 </tr>
 <tr>
 <td style="text-align: left;">8</td>
-<td style="text-align: left;">When does the mbarrier phase flip? What
-happens if there are too few stages?</td>
+<td style="text-align: left;">All expected threads have arrived at an
+mbarrier, but 128 bytes are outstanding. When can the phase flip? What
+would a consumer observe with too few pipeline stages?</td>
 <td style="text-align: left;"><a href="ch08.html#ch07">Ch 08</a> · ex07</td>
 </tr>
 <tr>
@@ -2114,8 +2385,8 @@ columns hold accumulators?</td>
 </tr>
 <tr>
 <td style="text-align: left;">10</td>
-<td style="text-align: left;">What are two cases where kernel fusion
-does not help?</td>
+<td style="text-align: left;">Give two ways that fusing a producer with
+its consumer can cost more than the saved memory traffic.</td>
 <td style="text-align: left;"><a href="ch10.html#ch10">Ch 10</a> · ex10</td>
 </tr>
 <tr>
@@ -2136,8 +2407,9 @@ launch overhead?</td>
 </tr>
 <tr>
 <td style="text-align: left;">13</td>
-<td style="text-align: left;">Which measurement would lead you to take
-direct control of a tile layout in CuTe?</td>
+<td style="text-align: left;">Your tile program compiles to scalar
+loads. Which measurements would justify taking direct control of the
+layout in CuTe?</td>
 <td style="text-align: left;"><a href="ch13.html#ch14">Ch 13</a> · ex14</td>
 </tr>
 <tr>
@@ -2159,9 +2431,10 @@ rows?</td>
 </tr>
 <tr>
 <td style="text-align: left;">16</td>
-<td style="text-align: left;">What are the two CLC undefined-behavior
-rules, and why must cross-CTA handoffs pair <code>sem="release"</code>
-with <code>sem="acquire", scope="gpu"</code>?</td>
+<td style="text-align: left;">A CLC cancellation just failed. May you
+read its coordinates or issue another request? Why pair
+<code>sem="release"</code> with <code>sem="acquire", scope="gpu"</code>
+for a cross-CTA handoff on one GPU?</td>
 <td style="text-align: left;"><a href="ch16.html#ch16">Ch 16</a> · ex16</td>
 </tr>
 <tr>
@@ -2177,7 +2450,7 @@ slot refer to different producers?</td>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
-<p><strong>Numerical checks</strong></p>
+<p><strong>Selected checks</strong></p>
 </div>
 <p><strong>Chapters 1–3.</strong> SAXPY reads two floats and writes one,
 so its intensity is
@@ -2199,7 +2472,16 @@ to cover all 24 positions. At stride four, successive lanes start 16 B
 apart. Two lanes share each 32 B sector, giving 16 sectors and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mi>/</mi><mn>512</mn><mo>=</mo><mn>25</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">128/512=25\%</annotation></semantics></math>
 useful bytes. Lane 0 receives the full sum.</p>
-<p><strong>Chapters 7 and 9.</strong> Two
+<p><strong>Chapters 4–6.</strong> Each writer fences its shared stores
+with <code>fence.proxy.async.shared::cta</code> before the CTA barrier.
+At 93% DRAM throughput, check sectors per request against the expected
+access width. In the bank example, a 128 B stride advances by 32 banks,
+back to bank 0. Swizzling moves the start of row
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>r</mi><annotation encoding="application/x-tex">r</annotation></semantics></math>
+to bank
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mi>r</mi></mrow><annotation encoding="application/x-tex">4r</annotation></semantics></math>
+for these eight rows.</p>
+<p><strong>Chapters 7–9.</strong> Two
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>32</mn></mrow><annotation encoding="application/x-tex">128\times32</annotation></semantics></math>
 BF16 inputs occupy
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>×</mo><mn>128</mn><mo>×</mo><mn>32</mn><mo>×</mo><mn>2</mn><mo>=</mo><mn>16</mn><mo>,</mo><mn>384</mn></mrow><annotation encoding="application/x-tex">2\times128\times32\times2=16{,}384</annotation></semantics></math>
@@ -2207,34 +2489,47 @@ B. Divide
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>×</mo><msup><mn>128</mn><mn>2</mn></msup><mo>×</mo><mn>32</mn></mrow><annotation encoding="application/x-tex">2\times128^2\times32</annotation></semantics></math>
 FLOP by those bytes to get 64 FLOP/B. The grid uses
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>149</mn><mi>/</mi><mn>296</mn><mo>≈</mo><mn>50.3</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">149/296\approx50.3\%</annotation></semantics></math>
-of its slots. A full TMEM allocation holds
+of its slots. The barrier still needs the final 128 bytes after all
+arrivals. A full TMEM allocation holds
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mo>×</mo><mn>1024</mn><mi>/</mi><mn>4</mn><mo>=</mo><mn>65</mn><mo>,</mo><mn>536</mn></mrow><annotation encoding="application/x-tex">256\times1024/4=65{,}536</annotation></semantics></math>
 FP32 values.</p>
-<p><strong>Chapter 14.</strong> Each GPU holds one eighth of the 70
-billion parameters. At 16 bytes per parameter, that’s
+<p><strong>Chapters 14–15.</strong> Each GPU holds
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>70</mn><mo>×</mo><mn>16</mn><mi>/</mi><mn>8</mn><mo>=</mo><mn>140</mn></mrow><annotation encoding="application/x-tex">70\times16/8=140</annotation></semantics></math>
-GB per GPU before activations and temporary buffers. Even with perfect
-overlap, only 10 ms of the 50 ms transfer can run alongside independent
-work. The remaining 40 ms are exposed.</p>
+GB of model state before activations and temporary buffers. With perfect
+overlap,
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>50</mn><mo>−</mo><mn>10</mn><mo>=</mo><mn>40</mn></mrow><annotation encoding="application/x-tex">50-10=40</annotation></semantics></math>
+ms of communication remain exposed. At depth 768 we need
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>768</mn><mi>/</mi><mn>96</mn><mo>=</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">768/96=8</annotation></semantics></math>
+instructions. Each of
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>E</mi><annotation encoding="application/x-tex">E</annotation></semantics></math>
+experts can waste at most one row fewer than a full tile.</p>
+<p><strong>Chapters 16–17.</strong> After observing a failed
+cancellation, skip its coordinates and issue no more requests. Drain any
+already in flight. For the layout conversion, compare each destination
+warp bit with the corresponding source warp bit. In SASS, a slot can be
+reassigned as soon as the earlier dependency is retired.</p>
 </div>
 </section>
 </section>
 <section id="ch17:summary" class="level2">
 <h2>13. Back to the first load</h2>
-<p>Eight BF16 values occupy 16 bytes. For one vector load, a <a
-href="ch02.html#ch05:function">thread</a> needs to own eight adjacent values and
-the <a href="ch12.html#ch13:torch-dynamic">caller</a> must supply a suitably
-aligned address. The <a href="ch04.html#ch03:sass">disassembly</a> shows whether
-the compiler used the instruction.</p>
-<p>Then comes the question from <a href="ch01.html#ch01:roofline">Chapter 1</a>.
-How much time could that change save? If both versions fetch the same <a
-href="ch03.html#ch02:transactions">sectors</a> and already saturate memory
-bandwidth, a shorter instruction listing may leave the timing almost
-unchanged.</p>
-<p>For your <a href="#ch12:capstone">capstone</a>, put the estimate
-beside the measurement. If they disagree, use your explanation to
-predict what will happen at a second shape. Then run that case and see
-how close you came.</p>
+<p>Element 9 is still at byte 18. In the faster build <a
+href="ch02.html#ch05:function">thread 1</a> starts its 16-byte load at byte 16
+and gets element 9 along with seven neighbors. The <a
+href="ch12.html#ch13:torch-dynamic">caller</a> supplies an aligned base, the
+layout puts those neighbors together, and the <a
+href="ch04.html#ch03:sass">disassembly</a> confirms one wide load.</p>
+<p>How much time did that save? The two BF16 builds differed by
+<strong>10.45 µs</strong>. The FP32 test went the other way. Recall the
+bandwidth bound from <a href="ch01.html#ch01:roofline">Chapter 1</a>. If two
+builds fetch the same <a href="ch03.html#ch02:transactions">sectors</a> and both
+saturate memory bandwidth, cutting the instruction count can leave the
+time almost unchanged.</p>
+<p>For your <a href="#ch12:capstone">capstone</a>, pick a second shape
+before you tune the first one. Write down which thread will read the
+value you’re following, what instruction you expect and how much time
+the change could save. Run both shapes. If the prediction breaks, you
+now have a place to start looking.</p>
 </section>
 <section id="ch17:further" class="level2">
 <h2>14. Further reading</h2>
