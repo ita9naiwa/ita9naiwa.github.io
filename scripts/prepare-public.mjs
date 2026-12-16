@@ -1,3 +1,4 @@
+import { bookPages, bookMetadata } from './gpu-book.mjs';
 import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -5,7 +6,7 @@ import path from 'node:path';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const output = path.join(root, '.astro-public');
 
-export async function preparePublic(production) {
+export async function preparePublic(production, site) {
   // Copy only public assets, never the repository root or draft/source folders.
   await rm(output, { recursive: true, force: true });
   await mkdir(output, { recursive: true });
@@ -23,12 +24,17 @@ export async function preparePublic(production) {
   }
   if (production) {
     const analytics = await readFile(new URL('../src/layouts/analytics.html', import.meta.url), 'utf8');
+    const pages = await bookPages();
     const book = path.join(output, 'gpu-bible');
     for (const name of await readdir(book, { recursive: true })) {
       if (!name.endsWith('.html')) continue;
       const file = path.join(book, name);
-      const html = await readFile(file, 'utf8');
+      let html = await readFile(file, 'utf8');
       if (/<meta\s+http-equiv="refresh"/i.test(html)) continue;
+      if (pages.has(name)) {
+        const metadata = bookMetadata(name, html, pages.get(name), site);
+        html = html.replace('</title>', () => '</title>\n' + metadata);
+      }
       const bookScripts = analytics + '<script defer src="/gpu-bible/analytics.js"></script>';
       const tagged = html.replace(/<\/head>|<body\b/i, match => bookScripts + match);
       await writeFile(file, tagged);
