@@ -40,11 +40,20 @@ the output is repeatable.</p></li>
 <div class="callout-title">
 <p><strong>The first eight particles</strong></p>
 </div>
-<p>In <code>labs/ch11_cute_python_b300.py</code>, each row of
-<code>gP</code> holds one particle. The assignment in
-<code>get_x_aos_kernel</code> is <code>gOut[i] = gP[i, 0]</code>. With
-both arrays aligned to 32 bytes, the first sector of each contains eight
-floats.</p>
+<p>Each row of <code>gP</code> holds one particle. The kernel
+<code>get_x_aos_kernel</code> assigns one row to each thread. In its
+index calculation, <code>bidx</code> is the block number,
+<code>bdim</code> the number of threads per block and <code>tidx</code>
+the thread number within the block.</p>
+<div class="sourceCode" id="cb198"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb198-1"><a href="#cb198-1" aria-hidden="true" tabindex="-1"></a>i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
+<span id="cb198-2"><a href="#cb198-2" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
+<span id="cb198-3"><a href="#cb198-3" aria-hidden="true" tabindex="-1"></a>    gOut[i] <span class="op">=</span> gP[i, <span class="dv">0</span>]</span></code></pre></div>
+<p>Thread 2 of block 0 gets row 2. Column 0 holds <code>x</code>, so the
+load skips the six floats in the first two rows. The store skips only
+two floats. A memory request can touch several <strong>sectors</strong>,
+each an aligned group of 32 bytes. With both arrays aligned to 32 bytes,
+the first sector of each contains eight floats.</p>
 <figure id="c05-particle" class="visual">
 <img src="../figures/c05-particle.png"
 alt="Eight threads read the x coordinates from three input sectors and write them to one output sector. Thread 2 copies slot 6 to slot 2." />
@@ -59,6 +68,39 @@ arrays</strong> (SoA) in <code>get_x_soa_kernel</code> gives each field
 its own array. All eight threads can then read <code>x</code> from the
 same sector.</p>
 </div>
+<details class="implementation" data-lines="125-154"><summary><span>Particle copy kernels and their 256-thread launchers</span><span class="line-count">30 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch05_cute_python_b300.py.txt" download="ch05_cute_python_b300.py">Download ch05_cute_python_b300.py</a></div>
+<div class="sourceCode" id="cb199"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb199-1"><a href="#cb199-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb199-2"><a href="#cb199-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> get_x_aos_kernel(gP: cute.Tensor, gOut: cute.Tensor, n: cutlass.Int32):</span>
+<span id="cb199-3"><a href="#cb199-3" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb199-4"><a href="#cb199-4" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb199-5"><a href="#cb199-5" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
+<span id="cb199-6"><a href="#cb199-6" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
+<span id="cb199-7"><a href="#cb199-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
+<span id="cb199-8"><a href="#cb199-8" aria-hidden="true" tabindex="-1"></a>        gOut[i] <span class="op">=</span> gP[i, <span class="dv">0</span>]</span>
+<span id="cb199-9"><a href="#cb199-9" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb199-10"><a href="#cb199-10" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb199-11"><a href="#cb199-11" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
+<span id="cb199-12"><a href="#cb199-12" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> launch_get_x_aos(mP: cute.Tensor, mOut: cute.Tensor, n: cutlass.Int32):</span>
+<span id="cb199-13"><a href="#cb199-13" aria-hidden="true" tabindex="-1"></a>    grid <span class="op">=</span> ((n <span class="op">+</span> <span class="dv">255</span>) <span class="op">//</span> <span class="dv">256</span>, <span class="dv">1</span>, <span class="dv">1</span>)</span>
+<span id="cb199-14"><a href="#cb199-14" aria-hidden="true" tabindex="-1"></a>    get_x_aos_kernel(mP, mOut, n).launch(grid<span class="op">=</span>grid, block<span class="op">=</span>(<span class="dv">256</span>, <span class="dv">1</span>, <span class="dv">1</span>))</span>
+<span id="cb199-15"><a href="#cb199-15" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb199-16"><a href="#cb199-16" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb199-17"><a href="#cb199-17" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb199-18"><a href="#cb199-18" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> get_x_soa_kernel(gPx: cute.Tensor, gOut: cute.Tensor, n: cutlass.Int32):</span>
+<span id="cb199-19"><a href="#cb199-19" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb199-20"><a href="#cb199-20" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb199-21"><a href="#cb199-21" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
+<span id="cb199-22"><a href="#cb199-22" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
+<span id="cb199-23"><a href="#cb199-23" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
+<span id="cb199-24"><a href="#cb199-24" aria-hidden="true" tabindex="-1"></a>        gOut[i] <span class="op">=</span> gPx[i]</span>
+<span id="cb199-25"><a href="#cb199-25" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb199-26"><a href="#cb199-26" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb199-27"><a href="#cb199-27" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
+<span id="cb199-28"><a href="#cb199-28" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> launch_get_x_soa(mPx: cute.Tensor, mOut: cute.Tensor, n: cutlass.Int32):</span>
+<span id="cb199-29"><a href="#cb199-29" aria-hidden="true" tabindex="-1"></a>    grid <span class="op">=</span> ((n <span class="op">+</span> <span class="dv">255</span>) <span class="op">//</span> <span class="dv">256</span>, <span class="dv">1</span>, <span class="dv">1</span>)</span>
+<span id="cb199-30"><a href="#cb199-30" aria-hidden="true" tabindex="-1"></a>    get_x_soa_kernel(mPx, mOut, n).launch(grid<span class="op">=</span>grid, block<span class="op">=</span>(<span class="dv">256</span>, <span class="dv">1</span>, <span class="dv">1</span>))</span></code></pre></div>
+</details>
 <div class="callout callout-info">
 <div class="callout-title">
 <p><strong>Predicting the sector count</strong></p>
@@ -100,44 +142,59 @@ do.</p>
 and read the clock. This measures about 8 ms including dispatch. On a
 busy device, <code>torch.cuda.synchronize()</code> can also make you
 wait for unrelated streams.</p>
-<p><strong>On the stream.</strong> Queue a CUDA event before
-<code>fn()</code> and another after it. The GPU timestamps each event
-when the stream reaches it. If the first event runs before the host has
-queued the kernel, the interval includes a gap. A timeline will show
-it.</p>
+<p><strong>On the stream.</strong> A <strong>stream</strong> is an
+ordered queue of GPU work. A CUDA event marks a position in the queue.
+Record a CUDA event before <code>fn()</code> and another after it. The
+GPU timestamps each event when the stream reaches it. If the first event
+runs before the host has queued the kernel, the interval includes a gap.
+A timeline will show it.</p>
 </div>
+<p>With two timing events named <code>start</code> and <code>end</code>,
+the core of one trial in <code>bench</code> is</p>
+<div class="sourceCode" id="cb200"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb200-1"><a href="#cb200-1" aria-hidden="true" tabindex="-1"></a>start.record()</span>
+<span id="cb200-2"><a href="#cb200-2" aria-hidden="true" tabindex="-1"></a>fn()</span>
+<span id="cb200-3"><a href="#cb200-3" aria-hidden="true" tabindex="-1"></a>end.record()</span>
+<span id="cb200-4"><a href="#cb200-4" aria-hidden="true" tabindex="-1"></a>end.synchronize()</span>
+<span id="cb200-5"><a href="#cb200-5" aria-hidden="true" tabindex="-1"></a>times.append(start.elapsed_time(end))</span></code></pre></div>
+<p>The CPU can reach <code>end.synchronize()</code> while the GPU is
+still executing <code>fn()</code>. It waits there until both timestamps
+are available. For a 190 µs interval, the value appended is 0.190
+because <code>elapsed_time</code> returns milliseconds.</p>
 <p>In <code>bench</code>, the optional L2 sweep precedes
 <code>start.record()</code> and the host waits after
 <code>end.record()</code>. If <code>fn</code> uses other streams, make
 them rejoin the measured stream before the end event. For a training
 step, put the whole step inside <code>fn</code>. Waiting after each
 operation can destroy the overlap between operations.</p>
+<details class="implementation"><summary><span>Collect per-call CUDA event timings with an optional L2 sweep</span><span class="line-count">19 lines</span></summary><div class="code-actions"></div>
 <div class="code-block">
 <div class="code-title">
 <p>bench_cute_torch.py · stream-ordered Event timing with optional L2
 flush (Construct C12)</p>
 </div>
-<div class="sourceCode" id="cb101"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb101-1"><a href="#cb101-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> torch</span>
-<span id="cb101-2"><a href="#cb101-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb101-3"><a href="#cb101-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> bench(fn, warmup<span class="op">=</span><span class="dv">10</span>, iters<span class="op">=</span><span class="dv">100</span>, flush_l2<span class="op">=</span><span class="va">False</span>):</span>
-<span id="cb101-4"><a href="#cb101-4" aria-hidden="true" tabindex="-1"></a>    l2_buf <span class="op">=</span> torch.empty(<span class="dv">256</span> <span class="op">*</span> <span class="dv">1024</span> <span class="op">*</span> <span class="dv">1024</span>, dtype<span class="op">=</span>torch.uint8, device<span class="op">=</span><span class="st">&quot;cuda&quot;</span>) <span class="cf">if</span> flush_l2 <span class="cf">else</span> <span class="va">None</span>  <span class="co"># 256 MiB &gt;= 2x B300&#39;s 126 MiB L2</span></span>
-<span id="cb101-5"><a href="#cb101-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(warmup):</span>
-<span id="cb101-6"><a href="#cb101-6" aria-hidden="true" tabindex="-1"></a>        fn()                         <span class="co"># Keep first-call cute.compile / allocator / autotune cost out of timing</span></span>
-<span id="cb101-7"><a href="#cb101-7" aria-hidden="true" tabindex="-1"></a>    torch.cuda.synchronize()         <span class="co"># Start from a GPU state after warm-up</span></span>
-<span id="cb101-8"><a href="#cb101-8" aria-hidden="true" tabindex="-1"></a>    start, end <span class="op">=</span> torch.cuda.Event(enable_timing<span class="op">=</span><span class="va">True</span>), torch.cuda.Event(enable_timing<span class="op">=</span><span class="va">True</span>)</span>
-<span id="cb101-9"><a href="#cb101-9" aria-hidden="true" tabindex="-1"></a>    times <span class="op">=</span> []</span>
-<span id="cb101-10"><a href="#cb101-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(iters):           <span class="co"># Keep the time of each run, not one long average, so the spread shows</span></span>
-<span id="cb101-11"><a href="#cb101-11" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> l2_buf <span class="kw">is</span> <span class="kw">not</span> <span class="va">None</span>:</span>
-<span id="cb101-12"><a href="#cb101-12" aria-hidden="true" tabindex="-1"></a>            l2_buf.zero_()           <span class="co"># Optional cold-L2 sweep (outside the [start, end] event pair)</span></span>
-<span id="cb101-13"><a href="#cb101-13" aria-hidden="true" tabindex="-1"></a>        start.record()<span class="op">;</span> fn()<span class="op">;</span> end.record()</span>
-<span id="cb101-14"><a href="#cb101-14" aria-hidden="true" tabindex="-1"></a>        end.synchronize()            <span class="co"># Wait until the event is recorded (so the host stays in step)</span></span>
-<span id="cb101-15"><a href="#cb101-15" aria-hidden="true" tabindex="-1"></a>        times.append(start.elapsed_time(end))   <span class="co"># ms</span></span>
-<span id="cb101-16"><a href="#cb101-16" aria-hidden="true" tabindex="-1"></a>    times.sort()</span>
-<span id="cb101-17"><a href="#cb101-17" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> {<span class="st">&quot;median&quot;</span>: times[<span class="bu">len</span>(times)<span class="op">//</span><span class="dv">2</span>], <span class="st">&quot;p90&quot;</span>: times[<span class="bu">int</span>(<span class="bu">len</span>(times)<span class="op">*</span><span class="fl">0.9</span>)], <span class="st">&quot;min&quot;</span>: times[<span class="dv">0</span>], <span class="st">&quot;max&quot;</span>: times[<span class="op">-</span><span class="dv">1</span>]}</span>
-<span id="cb101-18"><a href="#cb101-18" aria-hidden="true" tabindex="-1"></a><span class="co"># Note: a synchronize in every loop breaks the overlap between operations. Use this code to time one operation.</span></span>
-<span id="cb101-19"><a href="#cb101-19" aria-hidden="true" tabindex="-1"></a><span class="co">#       A real step with overlap must be timed as one whole region.</span></span></code></pre></div>
+<div class="sourceCode" id="cb201"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb201-1"><a href="#cb201-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> torch</span>
+<span id="cb201-2"><a href="#cb201-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb201-3"><a href="#cb201-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> bench(fn, warmup<span class="op">=</span><span class="dv">10</span>, iters<span class="op">=</span><span class="dv">100</span>, flush_l2<span class="op">=</span><span class="va">False</span>):</span>
+<span id="cb201-4"><a href="#cb201-4" aria-hidden="true" tabindex="-1"></a>    l2_buf <span class="op">=</span> torch.empty(<span class="dv">256</span> <span class="op">*</span> <span class="dv">1024</span> <span class="op">*</span> <span class="dv">1024</span>, dtype<span class="op">=</span>torch.uint8, device<span class="op">=</span><span class="st">&quot;cuda&quot;</span>) <span class="cf">if</span> flush_l2 <span class="cf">else</span> <span class="va">None</span>  <span class="co"># 256 MiB &gt;= 2x B300&#39;s 126 MiB L2</span></span>
+<span id="cb201-5"><a href="#cb201-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(warmup):</span>
+<span id="cb201-6"><a href="#cb201-6" aria-hidden="true" tabindex="-1"></a>        fn()                         <span class="co"># Keep first-call cute.compile / allocator / autotune cost out of timing</span></span>
+<span id="cb201-7"><a href="#cb201-7" aria-hidden="true" tabindex="-1"></a>    torch.cuda.synchronize()         <span class="co"># Start from a GPU state after warm-up</span></span>
+<span id="cb201-8"><a href="#cb201-8" aria-hidden="true" tabindex="-1"></a>    start, end <span class="op">=</span> torch.cuda.Event(enable_timing<span class="op">=</span><span class="va">True</span>), torch.cuda.Event(enable_timing<span class="op">=</span><span class="va">True</span>)</span>
+<span id="cb201-9"><a href="#cb201-9" aria-hidden="true" tabindex="-1"></a>    times <span class="op">=</span> []</span>
+<span id="cb201-10"><a href="#cb201-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(iters):           <span class="co"># Keep the time of each run, not one long average, so the spread shows</span></span>
+<span id="cb201-11"><a href="#cb201-11" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> l2_buf <span class="kw">is</span> <span class="kw">not</span> <span class="va">None</span>:</span>
+<span id="cb201-12"><a href="#cb201-12" aria-hidden="true" tabindex="-1"></a>            l2_buf.zero_()           <span class="co"># Optional cold-L2 sweep (outside the [start, end] event pair)</span></span>
+<span id="cb201-13"><a href="#cb201-13" aria-hidden="true" tabindex="-1"></a>        start.record()<span class="op">;</span> fn()<span class="op">;</span> end.record()</span>
+<span id="cb201-14"><a href="#cb201-14" aria-hidden="true" tabindex="-1"></a>        end.synchronize()            <span class="co"># Wait until the event is recorded (so the host stays in step)</span></span>
+<span id="cb201-15"><a href="#cb201-15" aria-hidden="true" tabindex="-1"></a>        times.append(start.elapsed_time(end))   <span class="co"># ms</span></span>
+<span id="cb201-16"><a href="#cb201-16" aria-hidden="true" tabindex="-1"></a>    times.sort()</span>
+<span id="cb201-17"><a href="#cb201-17" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> {<span class="st">&quot;median&quot;</span>: times[<span class="bu">len</span>(times)<span class="op">//</span><span class="dv">2</span>], <span class="st">&quot;p90&quot;</span>: times[<span class="bu">int</span>(<span class="bu">len</span>(times)<span class="op">*</span><span class="fl">0.9</span>)], <span class="st">&quot;min&quot;</span>: times[<span class="dv">0</span>], <span class="st">&quot;max&quot;</span>: times[<span class="op">-</span><span class="dv">1</span>]}</span>
+<span id="cb201-18"><a href="#cb201-18" aria-hidden="true" tabindex="-1"></a><span class="co"># Note: a synchronize in every loop breaks the overlap between operations. Use this code to time one operation.</span></span>
+<span id="cb201-19"><a href="#cb201-19" aria-hidden="true" tabindex="-1"></a><span class="co">#       A real step with overlap must be timed as one whole region.</span></span></code></pre></div>
 </div>
+</details>
 <p>A warm-up of 10 in <code>bench</code> means ten calls. Triton’s
 <code>do_bench</code> measures the warm-up budget in milliseconds.</p>
 <div class="code-block">
@@ -145,16 +202,16 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb101-1"><a 
 <p>bench_triton.py · triton.testing.do_bench (warmup and rep are time
 budgets in ms, not counts of runs. quantiles are percentiles)</p>
 </div>
-<div class="sourceCode" id="cb102"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb102-1"><a href="#cb102-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> triton</span>
-<span id="cb102-2"><a href="#cb102-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb102-3"><a href="#cb102-3" aria-hidden="true" tabindex="-1"></a><span class="co"># In do_bench, warmup and rep are time budgets in ms, not counts of runs. quantiles are percentiles. Check the exact signature and defaults for your version.</span></span>
-<span id="cb102-4"><a href="#cb102-4" aria-hidden="true" tabindex="-1"></a>ms_median, ms_p20, ms_p80 <span class="op">=</span> triton.testing.do_bench(</span>
-<span id="cb102-5"><a href="#cb102-5" aria-hidden="true" tabindex="-1"></a>    <span class="kw">lambda</span>: fused_add_rmsnorm(x, r, w, <span class="fl">1e-6</span>),</span>
-<span id="cb102-6"><a href="#cb102-6" aria-hidden="true" tabindex="-1"></a>    quantiles<span class="op">=</span>[<span class="fl">0.5</span>, <span class="fl">0.2</span>, <span class="fl">0.8</span>],</span>
-<span id="cb102-7"><a href="#cb102-7" aria-hidden="true" tabindex="-1"></a>)</span>
-<span id="cb102-8"><a href="#cb102-8" aria-hidden="true" tabindex="-1"></a><span class="co"># When you report: the median, the quantiles, the run count, and the same input and timed region. Do not compare A to B only once.</span></span>
-<span id="cb102-9"><a href="#cb102-9" aria-hidden="true" tabindex="-1"></a><span class="co"># Run A, B, then A again, to check drift in clocks and shared load.</span></span></code></pre></div>
+<div class="sourceCode" id="cb202"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb202-1"><a href="#cb202-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> triton</span>
+<span id="cb202-2"><a href="#cb202-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb202-3"><a href="#cb202-3" aria-hidden="true" tabindex="-1"></a><span class="co"># In do_bench, warmup and rep are time budgets in ms, not counts of runs. quantiles are percentiles. Check the exact signature and defaults for your version.</span></span>
+<span id="cb202-4"><a href="#cb202-4" aria-hidden="true" tabindex="-1"></a>ms_median, ms_p20, ms_p80 <span class="op">=</span> triton.testing.do_bench(</span>
+<span id="cb202-5"><a href="#cb202-5" aria-hidden="true" tabindex="-1"></a>    <span class="kw">lambda</span>: fused_add_rmsnorm(x, r, w, <span class="fl">1e-6</span>),</span>
+<span id="cb202-6"><a href="#cb202-6" aria-hidden="true" tabindex="-1"></a>    quantiles<span class="op">=</span>[<span class="fl">0.5</span>, <span class="fl">0.2</span>, <span class="fl">0.8</span>],</span>
+<span id="cb202-7"><a href="#cb202-7" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb202-8"><a href="#cb202-8" aria-hidden="true" tabindex="-1"></a><span class="co"># When you report: the median, the quantiles, the run count, and the same input and timed region. Do not compare A to B only once.</span></span>
+<span id="cb202-9"><a href="#cb202-9" aria-hidden="true" tabindex="-1"></a><span class="co"># Run A, B, then A again, to check drift in clocks and shared load.</span></span></code></pre></div>
 </div>
 <p>The first call and a single slow run can each skew the mean.</p>
 <ul>
@@ -205,9 +262,13 @@ within the 4% timing spread.</figcaption>
 </figure>
 <p>A microbenchmark that reuses one buffer can keep it warm in L2. A
 training step may stream different weights for every layer while
-communication runs in parallel. CUDA Graph replay can also remove the
-cost of dispatching each operation from Python. Match the execution mode
-of the application and time it again with the profiler detached.</p>
+communication runs in parallel. A CUDA Graph records the operations and
+their dependencies once. Replaying the graph with one host call can
+remove the cost of dispatching each operation from Python. For example,
+three short kernels still run on the GPU, but Python no longer has to
+launch the second and third while the first runs. Match the execution
+mode of the application and time it again with the profiler
+detached.</p>
 <div class="callout callout-info">
 <div class="callout-title">
 <p><strong>Reproducing the 190.0 µs timing</strong></p>
@@ -358,33 +419,41 @@ real shape, memory traffic, stalls</td>
 </table>
 </div>
 <p>On the <code>nsys</code> timeline, follow the host launch to its GPU
-stream. NVTX ranges help identify the step. Check whether transfers and
-<a href="ch14.html#ch12:nccl-nvshmem">collectives</a> overlap it. Once you know
-which launch to inspect, compile with <code>CUTE_DSL_LINEINFO=1</code>
-and ask <code>ncu</code> for
+stream. NVTX ranges label intervals of host code so a training step is
+easy to find. A transfer on a second stream can run while the first
+stream computes. The same is true of <a
+href="ch14.html#ch12:nccl-nvshmem">collectives</a>, operations such as summing
+gradients across GPUs. If the final millisecond of a 4 ms transfer runs
+after the kernel ends, only that last millisecond extends the step,
+provided the step waits for both.</p>
+<p>Once you know which launch to inspect, compile with
+<code>CUTE_DSL_LINEINFO=1</code> and ask <code>ncu</code> for
 <code>--page source --print-source sass</code> to find the instructions
 where warps wait.</p>
 <p>The GPU can collect only a subset of counters in one pass. Nsight
 Compute may replay the kernel, restore modified memory, flush caches or
 change clocks. Limit collection to the launch of interest and remeasure
-without the profiler. <code>labs/ch11_ncu_profile_playbook.sh</code>
+without the profiler. <code>labs/ch05_ncu_profile_playbook.sh</code>
 prints the commands when the tools are absent.</p>
 <p>The B300 trace below runs four CuTe Python kernels four times each on
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mn>2</mn><mn>24</mn></msup><mo>=</mo><mn>16</mn><mo>,</mo><mn>777</mn><mo>,</mo><mn>216</mn></mrow><annotation encoding="application/x-tex">2^{24}=16{,}777{,}216</annotation></semantics></math>
 elements. The input is smaller than in the opening example. The trace
 includes <strong>both</strong> versions of the copy and
 <strong>both</strong> versions of the reduction.</p>
-<p>Run <code>python labs/ch11_cute_python_b300.py --mode trace</code> or
-capture the profile with
-<code>nsys profile --stats=true python labs/ch11_cute_python_b300.py --mode profile</code>.
-The recorded trace is in
-<code>labs/ch11_evidence/ch11_cute_nsys_ncu_b300.log</code>.</p>
+<p>To reproduce the table, run
+<code>python labs/ch05_cute_python_b300.py --mode trace</code>. The lab
+warms up each kernel once before PyTorch Profiler records four
+iterations. For a system timeline, run
+<code>nsys profile --stats=true python labs/ch05_cute_python_b300.py --mode profile</code>.
+This mode runs two iterations after warm-up, and the system trace can
+include the warm-up itself. The recorded trace is in
+<code>labs/ch05_evidence/ch05_cute_nsys_ncu_b300.log</code>.</p>
 <div class="code-block">
 <div class="code-title">
 <p>B300 kernel ranking on CuTe Python suite
-(labs/ch11_evidence/ch11_cute_nsys_ncu_b300.log, trimmed)</p>
+(labs/ch05_evidence/ch05_cute_nsys_ncu_b300.log, trimmed)</p>
 </div>
-<pre class="text"><code>$ python labs/ch11_cute_python_b300.py --mode trace
+<pre class="text"><code>$ python labs/ch05_cute_python_b300.py --mode trace
 Name                                            Self CUDA  Self CUDA %  CUDA time avg  # Calls
 kernel_cutlass_sum_atomic_kernel_...            102.089ms       99.30%       25.522ms        4
 kernel_cutlass_sum_block_tree_kernel_...        285.345us        0.28%       71.336us        4
@@ -403,6 +472,66 @@ this trace.</p>
 whereas the tree leaves one number <strong>per block</strong>. A fair
 comparison includes the time to combine those partial sums and a check
 of the final result.</p>
+<p>The extra <code>aten::fill_</code> entry comes from clearing the
+scalar before each atomic sum. In the trace loop, <code>fn_atom</code>
+and <code>fn_tree</code> are the compiled CuTe launchers.
+<code>from_dlpack</code> gives the kernel a view of the PyTorch tensor’s
+storage.</p>
+<div class="sourceCode" id="cb205"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb205-1"><a href="#cb205-1" aria-hidden="true" tabindex="-1"></a>out_atom.zero_()</span>
+<span id="cb205-2"><a href="#cb205-2" aria-hidden="true" tabindex="-1"></a>fn_atom(from_dlpack(soa_x), from_dlpack(out_atom), cutlass.Int32(n_p))</span></code></pre></div>
+<p>Without the clear, the second call would add another copy of the
+input sum to the first. The tree can reuse its buffer without clearing
+because each block overwrites its own slot. Both reductions read
+<code>soa_x</code> directly. In this trace neither consumes the output
+of a timed copy.</p>
+<details class="implementation" data-lines="201-244"><summary><span>Compilation, warm-up and the two profiling modes</span><span class="line-count">44 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch05_cute_python_b300.py.txt" download="ch05_cute_python_b300.py">Download ch05_cute_python_b300.py</a></div>
+<div class="sourceCode" id="cb206"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb206-1"><a href="#cb206-1" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> args.mode <span class="kw">in</span> (<span class="st">&quot;profile&quot;</span>, <span class="st">&quot;trace&quot;</span>):</span>
+<span id="cb206-2"><a href="#cb206-2" aria-hidden="true" tabindex="-1"></a>        n_p <span class="op">=</span> <span class="dv">1</span> <span class="op">&lt;&lt;</span> <span class="dv">24</span></span>
+<span id="cb206-3"><a href="#cb206-3" aria-hidden="true" tabindex="-1"></a>        aos <span class="op">=</span> torch.randn((n_p, <span class="dv">3</span>), dtype<span class="op">=</span>torch.float32, device<span class="op">=</span><span class="st">&quot;cuda&quot;</span>).contiguous()</span>
+<span id="cb206-4"><a href="#cb206-4" aria-hidden="true" tabindex="-1"></a>        soa_x <span class="op">=</span> aos[:, <span class="dv">0</span>].contiguous()</span>
+<span id="cb206-5"><a href="#cb206-5" aria-hidden="true" tabindex="-1"></a>        out_aos <span class="op">=</span> torch.empty(n_p, dtype<span class="op">=</span>torch.float32, device<span class="op">=</span><span class="st">&quot;cuda&quot;</span>)</span>
+<span id="cb206-6"><a href="#cb206-6" aria-hidden="true" tabindex="-1"></a>        out_soa <span class="op">=</span> torch.empty(n_p, dtype<span class="op">=</span>torch.float32, device<span class="op">=</span><span class="st">&quot;cuda&quot;</span>)</span>
+<span id="cb206-7"><a href="#cb206-7" aria-hidden="true" tabindex="-1"></a>        out_atom <span class="op">=</span> torch.zeros(<span class="dv">1</span>, dtype<span class="op">=</span>torch.float32, device<span class="op">=</span><span class="st">&quot;cuda&quot;</span>)</span>
+<span id="cb206-8"><a href="#cb206-8" aria-hidden="true" tabindex="-1"></a>        partial <span class="op">=</span> torch.zeros((n_p <span class="op">+</span> <span class="dv">255</span>) <span class="op">//</span> <span class="dv">256</span>, dtype<span class="op">=</span>torch.float32, device<span class="op">=</span><span class="st">&quot;cuda&quot;</span>)</span>
+<span id="cb206-9"><a href="#cb206-9" aria-hidden="true" tabindex="-1"></a>        fn_aos <span class="op">=</span> cute.<span class="bu">compile</span>(launch_get_x_aos, from_dlpack(aos), from_dlpack(out_aos), cutlass.Int32(n_p))</span>
+<span id="cb206-10"><a href="#cb206-10" aria-hidden="true" tabindex="-1"></a>        fn_soa <span class="op">=</span> cute.<span class="bu">compile</span>(launch_get_x_soa, from_dlpack(soa_x), from_dlpack(out_soa), cutlass.Int32(n_p))</span>
+<span id="cb206-11"><a href="#cb206-11" aria-hidden="true" tabindex="-1"></a>        fn_atom <span class="op">=</span> cute.<span class="bu">compile</span>(launch_sum_atomic, from_dlpack(soa_x), from_dlpack(out_atom), cutlass.Int32(n_p))</span>
+<span id="cb206-12"><a href="#cb206-12" aria-hidden="true" tabindex="-1"></a>        fn_tree <span class="op">=</span> cute.<span class="bu">compile</span>(launch_sum_block_tree, from_dlpack(soa_x), from_dlpack(partial), cutlass.Int32(n_p))</span>
+<span id="cb206-13"><a href="#cb206-13" aria-hidden="true" tabindex="-1"></a>        <span class="co"># Warm up once outside profiler</span></span>
+<span id="cb206-14"><a href="#cb206-14" aria-hidden="true" tabindex="-1"></a>        out_atom.zero_()</span>
+<span id="cb206-15"><a href="#cb206-15" aria-hidden="true" tabindex="-1"></a>        fn_atom(from_dlpack(soa_x), from_dlpack(out_atom), cutlass.Int32(n_p))</span>
+<span id="cb206-16"><a href="#cb206-16" aria-hidden="true" tabindex="-1"></a>        fn_aos(from_dlpack(aos), from_dlpack(out_aos), cutlass.Int32(n_p))</span>
+<span id="cb206-17"><a href="#cb206-17" aria-hidden="true" tabindex="-1"></a>        fn_soa(from_dlpack(soa_x), from_dlpack(out_soa), cutlass.Int32(n_p))</span>
+<span id="cb206-18"><a href="#cb206-18" aria-hidden="true" tabindex="-1"></a>        fn_tree(from_dlpack(soa_x), from_dlpack(partial), cutlass.Int32(n_p))</span>
+<span id="cb206-19"><a href="#cb206-19" aria-hidden="true" tabindex="-1"></a>        torch.cuda.synchronize()</span>
+<span id="cb206-20"><a href="#cb206-20" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> args.mode <span class="op">==</span> <span class="st">&quot;trace&quot;</span>:</span>
+<span id="cb206-21"><a href="#cb206-21" aria-hidden="true" tabindex="-1"></a>            <span class="cf">with</span> torch.profiler.profile(</span>
+<span id="cb206-22"><a href="#cb206-22" aria-hidden="true" tabindex="-1"></a>                activities<span class="op">=</span>[</span>
+<span id="cb206-23"><a href="#cb206-23" aria-hidden="true" tabindex="-1"></a>                    torch.profiler.ProfilerActivity.CPU,</span>
+<span id="cb206-24"><a href="#cb206-24" aria-hidden="true" tabindex="-1"></a>                    torch.profiler.ProfilerActivity.CUDA,</span>
+<span id="cb206-25"><a href="#cb206-25" aria-hidden="true" tabindex="-1"></a>                ]</span>
+<span id="cb206-26"><a href="#cb206-26" aria-hidden="true" tabindex="-1"></a>            ) <span class="im">as</span> prof:</span>
+<span id="cb206-27"><a href="#cb206-27" aria-hidden="true" tabindex="-1"></a>                <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">4</span>):</span>
+<span id="cb206-28"><a href="#cb206-28" aria-hidden="true" tabindex="-1"></a>                    out_atom.zero_()</span>
+<span id="cb206-29"><a href="#cb206-29" aria-hidden="true" tabindex="-1"></a>                    fn_atom(from_dlpack(soa_x), from_dlpack(out_atom), cutlass.Int32(n_p))</span>
+<span id="cb206-30"><a href="#cb206-30" aria-hidden="true" tabindex="-1"></a>                    fn_aos(from_dlpack(aos), from_dlpack(out_aos), cutlass.Int32(n_p))</span>
+<span id="cb206-31"><a href="#cb206-31" aria-hidden="true" tabindex="-1"></a>                    fn_soa(from_dlpack(soa_x), from_dlpack(out_soa), cutlass.Int32(n_p))</span>
+<span id="cb206-32"><a href="#cb206-32" aria-hidden="true" tabindex="-1"></a>                    fn_tree(from_dlpack(soa_x), from_dlpack(partial), cutlass.Int32(n_p))</span>
+<span id="cb206-33"><a href="#cb206-33" aria-hidden="true" tabindex="-1"></a>                torch.cuda.synchronize()</span>
+<span id="cb206-34"><a href="#cb206-34" aria-hidden="true" tabindex="-1"></a>            <span class="bu">print</span>(prof.key_averages().table(sort_by<span class="op">=</span><span class="st">&quot;self_cuda_time_total&quot;</span>, row_limit<span class="op">=</span><span class="dv">12</span>))</span>
+<span id="cb206-35"><a href="#cb206-35" aria-hidden="true" tabindex="-1"></a>        <span class="cf">else</span>:</span>
+<span id="cb206-36"><a href="#cb206-36" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">2</span>):</span>
+<span id="cb206-37"><a href="#cb206-37" aria-hidden="true" tabindex="-1"></a>                out_atom.zero_()</span>
+<span id="cb206-38"><a href="#cb206-38" aria-hidden="true" tabindex="-1"></a>                fn_atom(from_dlpack(soa_x), from_dlpack(out_atom), cutlass.Int32(n_p))</span>
+<span id="cb206-39"><a href="#cb206-39" aria-hidden="true" tabindex="-1"></a>                fn_aos(from_dlpack(aos), from_dlpack(out_aos), cutlass.Int32(n_p))</span>
+<span id="cb206-40"><a href="#cb206-40" aria-hidden="true" tabindex="-1"></a>                fn_soa(from_dlpack(soa_x), from_dlpack(out_soa), cutlass.Int32(n_p))</span>
+<span id="cb206-41"><a href="#cb206-41" aria-hidden="true" tabindex="-1"></a>                fn_tree(from_dlpack(soa_x), from_dlpack(partial), cutlass.Int32(n_p))</span>
+<span id="cb206-42"><a href="#cb206-42" aria-hidden="true" tabindex="-1"></a>            torch.cuda.synchronize()</span>
+<span id="cb206-43"><a href="#cb206-43" aria-hidden="true" tabindex="-1"></a>            <span class="bu">print</span>(<span class="ss">f&quot;profile mode N=</span><span class="sc">{</span>n_p<span class="sc">}</span><span class="ss"> complete&quot;</span>)</span>
+<span id="cb206-44"><a href="#cb206-44" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span></span></code></pre></div>
+</details>
 <figure id="ch11-fig01">
 <img src="../web/color/ch11-fig01.svg" class="colorfig"
 alt="Figure 1. After changing the kernel, time the step with the profiler detached. Trace the new version to see which operation now accounts for most of the time." />
@@ -831,12 +960,12 @@ of the first warp starts at byte
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mi>t</mi><mo>⋅</mo><mrow><mi mathvariant="normal">s</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">r</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">d</mi><mi mathvariant="normal">e</mi></mrow></mrow><annotation encoding="application/x-tex">4t\cdot\mathrm{stride}</annotation></semantics></math>
 relative to the base. For a 32-byte-aligned base we can count distinct
 sectors with a few lines of Python.</p>
-<div class="sourceCode" id="cb105"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb105-1"><a href="#cb105-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> sectors(stride):</span>
-<span id="cb105-2"><a href="#cb105-2" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> {<span class="dv">4</span> <span class="op">*</span> t <span class="op">*</span> stride <span class="op">//</span> <span class="dv">32</span> <span class="cf">for</span> t <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">32</span>)}</span>
-<span id="cb105-3"><a href="#cb105-3" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb105-4"><a href="#cb105-4" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>([<span class="bu">len</span>(sectors(s)) <span class="cf">for</span> s <span class="kw">in</span> (<span class="dv">1</span>, <span class="dv">2</span>, <span class="dv">3</span>, <span class="dv">32</span>)])</span>
-<span id="cb105-5"><a href="#cb105-5" aria-hidden="true" tabindex="-1"></a><span class="co"># [4, 8, 12, 32]</span></span></code></pre></div>
+<div class="sourceCode" id="cb207"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb207-1"><a href="#cb207-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> sectors(stride):</span>
+<span id="cb207-2"><a href="#cb207-2" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> {<span class="dv">4</span> <span class="op">*</span> t <span class="op">*</span> stride <span class="op">//</span> <span class="dv">32</span> <span class="cf">for</span> t <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">32</span>)}</span>
+<span id="cb207-3"><a href="#cb207-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb207-4"><a href="#cb207-4" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>([<span class="bu">len</span>(sectors(s)) <span class="cf">for</span> s <span class="kw">in</span> (<span class="dv">1</span>, <span class="dv">2</span>, <span class="dv">3</span>, <span class="dv">32</span>)])</span>
+<span id="cb207-5"><a href="#cb207-5" aria-hidden="true" tabindex="-1"></a><span class="co"># [4, 8, 12, 32]</span></span></code></pre></div>
 <figure id="ch11-fig03">
 <img src="../web/ch11-fig03.gif"
 alt="Figure 3. ncu MemoryWorkloadAnalysis sectors per request for 4 B CuTe Python loads against the 4.5 triage cutoff: SoA stride 1 (gPx[i]) touches 4 sectors (128 B moved, 100% efficiency), AoS stride 3 (gP[i, 0]) touches 12 sectors (384 B moved, 33.3%), and column stride 32 (gA[tidx, c]) touches 32 sectors (1,024 B moved, 12.5%)." />
@@ -913,8 +1042,11 @@ if the instruction width changes. Eight bytes per lane require eight
 sectors. A 16-byte <code>CopyUniversalOp</code> needs sixteen even with
 perfect packing.</p>
 <p><strong>In shared memory</strong>, the same addresses call for a
-count of distinct words per bank. At stride four, starting at word zero,
-the bank indices run
+count of distinct words per bank. The SM distributes consecutive 4-byte
+words over 32 banks. Word 32 returns to bank zero. A bank can broadcast
+one word to several lanes in one pass, called a <em>wavefront</em>.
+Requests for different words in the same bank need separate passes. At
+stride four, starting at word zero, the bank indices run
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>0</mn><mo>,</mo><mn>4</mn><mo>,</mo><mn>8</mn><mo>,</mo><mi>…</mi><mo>,</mo><mn>28</mn></mrow><annotation encoding="application/x-tex">0,4,8,\ldots,28</annotation></semantics></math>
 and wrap back to zero at lane 8. Lanes 0, 8, 16 and 24 need four
 different words from bank zero. That bank needs four wavefronts.</p>
@@ -1561,7 +1693,7 @@ four sectors. Bandwidth falls to
 and the kernel finishes in
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>60.70</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs</mtext></mrow></mrow><annotation encoding="application/x-tex">60.70\text{ µs}</annotation></semantics></math>.</p>
 <p>For <code>sum_block_tree_kernel</code> the same capture
-(<code>labs/ch11_evidence/ch11_cute_nsys_ncu_b300.log</code>) reports
+(<code>labs/ch05_evidence/ch05_cute_nsys_ncu_b300.log</code>) reports
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>82.56</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">82.56\%</annotation></semantics></math>
 Memory Throughput and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>76.03</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">76.03\%</annotation></semantics></math>
@@ -1584,9 +1716,16 @@ prefill.</p>
 Sanitizer</h2>
 <p>At the powers of two used for the copy timings, each thread in each
 256-thread block had a particle to read. With 1,000 particles, only 232
-threads in the last block have valid indices. The lab’s
-<code>scale_kernel</code> doubles each element in place so the bad
-access is easy to locate.</p>
+threads in the last block have valid indices. The lab doubles each
+element in place. Its <code>scale_oob_kernel</code> omits the guard. The
+corrected <code>scale_kernel</code> uses</p>
+<div class="sourceCode" id="cb208"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb208-1"><a href="#cb208-1" aria-hidden="true" tabindex="-1"></a>i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
+<span id="cb208-2"><a href="#cb208-2" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
+<span id="cb208-3"><a href="#cb208-3" aria-hidden="true" tabindex="-1"></a>    gX[i] <span class="op">=</span> gX[i] <span class="op">*</span> cutlass.Float32(<span class="fl">2.0</span>)</span></code></pre></div>
+<p>At 256 threads per block, <code>(n + 255) // 256</code> rounds the
+block count up to four. The test inside the kernel limits the last block
+to its 232 valid elements.</p>
 <figure id="c05-tail" class="visual">
 <img src="../figures/c05-tail.png"
 alt="In block 3, the last warp starts at thread 224. For 1,000 elements the first eight lanes are valid and the remaining 24 need a guard." />
@@ -1594,11 +1733,12 @@ alt="In block 3, the last warp starts at thread 224. For 1,000 elements the firs
 thread 224. For 1,000 elements the first eight lanes are valid and the
 remaining 24 need a guard.</figcaption>
 </figure>
-<p>Threads 230 and 231 in block 3 read elements 998 and 999.
-<strong>Thread 232</strong> reads element 1,000 before writing it in
-<code>gX[i] = gX[i] * 2</code>. The first error can therefore be a load
-even though the line looks like a store. If the address happens to be
-mapped, the program may finish with all 1,000 valid values correct.</p>
+<p>Threads 230 and 231 in block 3 read elements 998 and 999. Without the
+guard, <strong>thread 232</strong> reads element 1,000 before writing it
+in <code>gX[i] = gX[i] * 2</code>. The first error can therefore be a
+load even though the line looks like a store. If the address happens to
+be mapped, the program may finish with all 1,000 valid values
+correct.</p>
 <p>Run <code>memcheck</code> first. Once the addresses are valid, the
 other tools help distinguish a data hazard, an uninitialized read and a
 synchronization error.</p>
@@ -1665,44 +1805,106 @@ value before the reader has used it.</li>
 <li><strong>WAW</strong> (write after write). Two writers race to update
 the same location.</li>
 </ul>
+<p>In the lab’s corrected <code>shift_kernel</code>, a single block of
+256 threads shares an array <code>s</code> of 256 floats.</p>
+<div class="sourceCode" id="cb209"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb209-1"><a href="#cb209-1" aria-hidden="true" tabindex="-1"></a>s[tidx] <span class="op">=</span> gIn[tidx]</span>
+<span id="cb209-2"><a href="#cb209-2" aria-hidden="true" tabindex="-1"></a>cute.arch.sync_threads()</span>
+<span id="cb209-3"><a href="#cb209-3" aria-hidden="true" tabindex="-1"></a>gOut[tidx] <span class="op">=</span> s[(tidx <span class="op">+</span> <span class="dv">1</span>) <span class="op">%</span> <span class="dv">256</span>]</span></code></pre></div>
+<p>The barrier waits for the block’s writes to become visible before any
+thread reads its neighbor’s slot. With inputs 0 through 255, thread 31
+reads 32 and thread 255 reads 0. The last read wraps around because
+<code>256 % 256</code> is zero.</p>
+<details class="implementation" data-lines="32-76"><summary><span>Guarded and unguarded scaling and the synchronized neighbor shift</span><span class="line-count">45 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch05_cute_python_b300.py.txt" download="ch05_cute_python_b300.py">Download ch05_cute_python_b300.py</a></div>
+<div class="sourceCode" id="cb210"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb210-1"><a href="#cb210-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb210-2"><a href="#cb210-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> scale_kernel(gX: cute.Tensor, n: cutlass.Int32):</span>
+<span id="cb210-3"><a href="#cb210-3" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb210-4"><a href="#cb210-4" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb210-5"><a href="#cb210-5" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
+<span id="cb210-6"><a href="#cb210-6" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
+<span id="cb210-7"><a href="#cb210-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
+<span id="cb210-8"><a href="#cb210-8" aria-hidden="true" tabindex="-1"></a>        gX[i] <span class="op">=</span> gX[i] <span class="op">*</span> cutlass.Float32(<span class="fl">2.0</span>)</span>
+<span id="cb210-9"><a href="#cb210-9" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb210-10"><a href="#cb210-10" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb210-11"><a href="#cb210-11" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
+<span id="cb210-12"><a href="#cb210-12" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> launch_scale(mX: cute.Tensor, n: cutlass.Int32):</span>
+<span id="cb210-13"><a href="#cb210-13" aria-hidden="true" tabindex="-1"></a>    grid <span class="op">=</span> ((n <span class="op">+</span> <span class="dv">255</span>) <span class="op">//</span> <span class="dv">256</span>, <span class="dv">1</span>, <span class="dv">1</span>)</span>
+<span id="cb210-14"><a href="#cb210-14" aria-hidden="true" tabindex="-1"></a>    scale_kernel(mX, n).launch(grid<span class="op">=</span>grid, block<span class="op">=</span>(<span class="dv">256</span>, <span class="dv">1</span>, <span class="dv">1</span>))</span>
+<span id="cb210-15"><a href="#cb210-15" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb210-16"><a href="#cb210-16" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb210-17"><a href="#cb210-17" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb210-18"><a href="#cb210-18" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> scale_oob_kernel(gX: cute.Tensor, n: cutlass.Int32):</span>
+<span id="cb210-19"><a href="#cb210-19" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb210-20"><a href="#cb210-20" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb210-21"><a href="#cb210-21" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
+<span id="cb210-22"><a href="#cb210-22" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
+<span id="cb210-23"><a href="#cb210-23" aria-hidden="true" tabindex="-1"></a>    <span class="co"># Intentionally missing `if i &lt; n:` bounds guard for compute-sanitizer memcheck demo</span></span>
+<span id="cb210-24"><a href="#cb210-24" aria-hidden="true" tabindex="-1"></a>    gX[i] <span class="op">=</span> gX[i] <span class="op">*</span> cutlass.Float32(<span class="fl">2.0</span>)</span>
+<span id="cb210-25"><a href="#cb210-25" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb210-26"><a href="#cb210-26" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb210-27"><a href="#cb210-27" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
+<span id="cb210-28"><a href="#cb210-28" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> launch_scale_oob(mX: cute.Tensor, n: cutlass.Int32):</span>
+<span id="cb210-29"><a href="#cb210-29" aria-hidden="true" tabindex="-1"></a>    grid <span class="op">=</span> ((n <span class="op">+</span> <span class="dv">255</span>) <span class="op">//</span> <span class="dv">256</span>, <span class="dv">1</span>, <span class="dv">1</span>)</span>
+<span id="cb210-30"><a href="#cb210-30" aria-hidden="true" tabindex="-1"></a>    scale_oob_kernel(mX, n).launch(grid<span class="op">=</span>grid, block<span class="op">=</span>(<span class="dv">256</span>, <span class="dv">1</span>, <span class="dv">1</span>))</span>
+<span id="cb210-31"><a href="#cb210-31" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb210-32"><a href="#cb210-32" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb210-33"><a href="#cb210-33" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb210-34"><a href="#cb210-34" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> shift_kernel(gIn: cute.Tensor, gOut: cute.Tensor):</span>
+<span id="cb210-35"><a href="#cb210-35" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb210-36"><a href="#cb210-36" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cmem.SmemAllocator()</span>
+<span id="cb210-37"><a href="#cb210-37" aria-hidden="true" tabindex="-1"></a>    s <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout(<span class="dv">256</span>), byte_alignment<span class="op">=</span><span class="dv">16</span>)</span>
+<span id="cb210-38"><a href="#cb210-38" aria-hidden="true" tabindex="-1"></a>    s[tidx] <span class="op">=</span> gIn[tidx]</span>
+<span id="cb210-39"><a href="#cb210-39" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
+<span id="cb210-40"><a href="#cb210-40" aria-hidden="true" tabindex="-1"></a>    gOut[tidx] <span class="op">=</span> s[(tidx <span class="op">+</span> <span class="dv">1</span>) <span class="op">%</span> <span class="dv">256</span>]</span>
+<span id="cb210-41"><a href="#cb210-41" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb210-42"><a href="#cb210-42" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb210-43"><a href="#cb210-43" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
+<span id="cb210-44"><a href="#cb210-44" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> launch_shift(mIn: cute.Tensor, mOut: cute.Tensor):</span>
+<span id="cb210-45"><a href="#cb210-45" aria-hidden="true" tabindex="-1"></a>    shift_kernel(mIn, mOut).launch(grid<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">1</span>, <span class="dv">1</span>), block<span class="op">=</span>(<span class="dv">256</span>, <span class="dv">1</span>, <span class="dv">1</span>))</span></code></pre></div>
+</details>
+<p>The following sketches deliberately omit the guard, the barrier and
+the initialization.</p>
+<details class="implementation"><summary><span>Three faulty examples for Compute Sanitizer</span><span class="line-count">24 lines</span></summary><div class="code-actions"></div>
 <div class="code-block">
 <div class="code-title">
 <p>sanitizer_cases.py · CuTe Python concept sketch (fixed versions
-verified on B300 in labs/ch11_cute_python_b300.py)</p>
+verified on B300 in labs/ch05_cute_python_b300.py)</p>
 </div>
-<div class="sourceCode" id="cb106"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb106-1"><a href="#cb106-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass, cutlass.cute <span class="im">as</span> cute, cutlass.memory <span class="im">as</span> cmem</span>
-<span id="cb106-2"><a href="#cb106-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb106-3"><a href="#cb106-3" aria-hidden="true" tabindex="-1"></a><span class="co"># (1) memcheck: the guard is missing. With n=1000 and 256 threads per CTA, 24 threads read/write past the end (trapping on the load first).</span></span>
-<span id="cb106-4"><a href="#cb106-4" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb106-5"><a href="#cb106-5" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> scale_kernel(gX: cute.Tensor, n: cutlass.Int32):</span>
-<span id="cb106-6"><a href="#cb106-6" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb106-7"><a href="#cb106-7" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb106-8"><a href="#cb106-8" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
-<span id="cb106-9"><a href="#cb106-9" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
-<span id="cb106-10"><a href="#cb106-10" aria-hidden="true" tabindex="-1"></a>    <span class="co"># if i &lt; n:                                    # &lt;- guard is missing</span></span>
-<span id="cb106-11"><a href="#cb106-11" aria-hidden="true" tabindex="-1"></a>    gX[i] <span class="op">=</span> gX[i] <span class="op">*</span> cutlass.Float32(<span class="fl">2.0</span>)</span>
-<span id="cb106-12"><a href="#cb106-12" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb106-13"><a href="#cb106-13" aria-hidden="true" tabindex="-1"></a><span class="co"># (2) racecheck: no barrier between the write and the read (RAW hazard)</span></span>
-<span id="cb106-14"><a href="#cb106-14" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb106-15"><a href="#cb106-15" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> shift_kernel(gIn: cute.Tensor, gOut: cute.Tensor):</span>
-<span id="cb106-16"><a href="#cb106-16" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb106-17"><a href="#cb106-17" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cmem.SmemAllocator()</span>
-<span id="cb106-18"><a href="#cb106-18" aria-hidden="true" tabindex="-1"></a>    s <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout(<span class="dv">256</span>), byte_alignment<span class="op">=</span><span class="dv">16</span>)</span>
-<span id="cb106-19"><a href="#cb106-19" aria-hidden="true" tabindex="-1"></a>    s[tidx] <span class="op">=</span> gIn[tidx]                            <span class="co"># write</span></span>
-<span id="cb106-20"><a href="#cb106-20" aria-hidden="true" tabindex="-1"></a>    <span class="co"># cute.arch.sync_threads()                     # &lt;- missing: reads a slot written by another thread</span></span>
-<span id="cb106-21"><a href="#cb106-21" aria-hidden="true" tabindex="-1"></a>    gOut[tidx] <span class="op">=</span> s[(tidx <span class="op">+</span> <span class="dv">1</span>) <span class="op">%</span> <span class="dv">256</span>]               <span class="co"># read: depends on neighbor thread&#39;s write</span></span>
-<span id="cb106-22"><a href="#cb106-22" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb106-23"><a href="#cb106-23" aria-hidden="true" tabindex="-1"></a><span class="co"># (3) initcheck: an uninitialized torch.empty buffer is accumulated with += without being cleared first</span></span>
-<span id="cb106-24"><a href="#cb106-24" aria-hidden="true" tabindex="-1"></a><span class="co">#     acc = torch.empty((rows,), dtype=torch.float32, device=&quot;cuda&quot;)   # acc.zero_() is missing</span></span></code></pre></div>
+<div class="sourceCode" id="cb211"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb211-1"><a href="#cb211-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass, cutlass.cute <span class="im">as</span> cute, cutlass.memory <span class="im">as</span> cmem</span>
+<span id="cb211-2"><a href="#cb211-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb211-3"><a href="#cb211-3" aria-hidden="true" tabindex="-1"></a><span class="co"># (1) memcheck: the guard is missing. With n=1000 and 256 threads per CTA, 24 threads read/write past the end (trapping on the load first).</span></span>
+<span id="cb211-4"><a href="#cb211-4" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb211-5"><a href="#cb211-5" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> scale_kernel(gX: cute.Tensor, n: cutlass.Int32):</span>
+<span id="cb211-6"><a href="#cb211-6" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb211-7"><a href="#cb211-7" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb211-8"><a href="#cb211-8" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
+<span id="cb211-9"><a href="#cb211-9" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
+<span id="cb211-10"><a href="#cb211-10" aria-hidden="true" tabindex="-1"></a>    <span class="co"># if i &lt; n:                                    # &lt;- guard is missing</span></span>
+<span id="cb211-11"><a href="#cb211-11" aria-hidden="true" tabindex="-1"></a>    gX[i] <span class="op">=</span> gX[i] <span class="op">*</span> cutlass.Float32(<span class="fl">2.0</span>)</span>
+<span id="cb211-12"><a href="#cb211-12" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb211-13"><a href="#cb211-13" aria-hidden="true" tabindex="-1"></a><span class="co"># (2) racecheck: no barrier between the write and the read (RAW hazard)</span></span>
+<span id="cb211-14"><a href="#cb211-14" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb211-15"><a href="#cb211-15" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> shift_kernel(gIn: cute.Tensor, gOut: cute.Tensor):</span>
+<span id="cb211-16"><a href="#cb211-16" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb211-17"><a href="#cb211-17" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cmem.SmemAllocator()</span>
+<span id="cb211-18"><a href="#cb211-18" aria-hidden="true" tabindex="-1"></a>    s <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout(<span class="dv">256</span>), byte_alignment<span class="op">=</span><span class="dv">16</span>)</span>
+<span id="cb211-19"><a href="#cb211-19" aria-hidden="true" tabindex="-1"></a>    s[tidx] <span class="op">=</span> gIn[tidx]                            <span class="co"># write</span></span>
+<span id="cb211-20"><a href="#cb211-20" aria-hidden="true" tabindex="-1"></a>    <span class="co"># cute.arch.sync_threads()                     # &lt;- missing: reads a slot written by another thread</span></span>
+<span id="cb211-21"><a href="#cb211-21" aria-hidden="true" tabindex="-1"></a>    gOut[tidx] <span class="op">=</span> s[(tidx <span class="op">+</span> <span class="dv">1</span>) <span class="op">%</span> <span class="dv">256</span>]               <span class="co"># read: depends on neighbor thread&#39;s write</span></span>
+<span id="cb211-22"><a href="#cb211-22" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb211-23"><a href="#cb211-23" aria-hidden="true" tabindex="-1"></a><span class="co"># (3) initcheck: an uninitialized torch.empty buffer is accumulated with += without being cleared first</span></span>
+<span id="cb211-24"><a href="#cb211-24" aria-hidden="true" tabindex="-1"></a><span class="co">#     acc = torch.empty((rows,), dtype=torch.float32, device=&quot;cuda&quot;)   # acc.zero_() is missing</span></span></code></pre></div>
 </div>
+</details>
 <p>To reproduce the bad read in PyTorch, use
 <code>--target-processes all</code> to follow child processes. Set
 <code>PYTORCH_NO_CUDA_MEMORY_CACHING=1</code> too. The caching allocator
 can hand out a small tensor inside a larger CUDA allocation, leaving
 index 1,000 inside the region the tool knows about.</p>
 <p>The first report in
-<code>labs/ch11_evidence/ch11_cute_sanitizer_b300.log</code> identifies
+<code>labs/ch05_evidence/ch05_cute_sanitizer_b300.log</code> identifies
 thread 232 in block 3. The B300 harness suppresses API errors with
 <code>--report-api-errors no</code>. The C++ harness counts the later
 synchronization error too, so it reports 25 errors for the same 24
@@ -1710,11 +1912,11 @@ offending threads.</p>
 <div class="code-block">
 <div class="code-title">
 <p>shell · B300 CuTe Python sanitizer log
-(labs/ch11_evidence/ch11_cute_sanitizer_b300.log, n = 1000)</p>
+(labs/ch05_evidence/ch05_cute_sanitizer_b300.log, n = 1000)</p>
 </div>
 <pre class="text"><code>$ PYTORCH_NO_CUDA_MEMORY_CACHING=1 compute-sanitizer --target-processes all \
     --tool memcheck --report-api-errors no --error-exitcode 99 \
-    python labs/ch11_cute_python_b300.py --mode scale_bug
+    python labs/ch05_cute_python_b300.py --mode scale_bug
 ========= Invalid __global__ read of size 4 bytes
 =========     at kernel_cutlass_scale_oob_kernel_tensorptrf32gmemo10001__0+0x70
 =========     by thread (232,0,0) in block (3,0,0)
@@ -1725,7 +1927,7 @@ offending threads.</p>
 scale_bug exit_code=99
 $ PYTORCH_NO_CUDA_MEMORY_CACHING=1 compute-sanitizer --target-processes all \
     --tool memcheck --report-api-errors no --error-exitcode 99 \
-    python labs/ch11_cute_python_b300.py --mode scale_fixed
+    python labs/ch05_cute_python_b300.py --mode scale_fixed
 scale_fixed n=1000: 0 of 1000 elements != 2.0 -&gt; PASS
 ========= ERROR SUMMARY: 0 errors</code></pre>
 </div>
@@ -1737,8 +1939,9 @@ the count from 24 to zero. In this run, omitting
 <code>PYTORCH_NO_CUDA_MEMORY_CACHING=1</code> also produced a clean
 report, as did running <code>racecheck</code> on a global load. Only the
 guard changed what thread 232 did.</p>
-<p>The script <code>labs/ch11_ncu_profile_playbook.sh sanitize</code>
-uses three checks.</p>
+<p>The <code>sanitize</code> command in
+<code>labs/ch05_ncu_profile_playbook.sh</code> runs all four tools.
+Three precautions help when interpreting the results.</p>
 <ol type="1">
 <li><p>Run <code>memcheck</code> first. An out-of-bounds write can make
 later reports from <code>racecheck</code> or <code>synccheck</code> hard
@@ -1767,6 +1970,15 @@ allowed the first 0.002 of error. That leaves 0.010 to cover. If
 <p>For each finite element, <code>torch.testing.assert_close</code>
 checks the following inequality.</p>
 <p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">|</mo><mi>y</mi><mo>−</mo><msub><mi>y</mi><mtext mathvariant="normal">ref</mtext></msub><mo stretchy="false" form="prefix">|</mo><mo>≤</mo><mtext mathvariant="normal">atol</mtext><mo>+</mo><mtext mathvariant="normal">rtol</mtext><mo>⋅</mo><mo stretchy="false" form="prefix">|</mo><msub><mi>y</mi><mtext mathvariant="normal">ref</mtext></msub><mo stretchy="false" form="prefix">|</mo><mi>.</mi></mrow><annotation encoding="application/x-tex">|y-y_{\text{ref}}|\le \text{atol}+\text{rtol}\cdot |y_{\text{ref}}|.</annotation></semantics></math></p>
+<p>For example, these tensors put the same absolute error at two
+different reference magnitudes.</p>
+<div class="sourceCode" id="cb213"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb213-1"><a href="#cb213-1" aria-hidden="true" tabindex="-1"></a>ref <span class="op">=</span> torch.tensor([<span class="fl">0.0</span>, <span class="fl">0.6</span>], dtype<span class="op">=</span>torch.float64)</span>
+<span id="cb213-2"><a href="#cb213-2" aria-hidden="true" tabindex="-1"></a>out <span class="op">=</span> torch.tensor([<span class="fl">0.012</span>, <span class="fl">0.612</span>], dtype<span class="op">=</span>torch.float64)</span>
+<span id="cb213-3"><a href="#cb213-3" aria-hidden="true" tabindex="-1"></a>close <span class="op">=</span> torch.isclose(out, ref, atol<span class="op">=</span><span class="fl">0.002</span>, rtol<span class="op">=</span><span class="fl">0.02</span>)</span></code></pre></div>
+<p>The allowed errors are 0.002 and 0.014, so <code>close</code>
+contains <code>[False, True]</code>. The first element would fail
+<code>assert_close</code> even though the second passes.</p>
 <p>At zero, only the absolute term helps. For the whole vector, record
 the maximum absolute error and, if the reference norm is nonzero,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="postfix">∥</mo><mi>y</mi><mo>−</mo><msub><mi>y</mi><mtext mathvariant="normal">ref</mtext></msub><msub><mo stretchy="false" form="postfix">∥</mo><mn>2</mn></msub><mi>/</mi><mo stretchy="false" form="postfix">∥</mo><msub><mi>y</mi><mtext mathvariant="normal">ref</mtext></msub><msub><mo stretchy="false" form="postfix">∥</mo><mn>2</mn></msub></mrow><annotation encoding="application/x-tex">\|y-y_{\text{ref}}\|_2/\|y_{\text{ref}}\|_2</annotation></semantics></math>.
@@ -2047,13 +2259,13 @@ applies to the relative L2 norm of a nonzero reference. An elementwise
 <div class="code-title">
 <p>Tolerance check (concept sketch)</p>
 </div>
-<div class="sourceCode" id="cb108"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb108-1"><a href="#cb108-1" aria-hidden="true" tabindex="-1"></a>K <span class="op">=</span> <span class="dv">4096</span></span>
-<span id="cb108-2"><a href="#cb108-2" aria-hidden="true" tabindex="-1"></a>U_BF16, U_FP32 <span class="op">=</span> <span class="fl">2.0</span> <span class="op">**</span> <span class="op">-</span><span class="dv">8</span>, <span class="fl">2.0</span> <span class="op">**</span> <span class="op">-</span><span class="dv">24</span></span>
-<span id="cb108-3"><a href="#cb108-3" aria-hidden="true" tabindex="-1"></a>rtol <span class="op">=</span> <span class="dv">2</span> <span class="op">*</span> (U_BF16 <span class="op">+</span> K <span class="op">**</span> <span class="fl">0.5</span> <span class="op">*</span> U_FP32)          <span class="co"># = 0.00782: output rounding + typical FP32 accumulation error</span></span>
-<span id="cb108-4"><a href="#cb108-4" aria-hidden="true" tabindex="-1"></a>rel_l2 <span class="op">=</span> np.linalg.norm(out.astype(np.float64) <span class="op">-</span> ref) <span class="op">/</span> np.linalg.norm(ref)</span>
-<span id="cb108-5"><a href="#cb108-5" aria-hidden="true" tabindex="-1"></a><span class="cf">assert</span> rel_l2 <span class="op">&lt;</span> rtol, <span class="ss">f&quot;relative_L2 </span><span class="sc">{</span>rel_l2<span class="sc">:.4g}</span><span class="ss"> &gt; </span><span class="sc">{</span>rtol<span class="sc">:.4g}</span><span class="ss">&quot;</span></span>
-<span id="cb108-6"><a href="#cb108-6" aria-hidden="true" tabindex="-1"></a><span class="cf">assert</span> np.isfinite(out.astype(np.float32)).<span class="bu">all</span>()       <span class="co"># check NaN and Inf separately from the error</span></span></code></pre></div>
+<div class="sourceCode" id="cb214"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb214-1"><a href="#cb214-1" aria-hidden="true" tabindex="-1"></a>K <span class="op">=</span> <span class="dv">4096</span></span>
+<span id="cb214-2"><a href="#cb214-2" aria-hidden="true" tabindex="-1"></a>U_BF16, U_FP32 <span class="op">=</span> <span class="fl">2.0</span> <span class="op">**</span> <span class="op">-</span><span class="dv">8</span>, <span class="fl">2.0</span> <span class="op">**</span> <span class="op">-</span><span class="dv">24</span></span>
+<span id="cb214-3"><a href="#cb214-3" aria-hidden="true" tabindex="-1"></a>rtol <span class="op">=</span> <span class="dv">2</span> <span class="op">*</span> (U_BF16 <span class="op">+</span> K <span class="op">**</span> <span class="fl">0.5</span> <span class="op">*</span> U_FP32)          <span class="co"># = 0.00782: output rounding + typical FP32 accumulation error</span></span>
+<span id="cb214-4"><a href="#cb214-4" aria-hidden="true" tabindex="-1"></a>rel_l2 <span class="op">=</span> np.linalg.norm(out.astype(np.float64) <span class="op">-</span> ref) <span class="op">/</span> np.linalg.norm(ref)</span>
+<span id="cb214-5"><a href="#cb214-5" aria-hidden="true" tabindex="-1"></a><span class="cf">assert</span> rel_l2 <span class="op">&lt;</span> rtol, <span class="ss">f&quot;relative_L2 </span><span class="sc">{</span>rel_l2<span class="sc">:.4g}</span><span class="ss"> &gt; </span><span class="sc">{</span>rtol<span class="sc">:.4g}</span><span class="ss">&quot;</span></span>
+<span id="cb214-6"><a href="#cb214-6" aria-hidden="true" tabindex="-1"></a><span class="cf">assert</span> np.isfinite(out.astype(np.float32)).<span class="bu">all</span>()       <span class="co"># check NaN and Inf separately from the error</span></span></code></pre></div>
 </div>
 <p><strong>(e)</strong> At 1.0 the FP32 exponent is zero, so one step is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mrow><mi>−</mi><mn>23</mn></mrow></msup><annotation encoding="application/x-tex">2^{-23}</annotation></semantics></math>.
@@ -2167,46 +2379,66 @@ relative error.</p>
 <code>gOut.iterator</code>. In the second kernel, block 3 always writes
 <code>gPartial[3]</code>, even if it finishes before block 0. The next
 stage can read the partial sums in the same order on every run.</p>
+<p>In the atomic version every valid thread calls
+<code>cute.arch.atomic_add(gOut.iterator, gX[i])</code>. In the tree,
+each thread first puts its value in a separate shared slot, or zero if
+its index lies outside the input. The block then runs eight rounds.</p>
+<div class="sourceCode" id="cb215"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb215-1"><a href="#cb215-1" aria-hidden="true" tabindex="-1"></a>s[tidx] <span class="op">=</span> gX[i] <span class="cf">if</span> i <span class="op">&lt;</span> n <span class="cf">else</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
+<span id="cb215-2"><a href="#cb215-2" aria-hidden="true" tabindex="-1"></a>cute.arch.sync_threads()</span>
+<span id="cb215-3"><a href="#cb215-3" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> step <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
+<span id="cb215-4"><a href="#cb215-4" aria-hidden="true" tabindex="-1"></a>    off <span class="op">=</span> <span class="dv">128</span> <span class="op">&gt;&gt;</span> step</span>
+<span id="cb215-5"><a href="#cb215-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tidx <span class="op">&lt;</span> off:</span>
+<span id="cb215-6"><a href="#cb215-6" aria-hidden="true" tabindex="-1"></a>        s[tidx] <span class="op">=</span> s[tidx] <span class="op">+</span> s[tidx <span class="op">+</span> off]</span>
+<span id="cb215-7"><a href="#cb215-7" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
+<span id="cb215-8"><a href="#cb215-8" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb215-9"><a href="#cb215-9" aria-hidden="true" tabindex="-1"></a>    gPartial[bidx] <span class="op">=</span> s[<span class="dv">0</span>]</span></code></pre></div>
+<p>The right shift halves the offset each round, from 128 to 1. At
+offset 64 the first 64 threads add pairs, but <strong>all 256</strong>
+reach the barrier. Moving it under <code>if tidx &lt; off</code> would
+leave some threads waiting for others that skipped the barrier.</p>
+<details class="implementation"><summary><span>CuTe Python kernels for atomic and fixed-tree summation</span><span class="line-count">33 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch05_cute_python_b300.py.txt" download="ch05_cute_python_b300.py">Download ch05_cute_python_b300.py</a></div>
 <div class="code-block">
 <div class="code-title">
 <p>reduce_det.py · CuTe Python (verified on B300 in
-labs/ch11_cute_python_b300.py)</p>
+labs/ch05_cute_python_b300.py)</p>
 </div>
-<div class="sourceCode" id="cb109"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb109-1"><a href="#cb109-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass, cutlass.cute <span class="im">as</span> cute, cutlass.memory <span class="im">as</span> cmem</span>
-<span id="cb109-2"><a href="#cb109-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb109-3"><a href="#cb109-3" aria-hidden="true" tabindex="-1"></a><span class="co"># (A) Non-deterministic: every thread calls float atomic_add on the same address. Arrival order varies per run.</span></span>
-<span id="cb109-4"><a href="#cb109-4" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb109-5"><a href="#cb109-5" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> sum_atomic_kernel(gX: cute.Tensor, gOut: cute.Tensor, n: cutlass.Int32):</span>
-<span id="cb109-6"><a href="#cb109-6" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb109-7"><a href="#cb109-7" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb109-8"><a href="#cb109-8" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
-<span id="cb109-9"><a href="#cb109-9" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
-<span id="cb109-10"><a href="#cb109-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
-<span id="cb109-11"><a href="#cb109-11" aria-hidden="true" tabindex="-1"></a>        cute.arch.atomic_add(gOut.iterator, gX[i])</span>
-<span id="cb109-12"><a href="#cb109-12" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb109-13"><a href="#cb109-13" aria-hidden="true" tabindex="-1"></a><span class="co"># (B) Deterministic: each CTA reduces in a fixed tree order and writes its result to gPartial[bidx].</span></span>
-<span id="cb109-14"><a href="#cb109-14" aria-hidden="true" tabindex="-1"></a><span class="co">#     Stage 2 sums gPartial in the same fixed order, so identical inputs always produce identical bits.</span></span>
-<span id="cb109-15"><a href="#cb109-15" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb109-16"><a href="#cb109-16" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> sum_block_tree_kernel(gX: cute.Tensor, gPartial: cute.Tensor, n: cutlass.Int32):</span>
-<span id="cb109-17"><a href="#cb109-17" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb109-18"><a href="#cb109-18" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb109-19"><a href="#cb109-19" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cmem.SmemAllocator()</span>
-<span id="cb109-20"><a href="#cb109-20" aria-hidden="true" tabindex="-1"></a>    s <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout(<span class="dv">256</span>), byte_alignment<span class="op">=</span><span class="dv">16</span>)</span>
-<span id="cb109-21"><a href="#cb109-21" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> <span class="dv">256</span> <span class="op">+</span> tidx</span>
-<span id="cb109-22"><a href="#cb109-22" aria-hidden="true" tabindex="-1"></a>    s[tidx] <span class="op">=</span> gX[i] <span class="cf">if</span> i <span class="op">&lt;</span> n <span class="cf">else</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
-<span id="cb109-23"><a href="#cb109-23" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
-<span id="cb109-24"><a href="#cb109-24" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> step <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):             <span class="co"># fixed pairwise order: 128, 64, ..., 1</span></span>
-<span id="cb109-25"><a href="#cb109-25" aria-hidden="true" tabindex="-1"></a>        off <span class="op">=</span> <span class="dv">128</span> <span class="op">&gt;&gt;</span> step</span>
-<span id="cb109-26"><a href="#cb109-26" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> tidx <span class="op">&lt;</span> off:</span>
-<span id="cb109-27"><a href="#cb109-27" aria-hidden="true" tabindex="-1"></a>            s[tidx] <span class="op">=</span> s[tidx] <span class="op">+</span> s[tidx <span class="op">+</span> off]</span>
-<span id="cb109-28"><a href="#cb109-28" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()</span>
-<span id="cb109-29"><a href="#cb109-29" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb109-30"><a href="#cb109-30" aria-hidden="true" tabindex="-1"></a>        gPartial[bidx] <span class="op">=</span> s[<span class="dv">0</span>]                           <span class="co"># no atomic: each CTA writes its own slot</span></span>
-<span id="cb109-31"><a href="#cb109-31" aria-hidden="true" tabindex="-1"></a><span class="co"># Run stage 2 (on the host or in a second kernel) in a fixed order too.</span></span>
-<span id="cb109-32"><a href="#cb109-32" aria-hidden="true" tabindex="-1"></a><span class="co"># Note: forcing an order with a semaphore can hang when it conflicts with the CTA schedule.</span></span>
-<span id="cb109-33"><a href="#cb109-33" aria-hidden="true" tabindex="-1"></a><span class="co">#       Do not invent a global spin order without a forward progress argument.</span></span></code></pre></div>
+<div class="sourceCode" id="cb216"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb216-1"><a href="#cb216-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass, cutlass.cute <span class="im">as</span> cute, cutlass.memory <span class="im">as</span> cmem</span>
+<span id="cb216-2"><a href="#cb216-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb216-3"><a href="#cb216-3" aria-hidden="true" tabindex="-1"></a><span class="co"># (A) Non-deterministic: every thread calls float atomic_add on the same address. Arrival order varies per run.</span></span>
+<span id="cb216-4"><a href="#cb216-4" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb216-5"><a href="#cb216-5" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> sum_atomic_kernel(gX: cute.Tensor, gOut: cute.Tensor, n: cutlass.Int32):</span>
+<span id="cb216-6"><a href="#cb216-6" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb216-7"><a href="#cb216-7" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb216-8"><a href="#cb216-8" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
+<span id="cb216-9"><a href="#cb216-9" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
+<span id="cb216-10"><a href="#cb216-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
+<span id="cb216-11"><a href="#cb216-11" aria-hidden="true" tabindex="-1"></a>        cute.arch.atomic_add(gOut.iterator, gX[i])</span>
+<span id="cb216-12"><a href="#cb216-12" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb216-13"><a href="#cb216-13" aria-hidden="true" tabindex="-1"></a><span class="co"># (B) Deterministic: each CTA reduces in a fixed tree order and writes its result to gPartial[bidx].</span></span>
+<span id="cb216-14"><a href="#cb216-14" aria-hidden="true" tabindex="-1"></a><span class="co">#     Stage 2 sums gPartial in the same fixed order, so identical inputs always produce identical bits.</span></span>
+<span id="cb216-15"><a href="#cb216-15" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb216-16"><a href="#cb216-16" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> sum_block_tree_kernel(gX: cute.Tensor, gPartial: cute.Tensor, n: cutlass.Int32):</span>
+<span id="cb216-17"><a href="#cb216-17" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb216-18"><a href="#cb216-18" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb216-19"><a href="#cb216-19" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cmem.SmemAllocator()</span>
+<span id="cb216-20"><a href="#cb216-20" aria-hidden="true" tabindex="-1"></a>    s <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_layout(<span class="dv">256</span>), byte_alignment<span class="op">=</span><span class="dv">16</span>)</span>
+<span id="cb216-21"><a href="#cb216-21" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> <span class="dv">256</span> <span class="op">+</span> tidx</span>
+<span id="cb216-22"><a href="#cb216-22" aria-hidden="true" tabindex="-1"></a>    s[tidx] <span class="op">=</span> gX[i] <span class="cf">if</span> i <span class="op">&lt;</span> n <span class="cf">else</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
+<span id="cb216-23"><a href="#cb216-23" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
+<span id="cb216-24"><a href="#cb216-24" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> step <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):             <span class="co"># fixed pairwise order: 128, 64, ..., 1</span></span>
+<span id="cb216-25"><a href="#cb216-25" aria-hidden="true" tabindex="-1"></a>        off <span class="op">=</span> <span class="dv">128</span> <span class="op">&gt;&gt;</span> step</span>
+<span id="cb216-26"><a href="#cb216-26" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> tidx <span class="op">&lt;</span> off:</span>
+<span id="cb216-27"><a href="#cb216-27" aria-hidden="true" tabindex="-1"></a>            s[tidx] <span class="op">=</span> s[tidx] <span class="op">+</span> s[tidx <span class="op">+</span> off]</span>
+<span id="cb216-28"><a href="#cb216-28" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()</span>
+<span id="cb216-29"><a href="#cb216-29" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb216-30"><a href="#cb216-30" aria-hidden="true" tabindex="-1"></a>        gPartial[bidx] <span class="op">=</span> s[<span class="dv">0</span>]                           <span class="co"># no atomic: each CTA writes its own slot</span></span>
+<span id="cb216-31"><a href="#cb216-31" aria-hidden="true" tabindex="-1"></a><span class="co"># Run stage 2 (on the host or in a second kernel) in a fixed order too.</span></span>
+<span id="cb216-32"><a href="#cb216-32" aria-hidden="true" tabindex="-1"></a><span class="co"># Note: forcing an order with a semaphore can hang when it conflicts with the CTA schedule.</span></span>
+<span id="cb216-33"><a href="#cb216-33" aria-hidden="true" tabindex="-1"></a><span class="co">#       Do not invent a global spin order without a forward progress argument.</span></span></code></pre></div>
 </div>
+</details>
 <p>At offset 128, thread 0 adds <code>s[128]</code> into
 <code>s[0]</code> while thread 64 adds <code>s[192]</code> into
 <code>s[64]</code>. After the barrier, thread 0 adds that updated
@@ -2214,11 +2446,51 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb109-1"><a 
 inputs 0, 128, 64 and 192 in a fixed grouping. After the last offset of
 one, thread 0 writes the result. A second stage combines the blocks in a
 fixed order.</p>
+<p>The lab uses 3,907 blocks for one million inputs. After
+synchronization, the host copies their partial sums in block order and
+completes the reduction.</p>
+<div class="sourceCode" id="cb217"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb217-1"><a href="#cb217-1" aria-hidden="true" tabindex="-1"></a>p_cpu <span class="op">=</span> partial.cpu().numpy()</span>
+<span id="cb217-2"><a href="#cb217-2" aria-hidden="true" tabindex="-1"></a>s2 <span class="op">=</span> <span class="bu">float</span>(p_cpu.<span class="bu">sum</span>())</span>
+<span id="cb217-3"><a href="#cb217-3" aria-hidden="true" tabindex="-1"></a>tree_bits.add(float_bits(s2))</span></code></pre></div>
+<p>The NumPy sum operates on the FP32 array. Converting its result to a
+Python float happens afterward. The helper <code>float_bits</code>
+encodes the FP32 result as an integer, so the size of the set counts
+distinct bit patterns.</p>
+<details class="implementation" data-lines="270-295"><summary><span>The 30-run reduction check and host accumulation</span><span class="line-count">26 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch05_cute_python_b300.py.txt" download="ch05_cute_python_b300.py">Download ch05_cute_python_b300.py</a></div>
+<div class="sourceCode" id="cb218"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb218-1"><a href="#cb218-1" aria-hidden="true" tabindex="-1"></a>    <span class="co"># 3. sum_atomic vs sum_block_tree (n = 1_000_000, 30 runs)</span></span>
+<span id="cb218-2"><a href="#cb218-2" aria-hidden="true" tabindex="-1"></a>    torch.manual_seed(<span class="dv">0</span>)</span>
+<span id="cb218-3"><a href="#cb218-3" aria-hidden="true" tabindex="-1"></a>    n_det <span class="op">=</span> <span class="dv">1_000_000</span></span>
+<span id="cb218-4"><a href="#cb218-4" aria-hidden="true" tabindex="-1"></a>    x_det <span class="op">=</span> torch.randn(n_det, dtype<span class="op">=</span>torch.float32, device<span class="op">=</span><span class="st">&quot;cuda&quot;</span>)</span>
+<span id="cb218-5"><a href="#cb218-5" aria-hidden="true" tabindex="-1"></a>    out_atom <span class="op">=</span> torch.zeros(<span class="dv">1</span>, dtype<span class="op">=</span>torch.float32, device<span class="op">=</span><span class="st">&quot;cuda&quot;</span>)</span>
+<span id="cb218-6"><a href="#cb218-6" aria-hidden="true" tabindex="-1"></a>    n_blocks <span class="op">=</span> (n_det <span class="op">+</span> <span class="dv">255</span>) <span class="op">//</span> <span class="dv">256</span></span>
+<span id="cb218-7"><a href="#cb218-7" aria-hidden="true" tabindex="-1"></a>    partial <span class="op">=</span> torch.zeros(n_blocks, dtype<span class="op">=</span>torch.float32, device<span class="op">=</span><span class="st">&quot;cuda&quot;</span>)</span>
+<span id="cb218-8"><a href="#cb218-8" aria-hidden="true" tabindex="-1"></a>    fn_atom <span class="op">=</span> cute.<span class="bu">compile</span>(launch_sum_atomic, from_dlpack(x_det), from_dlpack(out_atom), cutlass.Int32(n_det))</span>
+<span id="cb218-9"><a href="#cb218-9" aria-hidden="true" tabindex="-1"></a>    fn_tree <span class="op">=</span> cute.<span class="bu">compile</span>(launch_sum_block_tree, from_dlpack(x_det), from_dlpack(partial), cutlass.Int32(n_det))</span>
+<span id="cb218-10"><a href="#cb218-10" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb218-11"><a href="#cb218-11" aria-hidden="true" tabindex="-1"></a>    atom_bits <span class="op">=</span> <span class="bu">set</span>()</span>
+<span id="cb218-12"><a href="#cb218-12" aria-hidden="true" tabindex="-1"></a>    tree_bits <span class="op">=</span> <span class="bu">set</span>()</span>
+<span id="cb218-13"><a href="#cb218-13" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">30</span>):</span>
+<span id="cb218-14"><a href="#cb218-14" aria-hidden="true" tabindex="-1"></a>        out_atom.zero_()</span>
+<span id="cb218-15"><a href="#cb218-15" aria-hidden="true" tabindex="-1"></a>        fn_atom(from_dlpack(x_det), from_dlpack(out_atom), cutlass.Int32(n_det))</span>
+<span id="cb218-16"><a href="#cb218-16" aria-hidden="true" tabindex="-1"></a>        fn_tree(from_dlpack(x_det), from_dlpack(partial), cutlass.Int32(n_det))</span>
+<span id="cb218-17"><a href="#cb218-17" aria-hidden="true" tabindex="-1"></a>        torch.cuda.synchronize()</span>
+<span id="cb218-18"><a href="#cb218-18" aria-hidden="true" tabindex="-1"></a>        atom_bits.add(float_bits(out_atom.item()))</span>
+<span id="cb218-19"><a href="#cb218-19" aria-hidden="true" tabindex="-1"></a>        <span class="co"># Stage 2 deterministic fixed-order reduction on host in float32</span></span>
+<span id="cb218-20"><a href="#cb218-20" aria-hidden="true" tabindex="-1"></a>        p_cpu <span class="op">=</span> partial.cpu().numpy()</span>
+<span id="cb218-21"><a href="#cb218-21" aria-hidden="true" tabindex="-1"></a>        s2 <span class="op">=</span> <span class="bu">float</span>(p_cpu.<span class="bu">sum</span>())</span>
+<span id="cb218-22"><a href="#cb218-22" aria-hidden="true" tabindex="-1"></a>        tree_bits.add(float_bits(s2))</span>
+<span id="cb218-23"><a href="#cb218-23" aria-hidden="true" tabindex="-1"></a>    ref_f64 <span class="op">=</span> x_det.double().<span class="bu">sum</span>().item()</span>
+<span id="cb218-24"><a href="#cb218-24" aria-hidden="true" tabindex="-1"></a>    <span class="bu">print</span>(<span class="ss">f&quot;[determinism] n=</span><span class="sc">{</span>n_det<span class="sc">}</span><span class="ss"> 30 runs: sum_atomic unique_bits=</span><span class="sc">{</span><span class="bu">len</span>(atom_bits)<span class="sc">}</span><span class="ss">, &quot;</span></span>
+<span id="cb218-25"><a href="#cb218-25" aria-hidden="true" tabindex="-1"></a>          <span class="ss">f&quot;sum_block_tree unique_bits=</span><span class="sc">{</span><span class="bu">len</span>(tree_bits)<span class="sc">}</span><span class="ss">, tree_val=</span><span class="sc">{</span>s2<span class="sc">:.6f}</span><span class="ss">, ref_f64=</span><span class="sc">{</span>ref_f64<span class="sc">:.6f}</span><span class="ss">&quot;</span>)</span>
+<span id="cb218-26"><a href="#cb218-26" aria-hidden="true" tabindex="-1"></a>    <span class="cf">assert</span> <span class="bu">len</span>(tree_bits) <span class="op">==</span> <span class="dv">1</span></span></code></pre></div>
+</details>
 <p>For a million inputs over 30 B300 runs, the atomic kernel produced
 <strong>29 distinct bit patterns</strong>. The tree followed by the host
 reduction produced <strong>one</strong>, −1392.877441. The FP64
 reference was −1392.877430
-(<code>labs/ch11_cute_python_b300.log</code>). Repeating the same bits
+(<code>labs/ch05_cute_python_b300.log</code>). Repeating the same bits
 and matching the reference are separate tests.</p>
 <p>At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>24</mn></msup><annotation encoding="application/x-tex">2^{24}</annotation></semantics></math>
@@ -2226,33 +2498,57 @@ inputs the C++ test produced 20 distinct atomic results in 20 runs. Its
 block tree took 0.0615 ms. The <a href="#ch11:tools">CuTe Python
 trace</a> shows 0.0713 ms for the block tree and 25.52 ms for the atomic
 sum. Those tree timings cover only the first stage.</p>
-<p>To run the bitwise test in PyTorch, set the workspace policy before
-creating a CUDA context. The final line of <code>bit_equal</code>
-compares both tensors as bytes, distinguishing <code>0.0</code> from
-<code>-0.0</code> and comparing the stored bits of NaNs.</p>
+<p>A cuBLAS matrix multiply can use temporary GPU memory called a
+<em>workspace</em>. When streams run concurrently, the amount available
+to a call can affect the algorithm cuBLAS chooses. The lab sets a
+reproducible workspace configuration before creating a CUDA context. It
+also asks PyTorch to use deterministic implementations.</p>
+<div class="sourceCode" id="cb219"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb219-1"><a href="#cb219-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> os, torch</span>
+<span id="cb219-2"><a href="#cb219-2" aria-hidden="true" tabindex="-1"></a>os.environ[<span class="st">&quot;CUBLAS_WORKSPACE_CONFIG&quot;</span>] <span class="op">=</span> <span class="st">&quot;:4096:8&quot;</span></span>
+<span id="cb219-3"><a href="#cb219-3" aria-hidden="true" tabindex="-1"></a>torch.manual_seed(<span class="dv">0</span>)</span>
+<span id="cb219-4"><a href="#cb219-4" aria-hidden="true" tabindex="-1"></a>torch.use_deterministic_algorithms(<span class="va">True</span>)</span></code></pre></div>
+<p>The two numbers request eight workspaces of 4,096 KiB each. The seed
+fixes the starting point for PyTorch’s random draws. Neither setting
+fixes the order of additions in a custom GPU kernel.</p>
+<p>The final line of <code>bit_equal</code> compares both tensors as
+bytes, distinguishing <code>0.0</code> from <code>-0.0</code> and
+comparing the stored bits of NaNs.</p>
+<p>For two FP32 tensors <code>a</code> and <code>b</code> with matching
+shape and dtype, the byte comparison reduces to</p>
+<div class="sourceCode" id="cb220"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb220-1"><a href="#cb220-1" aria-hidden="true" tabindex="-1"></a>a_bytes <span class="op">=</span> a.contiguous().view(<span class="op">-</span><span class="dv">1</span>).view(torch.uint8)</span>
+<span id="cb220-2"><a href="#cb220-2" aria-hidden="true" tabindex="-1"></a>b_bytes <span class="op">=</span> b.contiguous().view(<span class="op">-</span><span class="dv">1</span>).view(torch.uint8)</span>
+<span id="cb220-3"><a href="#cb220-3" aria-hidden="true" tabindex="-1"></a>same <span class="op">=</span> torch.equal(a_bytes, b_bytes)</span></code></pre></div>
+<p>Flattening puts the elements in logical order. Reinterpreting the
+storage with <code>view</code> gives four bytes per float. A numerical
+conversion such as <code>.to(torch.uint8)</code> would turn both signed
+zeros into the integer zero and lose the sign bit.</p>
+<details class="implementation"><summary><span>PyTorch reproducibility settings and byte comparison</span><span class="line-count">17 lines</span></summary><div class="code-actions"></div>
 <div class="code-block">
 <div class="code-title">
 <p>determinism_flags.py · PyTorch settings</p>
 </div>
-<div class="sourceCode" id="cb110"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb110-1"><a href="#cb110-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> os, torch</span>
-<span id="cb110-2"><a href="#cb110-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb110-3"><a href="#cb110-3" aria-hidden="true" tabindex="-1"></a><span class="co"># Set environment variables before the CUDA context is created, so cuBLAS uses only fixed per-stream workspaces.</span></span>
-<span id="cb110-4"><a href="#cb110-4" aria-hidden="true" tabindex="-1"></a>os.environ[<span class="st">&quot;CUBLAS_WORKSPACE_CONFIG&quot;</span>] <span class="op">=</span> <span class="st">&quot;:4096:8&quot;</span>      <span class="co"># From the cuBLAS docs (&quot;Results reproducibility&quot;): :16:8 or :4096:8. labs/ch11 .sh uses the same value.</span></span>
-<span id="cb110-5"><a href="#cb110-5" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb110-6"><a href="#cb110-6" aria-hidden="true" tabindex="-1"></a>torch.manual_seed(<span class="dv">0</span>)                                    <span class="co"># Seed every RNG: Python, NumPy and torch each need a seed.</span></span>
-<span id="cb110-7"><a href="#cb110-7" aria-hidden="true" tabindex="-1"></a>torch.use_deterministic_algorithms(<span class="va">True</span>)                <span class="co"># Operations with no deterministic implementation raise an error instead of silently giving a different result.</span></span>
-<span id="cb110-8"><a href="#cb110-8" aria-hidden="true" tabindex="-1"></a>torch.backends.cudnn.deterministic <span class="op">=</span> <span class="va">True</span></span>
-<span id="cb110-9"><a href="#cb110-9" aria-hidden="true" tabindex="-1"></a>torch.backends.cudnn.benchmark <span class="op">=</span> <span class="va">False</span>                  <span class="co"># Algorithm search at run time can change the result and speed from run to run.</span></span>
-<span id="cb110-10"><a href="#cb110-10" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb110-11"><a href="#cb110-11" aria-hidden="true" tabindex="-1"></a><span class="co"># Warning signs in code: out.index_add_(0, idx, vals), scatter_add_ (atomic), and float cute.arch.atomic_add kernels.</span></span>
-<span id="cb110-12"><a href="#cb110-12" aria-hidden="true" tabindex="-1"></a><span class="co"># Expected: run the same input twice and check bit_equal(y1, y2). Use a bit comparison, not allclose.</span></span>
-<span id="cb110-13"><a href="#cb110-13" aria-hidden="true" tabindex="-1"></a><span class="co"># torch.equal is not a bit comparison: it returns True for different dtypes when the values match ([1.0, 2.0] and [1, 2]), False for NaN, and True for 0.0 and -0.0.</span></span>
-<span id="cb110-14"><a href="#cb110-14" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> bit_equal(a, b):</span>
-<span id="cb110-15"><a href="#cb110-15" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> (a.shape <span class="op">==</span> b.shape <span class="kw">and</span> a.dtype <span class="op">==</span> b.dtype <span class="kw">and</span></span>
-<span id="cb110-16"><a href="#cb110-16" aria-hidden="true" tabindex="-1"></a>            torch.equal(a.contiguous().view(<span class="op">-</span><span class="dv">1</span>).view(torch.uint8), b.contiguous().view(<span class="op">-</span><span class="dv">1</span>).view(torch.uint8)))</span>
-<span id="cb110-17"><a href="#cb110-17" aria-hidden="true" tabindex="-1"></a><span class="co"># Note: deterministic means the same bits on the same hardware and build. It can cost speed.</span></span></code></pre></div>
+<div class="sourceCode" id="cb221"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb221-1"><a href="#cb221-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> os, torch</span>
+<span id="cb221-2"><a href="#cb221-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb221-3"><a href="#cb221-3" aria-hidden="true" tabindex="-1"></a><span class="co"># Set environment variables before the CUDA context is created, so cuBLAS uses only fixed per-stream workspaces.</span></span>
+<span id="cb221-4"><a href="#cb221-4" aria-hidden="true" tabindex="-1"></a>os.environ[<span class="st">&quot;CUBLAS_WORKSPACE_CONFIG&quot;</span>] <span class="op">=</span> <span class="st">&quot;:4096:8&quot;</span>      <span class="co"># From the cuBLAS docs (&quot;Results reproducibility&quot;): :16:8 or :4096:8. labs/ch05_ncu_profile_playbook.sh uses the same value.</span></span>
+<span id="cb221-5"><a href="#cb221-5" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb221-6"><a href="#cb221-6" aria-hidden="true" tabindex="-1"></a>torch.manual_seed(<span class="dv">0</span>)                                    <span class="co"># Seed every RNG: Python, NumPy and torch each need a seed.</span></span>
+<span id="cb221-7"><a href="#cb221-7" aria-hidden="true" tabindex="-1"></a>torch.use_deterministic_algorithms(<span class="va">True</span>)                <span class="co"># Operations with no deterministic implementation raise an error instead of silently giving a different result.</span></span>
+<span id="cb221-8"><a href="#cb221-8" aria-hidden="true" tabindex="-1"></a>torch.backends.cudnn.deterministic <span class="op">=</span> <span class="va">True</span></span>
+<span id="cb221-9"><a href="#cb221-9" aria-hidden="true" tabindex="-1"></a>torch.backends.cudnn.benchmark <span class="op">=</span> <span class="va">False</span>                  <span class="co"># Algorithm search at run time can change the result and speed from run to run.</span></span>
+<span id="cb221-10"><a href="#cb221-10" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb221-11"><a href="#cb221-11" aria-hidden="true" tabindex="-1"></a><span class="co"># Warning signs in code: out.index_add_(0, idx, vals), scatter_add_ (atomic), and float cute.arch.atomic_add kernels.</span></span>
+<span id="cb221-12"><a href="#cb221-12" aria-hidden="true" tabindex="-1"></a><span class="co"># Expected: run the same input twice and check bit_equal(y1, y2). Use a bit comparison, not allclose.</span></span>
+<span id="cb221-13"><a href="#cb221-13" aria-hidden="true" tabindex="-1"></a><span class="co"># torch.equal is not a bit comparison: it returns True for different dtypes when the values match ([1.0, 2.0] and [1, 2]), False for NaN, and True for 0.0 and -0.0.</span></span>
+<span id="cb221-14"><a href="#cb221-14" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> bit_equal(a, b):</span>
+<span id="cb221-15"><a href="#cb221-15" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> (a.shape <span class="op">==</span> b.shape <span class="kw">and</span> a.dtype <span class="op">==</span> b.dtype <span class="kw">and</span></span>
+<span id="cb221-16"><a href="#cb221-16" aria-hidden="true" tabindex="-1"></a>            torch.equal(a.contiguous().view(<span class="op">-</span><span class="dv">1</span>).view(torch.uint8), b.contiguous().view(<span class="op">-</span><span class="dv">1</span>).view(torch.uint8)))</span>
+<span id="cb221-17"><a href="#cb221-17" aria-hidden="true" tabindex="-1"></a><span class="co"># Note: deterministic means the same bits on the same hardware and build. It can cost speed.</span></span></code></pre></div>
 </div>
+</details>
 <p>PyTorch’s deterministic mode chooses a supported implementation or
 can raise an error if none is available. It cannot change the arrival
 order inside our custom atomic kernel. Test custom kernels directly, and
@@ -2270,8 +2566,11 @@ offsets 4, 2, and 1 give <code>[6, 8, 10, 12]</code>, then
 </section>
 <section id="ch11:determinism-is-an-ordered-accumulati" class="level3">
 <h3>7.2 Ordering updates to the same gradient tile</h3>
-<p>In <a href="ch11.html#ch09">FlashAttention backward</a>, several blocks
-process different key-value tiles for the same row of
+<p>The backward pass of an attention layer computes a gradient for each
+query vector. Its matrix of query gradients is
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mi>Q</mi></mrow><annotation encoding="application/x-tex">dQ</annotation></semantics></math>.
+In <a href="ch11.html#ch09">FlashAttention backward</a>, several blocks process
+different key-value tiles for the same row of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mi>Q</mi></mrow><annotation encoding="application/x-tex">dQ</annotation></semantics></math>.
 If each block adds its contribution with
 <code>cute.arch.atomic_add</code>, the result depends on arrival order
@@ -2331,7 +2630,7 @@ overall, retained
 of the throughput and gave bitwise-identical
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>d</mi><mi>Q</mi></mrow><annotation encoding="application/x-tex">dQ</annotation></semantics></math>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">|</mo><mi>d</mi><msub><mi>Q</mi><mn>1</mn></msub><mo>−</mo><mi>d</mi><msub><mi>Q</mi><mn>2</mn></msub><mo stretchy="false" form="prefix">|</mo><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">|dQ_1-dQ_2|=0</annotation></semantics></math>).
-See <code>labs/ch09_evidence/raw/ch09_fa4_fwd_bwd_b300.log</code>.</p>
+See <code>labs/ch11_evidence/raw/ch11_fa4_fwd_bwd_b300.log</code>.</p>
 </div>
 </section>
 </section>
@@ -2342,7 +2641,7 @@ particle copy. At stride three, the same addresses that waste two thirds
 of the requested sector bytes visit every shared memory bank once.</p>
 <p>In panel A, compare the next measurement for the 900 µs kernel with
 the choices for <a href="#ch11:triage">presets A–E</a>. The controls use
-the thresholds in <code>exercises/problems/ex11_ncu_triage.md</code>
+the thresholds in <code>exercises/problems/ex05_ncu_triage.md</code>
 (40% and 60% throughput, 4.5 sectors per request and 10 µs). In panel C,
 <code>Math.fround</code> rounds each FP32 addition. Keep the values
 fixed and vary their order to model <code>cute.arch.atomic_add</code>,
@@ -2601,31 +2900,51 @@ a <code>uint8</code> view.</p>
 </section>
 <section id="ch11:drills" class="level2">
 <h2>11. Labs and exercises</h2>
-<p>Three predictions are testable in
-<code>labs/ch11_cute_python_b300.py</code>. AoS and SoA particle loads
-should touch twelve and four sectors respectively. The first invalid
-access should come from thread 232 in block 3, and the tree sum should
-give one bit pattern across repeated runs.</p>
-<p>Use the default <code>all</code> mode for event timings,
-<code>shift_kernel</code> and the repeatability check. Run
-<code>trace</code> to find the atomic and tree sums. Use
-<code>profile</code> to compare <code>get_x_aos_kernel</code> with
-<code>get_x_soa_kernel</code>. For the guard test, run the last command
-with <code>scale_bug</code> to inspect <code>scale_oob_kernel</code>,
-then with <code>scale_fixed</code> for <code>scale_kernel</code>.</p>
+<p>The two particle kernels should copy exactly the same coordinates. If
+they do, why expect one to run faster? The <a
+href="#ch11:for-memory-check-coalescing-first">address calculation</a>
+predicts twelve sectors per warp load for AoS and four for SoA. The
+event timer tells us how much time that difference saves.</p>
+<p>Start with the first command from the book root. The default run
+checks both copies against the original column before timing them. Look
+for <code>mismatches=0</code> on the <code>[aos_vs_soa]</code> line.
+Compare the times in microseconds. The two bandwidth numbers count
+different bytes.</p>
+<p>The same run checks the scale and shift kernels and repeats the sum
+30 times. Expect <code>sum_block_tree unique_bits=1</code>. The exact
+count for <code>sum_atomic</code> can change between runs. Use
+<code>trace</code> to find both reductions in the ranking and
+<code>profile</code> to capture the particle loads.</p>
 <div class="code-block">
 <div class="code-title">
 <p>shell (B300 GPU machine, primary CuTe Python lab)</p>
 </div>
-<div class="sourceCode" id="cb111"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb111-1"><a href="#cb111-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch11_cute_python_b300.py                                <span class="co"># Event benchmarks + 30-run determinism check</span></span>
-<span id="cb111-2"><a href="#cb111-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch11_cute_python_b300.py <span class="at">--mode</span> trace                   <span class="co"># CUDA kernel time ranking</span></span>
-<span id="cb111-3"><a href="#cb111-3" aria-hidden="true" tabindex="-1"></a><span class="ex">ncu</span> <span class="at">--target-processes</span> all <span class="at">-k</span> regex:get_x_aos <span class="at">-s</span> 1 <span class="at">-c</span> 1 <span class="at">--set</span> basic <span class="dt">\</span></span>
-<span id="cb111-4"><a href="#cb111-4" aria-hidden="true" tabindex="-1"></a>    python labs/ch11_cute_python_b300.py <span class="at">--mode</span> profile             <span class="co"># single-kernel ncu replay</span></span>
-<span id="cb111-5"><a href="#cb111-5" aria-hidden="true" tabindex="-1"></a><span class="va">PYTORCH_NO_CUDA_MEMORY_CACHING</span><span class="op">=</span>1 <span class="ex">compute-sanitizer</span> <span class="at">--target-processes</span> all <span class="dt">\</span></span>
-<span id="cb111-6"><a href="#cb111-6" aria-hidden="true" tabindex="-1"></a>    <span class="at">--tool</span> memcheck <span class="at">--error-exitcode</span> 1 python labs/ch11_cute_python_b300.py <span class="at">--mode</span> scale_fixed</span></code></pre></div>
+<div class="sourceCode" id="cb222"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb222-1"><a href="#cb222-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch05_cute_python_b300.py                                <span class="co"># Event benchmarks + 30-run determinism check</span></span>
+<span id="cb222-2"><a href="#cb222-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch05_cute_python_b300.py <span class="at">--mode</span> trace                   <span class="co"># CUDA kernel time ranking</span></span>
+<span id="cb222-3"><a href="#cb222-3" aria-hidden="true" tabindex="-1"></a><span class="ex">ncu</span> <span class="at">--target-processes</span> all <span class="at">-k</span> regex:get_x_aos <span class="at">-s</span> 1 <span class="at">-c</span> 1 <span class="at">--set</span> basic <span class="dt">\</span></span>
+<span id="cb222-4"><a href="#cb222-4" aria-hidden="true" tabindex="-1"></a>    python labs/ch05_cute_python_b300.py <span class="at">--mode</span> profile             <span class="co"># single-kernel ncu replay</span></span>
+<span id="cb222-5"><a href="#cb222-5" aria-hidden="true" tabindex="-1"></a><span class="va">PYTORCH_NO_CUDA_MEMORY_CACHING</span><span class="op">=</span>1 <span class="ex">compute-sanitizer</span> <span class="at">--target-processes</span> all <span class="dt">\</span></span>
+<span id="cb222-6"><a href="#cb222-6" aria-hidden="true" tabindex="-1"></a>    <span class="at">--tool</span> memcheck <span class="at">--error-exitcode</span> 1 python labs/ch05_cute_python_b300.py <span class="at">--mode</span> scale_fixed</span></code></pre></div>
 </div>
-<p>Run <code>labs/ch11_ncu_profile_playbook.sh</code> without
+<p>For the last command, try replacing <code>scale_fixed</code> with
+<code>scale_bug</code>. Thread 232 in block 3 is the first thread by
+index outside the array. Check the sanitizer report even if all 1,000
+valid outputs look right. Restoring <code>scale_fixed</code> should give
+<code>ERROR SUMMARY: 0 errors</code>.</p>
+<p>The <code>ncu</code> filter matches only the AoS copy. The options
+<code>-s 1 -c 1</code> skip its warm-up and capture one matching launch.
+For the sector counts, request the two metrics explicitly and repeat
+with <code>regex:get_x_soa</code>.</p>
+<div class="sourceCode" id="cb223"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb223-1"><a href="#cb223-1" aria-hidden="true" tabindex="-1"></a><span class="va">ld</span><span class="op">=</span>l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_ld.ratio</span>
+<span id="cb223-2"><a href="#cb223-2" aria-hidden="true" tabindex="-1"></a><span class="va">st</span><span class="op">=</span>l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_st.ratio</span>
+<span id="cb223-3"><a href="#cb223-3" aria-hidden="true" tabindex="-1"></a><span class="ex">ncu</span> <span class="at">--target-processes</span> all <span class="at">-k</span> regex:get_x_aos <span class="at">-s</span> 1 <span class="at">-c</span> 1 <span class="at">--metrics</span> <span class="st">&quot;</span><span class="va">$ld</span><span class="st">,</span><span class="va">$st</span><span class="st">&quot;</span> <span class="dt">\</span></span>
+<span id="cb223-4"><a href="#cb223-4" aria-hidden="true" tabindex="-1"></a>    python labs/ch05_cute_python_b300.py <span class="at">--mode</span> profile</span></code></pre></div>
+<p>The suffixes <code>ld</code> and <code>st</code> distinguish loads
+from stores. A change in the load ratio alone is evidence that the
+layout change affected the input side.</p>
+<p>Run <code>labs/ch05_ncu_profile_playbook.sh</code> without
 <code>--run</code> to preview the commands, even on a machine without
 GPU tools. A dry run exits with status 0. Add <code>--run</code> to
 collect <code>ncu</code> sections, filter launches, correlate
@@ -2635,19 +2954,28 @@ sanitizer tools or compare standard output across repeated runs.</p>
 <div class="code-title">
 <p>shell</p>
 </div>
-<div class="sourceCode" id="cb112"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb112-1"><a href="#cb112-1" aria-hidden="true" tabindex="-1"></a><span class="fu">bash</span> labs/ch11_ncu_profile_playbook.sh help</span>
-<span id="cb112-2"><a href="#cb112-2" aria-hidden="true" tabindex="-1"></a><span class="fu">bash</span> labs/ch11_ncu_profile_playbook.sh ncu-memory <span class="at">-k</span> get_x_aos <span class="at">-s</span> 1 <span class="at">-c</span> 1 <span class="at">--</span> python labs/ch11_cute_python_b300.py <span class="at">--mode</span> profile   <span class="co"># dry run</span></span>
-<span id="cb112-3"><a href="#cb112-3" aria-hidden="true" tabindex="-1"></a><span class="fu">bash</span> labs/ch11_ncu_profile_playbook.sh determinism <span class="at">--run</span> <span class="at">-n</span> 3 <span class="at">--</span> python labs/ch11_cute_python_b300.py <span class="at">--mode</span> scale_fixed   <span class="co"># PASS: 3 runs identical</span></span>
-<span id="cb112-4"><a href="#cb112-4" aria-hidden="true" tabindex="-1"></a><span class="fu">bash</span> labs/ch11_ncu_profile_playbook.sh determinism <span class="at">--run</span> <span class="at">-n</span> 3 <span class="at">--</span> ./ch11_determinism   <span class="co"># FAIL: non-deterministic output (build C++ companion below)</span></span>
-<span id="cb112-5"><a href="#cb112-5" aria-hidden="true" tabindex="-1"></a><span class="co"># This check compares only the stdout text, so remove timing lines from stdout before you compare runs.</span></span>
-<span id="cb112-6"><a href="#cb112-6" aria-hidden="true" tabindex="-1"></a><span class="co"># A PASS does not prove that tensor output is bitwise identical unless the app prints the result bits.</span></span></code></pre></div>
+<div class="sourceCode" id="cb224"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb224-1"><a href="#cb224-1" aria-hidden="true" tabindex="-1"></a><span class="fu">bash</span> labs/ch05_ncu_profile_playbook.sh help</span>
+<span id="cb224-2"><a href="#cb224-2" aria-hidden="true" tabindex="-1"></a><span class="fu">bash</span> labs/ch05_ncu_profile_playbook.sh ncu-memory <span class="at">-k</span> get_x_aos <span class="at">-s</span> 1 <span class="at">-c</span> 1 <span class="at">--</span> python labs/ch05_cute_python_b300.py <span class="at">--mode</span> profile   <span class="co"># dry run</span></span>
+<span id="cb224-3"><a href="#cb224-3" aria-hidden="true" tabindex="-1"></a><span class="fu">bash</span> labs/ch05_ncu_profile_playbook.sh determinism <span class="at">--run</span> <span class="at">-n</span> 3 <span class="at">--</span> python labs/ch05_cute_python_b300.py <span class="at">--mode</span> scale_fixed   <span class="co"># PASS: 3 runs identical</span></span>
+<span id="cb224-4"><a href="#cb224-4" aria-hidden="true" tabindex="-1"></a><span class="fu">bash</span> labs/ch05_ncu_profile_playbook.sh determinism <span class="at">--run</span> <span class="at">-n</span> 3 <span class="at">--</span> ./ch05_determinism   <span class="co"># FAIL: non-deterministic output (build C++ companion below)</span></span>
+<span id="cb224-5"><a href="#cb224-5" aria-hidden="true" tabindex="-1"></a><span class="co"># This check compares only the stdout text, so remove timing lines from stdout before you compare runs.</span></span>
+<span id="cb224-6"><a href="#cb224-6" aria-hidden="true" tabindex="-1"></a><span class="co"># A PASS does not prove that tensor output is bitwise identical unless the app prints the result bits.</span></span></code></pre></div>
 </div>
-<p><a href="../exercises.html#ex11-ncu-metric-triage-and-a-determinism-audit">Exercise
-11</a> covers occupancy limits, stalls, sector and bank arithmetic, five
-kernel profiles and a determinism audit. Run
-<code>python -m pytest -q exercises/test_part2.py -k ex11</code> from
-the book root.</p>
+<p>For the last command, first build the C++ companion on B300 with
+<code>nvcc -O3 -lineinfo -arch=sm_103a labs/ch05_determinism_b300.cu -o ch05_determinism</code>.
+Run <code>./ch05_determinism</code> once and compare the hexadecimal
+results. The program can report <code>PASS</code> for the tree while the
+playbook reports <code>FAIL</code> because the atomic sums printed
+alongside it changed.</p>
+<p>Without a GPU, try the five profiles in <a
+href="../exercises.html#ex11-ncu-metric-triage-and-a-determinism-audit">Exercise 05</a>.
+Two kernels can both spend most of their stalled cycles waiting for
+memory. Which counter would tell you whether changing the layout could
+help? After choosing a first experiment for each profile, run
+<code>python -m pytest -q exercises/test_part1.py -k ex05</code> from
+the book root to check the reference diagnoses and the determinism
+audit.</p>
 <section id="ch11:b300" class="level3">
 <h3>11.1 Checking the predictions on B300</h3>
 <div class="callout callout-tip">
@@ -2664,12 +2992,12 @@ reported 0% utilization and 0 MiB used.</p>
 </div>
 <p>The first two rows compare the load and store counts for both
 <code>get_x</code> layouts. The Nsight Compute capture of
-<code>labs/ch11_cute_python_b300.py</code> uses
+<code>labs/ch05_cute_python_b300.py</code> uses
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>65</mn><mo>,</mo><mn>536</mn></mrow><annotation encoding="application/x-tex">65{,}536</annotation></semantics></math>
 blocks of 256 threads, or
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>N</mi><mo>=</mo><msup><mn>2</mn><mn>24</mn></msup></mrow><annotation encoding="application/x-tex">N=2^{24}</annotation></semantics></math>
 particles
-(<code>labs/ch11_evidence/ch11_cute_nsys_ncu_b300.log</code>).</p>
+(<code>labs/ch05_evidence/ch05_cute_nsys_ncu_b300.log</code>).</p>
 <div class="tablewrap" data-widths="34,0,0,0,0">
 <table>
 <colgroup>
@@ -2768,9 +3096,9 @@ style="text-align: right;"><strong><code>sum_block_tree</code></strong></th>
 <div class="code-block">
 <div class="code-title">
 <p>B300 CuTe Python Event &amp; ncu log excerpt
-(labs/ch11_cute_python_b300.log + ch11_cute_nsys_ncu_b300.log)</p>
+(labs/ch05_cute_python_b300.log + ch05_cute_nsys_ncu_b300.log)</p>
 </div>
-<pre class="text"><code>$ python labs/ch11_cute_python_b300.py
+<pre class="text"><code>$ python labs/ch05_cute_python_b300.py
 [scale] n=1000 max_err=0.0e+00 PASS=True   | [shift] n=256 max_err=0.0e+00 PASS=True
 [determinism] n=1000000 30 runs: sum_atomic unique_bits=29, sum_block_tree unique_bits=1
 [aos_vs_soa] N=2^26: AoS=224.2 us (4790 GB/s sectors), SoA=190.0 us (2826 GB/s useful; L2-flushed=185.1 us, 2900 GB/s), speedup=1.18x
@@ -2803,11 +3131,37 @@ against
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>224.2</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs</mtext></mrow></mrow><annotation encoding="application/x-tex">224.2\text{ µs}</annotation></semantics></math>,
 a
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>1.18</mn><mo>×</mo></mrow><annotation encoding="application/x-tex">1.18\times</annotation></semantics></math>
-speedup. After flushing L2 it takes
+speedup. With the lab’s optional L2 sweep it takes
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>185.1</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> µs</mtext></mrow></mrow><annotation encoding="application/x-tex">185.1\text{ µs}</annotation></semantics></math>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>2</mn><mo>,</mo><mn>900</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> GB/s</mtext></mrow></mrow><annotation encoding="application/x-tex">2{,}900\text{ GB/s}</annotation></semantics></math>).
 Halving the requested bytes would halve the time only if the transfer
 rate stayed the same and transfers determined the time.</p>
+<p>The log labels the last measurement <code>L2-flushed</code>. The
+actual <code>time_cuda_ms</code> routine writes 64 MiB before each timed
+call, compared with 256 MiB in the introductory <code>bench</code>
+example. A 64 MiB write is smaller than the B300’s 126 MiB L2, so the
+label alone does not establish a cold cache.</p>
+<details class="implementation" data-lines="157-174"><summary><span>Event timing and the cache sweep used for the B300 particle measurements</span><span class="line-count">18 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch05_cute_python_b300.py.txt" download="ch05_cute_python_b300.py">Download ch05_cute_python_b300.py</a></div>
+<div class="sourceCode" id="cb226"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb226-1"><a href="#cb226-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> time_cuda_ms(fn, warmup<span class="op">=</span><span class="dv">10</span>, iters<span class="op">=</span><span class="dv">50</span>, flush_l2<span class="op">=</span><span class="va">False</span>):</span>
+<span id="cb226-2"><a href="#cb226-2" aria-hidden="true" tabindex="-1"></a>    l2_buf <span class="op">=</span> torch.empty(<span class="dv">64</span> <span class="op">*</span> <span class="dv">1024</span> <span class="op">*</span> <span class="dv">1024</span>, dtype<span class="op">=</span>torch.uint8, device<span class="op">=</span><span class="st">&quot;cuda&quot;</span>) <span class="cf">if</span> flush_l2 <span class="cf">else</span> <span class="va">None</span></span>
+<span id="cb226-3"><a href="#cb226-3" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(warmup):</span>
+<span id="cb226-4"><a href="#cb226-4" aria-hidden="true" tabindex="-1"></a>        fn()</span>
+<span id="cb226-5"><a href="#cb226-5" aria-hidden="true" tabindex="-1"></a>    torch.cuda.synchronize()</span>
+<span id="cb226-6"><a href="#cb226-6" aria-hidden="true" tabindex="-1"></a>    times <span class="op">=</span> []</span>
+<span id="cb226-7"><a href="#cb226-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(iters):</span>
+<span id="cb226-8"><a href="#cb226-8" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> l2_buf <span class="kw">is</span> <span class="kw">not</span> <span class="va">None</span>:</span>
+<span id="cb226-9"><a href="#cb226-9" aria-hidden="true" tabindex="-1"></a>            l2_buf.zero_()</span>
+<span id="cb226-10"><a href="#cb226-10" aria-hidden="true" tabindex="-1"></a>        a <span class="op">=</span> torch.cuda.Event(enable_timing<span class="op">=</span><span class="va">True</span>)</span>
+<span id="cb226-11"><a href="#cb226-11" aria-hidden="true" tabindex="-1"></a>        b <span class="op">=</span> torch.cuda.Event(enable_timing<span class="op">=</span><span class="va">True</span>)</span>
+<span id="cb226-12"><a href="#cb226-12" aria-hidden="true" tabindex="-1"></a>        a.record()</span>
+<span id="cb226-13"><a href="#cb226-13" aria-hidden="true" tabindex="-1"></a>        fn()</span>
+<span id="cb226-14"><a href="#cb226-14" aria-hidden="true" tabindex="-1"></a>        b.record()</span>
+<span id="cb226-15"><a href="#cb226-15" aria-hidden="true" tabindex="-1"></a>        b.synchronize()</span>
+<span id="cb226-16"><a href="#cb226-16" aria-hidden="true" tabindex="-1"></a>        times.append(a.elapsed_time(b))</span>
+<span id="cb226-17"><a href="#cb226-17" aria-hidden="true" tabindex="-1"></a>    times.sort()</span>
+<span id="cb226-18"><a href="#cb226-18" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> times[<span class="bu">len</span>(times) <span class="op">//</span> <span class="dv">2</span>]</span></code></pre></div>
+</details>
 <p>Two replay launches of the <a href="ch03.html#ch02:vector">scalar copy</a>
 used 1,184 CTAs of 256 threads at 1.08 and 1.09 GHz. Their DRAM
 throughput readings fell on opposite sides of the screening
@@ -2877,16 +3231,16 @@ code from <em>latency-bound</em> to <em>balanced</em> under the 40%
 rule. Investigate latency in both runs. The host printed 101.567 ms
 because it waited through replay. Use a separate run without the
 profiler to measure the distribution.</p>
-<p>The C++ version in <code>labs/ch11_aos_soa_b300.cu</code> checks all
+<p>The C++ version in <code>labs/ch05_aos_soa_b300.cu</code> checks all
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>26</mn></msup><annotation encoding="application/x-tex">2^{26}</annotation></semantics></math>
 particles against the CPU result. The <code>get_x</code> line reports
 two bandwidths for one timing. <a href="#ch11:p03">Practice 3</a> and
-<code>ex11</code> ask why one is twice the other.</p>
+<code>ex05</code> ask why one is twice the other.</p>
 <div class="code-block">
 <div class="code-title">
-<p>shell · B300, trimmed (labs/ch11_aos_soa_b300.cu)</p>
+<p>shell · B300, trimmed (labs/ch05_aos_soa_b300.cu)</p>
 </div>
-<pre class="text"><code>$ ./ch11_aos_soa
+<pre class="text"><code>$ ./ch05_aos_soa
 n=67108864 particles: mismatches vs CPU oracle = 0
 get_x      median 217.4 us [min 217.3, max 217.5] (11 trials x 20 launches)  2470 GB/s useful; 4940 GB/s sector traffic
 get_x_soa  median 183.5 us [min 183.3, max 183.8] (11 trials x 20 launches)  2926 GB/s useful
@@ -2894,12 +3248,100 @@ PASS</code></pre>
 </div>
 <p><strong>Timing the complete sum.</strong> The first trace timed the
 tree only up to the point where each block wrote its partial sum. The
-B300 test in <code>labs/ch11_det_overhead_fair_b300.cu</code> times
+B300 test in <code>labs/ch05_det_overhead_fair_b300.cu</code> times
 three complete reductions of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>26</mn></msup><annotation encoding="application/x-tex">2^{26}</annotation></semantics></math>
 floats (256 MiB) with a grid of 1,184 blocks. Its atomic kernel uses 16
 B vector loads. Seven of ten runs differ in the low bits. Both
 fixed-order versions repeat exactly.</p>
+<p>The atomic baseline here also reduces within each block. After
+accumulating four floats at a time in a register, each thread
+contributes its local sum <code>v</code> to <code>cta_sum_256</code>.
+Only thread 0 updates the global scalar.</p>
+<div class="sourceCode" id="cb229"><pre
+class="sourceCode cpp"><code class="sourceCode cpp"><span id="cb229-1"><a href="#cb229-1" aria-hidden="true" tabindex="-1"></a>v <span class="op">=</span> cta_sum_256<span class="op">(</span>v<span class="op">);</span></span>
+<span id="cb229-2"><a href="#cb229-2" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> <span class="op">(</span>threadIdx<span class="op">.</span>x <span class="op">==</span> <span class="dv">0</span><span class="op">)</span> atomicAdd<span class="op">(</span>out<span class="op">,</span> v<span class="op">);</span></span></code></pre></div>
+<p>That gives 1,184 atomic updates for the entire grid. The first trace
+issued one per input element. In the single-pass fixed-order version
+each block publishes its partial sum before incrementing a counter. The
+last block to increment it finishes the reduction. Each thread reads the
+same sequence of block indices on every run, regardless of which block
+finished last.</p>
+<details class="implementation" data-lines="14-85"><summary><span>Block reduction, one atomic per block and two fixed-order alternatives</span><span class="line-count">72 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch05_det_overhead_fair_b300.cu.txt" download="ch05_det_overhead_fair_b300.cu">Download ch05_det_overhead_fair_b300.cu</a></div>
+<div class="sourceCode" id="cb230"><pre
+class="sourceCode cpp"><code class="sourceCode cpp"><span id="cb230-1"><a href="#cb230-1" aria-hidden="true" tabindex="-1"></a>__device__ __forceinline__ <span class="dt">float</span> warp_sum<span class="op">(</span><span class="dt">float</span> v<span class="op">)</span> <span class="op">{</span></span>
+<span id="cb230-2"><a href="#cb230-2" aria-hidden="true" tabindex="-1"></a>    <span class="pp">#pragma unroll</span></span>
+<span id="cb230-3"><a href="#cb230-3" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> <span class="op">(</span><span class="dt">int</span> off <span class="op">=</span> <span class="dv">16</span><span class="op">;</span> off <span class="op">&gt;</span> <span class="dv">0</span><span class="op">;</span> off <span class="op">&gt;&gt;=</span> <span class="dv">1</span><span class="op">)</span> v <span class="op">+=</span> __shfl_down_sync<span class="op">(</span><span class="bn">0xffffffff</span><span class="bu">u</span><span class="op">,</span> v<span class="op">,</span> off<span class="op">);</span></span>
+<span id="cb230-4"><a href="#cb230-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> v<span class="op">;</span></span>
+<span id="cb230-5"><a href="#cb230-5" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span>
+<span id="cb230-6"><a href="#cb230-6" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb230-7"><a href="#cb230-7" aria-hidden="true" tabindex="-1"></a>__device__ __forceinline__ <span class="dt">float</span> cta_sum_256<span class="op">(</span><span class="dt">float</span> v<span class="op">)</span> <span class="op">{</span></span>
+<span id="cb230-8"><a href="#cb230-8" aria-hidden="true" tabindex="-1"></a>    __shared__ <span class="dt">float</span> wp<span class="op">[</span><span class="dv">8</span><span class="op">];</span></span>
+<span id="cb230-9"><a href="#cb230-9" aria-hidden="true" tabindex="-1"></a>    <span class="dt">int</span> lane <span class="op">=</span> threadIdx<span class="op">.</span>x <span class="op">&amp;</span> <span class="dv">31</span><span class="op">,</span> wid <span class="op">=</span> threadIdx<span class="op">.</span>x <span class="op">&gt;&gt;</span> <span class="dv">5</span><span class="op">;</span></span>
+<span id="cb230-10"><a href="#cb230-10" aria-hidden="true" tabindex="-1"></a>    v <span class="op">=</span> warp_sum<span class="op">(</span>v<span class="op">);</span></span>
+<span id="cb230-11"><a href="#cb230-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> <span class="op">(</span>lane <span class="op">==</span> <span class="dv">0</span><span class="op">)</span> wp<span class="op">[</span>wid<span class="op">]</span> <span class="op">=</span> v<span class="op">;</span></span>
+<span id="cb230-12"><a href="#cb230-12" aria-hidden="true" tabindex="-1"></a>    __syncthreads<span class="op">();</span></span>
+<span id="cb230-13"><a href="#cb230-13" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> <span class="op">(</span>wid <span class="op">==</span> <span class="dv">0</span><span class="op">)</span> <span class="op">{</span></span>
+<span id="cb230-14"><a href="#cb230-14" aria-hidden="true" tabindex="-1"></a>        v <span class="op">=</span> <span class="op">(</span>lane <span class="op">&lt;</span> <span class="dv">8</span><span class="op">)</span> <span class="op">?</span> wp<span class="op">[</span>lane<span class="op">]</span> <span class="op">:</span> <span class="fl">0.</span><span class="bu">f</span><span class="op">;</span></span>
+<span id="cb230-15"><a href="#cb230-15" aria-hidden="true" tabindex="-1"></a>        v <span class="op">=</span> warp_sum<span class="op">(</span>v<span class="op">);</span></span>
+<span id="cb230-16"><a href="#cb230-16" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
+<span id="cb230-17"><a href="#cb230-17" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> v<span class="op">;</span></span>
+<span id="cb230-18"><a href="#cb230-18" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span>
+<span id="cb230-19"><a href="#cb230-19" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb230-20"><a href="#cb230-20" aria-hidden="true" tabindex="-1"></a>__global__ <span class="dt">void</span> reduce_nondet_atomic<span class="op">(</span><span class="at">const</span> float4<span class="op">*</span> <span class="ex">__restrict__</span> x<span class="op">,</span> <span class="dt">float</span><span class="op">*</span> <span class="ex">__restrict__</span> out<span class="op">,</span> <span class="dt">size_t</span> n4<span class="op">)</span> <span class="op">{</span></span>
+<span id="cb230-21"><a href="#cb230-21" aria-hidden="true" tabindex="-1"></a>    <span class="dt">float</span> v <span class="op">=</span> <span class="fl">0.</span><span class="bu">f</span><span class="op">;</span></span>
+<span id="cb230-22"><a href="#cb230-22" aria-hidden="true" tabindex="-1"></a>    <span class="dt">size_t</span> stride <span class="op">=</span> <span class="op">(</span><span class="dt">size_t</span><span class="op">)</span>gridDim<span class="op">.</span>x <span class="op">*</span> blockDim<span class="op">.</span>x<span class="op">;</span></span>
+<span id="cb230-23"><a href="#cb230-23" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> <span class="op">(</span><span class="dt">size_t</span> i <span class="op">=</span> <span class="op">(</span><span class="dt">size_t</span><span class="op">)</span>blockIdx<span class="op">.</span>x <span class="op">*</span> blockDim<span class="op">.</span>x <span class="op">+</span> threadIdx<span class="op">.</span>x<span class="op">;</span> i <span class="op">&lt;</span> n4<span class="op">;</span> i <span class="op">+=</span> stride<span class="op">)</span> <span class="op">{</span></span>
+<span id="cb230-24"><a href="#cb230-24" aria-hidden="true" tabindex="-1"></a>        float4 f <span class="op">=</span> x<span class="op">[</span>i<span class="op">];</span></span>
+<span id="cb230-25"><a href="#cb230-25" aria-hidden="true" tabindex="-1"></a>        v <span class="op">+=</span> <span class="op">(</span>f<span class="op">.</span>x <span class="op">+</span> f<span class="op">.</span>y<span class="op">)</span> <span class="op">+</span> <span class="op">(</span>f<span class="op">.</span>z <span class="op">+</span> f<span class="op">.</span>w<span class="op">);</span></span>
+<span id="cb230-26"><a href="#cb230-26" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
+<span id="cb230-27"><a href="#cb230-27" aria-hidden="true" tabindex="-1"></a>    v <span class="op">=</span> cta_sum_256<span class="op">(</span>v<span class="op">);</span></span>
+<span id="cb230-28"><a href="#cb230-28" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> <span class="op">(</span>threadIdx<span class="op">.</span>x <span class="op">==</span> <span class="dv">0</span><span class="op">)</span> atomicAdd<span class="op">(</span>out<span class="op">,</span> v<span class="op">);</span></span>
+<span id="cb230-29"><a href="#cb230-29" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span>
+<span id="cb230-30"><a href="#cb230-30" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb230-31"><a href="#cb230-31" aria-hidden="true" tabindex="-1"></a>__global__ <span class="dt">void</span> reduce_det_stage1<span class="op">(</span><span class="at">const</span> float4<span class="op">*</span> <span class="ex">__restrict__</span> x<span class="op">,</span> <span class="dt">float</span><span class="op">*</span> <span class="ex">__restrict__</span> partial<span class="op">,</span> <span class="dt">size_t</span> n4<span class="op">)</span> <span class="op">{</span></span>
+<span id="cb230-32"><a href="#cb230-32" aria-hidden="true" tabindex="-1"></a>    <span class="dt">float</span> v <span class="op">=</span> <span class="fl">0.</span><span class="bu">f</span><span class="op">;</span></span>
+<span id="cb230-33"><a href="#cb230-33" aria-hidden="true" tabindex="-1"></a>    <span class="dt">size_t</span> stride <span class="op">=</span> <span class="op">(</span><span class="dt">size_t</span><span class="op">)</span>gridDim<span class="op">.</span>x <span class="op">*</span> blockDim<span class="op">.</span>x<span class="op">;</span></span>
+<span id="cb230-34"><a href="#cb230-34" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> <span class="op">(</span><span class="dt">size_t</span> i <span class="op">=</span> <span class="op">(</span><span class="dt">size_t</span><span class="op">)</span>blockIdx<span class="op">.</span>x <span class="op">*</span> blockDim<span class="op">.</span>x <span class="op">+</span> threadIdx<span class="op">.</span>x<span class="op">;</span> i <span class="op">&lt;</span> n4<span class="op">;</span> i <span class="op">+=</span> stride<span class="op">)</span> <span class="op">{</span></span>
+<span id="cb230-35"><a href="#cb230-35" aria-hidden="true" tabindex="-1"></a>        float4 f <span class="op">=</span> x<span class="op">[</span>i<span class="op">];</span></span>
+<span id="cb230-36"><a href="#cb230-36" aria-hidden="true" tabindex="-1"></a>        v <span class="op">+=</span> <span class="op">(</span>f<span class="op">.</span>x <span class="op">+</span> f<span class="op">.</span>y<span class="op">)</span> <span class="op">+</span> <span class="op">(</span>f<span class="op">.</span>z <span class="op">+</span> f<span class="op">.</span>w<span class="op">);</span></span>
+<span id="cb230-37"><a href="#cb230-37" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
+<span id="cb230-38"><a href="#cb230-38" aria-hidden="true" tabindex="-1"></a>    v <span class="op">=</span> cta_sum_256<span class="op">(</span>v<span class="op">);</span></span>
+<span id="cb230-39"><a href="#cb230-39" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> <span class="op">(</span>threadIdx<span class="op">.</span>x <span class="op">==</span> <span class="dv">0</span><span class="op">)</span> partial<span class="op">[</span>blockIdx<span class="op">.</span>x<span class="op">]</span> <span class="op">=</span> v<span class="op">;</span></span>
+<span id="cb230-40"><a href="#cb230-40" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span>
+<span id="cb230-41"><a href="#cb230-41" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb230-42"><a href="#cb230-42" aria-hidden="true" tabindex="-1"></a>__global__ <span class="dt">void</span> reduce_det_stage2<span class="op">(</span><span class="at">const</span> <span class="dt">float</span><span class="op">*</span> <span class="ex">__restrict__</span> partial<span class="op">,</span> <span class="dt">float</span><span class="op">*</span> <span class="ex">__restrict__</span> out<span class="op">,</span> <span class="dt">int</span> m<span class="op">)</span> <span class="op">{</span></span>
+<span id="cb230-43"><a href="#cb230-43" aria-hidden="true" tabindex="-1"></a>    <span class="dt">float</span> v <span class="op">=</span> <span class="fl">0.</span><span class="bu">f</span><span class="op">;</span></span>
+<span id="cb230-44"><a href="#cb230-44" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> <span class="op">(</span><span class="dt">int</span> i <span class="op">=</span> threadIdx<span class="op">.</span>x<span class="op">;</span> i <span class="op">&lt;</span> m<span class="op">;</span> i <span class="op">+=</span> blockDim<span class="op">.</span>x<span class="op">)</span> v <span class="op">+=</span> partial<span class="op">[</span>i<span class="op">];</span></span>
+<span id="cb230-45"><a href="#cb230-45" aria-hidden="true" tabindex="-1"></a>    v <span class="op">=</span> cta_sum_256<span class="op">(</span>v<span class="op">);</span></span>
+<span id="cb230-46"><a href="#cb230-46" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> <span class="op">(</span>threadIdx<span class="op">.</span>x <span class="op">==</span> <span class="dv">0</span><span class="op">)</span> <span class="op">*</span>out <span class="op">=</span> v<span class="op">;</span></span>
+<span id="cb230-47"><a href="#cb230-47" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span>
+<span id="cb230-48"><a href="#cb230-48" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb230-49"><a href="#cb230-49" aria-hidden="true" tabindex="-1"></a>__global__ <span class="dt">void</span> reduce_det_singlepass<span class="op">(</span><span class="at">const</span> float4<span class="op">*</span> <span class="ex">__restrict__</span> x<span class="op">,</span> <span class="dt">float</span><span class="op">*</span> <span class="ex">__restrict__</span> partial<span class="op">,</span></span>
+<span id="cb230-50"><a href="#cb230-50" aria-hidden="true" tabindex="-1"></a>                                      <span class="dt">unsigned</span> <span class="dt">int</span><span class="op">*</span> <span class="ex">__restrict__</span> done_cnt<span class="op">,</span> <span class="dt">float</span><span class="op">*</span> <span class="ex">__restrict__</span> out<span class="op">,</span> <span class="dt">size_t</span> n4<span class="op">)</span> <span class="op">{</span></span>
+<span id="cb230-51"><a href="#cb230-51" aria-hidden="true" tabindex="-1"></a>    <span class="dt">float</span> v <span class="op">=</span> <span class="fl">0.</span><span class="bu">f</span><span class="op">;</span></span>
+<span id="cb230-52"><a href="#cb230-52" aria-hidden="true" tabindex="-1"></a>    <span class="dt">size_t</span> stride <span class="op">=</span> <span class="op">(</span><span class="dt">size_t</span><span class="op">)</span>gridDim<span class="op">.</span>x <span class="op">*</span> blockDim<span class="op">.</span>x<span class="op">;</span></span>
+<span id="cb230-53"><a href="#cb230-53" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> <span class="op">(</span><span class="dt">size_t</span> i <span class="op">=</span> <span class="op">(</span><span class="dt">size_t</span><span class="op">)</span>blockIdx<span class="op">.</span>x <span class="op">*</span> blockDim<span class="op">.</span>x <span class="op">+</span> threadIdx<span class="op">.</span>x<span class="op">;</span> i <span class="op">&lt;</span> n4<span class="op">;</span> i <span class="op">+=</span> stride<span class="op">)</span> <span class="op">{</span></span>
+<span id="cb230-54"><a href="#cb230-54" aria-hidden="true" tabindex="-1"></a>        float4 f <span class="op">=</span> x<span class="op">[</span>i<span class="op">];</span></span>
+<span id="cb230-55"><a href="#cb230-55" aria-hidden="true" tabindex="-1"></a>        v <span class="op">+=</span> <span class="op">(</span>f<span class="op">.</span>x <span class="op">+</span> f<span class="op">.</span>y<span class="op">)</span> <span class="op">+</span> <span class="op">(</span>f<span class="op">.</span>z <span class="op">+</span> f<span class="op">.</span>w<span class="op">);</span></span>
+<span id="cb230-56"><a href="#cb230-56" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
+<span id="cb230-57"><a href="#cb230-57" aria-hidden="true" tabindex="-1"></a>    v <span class="op">=</span> cta_sum_256<span class="op">(</span>v<span class="op">);</span></span>
+<span id="cb230-58"><a href="#cb230-58" aria-hidden="true" tabindex="-1"></a>    __shared__ <span class="dt">bool</span> is_last<span class="op">;</span></span>
+<span id="cb230-59"><a href="#cb230-59" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> <span class="op">(</span>threadIdx<span class="op">.</span>x <span class="op">==</span> <span class="dv">0</span><span class="op">)</span> <span class="op">{</span></span>
+<span id="cb230-60"><a href="#cb230-60" aria-hidden="true" tabindex="-1"></a>        partial<span class="op">[</span>blockIdx<span class="op">.</span>x<span class="op">]</span> <span class="op">=</span> v<span class="op">;</span></span>
+<span id="cb230-61"><a href="#cb230-61" aria-hidden="true" tabindex="-1"></a>        __threadfence<span class="op">();</span></span>
+<span id="cb230-62"><a href="#cb230-62" aria-hidden="true" tabindex="-1"></a>        <span class="dt">unsigned</span> <span class="dt">int</span> ticket <span class="op">=</span> atomicAdd<span class="op">(</span>done_cnt<span class="op">,</span> <span class="dv">1</span><span class="bu">u</span><span class="op">);</span></span>
+<span id="cb230-63"><a href="#cb230-63" aria-hidden="true" tabindex="-1"></a>        is_last <span class="op">=</span> <span class="op">(</span>ticket <span class="op">==</span> <span class="op">(</span><span class="dt">unsigned</span> <span class="dt">int</span><span class="op">)(</span>gridDim<span class="op">.</span>x <span class="op">-</span> <span class="dv">1</span><span class="op">));</span></span>
+<span id="cb230-64"><a href="#cb230-64" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
+<span id="cb230-65"><a href="#cb230-65" aria-hidden="true" tabindex="-1"></a>    __syncthreads<span class="op">();</span></span>
+<span id="cb230-66"><a href="#cb230-66" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> <span class="op">(</span>is_last<span class="op">)</span> <span class="op">{</span></span>
+<span id="cb230-67"><a href="#cb230-67" aria-hidden="true" tabindex="-1"></a>        <span class="dt">float</span> s <span class="op">=</span> <span class="fl">0.</span><span class="bu">f</span><span class="op">;</span></span>
+<span id="cb230-68"><a href="#cb230-68" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> <span class="op">(</span><span class="dt">int</span> i <span class="op">=</span> threadIdx<span class="op">.</span>x<span class="op">;</span> i <span class="op">&lt;</span> <span class="op">(</span><span class="dt">int</span><span class="op">)</span>gridDim<span class="op">.</span>x<span class="op">;</span> i <span class="op">+=</span> blockDim<span class="op">.</span>x<span class="op">)</span> s <span class="op">+=</span> partial<span class="op">[</span>i<span class="op">];</span></span>
+<span id="cb230-69"><a href="#cb230-69" aria-hidden="true" tabindex="-1"></a>        s <span class="op">=</span> cta_sum_256<span class="op">(</span>s<span class="op">);</span></span>
+<span id="cb230-70"><a href="#cb230-70" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> <span class="op">(</span>threadIdx<span class="op">.</span>x <span class="op">==</span> <span class="dv">0</span><span class="op">)</span> <span class="op">{</span> <span class="op">*</span>out <span class="op">=</span> s<span class="op">;</span> <span class="op">*</span>done_cnt <span class="op">=</span> <span class="dv">0</span><span class="bu">u</span><span class="op">;</span> <span class="op">}</span></span>
+<span id="cb230-71"><a href="#cb230-71" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
+<span id="cb230-72"><a href="#cb230-72" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+</details>
 <div class="tablewrap">
 <table>
 <colgroup>
@@ -2938,8 +3380,17 @@ fixed-order versions repeat exactly.</p>
 </tbody>
 </table>
 </div>
+<p>The test’s input generator also illustrates why an accuracy check
+needs an independent reference. Its loop index <code>i</code> has the
+unsigned type <code>size_t</code>. At <code>i = 0</code>,
+<code>(i % 7) - 3</code> wraps to a large unsigned value before
+multiplication by 0.125. This explains the reference sum near
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>6.63</mn><mo>×</mo><msup><mn>10</mn><mn>25</mn></msup></mrow><annotation encoding="application/x-tex">6.63\times10^{25}</annotation></semantics></math>
+in the log. The timings and repeatability counts describe that input. To
+generate small signed values, use <code>int(i % 7) - 3</code> and repeat
+the measurements.</p>
 <p>The single-pass version adds just 0.0003 ms. See
-<code>labs/pass_c1_evidence/ch11_det_overhead_fair_b300.log</code>. Two
+<code>labs/pass_c1_evidence/ch05_det_overhead_fair_b300.log</code>. Two
 effects can complicate this comparison. A request for determinism can
 change the framework’s choice of algorithm, and profiling can change the
 clock frequency.</p>
@@ -2971,8 +3422,8 @@ times as long</strong>, rising from
 to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4.628</mn><mrow><mspace width="0.333em"></mspace><mtext mathvariant="normal"> ms</mtext></mrow></mrow><annotation encoding="application/x-tex">4.628\text{ ms}</annotation></semantics></math>
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>+</mi><mn>416.9</mn><mi>%</mi></mrow><annotation encoding="application/x-tex">+416.9\%</annotation></semantics></math>).
-See <code>labs/ch11_det_pytorch_b300.py</code> and
-<code>labs/pass_c1_evidence/ch11_det_pytorch_b300.log</code>.</p></li>
+See <code>labs/ch05_det_pytorch_b300.py</code> and
+<code>labs/pass_c1_evidence/ch05_det_pytorch_b300.log</code>.</p></li>
 <li><p><strong>Clock control changes the comparison.</strong> On B300,
 <code>--clock-control base</code> held the SMs at 1.08–1.09 GHz. With
 <code>none</code> they reached 1.90–2.03 GHz. The HBM-bound
@@ -2984,8 +3435,8 @@ SM throughput stayed near 79% (78.46% vs. 79.59%).</p>
 <p>With clocks unlocked for both transposes, swizzling reduced
 <code>short_scoreboard</code> stalls from <strong>24.93% to
 6.53%</strong> and runtime from 113.92 to 65.95 µs. See
-<code>labs/ch11_ncu_clock_and_stalls_b300.cu</code> and
-<code>labs/pass_c1_evidence/ch11_ncu_clock_and_stalls_b300.log</code>.</p></li>
+<code>labs/ch05_ncu_clock_and_stalls_b300.cu</code> and
+<code>labs/pass_c1_evidence/ch05_ncu_clock_and_stalls_b300.log</code>.</p></li>
 </ul>
 </section>
 </section>
@@ -2995,7 +3446,10 @@ SM throughput stayed near 79% (78.46% vs. 79.59%).</p>
 href="#ch11:b300">the B300 measurements</a> when a problem asks for
 observed times. If you need a refresher, revisit <a
 href="#ch11:p01">timing variation</a>, <a href="#ch11:p04">occupancy</a>
-or <a href="#ch11:p05">BF16 tolerances</a>.</p>
+or <a href="#ch11:p05">BF16 tolerances</a>. After working through a
+case, run
+<code>python -m pytest -q exercises/test_practice_ch05.py</code> to
+check the reference calculations on the CPU.</p>
 <div id="ch11:p02" class="practice">
 <div class="practice-title">
 <p><strong>Practice 5 · ★★</strong> Where do 299 gaps come from?</p>
@@ -3092,18 +3546,18 @@ sector-aligned arrays and full warps.</p>
 <div class="code-title">
 <p>get_x_aos.py · CuTe Python AoS kernel (12 B stride per particle)</p>
 </div>
-<div class="sourceCode" id="cb116"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb116-1"><a href="#cb116-1" aria-hidden="true" tabindex="-1"></a><span class="co"># gP has shape (n, 3) row-major float32 (12 B per particle: x, y, z)</span></span>
-<span id="cb116-2"><a href="#cb116-2" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb116-3"><a href="#cb116-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> get_x_aos_kernel(gP: cute.Tensor, gOut: cute.Tensor, n: cutlass.Int32):</span>
-<span id="cb116-4"><a href="#cb116-4" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb116-5"><a href="#cb116-5" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb116-6"><a href="#cb116-6" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
-<span id="cb116-7"><a href="#cb116-7" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
-<span id="cb116-8"><a href="#cb116-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
-<span id="cb116-9"><a href="#cb116-9" aria-hidden="true" tabindex="-1"></a>        gOut[i] <span class="op">=</span> gP[i, <span class="dv">0</span>]                    <span class="co"># reads column 0 (x) at 12 B stride; writes contiguous out</span></span>
-<span id="cb116-10"><a href="#cb116-10" aria-hidden="true" tabindex="-1"></a><span class="co"># ncu: SM 14 %, DRAM 83 %, duration 380 us</span></span>
-<span id="cb116-11"><a href="#cb116-11" aria-hidden="true" tabindex="-1"></a><span class="co">#      stall: long_scoreboard 61, lg_throttle 18, wait 12, not_selected 9</span></span></code></pre></div>
+<div class="sourceCode" id="cb231"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb231-1"><a href="#cb231-1" aria-hidden="true" tabindex="-1"></a><span class="co"># gP has shape (n, 3) row-major float32 (12 B per particle: x, y, z)</span></span>
+<span id="cb231-2"><a href="#cb231-2" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb231-3"><a href="#cb231-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> get_x_aos_kernel(gP: cute.Tensor, gOut: cute.Tensor, n: cutlass.Int32):</span>
+<span id="cb231-4"><a href="#cb231-4" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb231-5"><a href="#cb231-5" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb231-6"><a href="#cb231-6" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
+<span id="cb231-7"><a href="#cb231-7" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
+<span id="cb231-8"><a href="#cb231-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
+<span id="cb231-9"><a href="#cb231-9" aria-hidden="true" tabindex="-1"></a>        gOut[i] <span class="op">=</span> gP[i, <span class="dv">0</span>]                    <span class="co"># reads column 0 (x) at 12 B stride; writes contiguous out</span></span>
+<span id="cb231-10"><a href="#cb231-10" aria-hidden="true" tabindex="-1"></a><span class="co"># ncu: SM 14 %, DRAM 83 %, duration 380 us</span></span>
+<span id="cb231-11"><a href="#cb231-11" aria-hidden="true" tabindex="-1"></a><span class="co">#      stall: long_scoreboard 61, lg_throttle 18, wait 12, not_selected 9</span></span></code></pre></div>
 </div>
 <p><strong>(a)</strong> Use <a href="#ch11:triage">the diagnostic
 steps</a> to choose a missing counter to investigate.</p>
@@ -3145,18 +3599,18 @@ coordinates. Taking a strided view of the first column of
 <div class="code-block">
 <div class="code-title">
 <p>get_x_soa.py · CuTe Python SoA kernel (4 B stride, verified on B300
-in labs/ch11_cute_python_b300.py)</p>
+in labs/ch05_cute_python_b300.py)</p>
 </div>
-<div class="sourceCode" id="cb117"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb117-1"><a href="#cb117-1" aria-hidden="true" tabindex="-1"></a><span class="co"># one contiguous 1D array per field: gPx[i] sits 4 B after gPx[i-1], so a warp reads 128 B in 4 sectors</span></span>
-<span id="cb117-2"><a href="#cb117-2" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb117-3"><a href="#cb117-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> get_x_soa_kernel(gPx: cute.Tensor, gOut: cute.Tensor, n: cutlass.Int32):</span>
-<span id="cb117-4"><a href="#cb117-4" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb117-5"><a href="#cb117-5" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb117-6"><a href="#cb117-6" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
-<span id="cb117-7"><a href="#cb117-7" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
-<span id="cb117-8"><a href="#cb117-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
-<span id="cb117-9"><a href="#cb117-9" aria-hidden="true" tabindex="-1"></a>        gOut[i] <span class="op">=</span> gPx[i]</span></code></pre></div>
+<div class="sourceCode" id="cb232"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb232-1"><a href="#cb232-1" aria-hidden="true" tabindex="-1"></a><span class="co"># one contiguous 1D array per field: gPx[i] sits 4 B after gPx[i-1], so a warp reads 128 B in 4 sectors</span></span>
+<span id="cb232-2"><a href="#cb232-2" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb232-3"><a href="#cb232-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> get_x_soa_kernel(gPx: cute.Tensor, gOut: cute.Tensor, n: cutlass.Int32):</span>
+<span id="cb232-4"><a href="#cb232-4" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb232-5"><a href="#cb232-5" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb232-6"><a href="#cb232-6" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
+<span id="cb232-7"><a href="#cb232-7" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
+<span id="cb232-8"><a href="#cb232-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
+<span id="cb232-9"><a href="#cb232-9" aria-hidden="true" tabindex="-1"></a>        gOut[i] <span class="op">=</span> gPx[i]</span></code></pre></div>
 </div>
 <p>If the simulation must keep the original records, loading them into
 shared memory still brings in <code>y</code> and <code>z</code>. Look
@@ -3205,10 +3659,10 @@ columns. This gives 512 MiB of useful traffic per pass.</p>
 </tbody>
 </table>
 </div>
-<p>After flushing L2, CuTe Python took 185.1 µs (2,900 GB/s). The C++
-SoA rate was 43.5% of 6,720.7 GB/s. See
-<code>labs/ch11_cute_python_b300.log</code> and
-<code>labs/ch11_aos_soa_b300.cu</code>.</p>
+<p>With the optional L2 sweep, CuTe Python took 185.1 µs (2,900 GB/s).
+The C++ SoA rate was 43.5% of 6,720.7 GB/s. See
+<code>labs/ch05_cute_python_b300.log</code> and
+<code>labs/ch05_aos_soa_b300.cu</code>.</p>
 <p>In CuTe Python, counting every requested sector gives about 4,790
 GB/s for AoS, twice its useful rate of 2,395 GB/s. SoA uses every byte
 it requests, making both rates 2,826 GB/s. The time ratio is therefore
@@ -3229,13 +3683,13 @@ at step 200. Here is the relevant excerpt.</p>
 <div class="code-title">
 <p>train.py excerpt (GPU script)</p>
 </div>
-<div class="sourceCode" id="cb118"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb118-1"><a href="#cb118-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> torch</span>
-<span id="cb118-2"><a href="#cb118-2" aria-hidden="true" tabindex="-1"></a>torch.backends.cudnn.benchmark <span class="op">=</span> <span class="va">True</span></span>
-<span id="cb118-3"><a href="#cb118-3" aria-hidden="true" tabindex="-1"></a>model <span class="op">=</span> Net().cuda()</span>
-<span id="cb118-4"><a href="#cb118-4" aria-hidden="true" tabindex="-1"></a>y <span class="op">=</span> model(x) <span class="op">@</span> w</span>
-<span id="cb118-5"><a href="#cb118-5" aria-hidden="true" tabindex="-1"></a>loss <span class="op">=</span> crit(y, t)</span>
-<span id="cb118-6"><a href="#cb118-6" aria-hidden="true" tabindex="-1"></a>out.index_add_(<span class="dv">0</span>, idx, vals)</span></code></pre></div>
+<div class="sourceCode" id="cb233"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb233-1"><a href="#cb233-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> torch</span>
+<span id="cb233-2"><a href="#cb233-2" aria-hidden="true" tabindex="-1"></a>torch.backends.cudnn.benchmark <span class="op">=</span> <span class="va">True</span></span>
+<span id="cb233-3"><a href="#cb233-3" aria-hidden="true" tabindex="-1"></a>model <span class="op">=</span> Net().cuda()</span>
+<span id="cb233-4"><a href="#cb233-4" aria-hidden="true" tabindex="-1"></a>y <span class="op">=</span> model(x) <span class="op">@</span> w</span>
+<span id="cb233-5"><a href="#cb233-5" aria-hidden="true" tabindex="-1"></a>loss <span class="op">=</span> crit(y, t)</span>
+<span id="cb233-6"><a href="#cb233-6" aria-hidden="true" tabindex="-1"></a>out.index_add_(<span class="dv">0</span>, idx, vals)</span></code></pre></div>
 </div>
 <p><strong>(a)</strong> Identify five reproducibility risks. Which line
 cannot change the loss already computed in this excerpt?</p>
@@ -3355,28 +3809,45 @@ is a tie. It rounds <strong>up</strong> to
 The last pair happened to cancel the first pair’s error. Repeating the
 tree fixes the grouping even on inputs where the errors don’t
 cancel.</p>
-<p><strong>(e)</strong> Set the workspace policy before creating the
-CUDA context. Use the earlier <code>bit_equal</code> helper for the
-final comparison.</p>
+<p><strong>(e)</strong> Set <code>CUBLAS_WORKSPACE_CONFIG=:4096:8</code>
+before creating the CUDA context. Seed PyTorch before constructing
+<code>Net</code>, disable cuDNN benchmarking and set
+<code>torch.backends.cudnn.deterministic = True</code>. With
+<code>torch.use_deterministic_algorithms(True)</code>, PyTorch selects a
+deterministic implementation for operations it covers or raises an error
+if none is available. Use the earlier <code>bit_equal</code> helper for
+the final comparison. For a training step, save the checkpoint and the
+random generator states before <code>y1 = run()</code> and restore them
+before <code>y2 = run()</code>. For stateless inference, the final check
+reduces to</p>
+<div class="sourceCode" id="cb234"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb234-1"><a href="#cb234-1" aria-hidden="true" tabindex="-1"></a>y1 <span class="op">=</span> run()</span>
+<span id="cb234-2"><a href="#cb234-2" aria-hidden="true" tabindex="-1"></a>y2 <span class="op">=</span> run()</span>
+<span id="cb234-3"><a href="#cb234-3" aria-hidden="true" tabindex="-1"></a><span class="cf">assert</span> bit_equal(y1, y2)</span></code></pre></div>
+<p>The assertion checks the two stored outputs. If the implementation
+reuses its output buffer, clone the first result before the second call
+so that the comparison still has both values.</p>
+<details class="implementation"><summary><span>Training configuration and repeatability check</span><span class="line-count">13 lines</span></summary><div class="code-actions"></div>
 <div class="code-block">
 <div class="code-title">
 <p>train_fixed.py (GPU script)</p>
 </div>
-<div class="sourceCode" id="cb119"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb119-1"><a href="#cb119-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> os, torch</span>
-<span id="cb119-2"><a href="#cb119-2" aria-hidden="true" tabindex="-1"></a>os.environ[<span class="st">&quot;CUBLAS_WORKSPACE_CONFIG&quot;</span>] <span class="op">=</span> <span class="st">&quot;:4096:8&quot;</span>       <span class="co"># set before the CUDA context is created</span></span>
-<span id="cb119-3"><a href="#cb119-3" aria-hidden="true" tabindex="-1"></a>torch.manual_seed(<span class="dv">0</span>)                                    <span class="co"># the python and numpy seeds must be set separately</span></span>
-<span id="cb119-4"><a href="#cb119-4" aria-hidden="true" tabindex="-1"></a>torch.use_deterministic_algorithms(<span class="va">True</span>)                <span class="co"># operations without a deterministic version raise an error</span></span>
-<span id="cb119-5"><a href="#cb119-5" aria-hidden="true" tabindex="-1"></a>torch.backends.cudnn.deterministic <span class="op">=</span> <span class="va">True</span></span>
-<span id="cb119-6"><a href="#cb119-6" aria-hidden="true" tabindex="-1"></a>torch.backends.cudnn.benchmark <span class="op">=</span> <span class="va">False</span></span>
-<span id="cb119-7"><a href="#cb119-7" aria-hidden="true" tabindex="-1"></a>...</span>
-<span id="cb119-8"><a href="#cb119-8" aria-hidden="true" tabindex="-1"></a><span class="co"># index_add_ keeps its deterministic version if one exists. If it raises an error, replace it with a fixed-order reduction over sorted indices.</span></span>
-<span id="cb119-9"><a href="#cb119-9" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb119-10"><a href="#cb119-10" aria-hidden="true" tabindex="-1"></a><span class="co"># If run() includes an optimizer step or dropout, the two calls start from different states.</span></span>
-<span id="cb119-11"><a href="#cb119-11" aria-hidden="true" tabindex="-1"></a><span class="co"># Before the two runs, restore the same checkpoint and RNG state, or limit run() to model.eval() + torch.no_grad() inference.</span></span>
-<span id="cb119-12"><a href="#cb119-12" aria-hidden="true" tabindex="-1"></a>y1 <span class="op">=</span> run()<span class="op">;</span> y2 <span class="op">=</span> run()</span>
-<span id="cb119-13"><a href="#cb119-13" aria-hidden="true" tabindex="-1"></a><span class="cf">assert</span> bit_equal(y1, y2)                                <span class="co"># not torch.equal or allclose: it checks shape, dtype and bytes</span></span></code></pre></div>
+<div class="sourceCode" id="cb235"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb235-1"><a href="#cb235-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> os, torch</span>
+<span id="cb235-2"><a href="#cb235-2" aria-hidden="true" tabindex="-1"></a>os.environ[<span class="st">&quot;CUBLAS_WORKSPACE_CONFIG&quot;</span>] <span class="op">=</span> <span class="st">&quot;:4096:8&quot;</span>       <span class="co"># set before the CUDA context is created</span></span>
+<span id="cb235-3"><a href="#cb235-3" aria-hidden="true" tabindex="-1"></a>torch.manual_seed(<span class="dv">0</span>)                                    <span class="co"># the python and numpy seeds must be set separately</span></span>
+<span id="cb235-4"><a href="#cb235-4" aria-hidden="true" tabindex="-1"></a>torch.use_deterministic_algorithms(<span class="va">True</span>)                <span class="co"># operations without a deterministic version raise an error</span></span>
+<span id="cb235-5"><a href="#cb235-5" aria-hidden="true" tabindex="-1"></a>torch.backends.cudnn.deterministic <span class="op">=</span> <span class="va">True</span></span>
+<span id="cb235-6"><a href="#cb235-6" aria-hidden="true" tabindex="-1"></a>torch.backends.cudnn.benchmark <span class="op">=</span> <span class="va">False</span></span>
+<span id="cb235-7"><a href="#cb235-7" aria-hidden="true" tabindex="-1"></a>...</span>
+<span id="cb235-8"><a href="#cb235-8" aria-hidden="true" tabindex="-1"></a><span class="co"># index_add_ keeps its deterministic version if one exists. If it raises an error, replace it with a fixed-order reduction over sorted indices.</span></span>
+<span id="cb235-9"><a href="#cb235-9" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb235-10"><a href="#cb235-10" aria-hidden="true" tabindex="-1"></a><span class="co"># If run() includes an optimizer step or dropout, the two calls start from different states.</span></span>
+<span id="cb235-11"><a href="#cb235-11" aria-hidden="true" tabindex="-1"></a><span class="co"># Before the two runs, restore the same checkpoint and RNG state, or limit run() to model.eval() + torch.no_grad() inference.</span></span>
+<span id="cb235-12"><a href="#cb235-12" aria-hidden="true" tabindex="-1"></a>y1 <span class="op">=</span> run()<span class="op">;</span> y2 <span class="op">=</span> run()</span>
+<span id="cb235-13"><a href="#cb235-13" aria-hidden="true" tabindex="-1"></a><span class="cf">assert</span> bit_equal(y1, y2)                                <span class="co"># not torch.equal or allclose: it checks shape, dtype and bytes</span></span></code></pre></div>
 </div>
+</details>
 <p>A seed initializes a sequence once. For two training calls, restore
 weights, optimizer state and RNG state before the second call. Otherwise
 even a repeatable algorithm can give different outputs. A match under
@@ -3479,21 +3950,21 @@ reused.</p>
 <div class="code-block">
 <div class="code-title">
 <p>scale_fixed.py · CuTe Python (verified on B300 in
-labs/ch11_cute_python_b300.py)</p>
+labs/ch05_cute_python_b300.py)</p>
 </div>
-<div class="sourceCode" id="cb121"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb121-1"><a href="#cb121-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb121-2"><a href="#cb121-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> scale_kernel(gX: cute.Tensor, n: cutlass.Int32):</span>
-<span id="cb121-3"><a href="#cb121-3" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb121-4"><a href="#cb121-4" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb121-5"><a href="#cb121-5" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
-<span id="cb121-6"><a href="#cb121-6" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
-<span id="cb121-7"><a href="#cb121-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
-<span id="cb121-8"><a href="#cb121-8" aria-hidden="true" tabindex="-1"></a>        gX[i] <span class="op">=</span> gX[i] <span class="op">*</span> cutlass.Float32(<span class="fl">2.0</span>)       <span class="co"># blocks the 24 threads that memcheck caught</span></span>
-<span id="cb121-9"><a href="#cb121-9" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb121-10"><a href="#cb121-10" aria-hidden="true" tabindex="-1"></a><span class="co"># host: clear the accumulation buffer before each call (do not delete this to make a benchmark faster)</span></span>
-<span id="cb121-11"><a href="#cb121-11" aria-hidden="true" tabindex="-1"></a>acc.zero_()</span>
-<span id="cb121-12"><a href="#cb121-12" aria-hidden="true" tabindex="-1"></a>accumulate_fn(from_dlpack(acc), from_dlpack(x), cutlass.Int32(rows), cutlass.Int32(cols))</span></code></pre></div>
+<div class="sourceCode" id="cb237"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb237-1"><a href="#cb237-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb237-2"><a href="#cb237-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> scale_kernel(gX: cute.Tensor, n: cutlass.Int32):</span>
+<span id="cb237-3"><a href="#cb237-3" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb237-4"><a href="#cb237-4" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb237-5"><a href="#cb237-5" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
+<span id="cb237-6"><a href="#cb237-6" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
+<span id="cb237-7"><a href="#cb237-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
+<span id="cb237-8"><a href="#cb237-8" aria-hidden="true" tabindex="-1"></a>        gX[i] <span class="op">=</span> gX[i] <span class="op">*</span> cutlass.Float32(<span class="fl">2.0</span>)       <span class="co"># blocks the 24 threads that memcheck caught</span></span>
+<span id="cb237-9"><a href="#cb237-9" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb237-10"><a href="#cb237-10" aria-hidden="true" tabindex="-1"></a><span class="co"># host: clear the accumulation buffer before each call (do not delete this to make a benchmark faster)</span></span>
+<span id="cb237-11"><a href="#cb237-11" aria-hidden="true" tabindex="-1"></a>acc.zero_()</span>
+<span id="cb237-12"><a href="#cb237-12" aria-hidden="true" tabindex="-1"></a>accumulate_fn(from_dlpack(acc), from_dlpack(x), cutlass.Int32(rows), cutlass.Int32(cols))</span></code></pre></div>
 </div>
 <p><code>initcheck</code> can flag a read of memory that has never been
 initialized. A previous result or a deliberately stored NaN counts as

@@ -39,15 +39,21 @@ more.</li>
 <div class="callout-title">
 <p><strong>Peak and measured rates</strong></p>
 </div>
-<p>Computing <code>c[77]</code> takes two FP32 reads and one FP32 write,
-four bytes each. If all 12 B reach the GPU’s main memory, its bandwidth
-sets a lower bound on the time. Our B300 sustained <a
-href="#ch01:b300-measured">6,720.7 GB/s</a> in a vector add. Its
-datasheet gives 8 TB/s. The measured rate helps estimate the time for a
-similar transfer on this machine. The vendor peak gives an optimistic
-lower bound on that time.</p>
+<p>The inputs and output are FP32, so each floating-point number
+occupies 32 bits, or four bytes. Computing <code>c[77]</code> takes two
+FP32 reads and one FP32 write. If all 12 B reach the GPU’s main memory,
+its bandwidth sets a lower bound on the time. Our B300 sustained <a
+href="#ch01:b300-measured">6,720.7 GB/s</a> in a BF16 vector add with
+the same total byte count. Each BF16 value takes two bytes, so that test
+used twice as many elements. The B300 datasheet gives 8 TB/s. The
+measured rate helps estimate the time for a similar transfer on this
+machine. The vendor peak gives an optimistic lower bound on that
+time.</p>
 <p>For matrix multiplication, check whether the peak assumes 2:4
-sparsity. In the tables we use, that figure is twice the dense rate.</p>
+sparsity. With this pattern, at least two entries in each designated
+group of four in one operand are zero. The hardware can skip their
+multiplications. In the tables we use, that figure is twice the dense
+rate.</p>
 <p>The CUDA Programming Guide and tuning guides give the resource limits
 for each architecture. Check your own GPU with
 <code>torch.cuda.get_device_properties</code> or, for fields PyTorch
@@ -90,6 +96,10 @@ must contribute.</p>
 </div>
 <section id="ch01:why-gpu" class="level2">
 <h2>1. How an SM keeps working during a load</h2>
+<p>A <strong>kernel</strong> is a function the CPU asks the GPU to run
+in many threads. A thread executes the function once with its own index
+and local variables. For vector addition, the loop index in a serial
+program becomes the index of the thread responsible for that result.</p>
 <p>Thread 77 computes <code>c[77]</code>. If <code>b[77]</code> is ready
 but <code>a[77]</code> takes another 600 cycles to arrive, a one-cycle
 add accounts for just
@@ -130,6 +140,54 @@ data (a <em>tile</em>) on chip can reduce traffic as well.</p>
 cooperative thread arrays (CTAs). Each block runs on one SM. With 256
 threads per block, block 0 adds elements 0 through 255, block 1 adds
 elements 256 through 511, and so on.</p>
+<p>In CuTe Python, a function marked <code>@cute.kernel</code> describes
+the work of one GPU thread. Each thread can ask for its position in the
+block, the position of the block in the grid and the dimensions of the
+block. The vector addition kernel in the <a
+href="ch04.html#ch03:labs-drills">Chapter 4 lab</a> uses only the first
+coordinate of each triple. The two underscores discard the other
+two.</p>
+<div class="sourceCode" id="cb1"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a>tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a>bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a>bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a>i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
+<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
+<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a>    gC[i] <span class="op">=</span> gA[i] <span class="op">+</span> gB[i]</span></code></pre></div>
+<p>Every block has a thread 77. In block 0 that thread gets
+<code>i = 0 * 256 + 77 = 77</code>. In block 1 it gets
+<code>i = 1 * 256 + 77 = 333</code>. Adding the block’s starting offset
+gives a distinct <a href="ch03.html#ch02:indexing">global index</a> for each
+thread. The test <code>i &lt; n</code> protects all three arrays when
+the last block has more threads than there are elements left to add.</p>
+<p>The launcher sets <code>threads = 256</code>. If we halved that
+number, thread 77 in block 1 would add element 205. <a
+href="ch04.html#ch03:pipeline">Chapter 4</a> uses the same kernel to see how the
+compiler translates this index calculation.</p>
+<details class="implementation" data-lines="37-57"><summary><span>CuTe vector addition kernel and launcher</span><span class="line-count">21 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch04_vec_add_cute_b300.py.txt" download="ch04_vec_add_cute_b300.py">Download ch04_vec_add_cute_b300.py</a></div>
+<div class="sourceCode" id="cb2"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> vec_add_kernel(</span>
+<span id="cb2-3"><a href="#cb2-3" aria-hidden="true" tabindex="-1"></a>    gA: cute.Tensor, gB: cute.Tensor, gC: cute.Tensor, n: cutlass.Int32</span>
+<span id="cb2-4"><a href="#cb2-4" aria-hidden="true" tabindex="-1"></a>):</span>
+<span id="cb2-5"><a href="#cb2-5" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb2-6"><a href="#cb2-6" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb2-7"><a href="#cb2-7" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
+<span id="cb2-8"><a href="#cb2-8" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
+<span id="cb2-9"><a href="#cb2-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
+<span id="cb2-10"><a href="#cb2-10" aria-hidden="true" tabindex="-1"></a>        gC[i] <span class="op">=</span> gA[i] <span class="op">+</span> gB[i]</span>
+<span id="cb2-11"><a href="#cb2-11" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb2-12"><a href="#cb2-12" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb2-13"><a href="#cb2-13" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
+<span id="cb2-14"><a href="#cb2-14" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> launch_vec_add(</span>
+<span id="cb2-15"><a href="#cb2-15" aria-hidden="true" tabindex="-1"></a>    mA: cute.Tensor, mB: cute.Tensor, mC: cute.Tensor, n: cutlass.Int32</span>
+<span id="cb2-16"><a href="#cb2-16" aria-hidden="true" tabindex="-1"></a>):</span>
+<span id="cb2-17"><a href="#cb2-17" aria-hidden="true" tabindex="-1"></a>    threads <span class="op">=</span> <span class="dv">256</span></span>
+<span id="cb2-18"><a href="#cb2-18" aria-hidden="true" tabindex="-1"></a>    blocks <span class="op">=</span> (n <span class="op">+</span> threads <span class="op">-</span> <span class="dv">1</span>) <span class="op">//</span> threads</span>
+<span id="cb2-19"><a href="#cb2-19" aria-hidden="true" tabindex="-1"></a>    vec_add_kernel(mA, mB, mC, n).launch(</span>
+<span id="cb2-20"><a href="#cb2-20" aria-hidden="true" tabindex="-1"></a>        grid<span class="op">=</span>(blocks, <span class="dv">1</span>, <span class="dv">1</span>), block<span class="op">=</span>(threads, <span class="dv">1</span>, <span class="dv">1</span>)</span>
+<span id="cb2-21"><a href="#cb2-21" aria-hidden="true" tabindex="-1"></a>    )</span></code></pre></div>
+</details>
 <p>A 256-thread block contains eight warps. A thread’s position in its
 warp is its <strong>lane</strong>, numbered from 0 to 31. Warp 2 starts
 at index 64, so thread 77 is lane
@@ -229,12 +287,12 @@ free-threaded 3.14t. Choose the package for your CUDA Toolkit.</p>
 <div class="code-title">
 <p>Install · CuTe DSL Quick Start</p>
 </div>
-<div class="sourceCode" id="cb1"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="co"># CUDA Toolkit 12.9</span></span>
-<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="ex">pip</span> install nvidia-cutlass-dsl</span>
-<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a><span class="co"># CUDA Toolkit 13.x</span></span>
-<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a><span class="ex">pip</span> install <span class="st">&quot;nvidia-cutlass-dsl[cu13]&quot;</span></span></code></pre></div>
+<div class="sourceCode" id="cb3"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="co"># CUDA Toolkit 12.9</span></span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a><span class="ex">pip</span> install nvidia-cutlass-dsl</span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a><span class="co"># CUDA Toolkit 13.x</span></span>
+<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a><span class="ex">pip</span> install <span class="st">&quot;nvidia-cutlass-dsl[cu13]&quot;</span></span></code></pre></div>
 </div>
 <p>The CUDA 12.9 setup uses driver 575.51.03 or later. For the B300 runs
 we used CUDA 13 and installed the packages in this order.</p>
@@ -243,10 +301,10 @@ we used CUDA 13 and installed the packages in this order.</p>
 <p>B300 measured · install order used for the kernels in this chapter
 (archive, environment section)</p>
 </div>
-<div class="sourceCode" id="cb2"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="ex">venv/bin/pip</span> install torch <span class="at">--index-url</span> https://download.pytorch.org/whl/cu130</span>
-<span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a><span class="ex">venv/bin/pip</span> install nvidia-cutlass-dsl nvidia-cutlass-dsl-libs-cu13==4.9.0 numpy nvidia-cuda-nvdisasm</span>
-<span id="cb2-3"><a href="#cb2-3" aria-hidden="true" tabindex="-1"></a><span class="fu">git</span> clone https://github.com/NVIDIA/cutlass.git <span class="kw">&amp;&amp;</span> <span class="fu">git</span> <span class="at">-C</span> cutlass checkout fec108a57c92430cf2802ca970302ba12fe01e5d</span></code></pre></div>
+<div class="sourceCode" id="cb4"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="ex">venv/bin/pip</span> install torch <span class="at">--index-url</span> https://download.pytorch.org/whl/cu130</span>
+<span id="cb4-2"><a href="#cb4-2" aria-hidden="true" tabindex="-1"></a><span class="ex">venv/bin/pip</span> install nvidia-cutlass-dsl nvidia-cutlass-dsl-libs-cu13==4.9.0 numpy nvidia-cuda-nvdisasm</span>
+<span id="cb4-3"><a href="#cb4-3" aria-hidden="true" tabindex="-1"></a><span class="fu">git</span> clone https://github.com/NVIDIA/cutlass.git <span class="kw">&amp;&amp;</span> <span class="fu">git</span> <span class="at">-C</span> cutlass checkout fec108a57c92430cf2802ca970302ba12fe01e5d</span></code></pre></div>
 </div>
 <p>The pinned library targets CUDA 13. The CUTLASS commit keeps
 <code>examples/python/CuTeDSL/</code> in sync with those wheels. For
@@ -313,72 +371,101 @@ equally long paths and at least one lane on each, the warp issues
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>P</mi><annotation encoding="application/x-tex">P</annotation></semantics></math>
 times the instructions of one path and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>η</mi><mo>=</mo><mn>1</mn><mi>/</mi><mi>P</mi></mrow><annotation encoding="application/x-tex">\eta=1/P</annotation></semantics></math>.</p>
-<p>The two kernels below do the same total number of exponentials and
-square roots when every 256-thread block is full, but <strong>they
-assign them to different elements</strong>. The first tests the parity
-of <code>i</code> and the second tests the parity of
-<code>warp = i // 32</code>. Index 77 is odd and warp 2 is even, so
-<code>divergence_bad</code> computes a square root and
-<code>divergence_good</code> an exponential. The same difference occurs
-at index 1. One way to preserve the original result is to group inputs
-by operation and scatter the results back. Both moves cost time.</p>
-<p>In the host code, <code>from_dlpack</code> gives CuTe a view of the
-storage PyTorch already allocated. <code>cute.compile</code> compiles
-the launcher marked <code>@cute.jit</code>, and <code>fn</code> runs it.
-The listing launches only <code>divergence_bad</code>.</p>
-<p>Inside <code>@cute.kernel</code>, the block number and size give the
-first index in the block, <code>bidx * bdim</code>. The thread number
-<code>tidx</code> gives the offset within it, so the <a
-href="ch03.html#ch02:indexing">global index</a> is
-<code>i = bidx * bdim + tidx</code>. For 257 elements the launcher
-rounds up to two 256-thread blocks. Which threads in the second block
-pass <code>if i &lt; n</code>?</p>
+<p>The first divergence kernel computes <code>i</code> just as in vector
+addition. Inside the bounds check it chooses an operation according to
+whether the remainder <code>i % 2</code> is zero.</p>
+<div class="sourceCode" id="cb5"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
+<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a>    val <span class="op">=</span> x[i]</span>
+<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">%</span> <span class="dv">2</span> <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a>        y[i] <span class="op">=</span> cute.math.exp(val)</span>
+<span id="cb5-5"><a href="#cb5-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">else</span>:</span>
+<span id="cb5-6"><a href="#cb5-6" aria-hidden="true" tabindex="-1"></a>        y[i] <span class="op">=</span> cute.math.sqrt(val)</span></code></pre></div>
+<p>The second kernel changes how it chooses an operation. Inside the
+bounds check, it uses the warp number.</p>
+<div class="sourceCode" id="cb6"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a>warp <span class="op">=</span> i <span class="op">//</span> <span class="dv">32</span></span>
+<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> warp <span class="op">%</span> <span class="dv">2</span> <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a>    y[i] <span class="op">=</span> cute.math.exp(val)</span>
+<span id="cb6-4"><a href="#cb6-4" aria-hidden="true" tabindex="-1"></a><span class="cf">else</span>:</span>
+<span id="cb6-5"><a href="#cb6-5" aria-hidden="true" tabindex="-1"></a>    y[i] <span class="op">=</span> cute.math.sqrt(val)</span></code></pre></div>
+<p>Index 77 is odd, but integer division by 32 gives warp 2, which is
+even. The first kernel (<code>divergence_bad</code> in the listing
+below) computes a square root and the second
+(<code>divergence_good</code>) an exponential. The same difference
+occurs at index 1. When every 256-thread block is full, both kernels do
+the same total number of exponentials and square roots, but <strong>they
+assign them to different elements</strong>. One way to preserve the
+original result is to group inputs by operation and scatter the results
+back. Both moves cost time.</p>
+<p>The CPU side of the program is the <em>host</em>. The launcher marked
+<code>@cute.jit</code> sets the number of blocks and the threads per
+block. These lines from the lab launch the first kernel over a
+one-dimensional grid. The two trailing ones in each tuple give the sizes
+along the unused axes.</p>
+<div class="sourceCode" id="cb7"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a>threads <span class="op">=</span> <span class="dv">256</span></span>
+<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a>blocks <span class="op">=</span> (n <span class="op">+</span> threads <span class="op">-</span> <span class="dv">1</span>) <span class="op">//</span> threads</span>
+<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a>divergence_bad_kernel(x, y, n).launch(grid<span class="op">=</span>(blocks, <span class="dv">1</span>, <span class="dv">1</span>), block<span class="op">=</span>(threads, <span class="dv">1</span>, <span class="dv">1</span>))</span></code></pre></div>
+<p>For 256 elements, <code>511 // 256</code> gives one block. For 257,
+<code>512 // 256</code> gives two. Adding <code>threads - 1</code>
+before integer division rounds up exactly when an incomplete block
+remains. Which threads in the second block pass
+<code>if i &lt; n</code>?</p>
+<p>In the listing below, <code>from_dlpack</code> gives CuTe a view of
+the storage PyTorch already allocated. The call to
+<code>cute.compile</code> compiles the launcher and its kernel. Calling
+the resulting <code>fn</code> runs the kernel and writes into the
+original PyTorch tensor <code>y</code>. The listing shortens the lab’s
+function names and launches only <code>divergence_bad</code>.</p>
+<details class="implementation"><summary><span>Two branch conditions and the host call for the first kernel</span><span class="line-count">37 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch01_cute_basics_b300.py.txt" download="ch01_cute_basics_b300.py">Download ch01_cute_basics_b300.py</a></div>
 <div class="code-block">
 <div class="code-title">
-<p>divergence_cute.py · CuTe Python for B300
-(labs/ch01_cute_basics_b300.py)</p>
+<p>divergence_cute.py · CuTe Python for B300</p>
 </div>
-<div class="sourceCode" id="cb3"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> torch, cutlass, cutlass.cute <span class="im">as</span> cute</span>
-<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> cutlass.cute.runtime <span class="im">import</span> from_dlpack</span>
-<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a><span class="co"># (A) Bad: odd and even lanes split -&gt; two paths run one after another in a warp (50% efficiency)</span></span>
-<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> divergence_bad(x: cute.Tensor, y: cute.Tensor, n: cutlass.Int32):</span>
-<span id="cb3-7"><a href="#cb3-7" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb3-8"><a href="#cb3-8" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb3-9"><a href="#cb3-9" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
-<span id="cb3-10"><a href="#cb3-10" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
-<span id="cb3-11"><a href="#cb3-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
-<span id="cb3-12"><a href="#cb3-12" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> i <span class="op">%</span> <span class="dv">2</span> <span class="op">==</span> <span class="dv">0</span>: y[i] <span class="op">=</span> cute.math.exp(x[i])   <span class="co"># even lanes active, odd lanes masked</span></span>
-<span id="cb3-13"><a href="#cb3-13" aria-hidden="true" tabindex="-1"></a>        <span class="cf">else</span>:          y[i] <span class="op">=</span> cute.math.sqrt(x[i])  <span class="co"># odd lanes active, even lanes masked</span></span>
-<span id="cb3-14"><a href="#cb3-14" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb3-15"><a href="#cb3-15" aria-hidden="true" tabindex="-1"></a><span class="co"># (B) Good: the condition is uniform per warp -&gt; each warp runs one path (no divergence penalty)</span></span>
-<span id="cb3-16"><a href="#cb3-16" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb3-17"><a href="#cb3-17" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> divergence_good(x: cute.Tensor, y: cute.Tensor, n: cutlass.Int32):</span>
-<span id="cb3-18"><a href="#cb3-18" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb3-19"><a href="#cb3-19" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb3-20"><a href="#cb3-20" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
-<span id="cb3-21"><a href="#cb3-21" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
-<span id="cb3-22"><a href="#cb3-22" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
-<span id="cb3-23"><a href="#cb3-23" aria-hidden="true" tabindex="-1"></a>        warp <span class="op">=</span> i <span class="op">//</span> <span class="dv">32</span>                              <span class="co"># all 32 threads of one warp share this value</span></span>
-<span id="cb3-24"><a href="#cb3-24" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> warp <span class="op">%</span> <span class="dv">2</span> <span class="op">==</span> <span class="dv">0</span>: y[i] <span class="op">=</span> cute.math.exp(x[i])</span>
-<span id="cb3-25"><a href="#cb3-25" aria-hidden="true" tabindex="-1"></a>        <span class="cf">else</span>:             y[i] <span class="op">=</span> cute.math.sqrt(x[i])</span>
-<span id="cb3-26"><a href="#cb3-26" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb3-27"><a href="#cb3-27" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
-<span id="cb3-28"><a href="#cb3-28" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> launch_bad(x: cute.Tensor, y: cute.Tensor, n: cutlass.Int32):</span>
-<span id="cb3-29"><a href="#cb3-29" aria-hidden="true" tabindex="-1"></a>    threads <span class="op">=</span> <span class="dv">256</span></span>
-<span id="cb3-30"><a href="#cb3-30" aria-hidden="true" tabindex="-1"></a>    divergence_bad(x, y, n).launch(grid<span class="op">=</span>((n <span class="op">+</span> threads <span class="op">-</span> <span class="dv">1</span>) <span class="op">//</span> threads, <span class="dv">1</span>, <span class="dv">1</span>), block<span class="op">=</span>(threads, <span class="dv">1</span>, <span class="dv">1</span>))</span>
-<span id="cb3-31"><a href="#cb3-31" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb3-32"><a href="#cb3-32" aria-hidden="true" tabindex="-1"></a><span class="co"># Host call: wrap PyTorch tensors with from_dlpack, compile once, then invoke</span></span>
-<span id="cb3-33"><a href="#cb3-33" aria-hidden="true" tabindex="-1"></a>x <span class="op">=</span> torch.linspace(<span class="fl">0.5</span>, <span class="fl">2.0</span>, <span class="dv">1</span> <span class="op">&lt;&lt;</span> <span class="dv">24</span>, device<span class="op">=</span><span class="st">&quot;cuda&quot;</span>, dtype<span class="op">=</span>torch.float32)</span>
-<span id="cb3-34"><a href="#cb3-34" aria-hidden="true" tabindex="-1"></a>y <span class="op">=</span> torch.empty_like(x)</span>
-<span id="cb3-35"><a href="#cb3-35" aria-hidden="true" tabindex="-1"></a>x_c, y_c <span class="op">=</span> from_dlpack(x), from_dlpack(y)</span>
-<span id="cb3-36"><a href="#cb3-36" aria-hidden="true" tabindex="-1"></a>fn <span class="op">=</span> cute.<span class="bu">compile</span>(launch_bad, x_c, y_c, cutlass.Int32(x.numel()))</span>
-<span id="cb3-37"><a href="#cb3-37" aria-hidden="true" tabindex="-1"></a>fn(x_c, y_c, cutlass.Int32(x.numel()))</span></code></pre></div>
+<div class="sourceCode" id="cb8"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb8-1"><a href="#cb8-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> torch, cutlass, cutlass.cute <span class="im">as</span> cute</span>
+<span id="cb8-2"><a href="#cb8-2" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> cutlass.cute.runtime <span class="im">import</span> from_dlpack</span>
+<span id="cb8-3"><a href="#cb8-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb8-4"><a href="#cb8-4" aria-hidden="true" tabindex="-1"></a><span class="co"># (A) Bad: odd and even lanes split -&gt; two paths run one after another in a warp (50% efficiency)</span></span>
+<span id="cb8-5"><a href="#cb8-5" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb8-6"><a href="#cb8-6" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> divergence_bad(x: cute.Tensor, y: cute.Tensor, n: cutlass.Int32):</span>
+<span id="cb8-7"><a href="#cb8-7" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb8-8"><a href="#cb8-8" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb8-9"><a href="#cb8-9" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
+<span id="cb8-10"><a href="#cb8-10" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
+<span id="cb8-11"><a href="#cb8-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
+<span id="cb8-12"><a href="#cb8-12" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> i <span class="op">%</span> <span class="dv">2</span> <span class="op">==</span> <span class="dv">0</span>: y[i] <span class="op">=</span> cute.math.exp(x[i])   <span class="co"># even lanes active, odd lanes masked</span></span>
+<span id="cb8-13"><a href="#cb8-13" aria-hidden="true" tabindex="-1"></a>        <span class="cf">else</span>:          y[i] <span class="op">=</span> cute.math.sqrt(x[i])  <span class="co"># odd lanes active, even lanes masked</span></span>
+<span id="cb8-14"><a href="#cb8-14" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb8-15"><a href="#cb8-15" aria-hidden="true" tabindex="-1"></a><span class="co"># (B) Good: the condition is uniform per warp -&gt; each warp runs one path (no divergence penalty)</span></span>
+<span id="cb8-16"><a href="#cb8-16" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb8-17"><a href="#cb8-17" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> divergence_good(x: cute.Tensor, y: cute.Tensor, n: cutlass.Int32):</span>
+<span id="cb8-18"><a href="#cb8-18" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb8-19"><a href="#cb8-19" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb8-20"><a href="#cb8-20" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
+<span id="cb8-21"><a href="#cb8-21" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
+<span id="cb8-22"><a href="#cb8-22" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
+<span id="cb8-23"><a href="#cb8-23" aria-hidden="true" tabindex="-1"></a>        warp <span class="op">=</span> i <span class="op">//</span> <span class="dv">32</span>                              <span class="co"># all 32 threads of one warp share this value</span></span>
+<span id="cb8-24"><a href="#cb8-24" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> warp <span class="op">%</span> <span class="dv">2</span> <span class="op">==</span> <span class="dv">0</span>: y[i] <span class="op">=</span> cute.math.exp(x[i])</span>
+<span id="cb8-25"><a href="#cb8-25" aria-hidden="true" tabindex="-1"></a>        <span class="cf">else</span>:             y[i] <span class="op">=</span> cute.math.sqrt(x[i])</span>
+<span id="cb8-26"><a href="#cb8-26" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb8-27"><a href="#cb8-27" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
+<span id="cb8-28"><a href="#cb8-28" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> launch_bad(x: cute.Tensor, y: cute.Tensor, n: cutlass.Int32):</span>
+<span id="cb8-29"><a href="#cb8-29" aria-hidden="true" tabindex="-1"></a>    threads <span class="op">=</span> <span class="dv">256</span></span>
+<span id="cb8-30"><a href="#cb8-30" aria-hidden="true" tabindex="-1"></a>    divergence_bad(x, y, n).launch(grid<span class="op">=</span>((n <span class="op">+</span> threads <span class="op">-</span> <span class="dv">1</span>) <span class="op">//</span> threads, <span class="dv">1</span>, <span class="dv">1</span>), block<span class="op">=</span>(threads, <span class="dv">1</span>, <span class="dv">1</span>))</span>
+<span id="cb8-31"><a href="#cb8-31" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb8-32"><a href="#cb8-32" aria-hidden="true" tabindex="-1"></a><span class="co"># Host call: wrap PyTorch tensors with from_dlpack, compile once, then invoke</span></span>
+<span id="cb8-33"><a href="#cb8-33" aria-hidden="true" tabindex="-1"></a>x <span class="op">=</span> torch.linspace(<span class="fl">0.5</span>, <span class="fl">2.0</span>, <span class="dv">1</span> <span class="op">&lt;&lt;</span> <span class="dv">24</span>, device<span class="op">=</span><span class="st">&quot;cuda&quot;</span>, dtype<span class="op">=</span>torch.float32)</span>
+<span id="cb8-34"><a href="#cb8-34" aria-hidden="true" tabindex="-1"></a>y <span class="op">=</span> torch.empty_like(x)</span>
+<span id="cb8-35"><a href="#cb8-35" aria-hidden="true" tabindex="-1"></a>x_c, y_c <span class="op">=</span> from_dlpack(x), from_dlpack(y)</span>
+<span id="cb8-36"><a href="#cb8-36" aria-hidden="true" tabindex="-1"></a>fn <span class="op">=</span> cute.<span class="bu">compile</span>(launch_bad, x_c, y_c, cutlass.Int32(x.numel()))</span>
+<span id="cb8-37"><a href="#cb8-37" aria-hidden="true" tabindex="-1"></a>fn(x_c, y_c, cutlass.Int32(x.numel()))</span></code></pre></div>
 </div>
-<p>Block 1 starts at index 256. Its thread 0 writes the last element and
-the other 255 threads skip the body. The actual host call uses
+</details>
+<p>For 257 elements, block 1 starts at index 256. Its thread 0 writes
+the last element and the other 255 threads skip the body. The actual
+host call uses
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>24</mn></msup><annotation encoding="application/x-tex">2^{24}</annotation></semantics></math>
 elements, so every block is full.</p>
 <p>In the cycle model, two split warps cost
@@ -467,6 +554,10 @@ Even for a single memory level the benchmark matters. For H100 SXM5 (132
 SMs), Table 1 of <a href="https://arxiv.org/abs/2407.08608">Shah et
 al.</a> reports about 12 TB/s for L2 and 31 TB/s for shared memory. A
 sustained L2 test in the JAX Scaling Book gives about 5.5 TB/s.</p>
+<p>The matrix hardware on the SM can multiply blocks of numbers in BF16,
+a floating-point format that takes two bytes per value. An input element
+can participate in many multiply-adds while it stays on chip. How much
+reuse would keep the Tensor Cores busy?</p>
 <p>At peak bandwidth the B300 transfers 8 trillion bytes from HBM in one
 second. Its BF16 Tensor Cores can perform up to 2,250 trillion
 operations in the same time, or
@@ -684,7 +775,7 @@ measured</td>
 <td style="text-align: left;">9.7 TFLOP/s (Tensor: 19.5)</td>
 <td style="text-align: left;">B300 measured at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>16384</mn><mn>3</mn></msup><annotation encoding="application/x-tex">16384^{3}</annotation></semantics></math>
-in <code>labs/ch08_lowprec_peak_sweep_b300.py</code> (<a
+in <code>labs/ch09_lowprec_peak_sweep_b300.py</code> (<a
 href="ch09.html#ch08:b300-measured">Chapter 9, section 12.2</a>)</td>
 </tr>
 <tr>
@@ -740,7 +831,7 @@ dense) ÷ 8. Also reported: 15,000 TFLOP/s (Blackwell Ultra blog)</td>
 <td style="text-align: left;">16 EX2/clk</td>
 <td style="text-align: left;">16 EX2/clk</td>
 <td style="text-align: left;">B300 measured in
-<code>labs/ch09_sfu_exp2_b300.cu</code>: 9.59 tera-EX2/s and 4.80
+<code>labs/ch11_sfu_exp2_b300.cu</code>: 9.59 tera-EX2/s and 4.80
 tera-LG2/s across 148 SMs (<a href="ch11.html#ch09:fa4-b300">Chapter 11, section
 6.6</a>)</td>
 </tr>
@@ -788,54 +879,66 @@ FLOP/B. The same kernel at 200 FLOP/B is now
 raise its intensity, we could <a href="ch07.html#ch04:step3">reuse a tile</a> or
 <a href="ch10.html#ch10:fusion">fuse adjacent operations</a> so their
 intermediate values stay on chip.</p>
-<p>In CUDA C++, <code>cudaGetDeviceProperties</code> reports separate
-shared memory limits for an SM and for a block. The shorter PyTorch
-example exposes a subset of the same device properties.</p>
+<p>In CUDA C++, <code>cudaGetDeviceProperties</code> fills a structure
+with the limits of one GPU. The second argument selects device 0. These
+two fields answer different questions.</p>
+<div class="sourceCode" id="cb9"><pre
+class="sourceCode cpp"><code class="sourceCode cpp"><span id="cb9-1"><a href="#cb9-1" aria-hidden="true" tabindex="-1"></a>cudaDeviceProp p<span class="op">;</span></span>
+<span id="cb9-2"><a href="#cb9-2" aria-hidden="true" tabindex="-1"></a>cudaGetDeviceProperties<span class="op">(&amp;</span>p<span class="op">,</span> <span class="dv">0</span><span class="op">);</span></span>
+<span id="cb9-3"><a href="#cb9-3" aria-hidden="true" tabindex="-1"></a><span class="dt">size_t</span> per_sm <span class="op">=</span> p<span class="op">.</span>sharedMemPerMultiprocessor<span class="op">;</span></span>
+<span id="cb9-4"><a href="#cb9-4" aria-hidden="true" tabindex="-1"></a><span class="dt">size_t</span> per_block <span class="op">=</span> p<span class="op">.</span>sharedMemPerBlockOptin<span class="op">;</span></span></code></pre></div>
+<p>Both sizes are in bytes. A block that requests 120 KiB can fit under
+the per-block limit, yet two such blocks together would need 240 KiB on
+one SM. The per-SM limit determines whether they can run together. The
+shorter PyTorch example exposes a subset of the same device
+properties.</p>
+<details class="implementation"><summary><span>Query the device limits in CUDA C++</span><span class="line-count">22 lines</span></summary><div class="code-actions"></div>
 <div class="code-block">
 <div class="code-title">
 <p>query_device.cu · CUDA C++ for B300 (build with -arch=sm_103a)</p>
 </div>
-<div class="sourceCode" id="cb4"><pre
-class="sourceCode cpp"><code class="sourceCode cpp"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="pp">#include </span><span class="im">&lt;cstdio&gt;</span></span>
-<span id="cb4-2"><a href="#cb4-2" aria-hidden="true" tabindex="-1"></a><span class="pp">#include </span><span class="im">&lt;cuda_runtime.h&gt;</span></span>
-<span id="cb4-3"><a href="#cb4-3" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb4-4"><a href="#cb4-4" aria-hidden="true" tabindex="-1"></a><span class="dt">int</span> main<span class="op">()</span> <span class="op">{</span></span>
-<span id="cb4-5"><a href="#cb4-5" aria-hidden="true" tabindex="-1"></a>    cudaDeviceProp p<span class="op">;</span></span>
-<span id="cb4-6"><a href="#cb4-6" aria-hidden="true" tabindex="-1"></a>    cudaGetDeviceProperties<span class="op">(&amp;</span>p<span class="op">,</span> <span class="dv">0</span><span class="op">);</span></span>
-<span id="cb4-7"><a href="#cb4-7" aria-hidden="true" tabindex="-1"></a>    <span class="co">// The habit to build: replace the limits we assume in this chapter with values we measure or query.</span></span>
-<span id="cb4-8"><a href="#cb4-8" aria-hidden="true" tabindex="-1"></a>    printf<span class="op">(</span><span class="st">&quot;</span><span class="sc">%s</span><span class="st">  cc </span><span class="sc">%d</span><span class="st">.</span><span class="sc">%d\n</span><span class="st">&quot;</span><span class="op">,</span> p<span class="op">.</span>name<span class="op">,</span> p<span class="op">.</span>major<span class="op">,</span> p<span class="op">.</span>minor<span class="op">);</span></span>
-<span id="cb4-9"><a href="#cb4-9" aria-hidden="true" tabindex="-1"></a>    printf<span class="op">(</span><span class="st">&quot;SMs                 : </span><span class="sc">%d\n</span><span class="st">&quot;</span><span class="op">,</span> p<span class="op">.</span>multiProcessorCount<span class="op">);</span></span>
-<span id="cb4-10"><a href="#cb4-10" aria-hidden="true" tabindex="-1"></a>    printf<span class="op">(</span><span class="st">&quot;regs / SM           : </span><span class="sc">%d</span><span class="st"> (32-bit)</span><span class="sc">\n</span><span class="st">&quot;</span><span class="op">,</span> p<span class="op">.</span>regsPerMultiprocessor<span class="op">);</span></span>
-<span id="cb4-11"><a href="#cb4-11" aria-hidden="true" tabindex="-1"></a>    printf<span class="op">(</span><span class="st">&quot;max threads / SM    : </span><span class="sc">%d\n</span><span class="st">&quot;</span><span class="op">,</span> p<span class="op">.</span>maxThreadsPerMultiProcessor<span class="op">);</span></span>
-<span id="cb4-12"><a href="#cb4-12" aria-hidden="true" tabindex="-1"></a>    printf<span class="op">(</span><span class="st">&quot;max blocks / SM     : </span><span class="sc">%d\n</span><span class="st">&quot;</span><span class="op">,</span> p<span class="op">.</span>maxBlocksPerMultiProcessor<span class="op">);</span></span>
-<span id="cb4-13"><a href="#cb4-13" aria-hidden="true" tabindex="-1"></a>    printf<span class="op">(</span><span class="st">&quot;smem / SM           : </span><span class="sc">%zu</span><span class="st"> KiB</span><span class="sc">\n</span><span class="st">&quot;</span><span class="op">,</span> p<span class="op">.</span>sharedMemPerMultiprocessor <span class="op">/</span> <span class="dv">1024</span><span class="op">);</span></span>
-<span id="cb4-14"><a href="#cb4-14" aria-hidden="true" tabindex="-1"></a>    printf<span class="op">(</span><span class="st">&quot;smem / block (opt-in): </span><span class="sc">%zu</span><span class="st"> KiB</span><span class="sc">\n</span><span class="st">&quot;</span><span class="op">,</span> p<span class="op">.</span>sharedMemPerBlockOptin <span class="op">/</span> <span class="dv">1024</span><span class="op">);</span></span>
-<span id="cb4-15"><a href="#cb4-15" aria-hidden="true" tabindex="-1"></a>    printf<span class="op">(</span><span class="st">&quot;L2 cache            : </span><span class="sc">%d</span><span class="st"> MiB</span><span class="sc">\n</span><span class="st">&quot;</span><span class="op">,</span> p<span class="op">.</span>l2CacheSize <span class="op">/</span> <span class="op">(</span><span class="dv">1024</span> <span class="op">*</span> <span class="dv">1024</span><span class="op">));</span></span>
-<span id="cb4-16"><a href="#cb4-16" aria-hidden="true" tabindex="-1"></a>    <span class="co">// Theoretical HBM bandwidth = 2 × memclk (memory clock) × busWidth (memory bus width, bit) / 8</span></span>
-<span id="cb4-17"><a href="#cb4-17" aria-hidden="true" tabindex="-1"></a>    <span class="co">// (DDR = Double Data Rate: two transfers per clock, so we multiply by 2).</span></span>
-<span id="cb4-18"><a href="#cb4-18" aria-hidden="true" tabindex="-1"></a>    <span class="co">// Recent CUDA versions may drop memoryClockRate from cudaDeviceProp. Then use</span></span>
-<span id="cb4-19"><a href="#cb4-19" aria-hidden="true" tabindex="-1"></a>    <span class="co">// cudaDeviceGetAttribute(&amp;v, cudaDevAttrMemoryClockRate, dev).</span></span>
-<span id="cb4-20"><a href="#cb4-20" aria-hidden="true" tabindex="-1"></a>    printf<span class="op">(</span><span class="st">&quot;mem bus width       : </span><span class="sc">%d</span><span class="st"> bit</span><span class="sc">\n</span><span class="st">&quot;</span><span class="op">,</span> p<span class="op">.</span>memoryBusWidth<span class="op">);</span></span>
-<span id="cb4-21"><a href="#cb4-21" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="dv">0</span><span class="op">;</span></span>
-<span id="cb4-22"><a href="#cb4-22" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<div class="sourceCode" id="cb10"><pre
+class="sourceCode cpp"><code class="sourceCode cpp"><span id="cb10-1"><a href="#cb10-1" aria-hidden="true" tabindex="-1"></a><span class="pp">#include </span><span class="im">&lt;cstdio&gt;</span></span>
+<span id="cb10-2"><a href="#cb10-2" aria-hidden="true" tabindex="-1"></a><span class="pp">#include </span><span class="im">&lt;cuda_runtime.h&gt;</span></span>
+<span id="cb10-3"><a href="#cb10-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb10-4"><a href="#cb10-4" aria-hidden="true" tabindex="-1"></a><span class="dt">int</span> main<span class="op">()</span> <span class="op">{</span></span>
+<span id="cb10-5"><a href="#cb10-5" aria-hidden="true" tabindex="-1"></a>    cudaDeviceProp p<span class="op">;</span></span>
+<span id="cb10-6"><a href="#cb10-6" aria-hidden="true" tabindex="-1"></a>    cudaGetDeviceProperties<span class="op">(&amp;</span>p<span class="op">,</span> <span class="dv">0</span><span class="op">);</span></span>
+<span id="cb10-7"><a href="#cb10-7" aria-hidden="true" tabindex="-1"></a>    <span class="co">// The habit to build: replace the limits we assume in this chapter with values we measure or query.</span></span>
+<span id="cb10-8"><a href="#cb10-8" aria-hidden="true" tabindex="-1"></a>    printf<span class="op">(</span><span class="st">&quot;</span><span class="sc">%s</span><span class="st">  cc </span><span class="sc">%d</span><span class="st">.</span><span class="sc">%d\n</span><span class="st">&quot;</span><span class="op">,</span> p<span class="op">.</span>name<span class="op">,</span> p<span class="op">.</span>major<span class="op">,</span> p<span class="op">.</span>minor<span class="op">);</span></span>
+<span id="cb10-9"><a href="#cb10-9" aria-hidden="true" tabindex="-1"></a>    printf<span class="op">(</span><span class="st">&quot;SMs                 : </span><span class="sc">%d\n</span><span class="st">&quot;</span><span class="op">,</span> p<span class="op">.</span>multiProcessorCount<span class="op">);</span></span>
+<span id="cb10-10"><a href="#cb10-10" aria-hidden="true" tabindex="-1"></a>    printf<span class="op">(</span><span class="st">&quot;regs / SM           : </span><span class="sc">%d</span><span class="st"> (32-bit)</span><span class="sc">\n</span><span class="st">&quot;</span><span class="op">,</span> p<span class="op">.</span>regsPerMultiprocessor<span class="op">);</span></span>
+<span id="cb10-11"><a href="#cb10-11" aria-hidden="true" tabindex="-1"></a>    printf<span class="op">(</span><span class="st">&quot;max threads / SM    : </span><span class="sc">%d\n</span><span class="st">&quot;</span><span class="op">,</span> p<span class="op">.</span>maxThreadsPerMultiProcessor<span class="op">);</span></span>
+<span id="cb10-12"><a href="#cb10-12" aria-hidden="true" tabindex="-1"></a>    printf<span class="op">(</span><span class="st">&quot;max blocks / SM     : </span><span class="sc">%d\n</span><span class="st">&quot;</span><span class="op">,</span> p<span class="op">.</span>maxBlocksPerMultiProcessor<span class="op">);</span></span>
+<span id="cb10-13"><a href="#cb10-13" aria-hidden="true" tabindex="-1"></a>    printf<span class="op">(</span><span class="st">&quot;smem / SM           : </span><span class="sc">%zu</span><span class="st"> KiB</span><span class="sc">\n</span><span class="st">&quot;</span><span class="op">,</span> p<span class="op">.</span>sharedMemPerMultiprocessor <span class="op">/</span> <span class="dv">1024</span><span class="op">);</span></span>
+<span id="cb10-14"><a href="#cb10-14" aria-hidden="true" tabindex="-1"></a>    printf<span class="op">(</span><span class="st">&quot;smem / block (opt-in): </span><span class="sc">%zu</span><span class="st"> KiB</span><span class="sc">\n</span><span class="st">&quot;</span><span class="op">,</span> p<span class="op">.</span>sharedMemPerBlockOptin <span class="op">/</span> <span class="dv">1024</span><span class="op">);</span></span>
+<span id="cb10-15"><a href="#cb10-15" aria-hidden="true" tabindex="-1"></a>    printf<span class="op">(</span><span class="st">&quot;L2 cache            : </span><span class="sc">%d</span><span class="st"> MiB</span><span class="sc">\n</span><span class="st">&quot;</span><span class="op">,</span> p<span class="op">.</span>l2CacheSize <span class="op">/</span> <span class="op">(</span><span class="dv">1024</span> <span class="op">*</span> <span class="dv">1024</span><span class="op">));</span></span>
+<span id="cb10-16"><a href="#cb10-16" aria-hidden="true" tabindex="-1"></a>    <span class="co">// Theoretical HBM bandwidth = 2 × memclk (memory clock) × busWidth (memory bus width, bit) / 8</span></span>
+<span id="cb10-17"><a href="#cb10-17" aria-hidden="true" tabindex="-1"></a>    <span class="co">// (DDR = Double Data Rate: two transfers per clock, so we multiply by 2).</span></span>
+<span id="cb10-18"><a href="#cb10-18" aria-hidden="true" tabindex="-1"></a>    <span class="co">// Recent CUDA versions may drop memoryClockRate from cudaDeviceProp. Then use</span></span>
+<span id="cb10-19"><a href="#cb10-19" aria-hidden="true" tabindex="-1"></a>    <span class="co">// cudaDeviceGetAttribute(&amp;v, cudaDevAttrMemoryClockRate, dev).</span></span>
+<span id="cb10-20"><a href="#cb10-20" aria-hidden="true" tabindex="-1"></a>    printf<span class="op">(</span><span class="st">&quot;mem bus width       : </span><span class="sc">%d</span><span class="st"> bit</span><span class="sc">\n</span><span class="st">&quot;</span><span class="op">,</span> p<span class="op">.</span>memoryBusWidth<span class="op">);</span></span>
+<span id="cb10-21"><a href="#cb10-21" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="dv">0</span><span class="op">;</span></span>
+<span id="cb10-22"><a href="#cb10-22" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
 </div>
+</details>
 <div class="code-block">
 <div class="code-title">
 <p>query_device.py · needs a machine with a CUDA GPU</p>
 </div>
-<div class="sourceCode" id="cb5"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> torch</span>
-<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a>p <span class="op">=</span> torch.cuda.get_device_properties(<span class="dv">0</span>)</span>
-<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(p.name, <span class="ss">f&quot;cc </span><span class="sc">{</span>p<span class="sc">.</span>major<span class="sc">}</span><span class="ss">.</span><span class="sc">{</span>p<span class="sc">.</span>minor<span class="sc">}</span><span class="ss">&quot;</span>)</span>
-<span id="cb5-5"><a href="#cb5-5" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">&quot;SMs               :&quot;</span>, p.multi_processor_count)</span>
-<span id="cb5-6"><a href="#cb5-6" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">&quot;total HBM (GiB)   :&quot;</span>, p.total_memory <span class="op">/</span> <span class="dv">2</span><span class="op">**</span><span class="dv">30</span>)</span>
-<span id="cb5-7"><a href="#cb5-7" aria-hidden="true" tabindex="-1"></a><span class="co"># The properties that PyTorch exposes differ between versions. Cross-check values such as</span></span>
-<span id="cb5-8"><a href="#cb5-8" aria-hidden="true" tabindex="-1"></a><span class="co"># regs/SM and smem/SM with cudaDeviceProp in CUDA C++, or with `nvidia-smi -q` or `ncu --query-metrics`.</span></span>
-<span id="cb5-9"><a href="#cb5-9" aria-hidden="true" tabindex="-1"></a><span class="co"># (ncu = the command-line tool of Nsight Compute, the NVIDIA kernel profiler, ch11)</span></span>
-<span id="cb5-10"><a href="#cb5-10" aria-hidden="true" tabindex="-1"></a><span class="co"># To use a &quot;measured peak&quot; instead of a theoretical peak: time a big BF16 GEMM to get TFLOP/s</span></span>
-<span id="cb5-11"><a href="#cb5-11" aria-hidden="true" tabindex="-1"></a><span class="co"># and a big copy to get GB/s.</span></span>
-<span id="cb5-12"><a href="#cb5-12" aria-hidden="true" tabindex="-1"></a><span class="co"># (labs/ch01_roofline_bench.py has a CUDA path that does exactly this.)</span></span></code></pre></div>
+<div class="sourceCode" id="cb11"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb11-1"><a href="#cb11-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> torch</span>
+<span id="cb11-2"><a href="#cb11-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb11-3"><a href="#cb11-3" aria-hidden="true" tabindex="-1"></a>p <span class="op">=</span> torch.cuda.get_device_properties(<span class="dv">0</span>)</span>
+<span id="cb11-4"><a href="#cb11-4" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(p.name, <span class="ss">f&quot;cc </span><span class="sc">{</span>p<span class="sc">.</span>major<span class="sc">}</span><span class="ss">.</span><span class="sc">{</span>p<span class="sc">.</span>minor<span class="sc">}</span><span class="ss">&quot;</span>)</span>
+<span id="cb11-5"><a href="#cb11-5" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">&quot;SMs               :&quot;</span>, p.multi_processor_count)</span>
+<span id="cb11-6"><a href="#cb11-6" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">&quot;total HBM (GiB)   :&quot;</span>, p.total_memory <span class="op">/</span> <span class="dv">2</span><span class="op">**</span><span class="dv">30</span>)</span>
+<span id="cb11-7"><a href="#cb11-7" aria-hidden="true" tabindex="-1"></a><span class="co"># The properties that PyTorch exposes differ between versions. Cross-check values such as</span></span>
+<span id="cb11-8"><a href="#cb11-8" aria-hidden="true" tabindex="-1"></a><span class="co"># regs/SM and smem/SM with cudaDeviceProp in CUDA C++, or with `nvidia-smi -q` or `ncu --query-metrics`.</span></span>
+<span id="cb11-9"><a href="#cb11-9" aria-hidden="true" tabindex="-1"></a><span class="co"># (ncu = the command-line tool of Nsight Compute, the NVIDIA kernel profiler, ch05)</span></span>
+<span id="cb11-10"><a href="#cb11-10" aria-hidden="true" tabindex="-1"></a><span class="co"># To use a &quot;measured peak&quot; instead of a theoretical peak: time a big BF16 GEMM to get TFLOP/s</span></span>
+<span id="cb11-11"><a href="#cb11-11" aria-hidden="true" tabindex="-1"></a><span class="co"># and a big copy to get GB/s.</span></span>
+<span id="cb11-12"><a href="#cb11-12" aria-hidden="true" tabindex="-1"></a><span class="co"># (labs/ch01_roofline_bench.py has a CUDA path that does exactly this.)</span></span></code></pre></div>
 </div>
 <p>Our B300 reports 228 KiB for <code>sharedMemPerMultiprocessor</code>
 and 227 KiB for <code>sharedMemPerBlockOptin</code>. The missing 1 KiB
@@ -858,7 +961,7 @@ PFLOP/s for B300.</p>
 <p>The throughput of the special function unit (SFU) depends on the
 instruction. The reference tables give 16 operations per SM per clock.
 Our <a href="ch11.html#ch09:fa4-b300">B300 experiment</a> in
-<code>labs/ch09_sfu_exp2_b300.cu</code> measured twice that for
+<code>labs/ch11_sfu_exp2_b300.cu</code> measured twice that for
 <code>EX2</code> (32.00) and almost exactly the reference rate for
 <code>LG2</code> (15.99).</p>
 </section>
@@ -1106,10 +1209,25 @@ registers.</p>
 </section>
 <section id="ch01:occupancy-b300" class="level3">
 <h3>4.2 Measured occupancy check on B300</h3>
-<p>In the first row, <code>cudaFuncGetAttributes</code> reports
+<p>A device query gives the register capacity of an SM. The number of
+registers one thread needs depends on the compiled kernel. In
+<code>labs/ch01_occupancy_b300.cu</code> the lab asks for both the
+register count and the number of blocks the runtime expects to fit.</p>
+<div class="sourceCode" id="cb12"><pre
+class="sourceCode cpp"><code class="sourceCode cpp"><span id="cb12-1"><a href="#cb12-1" aria-hidden="true" tabindex="-1"></a>cudaFuncAttributes at<span class="op">;</span> CK<span class="op">(</span>cudaFuncGetAttributes<span class="op">(&amp;</span>at<span class="op">,</span> kern<span class="op">));</span></span>
+<span id="cb12-2"><a href="#cb12-2" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> <span class="op">(</span>S <span class="op">&gt;</span> <span class="dv">48</span> <span class="op">*</span> <span class="dv">1024</span><span class="op">)</span> CK<span class="op">(</span>cudaFuncSetAttribute<span class="op">(</span>kern<span class="op">,</span> cudaFuncAttributeMaxDynamicSharedMemorySize<span class="op">,</span> S<span class="op">));</span></span>
+<span id="cb12-3"><a href="#cb12-3" aria-hidden="true" tabindex="-1"></a><span class="dt">int</span> api <span class="op">=</span> <span class="dv">0</span><span class="op">;</span></span>
+<span id="cb12-4"><a href="#cb12-4" aria-hidden="true" tabindex="-1"></a>CK<span class="op">(</span>cudaOccupancyMaxActiveBlocksPerMultiprocessor<span class="op">(&amp;</span>api<span class="op">,</span> kern<span class="op">,</span> T<span class="op">,</span> S<span class="op">));</span></span>
+<span id="cb12-5"><a href="#cb12-5" aria-hidden="true" tabindex="-1"></a><span class="dt">long</span> <span class="dt">long</span> R <span class="op">=</span> at<span class="op">.</span>numRegs<span class="op">;</span></span></code></pre></div>
+<p>Here <code>kern</code> identifies the compiled kernel, <code>T</code>
+is the number of threads in a block and <code>S</code> is its dynamic
+shared memory in bytes. The lab’s <code>CK</code> helper checks each
+CUDA call for errors. For the first row, the kernel has eight local
+floats per thread, but <code>cudaFuncGetAttributes</code> reports
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>R</mi><mo>=</mo><mn>15</mn></mrow><annotation encoding="application/x-tex">R=15</annotation></semantics></math>
-registers per thread for a 256-thread block. Three estimates give three
-different block counts.</p>
+registers per thread. The compiler also needs working registers for the
+calculation. At <code>T = 256</code> and <code>S = 0</code>, three
+estimates give three different block counts.</p>
 <ul>
 <li><strong>H1</strong> uses
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">⌊</mo><mn>65</mn><mo>,</mo><mn>536</mn><mi>/</mi><mo stretchy="false" form="prefix">(</mo><mi>R</mi><mi>T</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">\lfloor65{,}536/(RT)\rfloor</annotation></semantics></math>
@@ -1120,10 +1238,50 @@ registers, so 16 blocks fit by this count.</li>
 <li><strong>H3</strong> adds the thread, warp, CTA and shared memory
 limits. The thread limit cuts 16 to eight.</li>
 </ul>
-<p>In <code>labs/ch01_occupancy_b300.cu</code> we compared these
-predictions for nine settings with
-<code>cudaOccupancyMaxActiveBlocksPerMultiprocessor</code>. All five
-runs gave the same counts.</p>
+<p>We compared these predictions with the runtime’s answer for nine
+settings. All five runs gave the same counts.</p>
+<details class="implementation" data-lines="24-62"><summary><span>The register test kernel and the three occupancy estimates</span><span class="line-count">39 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch01_occupancy_b300.cu.txt" download="ch01_occupancy_b300.cu">Download ch01_occupancy_b300.cu</a></div>
+<div class="sourceCode" id="cb13"><pre
+class="sourceCode cpp"><code class="sourceCode cpp"><span id="cb13-1"><a href="#cb13-1" aria-hidden="true" tabindex="-1"></a><span class="kw">template</span> <span class="op">&lt;</span><span class="dt">int</span> K<span class="op">&gt;</span></span>
+<span id="cb13-2"><a href="#cb13-2" aria-hidden="true" tabindex="-1"></a>__global__ <span class="dt">void</span> k_regs<span class="op">(</span><span class="dt">float</span><span class="op">*</span> out<span class="op">,</span> <span class="dt">float</span> s<span class="op">)</span> <span class="op">{</span></span>
+<span id="cb13-3"><a href="#cb13-3" aria-hidden="true" tabindex="-1"></a>  <span class="dt">float</span> a<span class="op">[</span>K<span class="op">];</span></span>
+<span id="cb13-4"><a href="#cb13-4" aria-hidden="true" tabindex="-1"></a><span class="pp">#pragma unroll</span></span>
+<span id="cb13-5"><a href="#cb13-5" aria-hidden="true" tabindex="-1"></a>  <span class="cf">for</span> <span class="op">(</span><span class="dt">int</span> i <span class="op">=</span> <span class="dv">0</span><span class="op">;</span> i <span class="op">&lt;</span> K<span class="op">;</span> <span class="op">++</span>i<span class="op">)</span> a<span class="op">[</span>i<span class="op">]</span> <span class="op">=</span> s <span class="op">*</span> <span class="op">(</span><span class="dt">float</span><span class="op">)(</span>i <span class="op">+</span> threadIdx<span class="op">.</span>x<span class="op">);</span></span>
+<span id="cb13-6"><a href="#cb13-6" aria-hidden="true" tabindex="-1"></a>  <span class="cf">for</span> <span class="op">(</span><span class="dt">int</span> it <span class="op">=</span> <span class="dv">0</span><span class="op">;</span> it <span class="op">&lt;</span> <span class="dv">8</span><span class="op">;</span> <span class="op">++</span>it<span class="op">)</span> <span class="op">{</span></span>
+<span id="cb13-7"><a href="#cb13-7" aria-hidden="true" tabindex="-1"></a><span class="pp">#pragma unroll</span></span>
+<span id="cb13-8"><a href="#cb13-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> <span class="op">(</span><span class="dt">int</span> i <span class="op">=</span> <span class="dv">0</span><span class="op">;</span> i <span class="op">&lt;</span> K<span class="op">;</span> <span class="op">++</span>i<span class="op">)</span> a<span class="op">[</span>i<span class="op">]</span> <span class="op">=</span> a<span class="op">[</span>i<span class="op">]</span> <span class="op">*</span> <span class="fl">1.0001</span><span class="bu">f</span> <span class="op">+</span> a<span class="op">[(</span>i <span class="op">+</span> <span class="dv">1</span><span class="op">)</span> <span class="op">%</span> K<span class="op">];</span></span>
+<span id="cb13-9"><a href="#cb13-9" aria-hidden="true" tabindex="-1"></a>  <span class="op">}</span></span>
+<span id="cb13-10"><a href="#cb13-10" aria-hidden="true" tabindex="-1"></a>  <span class="dt">float</span> acc <span class="op">=</span> <span class="fl">0.</span><span class="bu">f</span><span class="op">;</span></span>
+<span id="cb13-11"><a href="#cb13-11" aria-hidden="true" tabindex="-1"></a><span class="pp">#pragma unroll</span></span>
+<span id="cb13-12"><a href="#cb13-12" aria-hidden="true" tabindex="-1"></a>  <span class="cf">for</span> <span class="op">(</span><span class="dt">int</span> i <span class="op">=</span> <span class="dv">0</span><span class="op">;</span> i <span class="op">&lt;</span> K<span class="op">;</span> <span class="op">++</span>i<span class="op">)</span> acc <span class="op">+=</span> a<span class="op">[</span>i<span class="op">];</span></span>
+<span id="cb13-13"><a href="#cb13-13" aria-hidden="true" tabindex="-1"></a>  <span class="cf">if</span> <span class="op">(</span>acc <span class="op">==</span> <span class="fl">12345.</span><span class="bu">f</span><span class="op">)</span> out<span class="op">[</span><span class="dv">0</span><span class="op">]</span> <span class="op">=</span> acc<span class="op">;</span></span>
+<span id="cb13-14"><a href="#cb13-14" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span>
+<span id="cb13-15"><a href="#cb13-15" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb13-16"><a href="#cb13-16" aria-hidden="true" tabindex="-1"></a><span class="at">static</span> <span class="dt">long</span> <span class="dt">long</span> floordiv<span class="op">(</span><span class="dt">long</span> <span class="dt">long</span> a<span class="op">,</span> <span class="dt">long</span> <span class="dt">long</span> b<span class="op">)</span> <span class="op">{</span> <span class="cf">return</span> a <span class="op">/</span> b<span class="op">;</span> <span class="op">}</span></span>
+<span id="cb13-17"><a href="#cb13-17" aria-hidden="true" tabindex="-1"></a><span class="at">static</span> <span class="dt">long</span> <span class="dt">long</span> roundup<span class="op">(</span><span class="dt">long</span> <span class="dt">long</span> x<span class="op">,</span> <span class="dt">long</span> <span class="dt">long</span> u<span class="op">)</span> <span class="op">{</span> <span class="cf">return</span> <span class="op">(</span>x <span class="op">+</span> u <span class="op">-</span> <span class="dv">1</span><span class="op">)</span> <span class="op">/</span> u <span class="op">*</span> u<span class="op">;</span> <span class="op">}</span></span>
+<span id="cb13-18"><a href="#cb13-18" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb13-19"><a href="#cb13-19" aria-hidden="true" tabindex="-1"></a><span class="kw">struct</span> Row <span class="op">{</span> <span class="at">const</span> <span class="dt">char</span><span class="op">*</span> name<span class="op">;</span> <span class="dt">int</span> T<span class="op">;</span> <span class="dt">int</span> S<span class="op">;</span> <span class="dt">int</span> R<span class="op">;</span> <span class="dt">int</span> api<span class="op">;</span> <span class="dt">int</span> h1<span class="op">;</span> <span class="dt">int</span> h2<span class="op">;</span> <span class="dt">int</span> h3<span class="op">;</span> <span class="op">};</span></span>
+<span id="cb13-20"><a href="#cb13-20" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb13-21"><a href="#cb13-21" aria-hidden="true" tabindex="-1"></a><span class="kw">template</span> <span class="op">&lt;</span><span class="kw">typename</span> Kern<span class="op">&gt;</span></span>
+<span id="cb13-22"><a href="#cb13-22" aria-hidden="true" tabindex="-1"></a><span class="dt">void</span> run_row<span class="op">(</span><span class="at">const</span> <span class="dt">char</span><span class="op">*</span> name<span class="op">,</span> Kern kern<span class="op">,</span> <span class="dt">int</span> T<span class="op">,</span> <span class="dt">int</span> S<span class="op">,</span> Row<span class="op">*</span> out_rows<span class="op">,</span> <span class="dt">int</span><span class="op">&amp;</span> n<span class="op">)</span> <span class="op">{</span></span>
+<span id="cb13-23"><a href="#cb13-23" aria-hidden="true" tabindex="-1"></a>  cudaFuncAttributes at<span class="op">;</span> CK<span class="op">(</span>cudaFuncGetAttributes<span class="op">(&amp;</span>at<span class="op">,</span> kern<span class="op">));</span></span>
+<span id="cb13-24"><a href="#cb13-24" aria-hidden="true" tabindex="-1"></a>  <span class="cf">if</span> <span class="op">(</span>S <span class="op">&gt;</span> <span class="dv">48</span> <span class="op">*</span> <span class="dv">1024</span><span class="op">)</span> CK<span class="op">(</span>cudaFuncSetAttribute<span class="op">(</span>kern<span class="op">,</span> cudaFuncAttributeMaxDynamicSharedMemorySize<span class="op">,</span> S<span class="op">));</span></span>
+<span id="cb13-25"><a href="#cb13-25" aria-hidden="true" tabindex="-1"></a>  <span class="dt">int</span> api <span class="op">=</span> <span class="dv">0</span><span class="op">;</span></span>
+<span id="cb13-26"><a href="#cb13-26" aria-hidden="true" tabindex="-1"></a>  CK<span class="op">(</span>cudaOccupancyMaxActiveBlocksPerMultiprocessor<span class="op">(&amp;</span>api<span class="op">,</span> kern<span class="op">,</span> T<span class="op">,</span> S<span class="op">));</span></span>
+<span id="cb13-27"><a href="#cb13-27" aria-hidden="true" tabindex="-1"></a>  <span class="dt">long</span> <span class="dt">long</span> R <span class="op">=</span> at<span class="op">.</span>numRegs<span class="op">;</span></span>
+<span id="cb13-28"><a href="#cb13-28" aria-hidden="true" tabindex="-1"></a>  <span class="dt">long</span> <span class="dt">long</span> h1 <span class="op">=</span> floordiv<span class="op">(</span><span class="dv">65536</span><span class="op">,</span> R <span class="op">*</span> T<span class="op">);</span></span>
+<span id="cb13-29"><a href="#cb13-29" aria-hidden="true" tabindex="-1"></a>  <span class="cf">if</span> <span class="op">(</span>S <span class="op">&gt;</span> <span class="dv">0</span><span class="op">)</span> h1 <span class="op">=</span> <span class="bu">std::</span>min<span class="op">&lt;</span><span class="dt">long</span> <span class="dt">long</span><span class="op">&gt;(</span>h1<span class="op">,</span> floordiv<span class="op">(</span><span class="dv">233472</span><span class="op">,</span> S <span class="op">+</span> <span class="dv">1024</span><span class="op">));</span></span>
+<span id="cb13-30"><a href="#cb13-30" aria-hidden="true" tabindex="-1"></a>  <span class="dt">long</span> <span class="dt">long</span> warps <span class="op">=</span> <span class="op">(</span>T <span class="op">+</span> <span class="dv">31</span><span class="op">)</span> <span class="op">/</span> <span class="dv">32</span><span class="op">;</span></span>
+<span id="cb13-31"><a href="#cb13-31" aria-hidden="true" tabindex="-1"></a>  <span class="dt">long</span> <span class="dt">long</span> per_warp <span class="op">=</span> roundup<span class="op">(</span><span class="dv">32</span> <span class="op">*</span> R<span class="op">,</span> <span class="dv">256</span><span class="op">);</span></span>
+<span id="cb13-32"><a href="#cb13-32" aria-hidden="true" tabindex="-1"></a>  <span class="dt">long</span> <span class="dt">long</span> h2 <span class="op">=</span> floordiv<span class="op">(</span><span class="dv">65536</span><span class="op">,</span> warps <span class="op">*</span> per_warp<span class="op">);</span></span>
+<span id="cb13-33"><a href="#cb13-33" aria-hidden="true" tabindex="-1"></a>  <span class="dt">long</span> <span class="dt">long</span> h3 <span class="op">=</span> h2<span class="op">;</span></span>
+<span id="cb13-34"><a href="#cb13-34" aria-hidden="true" tabindex="-1"></a>  h3 <span class="op">=</span> <span class="bu">std::</span>min<span class="op">&lt;</span><span class="dt">long</span> <span class="dt">long</span><span class="op">&gt;(</span>h3<span class="op">,</span> floordiv<span class="op">(</span><span class="dv">2048</span><span class="op">,</span> T<span class="op">));</span></span>
+<span id="cb13-35"><a href="#cb13-35" aria-hidden="true" tabindex="-1"></a>  h3 <span class="op">=</span> <span class="bu">std::</span>min<span class="op">&lt;</span><span class="dt">long</span> <span class="dt">long</span><span class="op">&gt;(</span>h3<span class="op">,</span> <span class="dv">32</span><span class="op">);</span></span>
+<span id="cb13-36"><a href="#cb13-36" aria-hidden="true" tabindex="-1"></a>  h3 <span class="op">=</span> <span class="bu">std::</span>min<span class="op">&lt;</span><span class="dt">long</span> <span class="dt">long</span><span class="op">&gt;(</span>h3<span class="op">,</span> floordiv<span class="op">(</span><span class="dv">64</span><span class="op">,</span> warps<span class="op">));</span></span>
+<span id="cb13-37"><a href="#cb13-37" aria-hidden="true" tabindex="-1"></a>  <span class="cf">if</span> <span class="op">(</span>S <span class="op">&gt;</span> <span class="dv">0</span><span class="op">)</span> h3 <span class="op">=</span> <span class="bu">std::</span>min<span class="op">&lt;</span><span class="dt">long</span> <span class="dt">long</span><span class="op">&gt;(</span>h3<span class="op">,</span> floordiv<span class="op">(</span><span class="dv">233472</span><span class="op">,</span> S <span class="op">+</span> <span class="dv">1024</span><span class="op">));</span></span>
+<span id="cb13-38"><a href="#cb13-38" aria-hidden="true" tabindex="-1"></a>  out_rows<span class="op">[</span>n<span class="op">++]</span> <span class="op">=</span> Row<span class="op">{</span>name<span class="op">,</span> T<span class="op">,</span> S<span class="op">,</span> <span class="op">(</span><span class="dt">int</span><span class="op">)</span>R<span class="op">,</span> api<span class="op">,</span> <span class="op">(</span><span class="dt">int</span><span class="op">)</span>h1<span class="op">,</span> <span class="op">(</span><span class="dt">int</span><span class="op">)</span>h2<span class="op">,</span> <span class="op">(</span><span class="dt">int</span><span class="op">)</span>h3<span class="op">};</span></span>
+<span id="cb13-39"><a href="#cb13-39" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+</details>
 <div class="tablewrap" data-widths="34,0,0,0,0,0">
 <table>
 <colgroup>
@@ -1362,39 +1520,55 @@ Within a thread, the loads for different iterations are independent.
 Thread 77 can request <code>x[333]</code> while waiting for
 <code>x[77]</code>. This is <strong>instruction-level
 parallelism</strong> (ILP).</p>
+<p>The SAXPY loop uses two different strides. The first line skips the
+elements assigned to earlier blocks. The loop then skips one block’s
+worth of threads at a time.</p>
+<div class="sourceCode" id="cb14"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb14-1"><a href="#cb14-1" aria-hidden="true" tabindex="-1"></a>base <span class="op">=</span> bidx <span class="op">*</span> (BLOCK <span class="op">*</span> UNROLL) <span class="op">+</span> tidx</span>
+<span id="cb14-2"><a href="#cb14-2" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> k <span class="kw">in</span> cutlass.range_constexpr(UNROLL):</span>
+<span id="cb14-3"><a href="#cb14-3" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> base <span class="op">+</span> k <span class="op">*</span> BLOCK</span>
+<span id="cb14-4"><a href="#cb14-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
+<span id="cb14-5"><a href="#cb14-5" aria-hidden="true" tabindex="-1"></a>        y[i] <span class="op">=</span> a <span class="op">*</span> x[i] <span class="op">+</span> y[i]</span></code></pre></div>
+<p>For an array of 800 elements, thread 77 in block 0 updates elements
+77, 333 and 589. Its fourth index, 845, fails the test. A single bounds
+check at <code>base</code> would have let all four updates through.</p>
 <p><code>cutlass.Constexpr</code> fixes <code>UNROLL</code> at compile
 time. <code>cutlass.range_constexpr</code> unrolls the loop so the
 compiler can schedule these independent loads together. Keeping several
-inputs live may cost extra registers.</p>
+inputs live may cost extra registers. With <code>UNROLL=4</code> the
+compiler can see the four offsets at once. Each address depends only on
+<code>base</code> and constants, so computing the address of the next
+load never requires the result of the previous one.</p>
+<details class="implementation"><summary><span>SAXPY kernel and launcher with four updates per thread</span><span class="line-count">22 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch01_cute_basics_b300.py.txt" download="ch01_cute_basics_b300.py">Download ch01_cute_basics_b300.py</a></div>
 <div class="code-block">
 <div class="code-title">
-<p>saxpy_cute.py · CuTe Python for B300
-(labs/ch01_cute_basics_b300.py)</p>
+<p>saxpy_cute.py · CuTe Python for B300</p>
 </div>
-<div class="sourceCode" id="cb6"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> saxpy_tile(</span>
-<span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a>    a: cutlass.Float32, x: cute.Tensor, y: cute.Tensor, n: cutlass.Int32,</span>
-<span id="cb6-4"><a href="#cb6-4" aria-hidden="true" tabindex="-1"></a>    BLOCK: cutlass.Constexpr[<span class="bu">int</span>], UNROLL: cutlass.Constexpr[<span class="bu">int</span>],</span>
-<span id="cb6-5"><a href="#cb6-5" aria-hidden="true" tabindex="-1"></a>):</span>
-<span id="cb6-6"><a href="#cb6-6" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb6-7"><a href="#cb6-7" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb6-8"><a href="#cb6-8" aria-hidden="true" tabindex="-1"></a>    base <span class="op">=</span> bidx <span class="op">*</span> (BLOCK <span class="op">*</span> UNROLL) <span class="op">+</span> tidx</span>
-<span id="cb6-9"><a href="#cb6-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> k <span class="kw">in</span> cutlass.range_constexpr(UNROLL):</span>
-<span id="cb6-10"><a href="#cb6-10" aria-hidden="true" tabindex="-1"></a>        i <span class="op">=</span> base <span class="op">+</span> k <span class="op">*</span> BLOCK</span>
-<span id="cb6-11"><a href="#cb6-11" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
-<span id="cb6-12"><a href="#cb6-12" aria-hidden="true" tabindex="-1"></a>            y[i] <span class="op">=</span> a <span class="op">*</span> x[i] <span class="op">+</span> y[i]   <span class="co"># 4 B load x2, 4 B store x1 = 12 B / 2 FLOP</span></span>
-<span id="cb6-13"><a href="#cb6-13" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb6-14"><a href="#cb6-14" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
-<span id="cb6-15"><a href="#cb6-15" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> launch_saxpy_tile(</span>
-<span id="cb6-16"><a href="#cb6-16" aria-hidden="true" tabindex="-1"></a>    a: cutlass.Float32, x: cute.Tensor, y: cute.Tensor, n: cutlass.Int32,</span>
-<span id="cb6-17"><a href="#cb6-17" aria-hidden="true" tabindex="-1"></a>    BLOCK: cutlass.Constexpr[<span class="bu">int</span>] <span class="op">=</span> <span class="dv">256</span>, UNROLL: cutlass.Constexpr[<span class="bu">int</span>] <span class="op">=</span> <span class="dv">4</span>,</span>
-<span id="cb6-18"><a href="#cb6-18" aria-hidden="true" tabindex="-1"></a>):</span>
-<span id="cb6-19"><a href="#cb6-19" aria-hidden="true" tabindex="-1"></a>    tile <span class="op">=</span> BLOCK <span class="op">*</span> UNROLL</span>
-<span id="cb6-20"><a href="#cb6-20" aria-hidden="true" tabindex="-1"></a>    saxpy_tile(a, x, y, n, BLOCK, UNROLL).launch(</span>
-<span id="cb6-21"><a href="#cb6-21" aria-hidden="true" tabindex="-1"></a>        grid<span class="op">=</span>((n <span class="op">+</span> tile <span class="op">-</span> <span class="dv">1</span>) <span class="op">//</span> tile, <span class="dv">1</span>, <span class="dv">1</span>), block<span class="op">=</span>(BLOCK, <span class="dv">1</span>, <span class="dv">1</span>)</span>
-<span id="cb6-22"><a href="#cb6-22" aria-hidden="true" tabindex="-1"></a>    )</span></code></pre></div>
+<div class="sourceCode" id="cb15"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb15-1"><a href="#cb15-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb15-2"><a href="#cb15-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> saxpy_tile(</span>
+<span id="cb15-3"><a href="#cb15-3" aria-hidden="true" tabindex="-1"></a>    a: cutlass.Float32, x: cute.Tensor, y: cute.Tensor, n: cutlass.Int32,</span>
+<span id="cb15-4"><a href="#cb15-4" aria-hidden="true" tabindex="-1"></a>    BLOCK: cutlass.Constexpr[<span class="bu">int</span>], UNROLL: cutlass.Constexpr[<span class="bu">int</span>],</span>
+<span id="cb15-5"><a href="#cb15-5" aria-hidden="true" tabindex="-1"></a>):</span>
+<span id="cb15-6"><a href="#cb15-6" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb15-7"><a href="#cb15-7" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb15-8"><a href="#cb15-8" aria-hidden="true" tabindex="-1"></a>    base <span class="op">=</span> bidx <span class="op">*</span> (BLOCK <span class="op">*</span> UNROLL) <span class="op">+</span> tidx</span>
+<span id="cb15-9"><a href="#cb15-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> k <span class="kw">in</span> cutlass.range_constexpr(UNROLL):</span>
+<span id="cb15-10"><a href="#cb15-10" aria-hidden="true" tabindex="-1"></a>        i <span class="op">=</span> base <span class="op">+</span> k <span class="op">*</span> BLOCK</span>
+<span id="cb15-11"><a href="#cb15-11" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
+<span id="cb15-12"><a href="#cb15-12" aria-hidden="true" tabindex="-1"></a>            y[i] <span class="op">=</span> a <span class="op">*</span> x[i] <span class="op">+</span> y[i]   <span class="co"># 4 B load x2, 4 B store x1 = 12 B / 2 FLOP</span></span>
+<span id="cb15-13"><a href="#cb15-13" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb15-14"><a href="#cb15-14" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
+<span id="cb15-15"><a href="#cb15-15" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> launch_saxpy_tile(</span>
+<span id="cb15-16"><a href="#cb15-16" aria-hidden="true" tabindex="-1"></a>    a: cutlass.Float32, x: cute.Tensor, y: cute.Tensor, n: cutlass.Int32,</span>
+<span id="cb15-17"><a href="#cb15-17" aria-hidden="true" tabindex="-1"></a>    BLOCK: cutlass.Constexpr[<span class="bu">int</span>] <span class="op">=</span> <span class="dv">256</span>, UNROLL: cutlass.Constexpr[<span class="bu">int</span>] <span class="op">=</span> <span class="dv">4</span>,</span>
+<span id="cb15-18"><a href="#cb15-18" aria-hidden="true" tabindex="-1"></a>):</span>
+<span id="cb15-19"><a href="#cb15-19" aria-hidden="true" tabindex="-1"></a>    tile <span class="op">=</span> BLOCK <span class="op">*</span> UNROLL</span>
+<span id="cb15-20"><a href="#cb15-20" aria-hidden="true" tabindex="-1"></a>    saxpy_tile(a, x, y, n, BLOCK, UNROLL).launch(</span>
+<span id="cb15-21"><a href="#cb15-21" aria-hidden="true" tabindex="-1"></a>        grid<span class="op">=</span>((n <span class="op">+</span> tile <span class="op">-</span> <span class="dv">1</span>) <span class="op">//</span> tile, <span class="dv">1</span>, <span class="dv">1</span>), block<span class="op">=</span>(BLOCK, <span class="dv">1</span>, <span class="dv">1</span>)</span>
+<span id="cb15-22"><a href="#cb15-22" aria-hidden="true" tabindex="-1"></a>    )</span></code></pre></div>
 </div>
+</details>
 <p>With <code>BLOCK=256</code> and <code>UNROLL=4</code>, each block
 covers
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>256</mn><mo>×</mo><mn>4</mn><mo>=</mo><mn>1024</mn></mrow><annotation encoding="application/x-tex">256\times4=1024</annotation></semantics></math>
@@ -1410,6 +1584,12 @@ seconds the effective bandwidth is still
 On B300 with 16,777,216 elements we measured medians of 0.0582–0.0586
 ms, or <strong>3,436.1–3,460.6 GB/s</strong>, with maximum error
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4.77</mn><mo>×</mo><msup><mn>10</mn><mrow><mi>−</mi><mn>7</mn></mrow></msup></mrow><annotation encoding="application/x-tex">4.77\times10^{-7}</annotation></semantics></math>.</p>
+<p>PTX is the intermediate instruction language the compiler emits for
+NVIDIA GPUs. The assembler <code>ptxas</code> turns it into machine
+instructions and assigns hardware registers. If too many values must
+stay live, the assembler may move some to local memory. The resulting
+<em>spill stores</em> and <em>spill loads</em> can add memory traffic to
+a loop.</p>
 <p>For four iterations the assembler reported
 <code>Used 15 registers, 0 bytes spill stores</code>. To reproduce the
 count, save the PTX with <code>CUTE_DSL_KEEP=ptx</code> and run <a
@@ -1506,14 +1686,62 @@ that works out to about <strong>16 kB per SM</strong>. The 2,048 B from
 512 threads cover barely one eighth of that. If only half the SMs are
 active, each needs about 32 kB in flight to sustain the same
 bandwidth.</p>
-<p>In <code>labs/ch01_latency_b300.cu</code> each load supplies the
-address for the next, so the thread cannot overlap them. If a load at
-index 77 returns 333, for example, the thread must wait for that result
-before it can request index 333.</p>
+<p>The SAXPY loop can overlap loads because each address is known in
+advance. To measure how long a load takes,
+<code>labs/ch01_latency_b300.cu</code> deliberately removes that
+freedom. The array stores indices, and <code>p</code> starts at the
+first index in a chain.</p>
+<div class="sourceCode" id="cb17"><pre
+class="sourceCode cpp"><code class="sourceCode cpp"><span id="cb17-1"><a href="#cb17-1" aria-hidden="true" tabindex="-1"></a><span class="dt">unsigned</span> <span class="dt">long</span> <span class="dt">long</span> t0 <span class="op">=</span> clock64<span class="op">();</span></span>
+<span id="cb17-2"><a href="#cb17-2" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> <span class="op">(</span><span class="dt">long</span> i <span class="op">=</span> <span class="dv">0</span><span class="op">;</span> i <span class="op">&lt;</span> steps<span class="op">;</span> <span class="op">++</span>i<span class="op">)</span> <span class="op">{</span></span>
+<span id="cb17-3"><a href="#cb17-3" aria-hidden="true" tabindex="-1"></a>  p <span class="op">=</span> CG <span class="op">?</span> __ldcg<span class="op">(</span>buf <span class="op">+</span> p<span class="op">)</span> <span class="op">:</span> buf<span class="op">[</span>p<span class="op">];</span></span>
+<span id="cb17-4"><a href="#cb17-4" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span>
+<span id="cb17-5"><a href="#cb17-5" aria-hidden="true" tabindex="-1"></a><span class="dt">unsigned</span> <span class="dt">long</span> <span class="dt">long</span> t1 <span class="op">=</span> clock64<span class="op">();</span></span>
+<span id="cb17-6"><a href="#cb17-6" aria-hidden="true" tabindex="-1"></a>cyc<span class="op">[</span><span class="dv">0</span><span class="op">]</span> <span class="op">=</span> t1 <span class="op">-</span> t0<span class="op">;</span></span>
+<span id="cb17-7"><a href="#cb17-7" aria-hidden="true" tabindex="-1"></a>sink<span class="op">[</span><span class="dv">0</span><span class="op">]</span> <span class="op">=</span> p<span class="op">;</span></span></code></pre></div>
+<p>With <code>CG</code> false, the assignment reduces to
+<code>p = buf[p]</code>. If a load at index 77 returns 333, the thread
+must wait for that result before it can request index 333. With
+<code>CG</code> true, <code>__ldcg</code> requests a load that bypasses
+L1. The dependency is the same. Storing the final index in
+<code>sink</code> keeps the result observable even though the
+measurement uses only the elapsed cycles.</p>
+<details class="implementation" data-lines="47-72"><summary><span>Dependent loads from global and shared memory</span><span class="line-count">26 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch01_latency_b300.cu.txt" download="ch01_latency_b300.cu">Download ch01_latency_b300.cu</a></div>
+<div class="sourceCode" id="cb18"><pre
+class="sourceCode cpp"><code class="sourceCode cpp"><span id="cb18-1"><a href="#cb18-1" aria-hidden="true" tabindex="-1"></a><span class="kw">template</span> <span class="op">&lt;</span><span class="dt">bool</span> CG<span class="op">&gt;</span></span>
+<span id="cb18-2"><a href="#cb18-2" aria-hidden="true" tabindex="-1"></a>__global__ <span class="dt">void</span> chase_global<span class="op">(</span><span class="at">const</span> <span class="dt">uint32_t</span><span class="op">*</span> <span class="ex">__restrict__</span> buf<span class="op">,</span> <span class="dt">uint32_t</span> start<span class="op">,</span> <span class="dt">long</span> steps<span class="op">,</span></span>
+<span id="cb18-3"><a href="#cb18-3" aria-hidden="true" tabindex="-1"></a>                             <span class="dt">unsigned</span> <span class="dt">long</span> <span class="dt">long</span><span class="op">*</span> cyc<span class="op">,</span> <span class="dt">uint32_t</span><span class="op">*</span> sink<span class="op">)</span> <span class="op">{</span></span>
+<span id="cb18-4"><a href="#cb18-4" aria-hidden="true" tabindex="-1"></a>  <span class="dt">uint32_t</span> p <span class="op">=</span> start<span class="op">;</span></span>
+<span id="cb18-5"><a href="#cb18-5" aria-hidden="true" tabindex="-1"></a>  <span class="dt">unsigned</span> <span class="dt">long</span> <span class="dt">long</span> t0 <span class="op">=</span> clock64<span class="op">();</span></span>
+<span id="cb18-6"><a href="#cb18-6" aria-hidden="true" tabindex="-1"></a>  <span class="cf">for</span> <span class="op">(</span><span class="dt">long</span> i <span class="op">=</span> <span class="dv">0</span><span class="op">;</span> i <span class="op">&lt;</span> steps<span class="op">;</span> <span class="op">++</span>i<span class="op">)</span> <span class="op">{</span></span>
+<span id="cb18-7"><a href="#cb18-7" aria-hidden="true" tabindex="-1"></a>    p <span class="op">=</span> CG <span class="op">?</span> __ldcg<span class="op">(</span>buf <span class="op">+</span> p<span class="op">)</span> <span class="op">:</span> buf<span class="op">[</span>p<span class="op">];</span></span>
+<span id="cb18-8"><a href="#cb18-8" aria-hidden="true" tabindex="-1"></a>  <span class="op">}</span></span>
+<span id="cb18-9"><a href="#cb18-9" aria-hidden="true" tabindex="-1"></a>  <span class="dt">unsigned</span> <span class="dt">long</span> <span class="dt">long</span> t1 <span class="op">=</span> clock64<span class="op">();</span></span>
+<span id="cb18-10"><a href="#cb18-10" aria-hidden="true" tabindex="-1"></a>  cyc<span class="op">[</span><span class="dv">0</span><span class="op">]</span> <span class="op">=</span> t1 <span class="op">-</span> t0<span class="op">;</span></span>
+<span id="cb18-11"><a href="#cb18-11" aria-hidden="true" tabindex="-1"></a>  sink<span class="op">[</span><span class="dv">0</span><span class="op">]</span> <span class="op">=</span> p<span class="op">;</span></span>
+<span id="cb18-12"><a href="#cb18-12" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span>
+<span id="cb18-13"><a href="#cb18-13" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb18-14"><a href="#cb18-14" aria-hidden="true" tabindex="-1"></a>__global__ <span class="dt">void</span> chase_smem<span class="op">(</span><span class="at">const</span> <span class="dt">uint32_t</span><span class="op">*</span> <span class="ex">__restrict__</span> init<span class="op">,</span> <span class="dt">long</span> steps<span class="op">,</span> <span class="dt">unsigned</span> <span class="dt">long</span> <span class="dt">long</span><span class="op">*</span> cyc<span class="op">,</span> <span class="dt">uint32_t</span><span class="op">*</span> sink<span class="op">)</span> <span class="op">{</span></span>
+<span id="cb18-15"><a href="#cb18-15" aria-hidden="true" tabindex="-1"></a>  __shared__ <span class="dt">uint32_t</span> s<span class="op">[</span><span class="dv">4096</span><span class="op">];</span></span>
+<span id="cb18-16"><a href="#cb18-16" aria-hidden="true" tabindex="-1"></a>  <span class="cf">for</span> <span class="op">(</span><span class="dt">int</span> i <span class="op">=</span> threadIdx<span class="op">.</span>x<span class="op">;</span> i <span class="op">&lt;</span> <span class="dv">4096</span><span class="op">;</span> i <span class="op">+=</span> blockDim<span class="op">.</span>x<span class="op">)</span> s<span class="op">[</span>i<span class="op">]</span> <span class="op">=</span> init<span class="op">[</span>i<span class="op">];</span></span>
+<span id="cb18-17"><a href="#cb18-17" aria-hidden="true" tabindex="-1"></a>  __syncthreads<span class="op">();</span></span>
+<span id="cb18-18"><a href="#cb18-18" aria-hidden="true" tabindex="-1"></a>  <span class="cf">if</span> <span class="op">(</span>threadIdx<span class="op">.</span>x <span class="op">==</span> <span class="dv">0</span><span class="op">)</span> <span class="op">{</span></span>
+<span id="cb18-19"><a href="#cb18-19" aria-hidden="true" tabindex="-1"></a>    <span class="dt">uint32_t</span> p <span class="op">=</span> <span class="dv">0</span><span class="op">;</span></span>
+<span id="cb18-20"><a href="#cb18-20" aria-hidden="true" tabindex="-1"></a>    <span class="dt">unsigned</span> <span class="dt">long</span> <span class="dt">long</span> t0 <span class="op">=</span> clock64<span class="op">();</span></span>
+<span id="cb18-21"><a href="#cb18-21" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> <span class="op">(</span><span class="dt">long</span> i <span class="op">=</span> <span class="dv">0</span><span class="op">;</span> i <span class="op">&lt;</span> steps<span class="op">;</span> <span class="op">++</span>i<span class="op">)</span> p <span class="op">=</span> s<span class="op">[</span>p<span class="op">];</span></span>
+<span id="cb18-22"><a href="#cb18-22" aria-hidden="true" tabindex="-1"></a>    <span class="dt">unsigned</span> <span class="dt">long</span> <span class="dt">long</span> t1 <span class="op">=</span> clock64<span class="op">();</span></span>
+<span id="cb18-23"><a href="#cb18-23" aria-hidden="true" tabindex="-1"></a>    cyc<span class="op">[</span><span class="dv">0</span><span class="op">]</span> <span class="op">=</span> t1 <span class="op">-</span> t0<span class="op">;</span></span>
+<span id="cb18-24"><a href="#cb18-24" aria-hidden="true" tabindex="-1"></a>    sink<span class="op">[</span><span class="dv">0</span><span class="op">]</span> <span class="op">=</span> p<span class="op">;</span></span>
+<span id="cb18-25"><a href="#cb18-25" aria-hidden="true" tabindex="-1"></a>  <span class="op">}</span></span>
+<span id="cb18-26"><a href="#cb18-26" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+</details>
 <p>We timed
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>20</mn></msup><annotation encoding="application/x-tex">2^{20}</annotation></semantics></math>
-such dependent loads with <code>clock64()</code> on B300. The table
-gives medians and ranges over 25 trials (five runs of five repeats).</p>
+such dependent loads with <code>clock64()</code> on B300. Dividing
+<code>t1 - t0</code> by the number of steps gives cycles per load,
+including loop overhead. The lab also times the kernel with CUDA events
+for the nanosecond estimate. The table gives medians and ranges over 25
+trials (five runs of five repeats).</p>
 <div class="tablewrap" data-widths="26,19,22">
 <table style="width:67%;">
 <colgroup>
@@ -1896,7 +2124,7 @@ TFLOP/s. Using the 1,819.1 TFLOP/s we measured at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>16384</mn><mn>3</mn></msup><annotation encoding="application/x-tex">16384^{3}</annotation></semantics></math>
 instead gives 270.7 FLOP/B.</p>
 <p>The remaining rates come from
-<code>labs/ch08_lowprec_peak_sweep_b300.py</code> (<a
+<code>labs/ch09_lowprec_peak_sweep_b300.py</code> (<a
 href="ch09.html#ch08:b300-measured">Chapter 9, section 12.2</a>). In TFLOP/s they
 were 1.052 for FP64, 67.9 for FP32, 929.3 for TF32, 3,498.9 for FP8 and
 7,293.7 for SM103 2-CTA NVFP4. A dash means there is no Tensor Core
@@ -2105,39 +2333,49 @@ first three kernels. All times are in microseconds.</p>
 </div>
 <p>Even at the measured GEMM rate of 1,770.6 TFLOP/s, the arithmetic
 takes 77.62 µs and still sets the limit.</p>
-<p>The following CPU program repeats the calculations. In
+<p>The CPU calculator uses GB/s for bandwidth and TFLOP/s for
+arithmetic. Converting both rates to base units gives two times in
+seconds that <code>max</code> can compare directly.</p>
+<div class="sourceCode" id="cb19"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb19-1"><a href="#cb19-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> time_floor_s(flops, nbytes, peak_tflops, bw_gbs):</span>
+<span id="cb19-2"><a href="#cb19-2" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">max</span>(flops <span class="op">/</span> (peak_tflops <span class="op">*</span> <span class="fl">1e12</span>), nbytes <span class="op">/</span> (bw_gbs <span class="op">*</span> <span class="fl">1e9</span>))</span></code></pre></div>
+<p>For the last row,
+<code>time_floor_s(2 * 4096**3, 6 * 4096**2, 2250, 8000)</code> returns
+about 0.00006108 seconds. Multiplying by a million gives 61.08 µs. In
 <code>time_floor_s</code>, <code>max</code> selects the transfer time
 for GEMV and the arithmetic time for GEMM. Changing both peak rates to
 H100’s gives a crossover at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mi>n</mi><mo>*</mo></msup><mo>≈</mo><mn>886</mn></mrow><annotation encoding="application/x-tex">n^*\approx886</annotation></semantics></math>.</p>
+<details class="implementation"><summary><span>Calculate the ridge and compare GEMV with GEMM on a CPU</span><span class="line-count">21 lines</span></summary><div class="code-actions"></div>
 <div class="code-block">
 <div class="code-title">
 <p>roofline_calc.py · runs on a CPU (standard library only), repeats the
 hand calculations of this chapter</p>
 </div>
-<div class="sourceCode" id="cb8"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb8-1"><a href="#cb8-1" aria-hidden="true" tabindex="-1"></a><span class="co">&quot;&quot;&quot;Hand calculations of this chapter. Units: bw [GB/s], peak [TFLOP/s], ai [FLOP/byte].&quot;&quot;&quot;</span></span>
-<span id="cb8-2"><a href="#cb8-2" aria-hidden="true" tabindex="-1"></a>SPECS <span class="op">=</span> {  <span class="co"># (HBM GB/s, FP32 TFLOP/s, BF16 Tensor TFLOP/s), the same values as the tables in the text</span></span>
-<span id="cb8-3"><a href="#cb8-3" aria-hidden="true" tabindex="-1"></a>    <span class="st">&quot;B300&quot;</span>: (<span class="dv">8000</span>, <span class="dv">75</span>, <span class="dv">2250</span>), <span class="st">&quot;H100&quot;</span>: (<span class="dv">3350</span>, <span class="dv">67</span>, <span class="dv">989</span>), <span class="st">&quot;A100&quot;</span>: (<span class="dv">2039</span>, <span class="fl">19.5</span>, <span class="dv">312</span>),</span>
-<span id="cb8-4"><a href="#cb8-4" aria-hidden="true" tabindex="-1"></a>}</span>
-<span id="cb8-5"><a href="#cb8-5" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb8-6"><a href="#cb8-6" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> ridge(peak_tflops, bw_gbs):</span>
-<span id="cb8-7"><a href="#cb8-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> peak_tflops <span class="op">*</span> <span class="dv">1000</span> <span class="op">/</span> bw_gbs            <span class="co"># I* = Pi / beta</span></span>
-<span id="cb8-8"><a href="#cb8-8" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb8-9"><a href="#cb8-9" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> time_floor_s(flops, nbytes, peak_tflops, bw_gbs):</span>
-<span id="cb8-10"><a href="#cb8-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">max</span>(flops <span class="op">/</span> (peak_tflops <span class="op">*</span> <span class="fl">1e12</span>), nbytes <span class="op">/</span> (bw_gbs <span class="op">*</span> <span class="fl">1e9</span>))   <span class="co"># T &gt;= max(F/Pi, Q/beta)</span></span>
-<span id="cb8-11"><a href="#cb8-11" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb8-12"><a href="#cb8-12" aria-hidden="true" tabindex="-1"></a>n <span class="op">=</span> <span class="dv">4096</span></span>
-<span id="cb8-13"><a href="#cb8-13" aria-hidden="true" tabindex="-1"></a>gemm_f, gemm_b <span class="op">=</span> <span class="dv">2</span> <span class="op">*</span> n<span class="op">**</span><span class="dv">3</span>, <span class="dv">6</span> <span class="op">*</span> n<span class="op">**</span><span class="dv">2</span>              <span class="co"># bf16, ideal traffic</span></span>
-<span id="cb8-14"><a href="#cb8-14" aria-hidden="true" tabindex="-1"></a>bw, _, bf16 <span class="op">=</span> SPECS[<span class="st">&quot;B300&quot;</span>]</span>
-<span id="cb8-15"><a href="#cb8-15" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">&quot;B300 ridge (bf16) :&quot;</span>, <span class="bu">round</span>(ridge(bf16, bw), <span class="dv">2</span>))                    <span class="co"># 281.25</span></span>
-<span id="cb8-16"><a href="#cb8-16" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">&quot;GEMM AI           :&quot;</span>, gemm_f <span class="op">/</span> gemm_b)                              <span class="co"># 1365.33 = n/3</span></span>
-<span id="cb8-17"><a href="#cb8-17" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">&quot;GEMM time floor us:&quot;</span>, <span class="bu">round</span>(time_floor_s(gemm_f, gemm_b, bf16, bw) <span class="op">*</span> <span class="fl">1e6</span>, <span class="dv">2</span>))  <span class="co"># 61.08 (compute-bound)</span></span>
-<span id="cb8-18"><a href="#cb8-18" aria-hidden="true" tabindex="-1"></a>gv_f, gv_b <span class="op">=</span> <span class="dv">2</span> <span class="op">*</span> n <span class="op">*</span> n, <span class="dv">2</span> <span class="op">*</span> (n <span class="op">*</span> n <span class="op">+</span> <span class="dv">2</span> <span class="op">*</span> n)      <span class="co"># bf16 GEMV</span></span>
-<span id="cb8-19"><a href="#cb8-19" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">&quot;GEMV time floor us:&quot;</span>, <span class="bu">round</span>(time_floor_s(gv_f, gv_b, bf16, bw) <span class="op">*</span> <span class="fl">1e6</span>, <span class="dv">2</span>))      <span class="co"># 4.2 (memory-bound)</span></span>
-<span id="cb8-20"><a href="#cb8-20" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">&quot;crossover n* (B300):&quot;</span>, <span class="bu">round</span>(<span class="dv">3</span> <span class="op">*</span> ridge(bf16, bw), <span class="dv">1</span>))               <span class="co"># 843.8</span></span>
-<span id="cb8-21"><a href="#cb8-21" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">&quot;crossover n* (H100):&quot;</span>, <span class="bu">round</span>(<span class="dv">3</span> <span class="op">*</span> ridge(SPECS[<span class="st">&quot;H100&quot;</span>][<span class="dv">2</span>], SPECS[<span class="st">&quot;H100&quot;</span>][<span class="dv">0</span>]), <span class="dv">1</span>))  <span class="co"># 885.7</span></span></code></pre></div>
+<div class="sourceCode" id="cb20"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb20-1"><a href="#cb20-1" aria-hidden="true" tabindex="-1"></a><span class="co">&quot;&quot;&quot;Hand calculations of this chapter. Units: bw [GB/s], peak [TFLOP/s], ai [FLOP/byte].&quot;&quot;&quot;</span></span>
+<span id="cb20-2"><a href="#cb20-2" aria-hidden="true" tabindex="-1"></a>SPECS <span class="op">=</span> {  <span class="co"># (HBM GB/s, FP32 TFLOP/s, BF16 Tensor TFLOP/s), the same values as the tables in the text</span></span>
+<span id="cb20-3"><a href="#cb20-3" aria-hidden="true" tabindex="-1"></a>    <span class="st">&quot;B300&quot;</span>: (<span class="dv">8000</span>, <span class="dv">75</span>, <span class="dv">2250</span>), <span class="st">&quot;H100&quot;</span>: (<span class="dv">3350</span>, <span class="dv">67</span>, <span class="dv">989</span>), <span class="st">&quot;A100&quot;</span>: (<span class="dv">2039</span>, <span class="fl">19.5</span>, <span class="dv">312</span>),</span>
+<span id="cb20-4"><a href="#cb20-4" aria-hidden="true" tabindex="-1"></a>}</span>
+<span id="cb20-5"><a href="#cb20-5" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb20-6"><a href="#cb20-6" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> ridge(peak_tflops, bw_gbs):</span>
+<span id="cb20-7"><a href="#cb20-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> peak_tflops <span class="op">*</span> <span class="dv">1000</span> <span class="op">/</span> bw_gbs            <span class="co"># I* = Pi / beta</span></span>
+<span id="cb20-8"><a href="#cb20-8" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb20-9"><a href="#cb20-9" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> time_floor_s(flops, nbytes, peak_tflops, bw_gbs):</span>
+<span id="cb20-10"><a href="#cb20-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">max</span>(flops <span class="op">/</span> (peak_tflops <span class="op">*</span> <span class="fl">1e12</span>), nbytes <span class="op">/</span> (bw_gbs <span class="op">*</span> <span class="fl">1e9</span>))   <span class="co"># T &gt;= max(F/Pi, Q/beta)</span></span>
+<span id="cb20-11"><a href="#cb20-11" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb20-12"><a href="#cb20-12" aria-hidden="true" tabindex="-1"></a>n <span class="op">=</span> <span class="dv">4096</span></span>
+<span id="cb20-13"><a href="#cb20-13" aria-hidden="true" tabindex="-1"></a>gemm_f, gemm_b <span class="op">=</span> <span class="dv">2</span> <span class="op">*</span> n<span class="op">**</span><span class="dv">3</span>, <span class="dv">6</span> <span class="op">*</span> n<span class="op">**</span><span class="dv">2</span>              <span class="co"># bf16, ideal traffic</span></span>
+<span id="cb20-14"><a href="#cb20-14" aria-hidden="true" tabindex="-1"></a>bw, _, bf16 <span class="op">=</span> SPECS[<span class="st">&quot;B300&quot;</span>]</span>
+<span id="cb20-15"><a href="#cb20-15" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">&quot;B300 ridge (bf16) :&quot;</span>, <span class="bu">round</span>(ridge(bf16, bw), <span class="dv">2</span>))                    <span class="co"># 281.25</span></span>
+<span id="cb20-16"><a href="#cb20-16" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">&quot;GEMM AI           :&quot;</span>, gemm_f <span class="op">/</span> gemm_b)                              <span class="co"># 1365.33 = n/3</span></span>
+<span id="cb20-17"><a href="#cb20-17" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">&quot;GEMM time floor us:&quot;</span>, <span class="bu">round</span>(time_floor_s(gemm_f, gemm_b, bf16, bw) <span class="op">*</span> <span class="fl">1e6</span>, <span class="dv">2</span>))  <span class="co"># 61.08 (compute-bound)</span></span>
+<span id="cb20-18"><a href="#cb20-18" aria-hidden="true" tabindex="-1"></a>gv_f, gv_b <span class="op">=</span> <span class="dv">2</span> <span class="op">*</span> n <span class="op">*</span> n, <span class="dv">2</span> <span class="op">*</span> (n <span class="op">*</span> n <span class="op">+</span> <span class="dv">2</span> <span class="op">*</span> n)      <span class="co"># bf16 GEMV</span></span>
+<span id="cb20-19"><a href="#cb20-19" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">&quot;GEMV time floor us:&quot;</span>, <span class="bu">round</span>(time_floor_s(gv_f, gv_b, bf16, bw) <span class="op">*</span> <span class="fl">1e6</span>, <span class="dv">2</span>))      <span class="co"># 4.2 (memory-bound)</span></span>
+<span id="cb20-20"><a href="#cb20-20" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">&quot;crossover n* (B300):&quot;</span>, <span class="bu">round</span>(<span class="dv">3</span> <span class="op">*</span> ridge(bf16, bw), <span class="dv">1</span>))               <span class="co"># 843.8</span></span>
+<span id="cb20-21"><a href="#cb20-21" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">&quot;crossover n* (H100):&quot;</span>, <span class="bu">round</span>(<span class="dv">3</span> <span class="op">*</span> ridge(SPECS[<span class="st">&quot;H100&quot;</span>][<span class="dv">2</span>], SPECS[<span class="st">&quot;H100&quot;</span>][<span class="dv">0</span>]), <span class="dv">1</span>))  <span class="co"># 885.7</span></span></code></pre></div>
 </div>
+</details>
 <p>To compare with a real kernel, count traffic separately for <a
 href="#ch01:memory-hierarchy">L2 and HBM</a> and match the access
 pattern. In our <a href="#ch01:b300-measured">B300 benchmark</a> a large
@@ -2232,13 +2470,13 @@ row statistics and assume <code>w</code> stays cached.</p>
 <div class="code-title">
 <p>rmsnorm_eager.py</p>
 </div>
-<div class="sourceCode" id="cb10"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb10-1"><a href="#cb10-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> rmsnorm(x, w, eps<span class="op">=</span><span class="fl">1e-6</span>):</span>
-<span id="cb10-2"><a href="#cb10-2" aria-hidden="true" tabindex="-1"></a>    t <span class="op">=</span> x.<span class="bu">pow</span>(<span class="dv">2</span>)                          <span class="co"># kernel 1</span></span>
-<span id="cb10-3"><a href="#cb10-3" aria-hidden="true" tabindex="-1"></a>    m <span class="op">=</span> t.mean(dim<span class="op">=-</span><span class="dv">1</span>, keepdim<span class="op">=</span><span class="va">True</span>)      <span class="co"># kernel 2 (the result is a small tensor of 4096 values)</span></span>
-<span id="cb10-4"><a href="#cb10-4" aria-hidden="true" tabindex="-1"></a>    r <span class="op">=</span> torch.rsqrt(m <span class="op">+</span> eps)              <span class="co"># kernels 3 and 4 (small tensors)</span></span>
-<span id="cb10-5"><a href="#cb10-5" aria-hidden="true" tabindex="-1"></a>    u <span class="op">=</span> x <span class="op">*</span> r                             <span class="co"># kernel 5</span></span>
-<span id="cb10-6"><a href="#cb10-6" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> u <span class="op">*</span> w                          <span class="co"># kernel 6</span></span></code></pre></div>
+<div class="sourceCode" id="cb22"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb22-1"><a href="#cb22-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> rmsnorm(x, w, eps<span class="op">=</span><span class="fl">1e-6</span>):</span>
+<span id="cb22-2"><a href="#cb22-2" aria-hidden="true" tabindex="-1"></a>    t <span class="op">=</span> x.<span class="bu">pow</span>(<span class="dv">2</span>)                          <span class="co"># kernel 1</span></span>
+<span id="cb22-3"><a href="#cb22-3" aria-hidden="true" tabindex="-1"></a>    m <span class="op">=</span> t.mean(dim<span class="op">=-</span><span class="dv">1</span>, keepdim<span class="op">=</span><span class="va">True</span>)      <span class="co"># kernel 2 (the result is a small tensor of 4096 values)</span></span>
+<span id="cb22-4"><a href="#cb22-4" aria-hidden="true" tabindex="-1"></a>    r <span class="op">=</span> torch.rsqrt(m <span class="op">+</span> eps)              <span class="co"># kernels 3 and 4 (small tensors)</span></span>
+<span id="cb22-5"><a href="#cb22-5" aria-hidden="true" tabindex="-1"></a>    u <span class="op">=</span> x <span class="op">*</span> r                             <span class="co"># kernel 5</span></span>
+<span id="cb22-6"><a href="#cb22-6" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> u <span class="op">*</span> w                          <span class="co"># kernel 6</span></span></code></pre></div>
 </div>
 <p><strong>(a)</strong> Trace <code>x[0,77]</code> and the full-size
 intermediates derived from it. Count one pass for each full tensor read
@@ -2574,40 +2812,99 @@ per SM. Multiplying by 148 gives the whole-GPU total.</p>
 </section>
 <section id="ch01:labs-ex01" class="level2">
 <h2>10. Labs and exercises</h2>
-<p>From the book root, run the first command to compare vector add,
-RMSNorm, GEMV and GEMM. It can benchmark on CUDA or estimate times on
-the CPU. The second command runs the CuTe Python experiments on a
-B300.</p>
+<p>How much of the bandwidth ceiling can a vector add reach? Start with
+the first command from the book root. With PyTorch and CUDA it times
+copy, vector add, GEMV and GEMM. Without a CUDA device it estimates
+rates on the CPU. The placement table also includes a model for RMSNorm.
+The second command runs the CuTe Python kernels on a B300.</p>
 <div class="code-block">
 <div class="code-title">
 <p>shell</p>
 </div>
-<div class="sourceCode" id="cb11"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb11-1"><a href="#cb11-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> labs/ch01_roofline_bench.py</span>
-<span id="cb11-2"><a href="#cb11-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> labs/ch01_cute_basics_b300.py   <span class="co"># B300 GPU: CuTe Python divergence, saxpy, ILP, ptxas -v &amp; wave staircase</span></span></code></pre></div>
+<div class="sourceCode" id="cb23"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb23-1"><a href="#cb23-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> labs/ch01_roofline_bench.py</span>
+<span id="cb23-2"><a href="#cb23-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> labs/ch01_cute_basics_b300.py   <span class="co"># B300 GPU: CuTe Python divergence, saxpy, ILP, ptxas -v &amp; wave staircase</span></span></code></pre></div>
 </div>
+<p>Look for <code>Vector Add</code>. Two reads and one write move six
+bytes per BF16 addition, so the intensity should be about 0.17 FLOP/B in
+either mode. That’s twice the 0.083 FLOP/B of the opening FP32 example.
+If you see <code>[GPU path skipped]</code>, the program can still check
+this calculation. Its final <code>ALL CHECKS PASSED</code> includes the
+model checks even on a CPU.</p>
+<p>On a CUDA device, the vector-add benchmark allocates its output once
+and reuses it across calls. The timing helper calls the operation five
+times to warm up the GPU, then measures 30 calls.</p>
+<div class="sourceCode" id="cb24"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb24-1"><a href="#cb24-1" aria-hidden="true" tabindex="-1"></a>z <span class="op">=</span> torch.empty_like(x)</span>
+<span id="cb24-2"><a href="#cb24-2" aria-hidden="true" tabindex="-1"></a>ms_add <span class="op">=</span> _cuda_time_ms(<span class="kw">lambda</span>: torch.add(x, y, out<span class="op">=</span>z), warmup<span class="op">=</span><span class="dv">5</span>, iters<span class="op">=</span><span class="dv">30</span>)</span>
+<span id="cb24-3"><a href="#cb24-3" aria-hidden="true" tabindex="-1"></a>bytes_add <span class="op">=</span> <span class="fl">3.0</span> <span class="op">*</span> n_elems <span class="op">*</span> elem_bytes</span></code></pre></div>
+<p>A host call can return while the GPU is still working. The helper
+records a start and an end event in the same GPU stream, an ordered
+sequence of operations. It waits for the device before reading the
+elapsed time and divides by 30. Thus <code>ms_add</code> is the mean
+time for one call, and <code>bytes_add</code> counts two inputs and one
+output for <strong>one</strong> call.</p>
+<details class="implementation" data-lines="105-119"><summary><span>Measure the mean GPU time with CUDA events</span><span class="line-count">15 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch01_roofline_bench.py.txt" download="ch01_roofline_bench.py">Download ch01_roofline_bench.py</a></div>
+<div class="sourceCode" id="cb25"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb25-1"><a href="#cb25-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> _cuda_time_ms(fn, warmup: <span class="bu">int</span> <span class="op">=</span> <span class="dv">10</span>, iters: <span class="bu">int</span> <span class="op">=</span> <span class="dv">50</span>) <span class="op">-&gt;</span> <span class="bu">float</span>:</span>
+<span id="cb25-2"><a href="#cb25-2" aria-hidden="true" tabindex="-1"></a>    <span class="co">&quot;&quot;&quot;Measures kernel time with CUDA events (ms).&quot;&quot;&quot;</span></span>
+<span id="cb25-3"><a href="#cb25-3" aria-hidden="true" tabindex="-1"></a>    <span class="cf">assert</span> torch <span class="kw">is</span> <span class="kw">not</span> <span class="va">None</span></span>
+<span id="cb25-4"><a href="#cb25-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(warmup):</span>
+<span id="cb25-5"><a href="#cb25-5" aria-hidden="true" tabindex="-1"></a>        fn()</span>
+<span id="cb25-6"><a href="#cb25-6" aria-hidden="true" tabindex="-1"></a>    torch.cuda.synchronize()</span>
+<span id="cb25-7"><a href="#cb25-7" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb25-8"><a href="#cb25-8" aria-hidden="true" tabindex="-1"></a>    start <span class="op">=</span> torch.cuda.Event(enable_timing<span class="op">=</span><span class="va">True</span>)</span>
+<span id="cb25-9"><a href="#cb25-9" aria-hidden="true" tabindex="-1"></a>    end <span class="op">=</span> torch.cuda.Event(enable_timing<span class="op">=</span><span class="va">True</span>)</span>
+<span id="cb25-10"><a href="#cb25-10" aria-hidden="true" tabindex="-1"></a>    start.record()</span>
+<span id="cb25-11"><a href="#cb25-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(iters):</span>
+<span id="cb25-12"><a href="#cb25-12" aria-hidden="true" tabindex="-1"></a>        fn()</span>
+<span id="cb25-13"><a href="#cb25-13" aria-hidden="true" tabindex="-1"></a>    end.record()</span>
+<span id="cb25-14"><a href="#cb25-14" aria-hidden="true" tabindex="-1"></a>    torch.cuda.synchronize()</span>
+<span id="cb25-15"><a href="#cb25-15" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> start.elapsed_time(end) <span class="op">/</span> iters</span></code></pre></div>
+</details>
+<p>For the second command, the <code>[divergence N=16777216]</code> line
+reports a maximum error for each branch condition. The lab checks the
+two outputs against separate PyTorch expressions.</p>
+<div class="sourceCode" id="cb26"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb26-1"><a href="#cb26-1" aria-hidden="true" tabindex="-1"></a>idx <span class="op">=</span> torch.arange(n_div, device<span class="op">=</span><span class="st">&quot;cuda&quot;</span>)</span>
+<span id="cb26-2"><a href="#cb26-2" aria-hidden="true" tabindex="-1"></a>ref_bad <span class="op">=</span> torch.where(idx <span class="op">%</span> <span class="dv">2</span> <span class="op">==</span> <span class="dv">0</span>, torch.exp(x_div), torch.sqrt(x_div))</span>
+<span id="cb26-3"><a href="#cb26-3" aria-hidden="true" tabindex="-1"></a>ref_good <span class="op">=</span> torch.where((idx <span class="op">//</span> <span class="dv">32</span>) <span class="op">%</span> <span class="dv">2</span> <span class="op">==</span> <span class="dv">0</span>, torch.exp(x_div), torch.sqrt(x_div))</span>
+<span id="cb26-4"><a href="#cb26-4" aria-hidden="true" tabindex="-1"></a>err_bad <span class="op">=</span> (y_bad <span class="op">-</span> ref_bad).<span class="bu">abs</span>().<span class="bu">max</span>().item()</span>
+<span id="cb26-5"><a href="#cb26-5" aria-hidden="true" tabindex="-1"></a>err_good <span class="op">=</span> (y_good <span class="op">-</span> ref_good).<span class="bu">abs</span>().<span class="bu">max</span>().item()</span></code></pre></div>
+<p>The first expression selects a result for each element independently.
+The second makes the same selection for 32 consecutive elements.
+Comparing <code>y_bad</code> directly with <code>y_good</code> would
+flag correct results such as the two different answers for element 77.
+Each maximum error must be below
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>10</mn><mrow><mi>−</mi><mn>5</mn></mrow></msup><annotation encoding="application/x-tex">10^{-5}</annotation></semantics></math>.
+Once both pass, compare the timings to see how much the warp-wide choice
+changed the time on this input.</p>
 <div class="mininote">
 <p>Check the output header before interpreting the rates. In CPU mode,
 1,770.6 TFLOP/s and 6,720.7 GB/s are inputs from our first B300 run
 (ridge 263.5 FLOP/B). The script estimates H100 and B200 rates at 80% of
 peak compute and 85% of peak bandwidth. That gives H100 791.2 TFLOP/s
 and 2,847.5 GB/s (ridge 277.9 FLOP/B).</p>
-<p>The vector add uses BF16, so each addition moves
-<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mo>×</mo><mn>2</mn><mo>=</mo><mn>6</mn></mrow><annotation encoding="application/x-tex">3\times2=6</annotation></semantics></math>
-B. At 0.17 FLOP/B its intensity is twice the 0.083 FLOP/B of the opening
-FP32 example.</p>
+<p>For instance, the B300 model gives vector add the full 6,720.7 GB/s.
+Six bytes per addition then give about 1.12 trillion additions per
+second. If your GPU reports a different rate, first check whether the
+intensity is still 0.17. The element size fixes the intensity of this
+addition, while the time depends on the machine.</p>
 </div>
-<p>Work through <strong>ex01</strong> in
-<code>exercises/problems/ex01_roofline_occupancy.md</code>. Compare your
-calculation with
+<p>In <a href="../exercises.html#ex01-roofline-arithmetic-intensity-occupancy">the first
+exercise set</a>
+(<code>exercises/problems/ex01_roofline_occupancy.md</code>), keep the
+datasheet rates and the measured rates in separate columns. When the two
+ridge points differ, you can then trace the change to the bandwidth, the
+arithmetic rate or both. Compare your calculation with
 <code>exercises/solutions/ex01_roofline_occupancy.py</code> and run the
 test below.</p>
 <div class="code-block">
 <div class="code-title">
 <p>shell</p>
 </div>
-<div class="sourceCode" id="cb12"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb12-1"><a href="#cb12-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="at">-m</span> pytest exercises/test_part1.py <span class="at">-k</span> ex01 <span class="at">-q</span></span></code></pre></div>
+<div class="sourceCode" id="cb27"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb27-1"><a href="#cb27-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="at">-m</span> pytest exercises/test_part1.py <span class="at">-k</span> ex01 <span class="at">-q</span></span></code></pre></div>
 </div>
 <ol type="1">
 <li>Try all five <a href="#ch01:lab">lab presets</a> and predict the
@@ -2616,10 +2913,12 @@ A, B and C</a>.</li>
 <li>Compare the <code>labs/ch01_roofline_bench.py</code> output with <a
 href="#ch01:b300-measured">our B300 measurements</a>. Which rate did you
 use to calculate the ridge?</li>
-<li>On B300, check your assumed limits against the device queries from
-<code>python3 labs/ch01_cute_basics_b300.py</code>. Use ex01 and the <a
-href="#ch01:practice">practice problems</a> to trace any
-discrepancies.</li>
+<li>On B300, compare the SM count printed by the second command with the
+148 used here. In <code>wave_staircase_cute</code>, look at the times
+just before and after the grid first exceeds that count. If the jump
+occurs elsewhere, use the resource limits in the <a
+href="#ch01:practice">practice problems</a> to check how many blocks fit
+on one SM.</li>
 </ol>
 <section id="ch01:b300-measured" class="level3">
 <h3>10.1 Measurements on NVIDIA B300</h3>
@@ -2883,6 +3182,126 @@ thread, even 50% occupancy gave 6.838 TB/s. The best result,
 <strong>6.946 TB/s</strong>, came at five CTAs per SM (62.5% occupancy),
 7.5% faster than the one-load case at full occupancy.</p></li>
 </ul>
+<p>The three tests distribute work differently. In the first,
+<code>bucket = lane % P</code> selects one of <code>P</code> paths. At
+<code>P=4</code>, lane 13 takes the same path as lanes 1, 5 and 9. Each
+lane still performs 4,096 multiply-adds, so increasing <code>P</code>
+changes how many paths the warp executes without increasing the
+arithmetic per lane.</p>
+<details class="implementation" data-lines="153-187"><summary><span>CuTe kernel and launcher for the arithmetic divergence test</span><span class="line-count">35 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch01_cute_basics_b300.py.txt" download="ch01_cute_basics_b300.py">Download ch01_cute_basics_b300.py</a></div>
+<div class="sourceCode" id="cb30"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb30-1"><a href="#cb30-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb30-2"><a href="#cb30-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> compute_div_cute_kernel(</span>
+<span id="cb30-3"><a href="#cb30-3" aria-hidden="true" tabindex="-1"></a>    out: cute.Tensor,</span>
+<span id="cb30-4"><a href="#cb30-4" aria-hidden="true" tabindex="-1"></a>    iters: cutlass.Int32,</span>
+<span id="cb30-5"><a href="#cb30-5" aria-hidden="true" tabindex="-1"></a>    P: cutlass.Constexpr[<span class="bu">int</span>],</span>
+<span id="cb30-6"><a href="#cb30-6" aria-hidden="true" tabindex="-1"></a>):</span>
+<span id="cb30-7"><a href="#cb30-7" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb30-8"><a href="#cb30-8" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb30-9"><a href="#cb30-9" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
+<span id="cb30-10"><a href="#cb30-10" aria-hidden="true" tabindex="-1"></a>    tid <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
+<span id="cb30-11"><a href="#cb30-11" aria-hidden="true" tabindex="-1"></a>    lane <span class="op">=</span> tidx <span class="op">%</span> <span class="dv">32</span></span>
+<span id="cb30-12"><a href="#cb30-12" aria-hidden="true" tabindex="-1"></a>    bucket <span class="op">=</span> lane <span class="op">%</span> P</span>
+<span id="cb30-13"><a href="#cb30-13" aria-hidden="true" tabindex="-1"></a>    a <span class="op">=</span> cutlass.Float32(<span class="fl">1.0001</span>) <span class="op">+</span> cutlass.Float32(<span class="fl">1e-6</span>) <span class="op">*</span> cutlass.Float32(lane)</span>
+<span id="cb30-14"><a href="#cb30-14" aria-hidden="true" tabindex="-1"></a>    b <span class="op">=</span> cutlass.Float32(<span class="fl">0.9999</span>)</span>
+<span id="cb30-15"><a href="#cb30-15" aria-hidden="true" tabindex="-1"></a>    c_base <span class="op">=</span> cutlass.Float32(<span class="fl">0.0001</span>)</span>
+<span id="cb30-16"><a href="#cb30-16" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> p <span class="kw">in</span> cutlass.range_constexpr(P):</span>
+<span id="cb30-17"><a href="#cb30-17" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> bucket <span class="op">==</span> p:</span>
+<span id="cb30-18"><a href="#cb30-18" aria-hidden="true" tabindex="-1"></a>            c <span class="op">=</span> c_base <span class="op">+</span> cutlass.Float32(p) <span class="op">*</span> cutlass.Float32(<span class="fl">1e-7</span>)</span>
+<span id="cb30-19"><a href="#cb30-19" aria-hidden="true" tabindex="-1"></a>            k <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>)</span>
+<span id="cb30-20"><a href="#cb30-20" aria-hidden="true" tabindex="-1"></a>            <span class="cf">while</span> k <span class="op">&lt;</span> iters:</span>
+<span id="cb30-21"><a href="#cb30-21" aria-hidden="true" tabindex="-1"></a>                <span class="cf">for</span> _ <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">4</span>):</span>
+<span id="cb30-22"><a href="#cb30-22" aria-hidden="true" tabindex="-1"></a>                    a <span class="op">=</span> a <span class="op">*</span> b <span class="op">+</span> c</span>
+<span id="cb30-23"><a href="#cb30-23" aria-hidden="true" tabindex="-1"></a>                k <span class="op">=</span> k <span class="op">+</span> <span class="dv">4</span></span>
+<span id="cb30-24"><a href="#cb30-24" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> a <span class="op">==</span> cutlass.Float32(<span class="fl">987654321.0</span>):</span>
+<span id="cb30-25"><a href="#cb30-25" aria-hidden="true" tabindex="-1"></a>        out[tid] <span class="op">=</span> a</span>
+<span id="cb30-26"><a href="#cb30-26" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb30-27"><a href="#cb30-27" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb30-28"><a href="#cb30-28" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
+<span id="cb30-29"><a href="#cb30-29" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> launch_compute_div_cute(</span>
+<span id="cb30-30"><a href="#cb30-30" aria-hidden="true" tabindex="-1"></a>    out: cute.Tensor,</span>
+<span id="cb30-31"><a href="#cb30-31" aria-hidden="true" tabindex="-1"></a>    blocks: cutlass.Int32,</span>
+<span id="cb30-32"><a href="#cb30-32" aria-hidden="true" tabindex="-1"></a>    iters: cutlass.Int32,</span>
+<span id="cb30-33"><a href="#cb30-33" aria-hidden="true" tabindex="-1"></a>    P: cutlass.Constexpr[<span class="bu">int</span>],</span>
+<span id="cb30-34"><a href="#cb30-34" aria-hidden="true" tabindex="-1"></a>):</span>
+<span id="cb30-35"><a href="#cb30-35" aria-hidden="true" tabindex="-1"></a>    compute_div_cute_kernel(out, iters, P).launch(grid<span class="op">=</span>(blocks, <span class="dv">1</span>, <span class="dv">1</span>), block<span class="op">=</span>(<span class="dv">256</span>, <span class="dv">1</span>, <span class="dv">1</span>))</span></code></pre></div>
+</details>
+<p>In the second test each thread keeps 40 accumulators across loop
+iterations. The compiled count of 45 registers per thread already puts
+two 1,024-thread blocks over the SM’s register budget. Changing the grid
+by one block can therefore add a full wave.</p>
+<details class="implementation" data-lines="196-234"><summary><span>CuTe kernel and launcher for the one-block-per-SM experiment</span><span class="line-count">39 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch01_cute_basics_b300.py.txt" download="ch01_cute_basics_b300.py">Download ch01_cute_basics_b300.py</a></div>
+<div class="sourceCode" id="cb31"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb31-1"><a href="#cb31-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb31-2"><a href="#cb31-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> wave_staircase_cute_kernel(</span>
+<span id="cb31-3"><a href="#cb31-3" aria-hidden="true" tabindex="-1"></a>    seed: cute.Tensor,</span>
+<span id="cb31-4"><a href="#cb31-4" aria-hidden="true" tabindex="-1"></a>    out: cute.Tensor,</span>
+<span id="cb31-5"><a href="#cb31-5" aria-hidden="true" tabindex="-1"></a>    iters: cutlass.Int32,</span>
+<span id="cb31-6"><a href="#cb31-6" aria-hidden="true" tabindex="-1"></a>    NREG: cutlass.Constexpr[<span class="bu">int</span>],</span>
+<span id="cb31-7"><a href="#cb31-7" aria-hidden="true" tabindex="-1"></a>):</span>
+<span id="cb31-8"><a href="#cb31-8" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb31-9"><a href="#cb31-9" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb31-10"><a href="#cb31-10" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
+<span id="cb31-11"><a href="#cb31-11" aria-hidden="true" tabindex="-1"></a>    tid <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
+<span id="cb31-12"><a href="#cb31-12" aria-hidden="true" tabindex="-1"></a>    base <span class="op">=</span> seed[tidx]</span>
+<span id="cb31-13"><a href="#cb31-13" aria-hidden="true" tabindex="-1"></a>    b <span class="op">=</span> cutlass.Float32(<span class="fl">0.99999</span>)</span>
+<span id="cb31-14"><a href="#cb31-14" aria-hidden="true" tabindex="-1"></a>    acc <span class="op">=</span> [cutlass.Float32(<span class="fl">0.0</span>)] <span class="op">*</span> NREG</span>
+<span id="cb31-15"><a href="#cb31-15" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> r <span class="kw">in</span> cutlass.range_constexpr(NREG):</span>
+<span id="cb31-16"><a href="#cb31-16" aria-hidden="true" tabindex="-1"></a>        acc[r] <span class="op">=</span> base <span class="op">+</span> cutlass.Float32(r <span class="op">+</span> <span class="dv">1</span>) <span class="op">*</span> cutlass.Float32(<span class="fl">1e-4</span>)</span>
+<span id="cb31-17"><a href="#cb31-17" aria-hidden="true" tabindex="-1"></a>    k <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>)</span>
+<span id="cb31-18"><a href="#cb31-18" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> k <span class="op">&lt;</span> iters:</span>
+<span id="cb31-19"><a href="#cb31-19" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> r <span class="kw">in</span> cutlass.range_constexpr(NREG):</span>
+<span id="cb31-20"><a href="#cb31-20" aria-hidden="true" tabindex="-1"></a>            acc[r] <span class="op">=</span> acc[r] <span class="op">*</span> b <span class="op">+</span> cutlass.Float32(<span class="fl">1e-5</span>) <span class="op">*</span> cutlass.Float32(r <span class="op">+</span> <span class="dv">1</span>)</span>
+<span id="cb31-21"><a href="#cb31-21" aria-hidden="true" tabindex="-1"></a>        k <span class="op">=</span> k <span class="op">+</span> <span class="dv">1</span></span>
+<span id="cb31-22"><a href="#cb31-22" aria-hidden="true" tabindex="-1"></a>    total <span class="op">=</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
+<span id="cb31-23"><a href="#cb31-23" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> r <span class="kw">in</span> cutlass.range_constexpr(NREG):</span>
+<span id="cb31-24"><a href="#cb31-24" aria-hidden="true" tabindex="-1"></a>        total <span class="op">=</span> total <span class="op">+</span> acc[r]</span>
+<span id="cb31-25"><a href="#cb31-25" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> total <span class="op">==</span> cutlass.Float32(<span class="fl">987654321.0</span>):</span>
+<span id="cb31-26"><a href="#cb31-26" aria-hidden="true" tabindex="-1"></a>        out[tid <span class="op">%</span> <span class="dv">4096</span>] <span class="op">=</span> total</span>
+<span id="cb31-27"><a href="#cb31-27" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb31-28"><a href="#cb31-28" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb31-29"><a href="#cb31-29" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
+<span id="cb31-30"><a href="#cb31-30" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> launch_wave_staircase_cute(</span>
+<span id="cb31-31"><a href="#cb31-31" aria-hidden="true" tabindex="-1"></a>    seed: cute.Tensor,</span>
+<span id="cb31-32"><a href="#cb31-32" aria-hidden="true" tabindex="-1"></a>    out: cute.Tensor,</span>
+<span id="cb31-33"><a href="#cb31-33" aria-hidden="true" tabindex="-1"></a>    blocks: cutlass.Int32,</span>
+<span id="cb31-34"><a href="#cb31-34" aria-hidden="true" tabindex="-1"></a>    iters: cutlass.Int32,</span>
+<span id="cb31-35"><a href="#cb31-35" aria-hidden="true" tabindex="-1"></a>    NREG: cutlass.Constexpr[<span class="bu">int</span>] <span class="op">=</span> <span class="dv">40</span>,</span>
+<span id="cb31-36"><a href="#cb31-36" aria-hidden="true" tabindex="-1"></a>):</span>
+<span id="cb31-37"><a href="#cb31-37" aria-hidden="true" tabindex="-1"></a>    wave_staircase_cute_kernel(seed, out, iters, NREG).launch(</span>
+<span id="cb31-38"><a href="#cb31-38" aria-hidden="true" tabindex="-1"></a>        grid<span class="op">=</span>(blocks, <span class="dv">1</span>, <span class="dv">1</span>), block<span class="op">=</span>(<span class="dv">1024</span>, <span class="dv">1</span>, <span class="dv">1</span>)</span>
+<span id="cb31-39"><a href="#cb31-39" aria-hidden="true" tabindex="-1"></a>    )</span></code></pre></div>
+</details>
+<p>In the C++ load test, each <code>float4</code> holds four floats, or
+16 B. The inner loop reads <code>x + i + k * stride</code> into a
+separate accumulator for each <code>k</code>. At <code>ILP=4</code> the
+four addresses are independent. If the compiler groups all four loads
+together, each thread can have 64 B in flight. The reported rates use
+the nominal 1 GiB input size. The loop processes only complete groups of
+loads, so a short final group can go unread.</p>
+<details class="implementation" data-lines="14-33"><summary><span>Read independent vectors in the C++ bandwidth test</span><span class="line-count">20 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch01_littles_law_waves_b300.cu.txt" download="ch01_littles_law_waves_b300.cu">Download ch01_littles_law_waves_b300.cu</a></div>
+<div class="sourceCode" id="cb32"><pre
+class="sourceCode cpp"><code class="sourceCode cpp"><span id="cb32-1"><a href="#cb32-1" aria-hidden="true" tabindex="-1"></a><span class="kw">template</span> <span class="op">&lt;</span><span class="dt">int</span> ILP<span class="op">&gt;</span></span>
+<span id="cb32-2"><a href="#cb32-2" aria-hidden="true" tabindex="-1"></a>__global__ <span class="dt">void</span> stream_read_ilp_kernel<span class="op">(</span><span class="at">const</span> float4<span class="op">*</span> <span class="ex">__restrict__</span> x<span class="op">,</span> <span class="dt">float</span><span class="op">*</span> <span class="ex">__restrict__</span> sink<span class="op">,</span> <span class="dt">size_t</span> n4<span class="op">)</span> <span class="op">{</span></span>
+<span id="cb32-3"><a href="#cb32-3" aria-hidden="true" tabindex="-1"></a>    <span class="at">extern</span> __shared__ <span class="dt">char</span> smem_carve<span class="op">[];</span></span>
+<span id="cb32-4"><a href="#cb32-4" aria-hidden="true" tabindex="-1"></a>    <span class="dt">size_t</span> stride <span class="op">=</span> <span class="op">(</span><span class="dt">size_t</span><span class="op">)</span>gridDim<span class="op">.</span>x <span class="op">*</span> blockDim<span class="op">.</span>x<span class="op">;</span></span>
+<span id="cb32-5"><a href="#cb32-5" aria-hidden="true" tabindex="-1"></a>    <span class="dt">size_t</span> base <span class="op">=</span> <span class="op">(</span><span class="dt">size_t</span><span class="op">)</span>blockIdx<span class="op">.</span>x <span class="op">*</span> blockDim<span class="op">.</span>x <span class="op">+</span> threadIdx<span class="op">.</span>x<span class="op">;</span></span>
+<span id="cb32-6"><a href="#cb32-6" aria-hidden="true" tabindex="-1"></a>    float4 acc<span class="op">[</span>ILP<span class="op">];</span></span>
+<span id="cb32-7"><a href="#cb32-7" aria-hidden="true" tabindex="-1"></a>    <span class="pp">#pragma unroll</span></span>
+<span id="cb32-8"><a href="#cb32-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> <span class="op">(</span><span class="dt">int</span> k <span class="op">=</span> <span class="dv">0</span><span class="op">;</span> k <span class="op">&lt;</span> ILP<span class="op">;</span> <span class="op">++</span>k<span class="op">)</span> acc<span class="op">[</span>k<span class="op">]</span> <span class="op">=</span> make_float4<span class="op">(</span><span class="fl">0.</span><span class="bu">f</span><span class="op">,</span> <span class="fl">0.</span><span class="bu">f</span><span class="op">,</span> <span class="fl">0.</span><span class="bu">f</span><span class="op">,</span> <span class="fl">0.</span><span class="bu">f</span><span class="op">);</span></span>
+<span id="cb32-9"><a href="#cb32-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> <span class="op">(</span><span class="dt">size_t</span> i <span class="op">=</span> base<span class="op">;</span> i <span class="op">+</span> <span class="op">(</span><span class="dt">size_t</span><span class="op">)(</span>ILP <span class="op">-</span> <span class="dv">1</span><span class="op">)</span> <span class="op">*</span> stride <span class="op">&lt;</span> n4<span class="op">;</span> i <span class="op">+=</span> <span class="op">(</span><span class="dt">size_t</span><span class="op">)</span>ILP <span class="op">*</span> stride<span class="op">)</span> <span class="op">{</span></span>
+<span id="cb32-10"><a href="#cb32-10" aria-hidden="true" tabindex="-1"></a>        <span class="pp">#pragma unroll</span></span>
+<span id="cb32-11"><a href="#cb32-11" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> <span class="op">(</span><span class="dt">int</span> k <span class="op">=</span> <span class="dv">0</span><span class="op">;</span> k <span class="op">&lt;</span> ILP<span class="op">;</span> <span class="op">++</span>k<span class="op">)</span> <span class="op">{</span></span>
+<span id="cb32-12"><a href="#cb32-12" aria-hidden="true" tabindex="-1"></a>            float4 v <span class="op">=</span> __ldg<span class="op">(</span>x <span class="op">+</span> i <span class="op">+</span> <span class="op">(</span><span class="dt">size_t</span><span class="op">)</span>k <span class="op">*</span> stride<span class="op">);</span></span>
+<span id="cb32-13"><a href="#cb32-13" aria-hidden="true" tabindex="-1"></a>            acc<span class="op">[</span>k<span class="op">].</span>x <span class="op">+=</span> v<span class="op">.</span>x<span class="op">;</span> acc<span class="op">[</span>k<span class="op">].</span>y <span class="op">+=</span> v<span class="op">.</span>y<span class="op">;</span> acc<span class="op">[</span>k<span class="op">].</span>z <span class="op">+=</span> v<span class="op">.</span>z<span class="op">;</span> acc<span class="op">[</span>k<span class="op">].</span>w <span class="op">+=</span> v<span class="op">.</span>w<span class="op">;</span></span>
+<span id="cb32-14"><a href="#cb32-14" aria-hidden="true" tabindex="-1"></a>        <span class="op">}</span></span>
+<span id="cb32-15"><a href="#cb32-15" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
+<span id="cb32-16"><a href="#cb32-16" aria-hidden="true" tabindex="-1"></a>    <span class="dt">float</span> s <span class="op">=</span> <span class="fl">0.</span><span class="bu">f</span><span class="op">;</span></span>
+<span id="cb32-17"><a href="#cb32-17" aria-hidden="true" tabindex="-1"></a>    <span class="pp">#pragma unroll</span></span>
+<span id="cb32-18"><a href="#cb32-18" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> <span class="op">(</span><span class="dt">int</span> k <span class="op">=</span> <span class="dv">0</span><span class="op">;</span> k <span class="op">&lt;</span> ILP<span class="op">;</span> <span class="op">++</span>k<span class="op">)</span> s <span class="op">+=</span> acc<span class="op">[</span>k<span class="op">].</span>x <span class="op">+</span> acc<span class="op">[</span>k<span class="op">].</span>y <span class="op">+</span> acc<span class="op">[</span>k<span class="op">].</span>z <span class="op">+</span> acc<span class="op">[</span>k<span class="op">].</span>w<span class="op">;</span></span>
+<span id="cb32-19"><a href="#cb32-19" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> <span class="op">(</span>threadIdx<span class="op">.</span>x <span class="op">==</span> <span class="dv">0</span> <span class="op">&amp;&amp;</span> s <span class="op">==</span> <span class="fl">123456789.0</span><span class="bu">f</span><span class="op">)</span> sink<span class="op">[</span>blockIdx<span class="op">.</span>x<span class="op">]</span> <span class="op">=</span> s <span class="op">+</span> <span class="op">(</span><span class="dt">float</span><span class="op">)</span>smem_carve<span class="op">[</span><span class="dv">0</span><span class="op">];</span></span>
+<span id="cb32-20"><a href="#cb32-20" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+</details>
 <p>The <a href="#ch01:three-cases-by-hand-b300-65-536-regi">occupancy
 calculation</a> explains <code>min grid 1184</code> in the output below.
 Eight 256-thread blocks fit per SM, so filling 148 SMs takes
@@ -3040,7 +3459,10 @@ CuTe Python. C++ took 0.0584 and 0.0538 ms (1.09×). Both gains were
 small compared with the 1.70× difference in the arithmetic-heavy
 test.</p>
 <p>In <a href="#ch01:p03"><code>copy_ilp4</code></a>, each thread
-handles four elements. With
+handles up to four elements per pass through the loop. The grid has
+303,104 threads, so it takes 14 passes to copy
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>24</mn></msup><annotation encoding="application/x-tex">2^{24}</annotation></semantics></math>
+elements. With
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>148</mn><mo>×</mo><mn>8</mn></mrow><annotation encoding="application/x-tex">148\times8</annotation></semantics></math>
 CTAs of 256 threads, CuTe Python took 0.0351–0.0364 ms (3,685.7–3,819.9
 GB/s) and C++ took 0.0269 ms (4,987.3 GB/s). At these durations, include
@@ -3052,7 +3474,12 @@ checks.</p>
 <h2>11. Practice problems</h2>
 <p>In the copy problem, the bandwidth target applies to the whole GPU.
 Each SM has to sustain its share with the resources available on that
-SM.</p>
+SM. The <code>copy_ilp</code> sweep from the <a
+href="#ch01:labs-ex01">second lab command</a> lets you compare your
+prediction with a real copy. You can check the calculations for all
+seven practice problems on a CPU with
+<code>python3 -m pytest -q exercises/test_practice_ch01.py</code> from
+the book root.</p>
 <div class="tablewrap">
 <table>
 <thead>
@@ -3140,40 +3567,62 @@ indices 77, 75,853 and so on. Thread 78 always reads the next float, so
 the accesses can coalesce. After eight reads and eight writes, thread 77
 advances to
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>77</mn><mo>+</mo><mn>8</mn><mo>×</mo><mn>75</mn><mo>,</mo><mn>776</mn><mo>=</mo><mn>606</mn><mo>,</mo><mn>285</mn></mrow><annotation encoding="application/x-tex">77+8\times75{,}776=606{,}285</annotation></semantics></math>.</p>
+<p>Inside each pass of the outer loop, <code>base</code> is the first
+index assigned to this thread. The input and output occupy separate
+arrays. The first loop names a temporary for each load, and the second
+uses those temporaries for the stores.</p>
+<div class="sourceCode" id="cb35"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb35-1"><a href="#cb35-1" aria-hidden="true" tabindex="-1"></a>vals <span class="op">=</span> [cutlass.Float32(<span class="fl">0.0</span>)] <span class="op">*</span> K</span>
+<span id="cb35-2"><a href="#cb35-2" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> k <span class="kw">in</span> cutlass.range_constexpr(K):</span>
+<span id="cb35-3"><a href="#cb35-3" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> base <span class="op">+</span> k <span class="op">*</span> stride</span>
+<span id="cb35-4"><a href="#cb35-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
+<span id="cb35-5"><a href="#cb35-5" aria-hidden="true" tabindex="-1"></a>        vals[k] <span class="op">=</span> inp[i]</span>
+<span id="cb35-6"><a href="#cb35-6" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> k <span class="kw">in</span> cutlass.range_constexpr(K):</span>
+<span id="cb35-7"><a href="#cb35-7" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> base <span class="op">+</span> k <span class="op">*</span> stride</span>
+<span id="cb35-8"><a href="#cb35-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
+<span id="cb35-9"><a href="#cb35-9" aria-hidden="true" tabindex="-1"></a>        out[i] <span class="op">=</span> vals[k]</span>
+<span id="cb35-10"><a href="#cb35-10" aria-hidden="true" tabindex="-1"></a>base <span class="op">=</span> base <span class="op">+</span> K <span class="op">*</span> stride</span></code></pre></div>
+<p>For a short final pass, both loops use the same bounds check. If only
+the first two indices fit, the thread stores only <code>vals[0]</code>
+and <code>vals[1]</code>. The initialized zeros in the remaining slots
+never reach the output. Separating the two loops makes the independent
+loads visible to the compiler. The disassembly tells us how many loads
+it actually groups together.</p>
+<details class="implementation"><summary><span>Grid-stride copy with separate load and store loops</span><span class="line-count">27 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch01_cute_basics_b300.py.txt" download="ch01_cute_basics_b300.py">Download ch01_cute_basics_b300.py</a></div>
 <div class="code-block">
 <div class="code-title">
-<p>copy_ilp_cute.py · CuTe Python for B300
-(labs/ch01_cute_basics_b300.py)</p>
+<p>copy_ilp_cute.py · CuTe Python for B300</p>
 </div>
-<div class="sourceCode" id="cb17"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb17-1"><a href="#cb17-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb17-2"><a href="#cb17-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> copy_ilp_kernel(inp: cute.Tensor, out: cute.Tensor, n: cutlass.Int32, K: cutlass.Constexpr[<span class="bu">int</span>]):</span>
-<span id="cb17-3"><a href="#cb17-3" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb17-4"><a href="#cb17-4" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb17-5"><a href="#cb17-5" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
-<span id="cb17-6"><a href="#cb17-6" aria-hidden="true" tabindex="-1"></a>    gdim, _, _ <span class="op">=</span> cute.arch.grid_dim()</span>
-<span id="cb17-7"><a href="#cb17-7" aria-hidden="true" tabindex="-1"></a>    tid <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
-<span id="cb17-8"><a href="#cb17-8" aria-hidden="true" tabindex="-1"></a>    stride <span class="op">=</span> gdim <span class="op">*</span> bdim                            <span class="co"># total number of threads across the grid</span></span>
-<span id="cb17-9"><a href="#cb17-9" aria-hidden="true" tabindex="-1"></a>    base <span class="op">=</span> tid</span>
-<span id="cb17-10"><a href="#cb17-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> base <span class="op">&lt;</span> n:</span>
-<span id="cb17-11"><a href="#cb17-11" aria-hidden="true" tabindex="-1"></a>        vals <span class="op">=</span> [cutlass.Float32(<span class="fl">0.0</span>)] <span class="op">*</span> K</span>
-<span id="cb17-12"><a href="#cb17-12" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> k <span class="kw">in</span> cutlass.range_constexpr(K):        <span class="co"># issue K loads in a row -&gt; target K loads in flight</span></span>
-<span id="cb17-13"><a href="#cb17-13" aria-hidden="true" tabindex="-1"></a>            i <span class="op">=</span> base <span class="op">+</span> k <span class="op">*</span> stride</span>
-<span id="cb17-14"><a href="#cb17-14" aria-hidden="true" tabindex="-1"></a>            <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
-<span id="cb17-15"><a href="#cb17-15" aria-hidden="true" tabindex="-1"></a>                vals[k] <span class="op">=</span> inp[i]</span>
-<span id="cb17-16"><a href="#cb17-16" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> k <span class="kw">in</span> cutlass.range_constexpr(K):        <span class="co"># then the K stores</span></span>
-<span id="cb17-17"><a href="#cb17-17" aria-hidden="true" tabindex="-1"></a>            i <span class="op">=</span> base <span class="op">+</span> k <span class="op">*</span> stride</span>
-<span id="cb17-18"><a href="#cb17-18" aria-hidden="true" tabindex="-1"></a>            <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
-<span id="cb17-19"><a href="#cb17-19" aria-hidden="true" tabindex="-1"></a>                out[i] <span class="op">=</span> vals[k]</span>
-<span id="cb17-20"><a href="#cb17-20" aria-hidden="true" tabindex="-1"></a>        base <span class="op">=</span> base <span class="op">+</span> K <span class="op">*</span> stride</span>
-<span id="cb17-21"><a href="#cb17-21" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb17-22"><a href="#cb17-22" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
-<span id="cb17-23"><a href="#cb17-23" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> launch_copy_ilp(inp: cute.Tensor, out: cute.Tensor, n: cutlass.Int32,</span>
-<span id="cb17-24"><a href="#cb17-24" aria-hidden="true" tabindex="-1"></a>                    blocks: cutlass.Int32, K: cutlass.Constexpr[<span class="bu">int</span>]):</span>
-<span id="cb17-25"><a href="#cb17-25" aria-hidden="true" tabindex="-1"></a>    copy_ilp_kernel(inp, out, n, K).launch(grid<span class="op">=</span>(blocks, <span class="dv">1</span>, <span class="dv">1</span>), block<span class="op">=</span>(<span class="dv">256</span>, <span class="dv">1</span>, <span class="dv">1</span>))</span>
-<span id="cb17-26"><a href="#cb17-26" aria-hidden="true" tabindex="-1"></a><span class="co"># 25% occupancy test (2 CTAs/SM): blocks = 148 * 2, K = 8</span></span>
-<span id="cb17-27"><a href="#cb17-27" aria-hidden="true" tabindex="-1"></a><span class="co"># 100% occupancy test (8 CTAs/SM): blocks = 148 * 8, K = 8</span></span></code></pre></div>
+<div class="sourceCode" id="cb36"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb36-1"><a href="#cb36-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb36-2"><a href="#cb36-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> copy_ilp_kernel(inp: cute.Tensor, out: cute.Tensor, n: cutlass.Int32, K: cutlass.Constexpr[<span class="bu">int</span>]):</span>
+<span id="cb36-3"><a href="#cb36-3" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb36-4"><a href="#cb36-4" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb36-5"><a href="#cb36-5" aria-hidden="true" tabindex="-1"></a>    bdim, _, _ <span class="op">=</span> cute.arch.block_dim()</span>
+<span id="cb36-6"><a href="#cb36-6" aria-hidden="true" tabindex="-1"></a>    gdim, _, _ <span class="op">=</span> cute.arch.grid_dim()</span>
+<span id="cb36-7"><a href="#cb36-7" aria-hidden="true" tabindex="-1"></a>    tid <span class="op">=</span> bidx <span class="op">*</span> bdim <span class="op">+</span> tidx</span>
+<span id="cb36-8"><a href="#cb36-8" aria-hidden="true" tabindex="-1"></a>    stride <span class="op">=</span> gdim <span class="op">*</span> bdim                            <span class="co"># total number of threads across the grid</span></span>
+<span id="cb36-9"><a href="#cb36-9" aria-hidden="true" tabindex="-1"></a>    base <span class="op">=</span> tid</span>
+<span id="cb36-10"><a href="#cb36-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> base <span class="op">&lt;</span> n:</span>
+<span id="cb36-11"><a href="#cb36-11" aria-hidden="true" tabindex="-1"></a>        vals <span class="op">=</span> [cutlass.Float32(<span class="fl">0.0</span>)] <span class="op">*</span> K</span>
+<span id="cb36-12"><a href="#cb36-12" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> k <span class="kw">in</span> cutlass.range_constexpr(K):        <span class="co"># issue K loads in a row -&gt; target K loads in flight</span></span>
+<span id="cb36-13"><a href="#cb36-13" aria-hidden="true" tabindex="-1"></a>            i <span class="op">=</span> base <span class="op">+</span> k <span class="op">*</span> stride</span>
+<span id="cb36-14"><a href="#cb36-14" aria-hidden="true" tabindex="-1"></a>            <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
+<span id="cb36-15"><a href="#cb36-15" aria-hidden="true" tabindex="-1"></a>                vals[k] <span class="op">=</span> inp[i]</span>
+<span id="cb36-16"><a href="#cb36-16" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> k <span class="kw">in</span> cutlass.range_constexpr(K):        <span class="co"># then the K stores</span></span>
+<span id="cb36-17"><a href="#cb36-17" aria-hidden="true" tabindex="-1"></a>            i <span class="op">=</span> base <span class="op">+</span> k <span class="op">*</span> stride</span>
+<span id="cb36-18"><a href="#cb36-18" aria-hidden="true" tabindex="-1"></a>            <span class="cf">if</span> i <span class="op">&lt;</span> n:</span>
+<span id="cb36-19"><a href="#cb36-19" aria-hidden="true" tabindex="-1"></a>                out[i] <span class="op">=</span> vals[k]</span>
+<span id="cb36-20"><a href="#cb36-20" aria-hidden="true" tabindex="-1"></a>        base <span class="op">=</span> base <span class="op">+</span> K <span class="op">*</span> stride</span>
+<span id="cb36-21"><a href="#cb36-21" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb36-22"><a href="#cb36-22" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
+<span id="cb36-23"><a href="#cb36-23" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> launch_copy_ilp(inp: cute.Tensor, out: cute.Tensor, n: cutlass.Int32,</span>
+<span id="cb36-24"><a href="#cb36-24" aria-hidden="true" tabindex="-1"></a>                    blocks: cutlass.Int32, K: cutlass.Constexpr[<span class="bu">int</span>]):</span>
+<span id="cb36-25"><a href="#cb36-25" aria-hidden="true" tabindex="-1"></a>    copy_ilp_kernel(inp, out, n, K).launch(grid<span class="op">=</span>(blocks, <span class="dv">1</span>, <span class="dv">1</span>), block<span class="op">=</span>(<span class="dv">256</span>, <span class="dv">1</span>, <span class="dv">1</span>))</span>
+<span id="cb36-26"><a href="#cb36-26" aria-hidden="true" tabindex="-1"></a><span class="co"># 25% occupancy test (2 CTAs/SM): blocks = 148 * 2, K = 8</span></span>
+<span id="cb36-27"><a href="#cb36-27" aria-hidden="true" tabindex="-1"></a><span class="co"># 100% occupancy test (8 CTAs/SM): blocks = 148 * 8, K = 8</span></span></code></pre></div>
 </div>
+</details>
 <p>The test copies
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>28</mn></msup><annotation encoding="application/x-tex">2^{28}</annotation></semantics></math>
 floats, or 2 GiB counting both directions. The two CuTe Python logs in
@@ -3275,25 +3724,25 @@ for 4,096 tokens with hidden size 8,192.</p>
 <div class="code-title">
 <p>roofline_report.py (has bugs, example)</p>
 </div>
-<div class="sourceCode" id="cb18"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb18-1"><a href="#cb18-1" aria-hidden="true" tabindex="-1"></a>SPEC <span class="op">=</span> {<span class="st">&quot;bw_gbs&quot;</span>: <span class="dv">8000</span>, <span class="st">&quot;bf16_tflops&quot;</span>: <span class="dv">2250</span>}         <span class="co"># HBM GB/s, BF16 dense TFLOP/s</span></span>
-<span id="cb18-2"><a href="#cb18-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb18-3"><a href="#cb18-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> ridge(spec):</span>
-<span id="cb18-4"><a href="#cb18-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> spec[<span class="st">&quot;bf16_tflops&quot;</span>] <span class="op">/</span> spec[<span class="st">&quot;bw_gbs&quot;</span>]       <span class="co"># (a)</span></span>
-<span id="cb18-5"><a href="#cb18-5" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb18-6"><a href="#cb18-6" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> rmsnorm_ai(hidden):</span>
-<span id="cb18-7"><a href="#cb18-7" aria-hidden="true" tabindex="-1"></a>    flops  <span class="op">=</span> <span class="dv">4</span> <span class="op">*</span> hidden                               <span class="co"># 4 FLOP per element</span></span>
-<span id="cb18-8"><a href="#cb18-8" aria-hidden="true" tabindex="-1"></a>    nbytes <span class="op">=</span> <span class="dv">2</span> <span class="op">*</span> hidden                               <span class="co"># (b) one bf16 element = 2 B</span></span>
-<span id="cb18-9"><a href="#cb18-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> flops <span class="op">/</span> nbytes</span>
-<span id="cb18-10"><a href="#cb18-10" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb18-11"><a href="#cb18-11" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> time_floor_us(flops, nbytes, spec):</span>
-<span id="cb18-12"><a href="#cb18-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">max</span>(flops <span class="op">/</span> spec[<span class="st">&quot;bf16_tflops&quot;</span>], nbytes <span class="op">/</span> spec[<span class="st">&quot;bw_gbs&quot;</span>]) <span class="op">*</span> <span class="fl">1e6</span>   <span class="co"># (c)</span></span>
-<span id="cb18-13"><a href="#cb18-13" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb18-14"><a href="#cb18-14" aria-hidden="true" tabindex="-1"></a>tokens, hidden <span class="op">=</span> <span class="dv">4096</span>, <span class="dv">8192</span></span>
-<span id="cb18-15"><a href="#cb18-15" aria-hidden="true" tabindex="-1"></a>n <span class="op">=</span> tokens <span class="op">*</span> hidden</span>
-<span id="cb18-16"><a href="#cb18-16" aria-hidden="true" tabindex="-1"></a>ai <span class="op">=</span> rmsnorm_ai(hidden)</span>
-<span id="cb18-17"><a href="#cb18-17" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">&quot;ridge&quot;</span>, ridge(SPEC), <span class="st">&quot;AI&quot;</span>, ai, <span class="st">&quot;compute-bound&quot;</span> <span class="cf">if</span> ai <span class="op">&gt;</span> ridge(SPEC) <span class="cf">else</span> <span class="st">&quot;memory-bound&quot;</span>)</span>
-<span id="cb18-18"><a href="#cb18-18" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">&quot;floor us&quot;</span>, time_floor_us(<span class="dv">4</span> <span class="op">*</span> n, <span class="dv">2</span> <span class="op">*</span> n, SPEC))</span></code></pre></div>
+<div class="sourceCode" id="cb37"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb37-1"><a href="#cb37-1" aria-hidden="true" tabindex="-1"></a>SPEC <span class="op">=</span> {<span class="st">&quot;bw_gbs&quot;</span>: <span class="dv">8000</span>, <span class="st">&quot;bf16_tflops&quot;</span>: <span class="dv">2250</span>}         <span class="co"># HBM GB/s, BF16 dense TFLOP/s</span></span>
+<span id="cb37-2"><a href="#cb37-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb37-3"><a href="#cb37-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> ridge(spec):</span>
+<span id="cb37-4"><a href="#cb37-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> spec[<span class="st">&quot;bf16_tflops&quot;</span>] <span class="op">/</span> spec[<span class="st">&quot;bw_gbs&quot;</span>]       <span class="co"># (a)</span></span>
+<span id="cb37-5"><a href="#cb37-5" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb37-6"><a href="#cb37-6" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> rmsnorm_ai(hidden):</span>
+<span id="cb37-7"><a href="#cb37-7" aria-hidden="true" tabindex="-1"></a>    flops  <span class="op">=</span> <span class="dv">4</span> <span class="op">*</span> hidden                               <span class="co"># 4 FLOP per element</span></span>
+<span id="cb37-8"><a href="#cb37-8" aria-hidden="true" tabindex="-1"></a>    nbytes <span class="op">=</span> <span class="dv">2</span> <span class="op">*</span> hidden                               <span class="co"># (b) one bf16 element = 2 B</span></span>
+<span id="cb37-9"><a href="#cb37-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> flops <span class="op">/</span> nbytes</span>
+<span id="cb37-10"><a href="#cb37-10" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb37-11"><a href="#cb37-11" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> time_floor_us(flops, nbytes, spec):</span>
+<span id="cb37-12"><a href="#cb37-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">max</span>(flops <span class="op">/</span> spec[<span class="st">&quot;bf16_tflops&quot;</span>], nbytes <span class="op">/</span> spec[<span class="st">&quot;bw_gbs&quot;</span>]) <span class="op">*</span> <span class="fl">1e6</span>   <span class="co"># (c)</span></span>
+<span id="cb37-13"><a href="#cb37-13" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb37-14"><a href="#cb37-14" aria-hidden="true" tabindex="-1"></a>tokens, hidden <span class="op">=</span> <span class="dv">4096</span>, <span class="dv">8192</span></span>
+<span id="cb37-15"><a href="#cb37-15" aria-hidden="true" tabindex="-1"></a>n <span class="op">=</span> tokens <span class="op">*</span> hidden</span>
+<span id="cb37-16"><a href="#cb37-16" aria-hidden="true" tabindex="-1"></a>ai <span class="op">=</span> rmsnorm_ai(hidden)</span>
+<span id="cb37-17"><a href="#cb37-17" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">&quot;ridge&quot;</span>, ridge(SPEC), <span class="st">&quot;AI&quot;</span>, ai, <span class="st">&quot;compute-bound&quot;</span> <span class="cf">if</span> ai <span class="op">&gt;</span> ridge(SPEC) <span class="cf">else</span> <span class="st">&quot;memory-bound&quot;</span>)</span>
+<span id="cb37-18"><a href="#cb37-18" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">&quot;floor us&quot;</span>, time_floor_us(<span class="dv">4</span> <span class="op">*</span> n, <span class="dv">2</span> <span class="op">*</span> n, SPEC))</span></code></pre></div>
 </div>
 <p>The script labels RMSNorm compute-bound and predicts a minimum time
 of
@@ -3355,11 +3804,11 @@ and the other by
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>10</mn><mn>9</mn></msup><annotation encoding="application/x-tex">10^9</annotation></semantics></math>.
 Convert both rates to base units first. Only the last line converts
 seconds to microseconds.</p>
-<div class="sourceCode" id="cb19"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb19-1"><a href="#cb19-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> time_floor_us(flops, nbytes, spec):</span>
-<span id="cb19-2"><a href="#cb19-2" aria-hidden="true" tabindex="-1"></a>    arithmetic <span class="op">=</span> flops <span class="op">/</span> (spec[<span class="st">&quot;bf16_tflops&quot;</span>] <span class="op">*</span> <span class="fl">1e12</span>)</span>
-<span id="cb19-3"><a href="#cb19-3" aria-hidden="true" tabindex="-1"></a>    transfer <span class="op">=</span> nbytes <span class="op">/</span> (spec[<span class="st">&quot;bw_gbs&quot;</span>] <span class="op">*</span> <span class="fl">1e9</span>)</span>
-<span id="cb19-4"><a href="#cb19-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">max</span>(arithmetic, transfer) <span class="op">*</span> <span class="fl">1e6</span></span></code></pre></div>
+<div class="sourceCode" id="cb38"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb38-1"><a href="#cb38-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> time_floor_us(flops, nbytes, spec):</span>
+<span id="cb38-2"><a href="#cb38-2" aria-hidden="true" tabindex="-1"></a>    arithmetic <span class="op">=</span> flops <span class="op">/</span> (spec[<span class="st">&quot;bf16_tflops&quot;</span>] <span class="op">*</span> <span class="fl">1e12</span>)</span>
+<span id="cb38-3"><a href="#cb38-3" aria-hidden="true" tabindex="-1"></a>    transfer <span class="op">=</span> nbytes <span class="op">/</span> (spec[<span class="st">&quot;bw_gbs&quot;</span>] <span class="op">*</span> <span class="fl">1e9</span>)</span>
+<span id="cb38-4"><a href="#cb38-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">max</span>(arithmetic, transfer) <span class="op">*</span> <span class="fl">1e6</span></span></code></pre></div>
 <p>The 33,554,432 elements move 134,217,728 B. At 8 TB/s that takes
 16.78 µs. The same count of FLOP at 2,250 TFLOP/s takes just 0.0597 µs.
 The longer time sets a <strong>16.78 µs</strong> floor.</p>

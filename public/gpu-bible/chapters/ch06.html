@@ -43,11 +43,26 @@ CUDA/PTX microbenchmarks</a> on an NVIDIA B300.</p>
 </div>
 <section id="ch06:intuition" class="level2">
 <h2>1. Mapping a word to one of 32 banks</h2>
-<p>In <code>transpose_kernel</code>
-(<code>labs/ch06_swizzle_cute_b300.py</code>), the warp with
-<code>tidy = 0</code> reads a column of the top-left tile and writes the
-first output row. Suppose <code>tile[2, 0]</code> holds the value 17.
-Which lane copies it, and where does it go?</p>
+<p>Suppose <code>gIn[2, 0]</code> contains 17. In a transpose it belongs
+at <code>gOut[0, 2]</code>. If the thread that reads the input also
+writes the output, its neighbors read consecutive values but write a
+whole row apart. Shared memory lets the threads exchange values so that
+both trips to global memory run along a row.</p>
+<p>Follow the 17 through the top-left tile of
+<code>transpose_kernel</code>. The block is 32 threads wide, so
+<code>tidx</code> runs from 0 to 31 within a warp. The second
+coordinate, <code>tidy</code>, is the same across that warp. Here is the
+first pass of each loop with the block offsets and <code>j</code> set to
+zero.</p>
+<div class="sourceCode" id="cb238"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb238-1"><a href="#cb238-1" aria-hidden="true" tabindex="-1"></a>tile[(tidy, tidx)] <span class="op">=</span> gIn[(tidy, tidx)]</span>
+<span id="cb238-2"><a href="#cb238-2" aria-hidden="true" tabindex="-1"></a>arch.sync_threads()</span>
+<span id="cb238-3"><a href="#cb238-3" aria-hidden="true" tabindex="-1"></a>gOut[(tidy, tidx)] <span class="op">=</span> tile[(tidx, tidy)]</span></code></pre></div>
+<p>Thread <code>(0, 2)</code> writes the 17. To read that same cell in
+the last line, we need <code>tidx = 2</code> and <code>tidy = 0</code>.
+The reader is lane 2 of a different warp. The barrier between the loops
+gives the writer time to finish even if the reader's warp runs
+first.</p>
 <figure id="c06-column-to-row" class="visual">
 <img src="../figures/c06-column-to-row.png"
 alt="On the first pass, lanes 0–3 copy the first four entries of column 0 into row 0. Lane 2 carries the value 17 from tile[2, 0] to gOut[0, 2]." />
@@ -55,12 +70,12 @@ alt="On the first pass, lanes 0–3 copy the first four entries of column 0 into
 first four entries of column 0 into row 0. Lane 2 carries the value 17
 from tile[2, 0] to gOut[0, 2].</figcaption>
 </figure>
-<p>Lane 2 writes the 17 to <code>gOut[0, 2]</code>. Together the 32
-lanes write consecutive floats in an aligned row, covering four 32 B <a
-href="ch03.html#ch02:transactions">global-memory sectors</a>. In shared memory,
-however, the distance between successive reads is the width of a row.
-Each horizontal strip below represents 32 consecutive words. The
-highlighted cells show the words that lanes 0–3 read.</p>
+<p>Together the 32 lanes write consecutive floats in an aligned row,
+covering four 32 B <a href="ch03.html#ch02:transactions">global-memory
+sectors</a>. In shared memory, however, the distance between successive
+reads is the width of a row. Each horizontal strip below represents 32
+consecutive words. The highlighted cells show the words that lanes 0–3
+read.</p>
 <figure id="c06-bank-diagonal" class="visual">
 <img src="../figures/c06-bank-diagonal.png"
 alt="The numbers are shared-memory word offsets. A stride of 32 sends all four reads to bank 0. With a stride of 33, successive reads move one bank to the right." />
@@ -78,6 +93,19 @@ the words this warp needs.</p>
 33, 66 and 99. These run diagonally across banks 0, 1, 2 and 3 in the
 diagram. Lane 2 gets the 17 from bank 2, and each of the other lanes
 reads from a different bank.</p>
+<p>The logical cell stays at <code>(2, 0)</code>. To see what changes in
+memory, count the words it takes to get past the first two rows. Assume
+the tile starts in bank 0.</p>
+<div class="sourceCode" id="cb239"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb239-1"><a href="#cb239-1" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> pitch <span class="kw">in</span> (<span class="dv">32</span>, <span class="dv">33</span>):</span>
+<span id="cb239-2"><a href="#cb239-2" aria-hidden="true" tabindex="-1"></a>    word <span class="op">=</span> <span class="dv">2</span> <span class="op">*</span> pitch <span class="op">+</span> <span class="dv">0</span></span>
+<span id="cb239-3"><a href="#cb239-3" aria-hidden="true" tabindex="-1"></a>    <span class="bu">print</span>(word, word <span class="op">%</span> <span class="dv">32</span>)</span>
+<span id="cb239-4"><a href="#cb239-4" aria-hidden="true" tabindex="-1"></a><span class="co"># 64 0</span></span>
+<span id="cb239-5"><a href="#cb239-5" aria-hidden="true" tabindex="-1"></a><span class="co"># 66 2</span></span></code></pre></div>
+<p>The second column of the output gives the bank. The two extra words
+before row 2 come from padding rows 0 and 1. Row 3 has three extra words
+before it, so it starts in bank 3. By row 31 every bank has one
+request.</p>
 <p>Dividing a <strong>byte address</strong> by four and rounding down
 gives the word number. Its remainder modulo 32 gives the bank.</p>
 <div class="formula">
@@ -315,6 +343,18 @@ requested, only word 64 needs a third pass.</figcaption>
 Several banks can broadcast in parallel (<strong>multicast</strong>).
 Bank 1 finishes in two passes. Only bank 0 needs a third, for word
 64.</p>
+<p>We can reproduce the count in Python. The keys in <code>words</code>
+are bank numbers. Each set holds the different word indices that bank
+has to supply.</p>
+<div class="sourceCode" id="cb240"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb240-1"><a href="#cb240-1" aria-hidden="true" tabindex="-1"></a>words <span class="op">=</span> {}</span>
+<span id="cb240-2"><a href="#cb240-2" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> w <span class="kw">in</span> (<span class="dv">0</span>, <span class="dv">0</span>, <span class="dv">0</span>, <span class="dv">0</span>, <span class="dv">32</span>, <span class="dv">64</span>, <span class="dv">1</span>, <span class="dv">33</span>):</span>
+<span id="cb240-3"><a href="#cb240-3" aria-hidden="true" tabindex="-1"></a>    words.setdefault(w <span class="op">%</span> <span class="dv">32</span>, <span class="bu">set</span>()).add(w)</span>
+<span id="cb240-4"><a href="#cb240-4" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="bu">max</span>(<span class="bu">len</span>(group) <span class="cf">for</span> group <span class="kw">in</span> words.values()))  <span class="co"># 3</span></span></code></pre></div>
+<p>Adding 0 to the same set four times leaves one entry. Changing just
+the last of those four zeros to 96 would give bank 0 a fourth distinct
+word. The other banks could finish just as early as before, yet the warp
+would have to wait for a fourth pass.</p>
 <p>A <strong>bank conflict</strong> occurs when a bank must supply more
 than one distinct word in a single phase of a load. The conflict degree
 counts the distinct 4 B words in the busiest bank, here
@@ -383,7 +423,46 @@ neither delays the other.</figcaption>
 same banks without adding a wavefront because they belong to different
 phases. At 8 B per lane the warp requests 256 B in two phases of 16
 lanes.</p>
+<p>In the CPU model, <code>width</code> is the number of bytes requested
+by one lane. Divide the 128 B available in one pass by that width to
+find how many lanes to examine together.</p>
+<div class="sourceCode" id="cb241"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb241-1"><a href="#cb241-1" aria-hidden="true" tabindex="-1"></a>width <span class="op">=</span> <span class="dv">16</span></span>
+<span id="cb241-2"><a href="#cb241-2" aria-hidden="true" tabindex="-1"></a>per_phase <span class="op">=</span> <span class="dv">128</span> <span class="op">//</span> width</span>
+<span id="cb241-3"><a href="#cb241-3" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="dv">3</span> <span class="op">//</span> per_phase, <span class="dv">19</span> <span class="op">//</span> per_phase)  <span class="co"># phases 0 and 2</span></span></code></pre></div>
+<p>The model starts a fresh set of words for each bank at the beginning
+of each phase. Keeping one set for all 32 lanes would count some of the
+work required by the width of the load as a bank conflict.</p>
 </div>
+<details class="implementation" data-lines="157-182"><summary><span>Counting wavefronts for a warp in the CPU model</span><span class="line-count">26 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch06_swizzle_verifier.py.txt" download="ch06_swizzle_verifier.py">Download ch06_swizzle_verifier.py</a></div>
+<div class="sourceCode" id="cb242"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb242-1"><a href="#cb242-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> bank_of(byte_addr: <span class="bu">int</span>) <span class="op">-&gt;</span> <span class="bu">int</span>:</span>
+<span id="cb242-2"><a href="#cb242-2" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> (byte_addr <span class="op">//</span> WORD) <span class="op">%</span> NUM_BANKS</span>
+<span id="cb242-3"><a href="#cb242-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb242-4"><a href="#cb242-4" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb242-5"><a href="#cb242-5" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> wavefronts(thread_addrs: Sequence[<span class="bu">int</span>], width: <span class="bu">int</span>) <span class="op">-&gt;</span> <span class="bu">int</span>:</span>
+<span id="cb242-6"><a href="#cb242-6" aria-hidden="true" tabindex="-1"></a>    <span class="co">&quot;&quot;&quot;Take the byte addresses that the threads of one SMEM instruction access. Each access is</span></span>
+<span id="cb242-7"><a href="#cb242-7" aria-hidden="true" tabindex="-1"></a><span class="co">    width consecutive bytes. Count the wavefronts that they need.</span></span>
+<span id="cb242-8"><a href="#cb242-8" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb242-9"><a href="#cb242-9" aria-hidden="true" tabindex="-1"></a><span class="co">    Counting model (the phase model of section 2; this is an assumption, not an official NVIDIA</span></span>
+<span id="cb242-10"><a href="#cb242-10" aria-hidden="true" tabindex="-1"></a><span class="co">    rule. Check the real wavefront count with Nsight Compute):</span></span>
+<span id="cb242-11"><a href="#cb242-11" aria-hidden="true" tabindex="-1"></a><span class="co">      - If each access is 4 B, one phase has 32 threads. If 8 B, 16 threads. If 16 B, 8 threads</span></span>
+<span id="cb242-12"><a href="#cb242-12" aria-hidden="true" tabindex="-1"></a><span class="co">        (= 128 B per phase).</span></span>
+<span id="cb242-13"><a href="#cb242-13" aria-hidden="true" tabindex="-1"></a><span class="co">      - Inside a phase, the same word in the same bank is merged by broadcast. Only different</span></span>
+<span id="cb242-14"><a href="#cb242-14" aria-hidden="true" tabindex="-1"></a><span class="co">        words in the same bank run one after another.</span></span>
+<span id="cb242-15"><a href="#cb242-15" aria-hidden="true" tabindex="-1"></a><span class="co">      - Wavefronts of a phase = max over banks (number of different words that bank gets).</span></span>
+<span id="cb242-16"><a href="#cb242-16" aria-hidden="true" tabindex="-1"></a><span class="co">    Total wavefronts = sum over all phases. The ideal value with no conflict = number of phases.</span></span>
+<span id="cb242-17"><a href="#cb242-17" aria-hidden="true" tabindex="-1"></a><span class="co">    &quot;&quot;&quot;</span></span>
+<span id="cb242-18"><a href="#cb242-18" aria-hidden="true" tabindex="-1"></a>    per_phase <span class="op">=</span> <span class="bu">max</span>(<span class="dv">1</span>, <span class="dv">128</span> <span class="op">//</span> width)</span>
+<span id="cb242-19"><a href="#cb242-19" aria-hidden="true" tabindex="-1"></a>    total <span class="op">=</span> <span class="dv">0</span></span>
+<span id="cb242-20"><a href="#cb242-20" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> p <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">0</span>, <span class="bu">len</span>(thread_addrs), per_phase):</span>
+<span id="cb242-21"><a href="#cb242-21" aria-hidden="true" tabindex="-1"></a>        words_per_bank: Dict[<span class="bu">int</span>, <span class="bu">set</span>] <span class="op">=</span> defaultdict(<span class="bu">set</span>)</span>
+<span id="cb242-22"><a href="#cb242-22" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> a <span class="kw">in</span> thread_addrs[p:p <span class="op">+</span> per_phase]:</span>
+<span id="cb242-23"><a href="#cb242-23" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> w <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">0</span>, width, WORD):</span>
+<span id="cb242-24"><a href="#cb242-24" aria-hidden="true" tabindex="-1"></a>                words_per_bank[bank_of(a <span class="op">+</span> w)].add((a <span class="op">+</span> w) <span class="op">//</span> WORD)</span>
+<span id="cb242-25"><a href="#cb242-25" aria-hidden="true" tabindex="-1"></a>        total <span class="op">+=</span> <span class="bu">max</span>(<span class="bu">len</span>(v) <span class="cf">for</span> v <span class="kw">in</span> words_per_bank.values())</span>
+<span id="cb242-26"><a href="#cb242-26" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> total</span></code></pre></div>
+</details>
 <p>Our B300 took 29.0 cycles for a dependent shared-memory load in the
 <a href="ch01.html#ch01:latency-hiding">latency test</a>. In a separate <a
 href="ch01.html#ch01:b300-measured">bandwidth test</a>, a stream of independent,
@@ -460,6 +539,18 @@ what else the SM can do while the requests are pending. In the last row,
 and 2 within row 2 puts the same value in bank 2 while leaving the row
 start at word 64. How should the rule extend to the other 31
 columns?</p>
+<p>In row 2, exchanging only columns 0 and 2 fixes one of the warp's
+reads. A transpose eventually reads every column, so we also need a rule
+for column 1, column 2 and all the others. Try applying the same bit
+operation to each column.</p>
+<div class="sourceCode" id="cb243"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb243-1"><a href="#cb243-1" aria-hidden="true" tabindex="-1"></a>row <span class="op">=</span> <span class="dv">2</span></span>
+<span id="cb243-2"><a href="#cb243-2" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>([column <span class="op">^</span> row <span class="cf">for</span> column <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">8</span>)])</span>
+<span id="cb243-3"><a href="#cb243-3" aria-hidden="true" tabindex="-1"></a><span class="co"># [2, 3, 0, 1, 6, 7, 4, 5]</span></span></code></pre></div>
+<p>The binary form of 2 is <code>010</code>. The operator <code>^</code>
+flips precisely the bits marked with a 1. For example, column 3 is
+<code>011</code> and becomes <code>001</code>, or slot 1. Applying the
+operation again takes slot 1 back to column 3.</p>
 <div class="mininote">
 <p>In the <a href="#ch06:labs-drills">B300 transpose</a> of a
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4096</mn><mo>×</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">4096\times4096</annotation></semantics></math>
@@ -644,53 +735,79 @@ handles four rows, eight rows apart. For example, the warp with
 takes the values 0, 8, 16 and 24. The grid is
 <code>(width/32, height/32)</code>. The kernel omits bounds checks, so
 both matrix dimensions must be multiples of 32.</p>
+<p>The allocation has two independent inputs. <code>(TILE, TILE)</code>
+tells CuTe which row and column numbers the kernel may use. The stride
+tells it how far apart those rows and columns are in memory.</p>
+<div class="sourceCode" id="cb244"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb244-1"><a href="#cb244-1" aria-hidden="true" tabindex="-1"></a>s_layout <span class="op">=</span> cute.make_layout((TILE, TILE), stride<span class="op">=</span>(TILE <span class="op">+</span> <span class="dv">1</span>, <span class="dv">1</span>))</span>
+<span id="cb244-2"><a href="#cb244-2" aria-hidden="true" tabindex="-1"></a>tile <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, s_layout, <span class="dv">128</span>)</span></code></pre></div>
+<p>With <code>TILE = 32</code>, <code>tile[(2, 0)]</code> now means word
+66 to <strong>both</strong> threads. The last argument requests 128 B
+alignment for the start of the allocation. Successive rows start 132 B
+apart.</p>
+<p>The kernel processes four rows per warp. For the top-left tile,
+<code>x = tidx</code> and <code>y = tidy</code>. Compare the positions
+of <code>j</code> on the two sides of the barrier.</p>
+<div class="sourceCode" id="cb245"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb245-1"><a href="#cb245-1" aria-hidden="true" tabindex="-1"></a>BLOCK_ROWS <span class="op">=</span> <span class="dv">8</span></span>
+<span id="cb245-2"><a href="#cb245-2" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">0</span>, TILE, BLOCK_ROWS):</span>
+<span id="cb245-3"><a href="#cb245-3" aria-hidden="true" tabindex="-1"></a>    tile[(tidy <span class="op">+</span> j, tidx)] <span class="op">=</span> gIn[(y <span class="op">+</span> j, x)]</span>
+<span id="cb245-4"><a href="#cb245-4" aria-hidden="true" tabindex="-1"></a>arch.sync_threads()</span>
+<span id="cb245-5"><a href="#cb245-5" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">0</span>, TILE, BLOCK_ROWS):</span>
+<span id="cb245-6"><a href="#cb245-6" aria-hidden="true" tabindex="-1"></a>    gOut[(tidy <span class="op">+</span> j, tidx)] <span class="op">=</span> tile[(tidx, tidy <span class="op">+</span> j)]</span></code></pre></div>
+<p>In the first loop <code>j</code> moves the writer down the tile. In
+the second it moves the reader across the tile. This is why putting a
+barrier after just the first write would leave some reads
+unprotected.</p>
 <p>On V100, the Best Practices Guide reports that padding raised
 throughput from 140.2 to 199.4 GB/s. Harris reports increases from 51.3
 to 99.5 GB/s on M2050 and 97.6 to 144.3 GB/s on K20c. Lei Mao’s
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8192</mn><mo>×</mo><mn>8192</mn></mrow><annotation encoding="application/x-tex">8192\times8192</annotation></semantics></math>
 FP32 transpose on RTX 3090 took 1.10 ms before padding and 0.92 ms
 afterward.</p>
+<details class="implementation"><summary><span>Padded transpose and launch</span><span class="line-count">34 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch06_swizzle_cute_b300.py.txt" download="ch06_swizzle_cute_b300.py">Download ch06_swizzle_cute_b300.py</a></div>
 <div class="code-block">
 <div class="code-title">
 <p>transpose_padded.py · CuTe Python padded transpose
 (labs/ch06_swizzle_cute_b300.py) · verified on B300</p>
 </div>
-<div class="sourceCode" id="cb122"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb122-1"><a href="#cb122-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass</span>
-<span id="cb122-2"><a href="#cb122-2" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass.cute <span class="im">as</span> cute</span>
-<span id="cb122-3"><a href="#cb122-3" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass.cute.arch <span class="im">as</span> arch</span>
-<span id="cb122-4"><a href="#cb122-4" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass.memory <span class="im">as</span> cmem</span>
-<span id="cb122-5"><a href="#cb122-5" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb122-6"><a href="#cb122-6" aria-hidden="true" tabindex="-1"></a>TILE <span class="op">=</span> <span class="dv">32</span></span>
-<span id="cb122-7"><a href="#cb122-7" aria-hidden="true" tabindex="-1"></a>BLOCK_ROWS <span class="op">=</span> <span class="dv">8</span></span>
-<span id="cb122-8"><a href="#cb122-8" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb122-9"><a href="#cb122-9" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb122-10"><a href="#cb122-10" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> transpose_padded_kernel(gOut: cute.Tensor, gIn: cute.Tensor):</span>
-<span id="cb122-11"><a href="#cb122-11" aria-hidden="true" tabindex="-1"></a>    tidx, tidy, _ <span class="op">=</span> arch.thread_idx()</span>
-<span id="cb122-12"><a href="#cb122-12" aria-hidden="true" tabindex="-1"></a>    bidx, bidy, _ <span class="op">=</span> arch.block_idx()</span>
-<span id="cb122-13"><a href="#cb122-13" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cmem.SmemAllocator()</span>
-<span id="cb122-14"><a href="#cb122-14" aria-hidden="true" tabindex="-1"></a>    <span class="co"># +1 column: row stride = 33 words, so column bank = (33r + c) mod 32 = (r + c) mod 32</span></span>
-<span id="cb122-15"><a href="#cb122-15" aria-hidden="true" tabindex="-1"></a>    s_layout <span class="op">=</span> cute.make_layout((TILE, TILE), stride<span class="op">=</span>(TILE <span class="op">+</span> <span class="dv">1</span>, <span class="dv">1</span>))</span>
-<span id="cb122-16"><a href="#cb122-16" aria-hidden="true" tabindex="-1"></a>    tile <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, s_layout, <span class="dv">128</span>)</span>
-<span id="cb122-17"><a href="#cb122-17" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb122-18"><a href="#cb122-18" aria-hidden="true" tabindex="-1"></a>    x <span class="op">=</span> bidx <span class="op">*</span> TILE <span class="op">+</span> tidx</span>
-<span id="cb122-19"><a href="#cb122-19" aria-hidden="true" tabindex="-1"></a>    y <span class="op">=</span> bidy <span class="op">*</span> TILE <span class="op">+</span> tidy</span>
-<span id="cb122-20"><a href="#cb122-20" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">0</span>, TILE, BLOCK_ROWS):     <span class="co"># coalesced global row reads</span></span>
-<span id="cb122-21"><a href="#cb122-21" aria-hidden="true" tabindex="-1"></a>        tile[(tidy <span class="op">+</span> j, tidx)] <span class="op">=</span> gIn[(y <span class="op">+</span> j, x)]</span>
-<span id="cb122-22"><a href="#cb122-22" aria-hidden="true" tabindex="-1"></a>    arch.sync_threads()</span>
-<span id="cb122-23"><a href="#cb122-23" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb122-24"><a href="#cb122-24" aria-hidden="true" tabindex="-1"></a>    ox <span class="op">=</span> bidy <span class="op">*</span> TILE <span class="op">+</span> tidx                                    <span class="co"># swap block coordinates to transpose</span></span>
-<span id="cb122-25"><a href="#cb122-25" aria-hidden="true" tabindex="-1"></a>    oy <span class="op">=</span> bidx <span class="op">*</span> TILE <span class="op">+</span> tidy</span>
-<span id="cb122-26"><a href="#cb122-26" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">0</span>, TILE, BLOCK_ROWS):     <span class="co"># conflict-free SMEM column reads</span></span>
-<span id="cb122-27"><a href="#cb122-27" aria-hidden="true" tabindex="-1"></a>        gOut[(oy <span class="op">+</span> j, ox)] <span class="op">=</span> tile[(tidx, tidy <span class="op">+</span> j)]</span>
-<span id="cb122-28"><a href="#cb122-28" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb122-29"><a href="#cb122-29" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
-<span id="cb122-30"><a href="#cb122-30" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> launch_transpose_padded(mOut: cute.Tensor, mIn: cute.Tensor):</span>
-<span id="cb122-31"><a href="#cb122-31" aria-hidden="true" tabindex="-1"></a>    M, N <span class="op">=</span> mIn.shape[<span class="dv">0</span>], mIn.shape[<span class="dv">1</span>]</span>
-<span id="cb122-32"><a href="#cb122-32" aria-hidden="true" tabindex="-1"></a>    transpose_padded_kernel(mOut, mIn).launch(</span>
-<span id="cb122-33"><a href="#cb122-33" aria-hidden="true" tabindex="-1"></a>        grid<span class="op">=</span>(N <span class="op">//</span> TILE, M <span class="op">//</span> TILE, <span class="dv">1</span>), block<span class="op">=</span>(TILE, BLOCK_ROWS, <span class="dv">1</span>)</span>
-<span id="cb122-34"><a href="#cb122-34" aria-hidden="true" tabindex="-1"></a>    )</span></code></pre></div>
+<div class="sourceCode" id="cb246"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb246-1"><a href="#cb246-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass</span>
+<span id="cb246-2"><a href="#cb246-2" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass.cute <span class="im">as</span> cute</span>
+<span id="cb246-3"><a href="#cb246-3" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass.cute.arch <span class="im">as</span> arch</span>
+<span id="cb246-4"><a href="#cb246-4" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass.memory <span class="im">as</span> cmem</span>
+<span id="cb246-5"><a href="#cb246-5" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb246-6"><a href="#cb246-6" aria-hidden="true" tabindex="-1"></a>TILE <span class="op">=</span> <span class="dv">32</span></span>
+<span id="cb246-7"><a href="#cb246-7" aria-hidden="true" tabindex="-1"></a>BLOCK_ROWS <span class="op">=</span> <span class="dv">8</span></span>
+<span id="cb246-8"><a href="#cb246-8" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb246-9"><a href="#cb246-9" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb246-10"><a href="#cb246-10" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> transpose_padded_kernel(gOut: cute.Tensor, gIn: cute.Tensor):</span>
+<span id="cb246-11"><a href="#cb246-11" aria-hidden="true" tabindex="-1"></a>    tidx, tidy, _ <span class="op">=</span> arch.thread_idx()</span>
+<span id="cb246-12"><a href="#cb246-12" aria-hidden="true" tabindex="-1"></a>    bidx, bidy, _ <span class="op">=</span> arch.block_idx()</span>
+<span id="cb246-13"><a href="#cb246-13" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cmem.SmemAllocator()</span>
+<span id="cb246-14"><a href="#cb246-14" aria-hidden="true" tabindex="-1"></a>    <span class="co"># +1 column: row stride = 33 words, so column bank = (33r + c) mod 32 = (r + c) mod 32</span></span>
+<span id="cb246-15"><a href="#cb246-15" aria-hidden="true" tabindex="-1"></a>    s_layout <span class="op">=</span> cute.make_layout((TILE, TILE), stride<span class="op">=</span>(TILE <span class="op">+</span> <span class="dv">1</span>, <span class="dv">1</span>))</span>
+<span id="cb246-16"><a href="#cb246-16" aria-hidden="true" tabindex="-1"></a>    tile <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, s_layout, <span class="dv">128</span>)</span>
+<span id="cb246-17"><a href="#cb246-17" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb246-18"><a href="#cb246-18" aria-hidden="true" tabindex="-1"></a>    x <span class="op">=</span> bidx <span class="op">*</span> TILE <span class="op">+</span> tidx</span>
+<span id="cb246-19"><a href="#cb246-19" aria-hidden="true" tabindex="-1"></a>    y <span class="op">=</span> bidy <span class="op">*</span> TILE <span class="op">+</span> tidy</span>
+<span id="cb246-20"><a href="#cb246-20" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">0</span>, TILE, BLOCK_ROWS):     <span class="co"># coalesced global row reads</span></span>
+<span id="cb246-21"><a href="#cb246-21" aria-hidden="true" tabindex="-1"></a>        tile[(tidy <span class="op">+</span> j, tidx)] <span class="op">=</span> gIn[(y <span class="op">+</span> j, x)]</span>
+<span id="cb246-22"><a href="#cb246-22" aria-hidden="true" tabindex="-1"></a>    arch.sync_threads()</span>
+<span id="cb246-23"><a href="#cb246-23" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb246-24"><a href="#cb246-24" aria-hidden="true" tabindex="-1"></a>    ox <span class="op">=</span> bidy <span class="op">*</span> TILE <span class="op">+</span> tidx                                    <span class="co"># swap block coordinates to transpose</span></span>
+<span id="cb246-25"><a href="#cb246-25" aria-hidden="true" tabindex="-1"></a>    oy <span class="op">=</span> bidx <span class="op">*</span> TILE <span class="op">+</span> tidy</span>
+<span id="cb246-26"><a href="#cb246-26" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">0</span>, TILE, BLOCK_ROWS):     <span class="co"># conflict-free SMEM column reads</span></span>
+<span id="cb246-27"><a href="#cb246-27" aria-hidden="true" tabindex="-1"></a>        gOut[(oy <span class="op">+</span> j, ox)] <span class="op">=</span> tile[(tidx, tidy <span class="op">+</span> j)]</span>
+<span id="cb246-28"><a href="#cb246-28" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb246-29"><a href="#cb246-29" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
+<span id="cb246-30"><a href="#cb246-30" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> launch_transpose_padded(mOut: cute.Tensor, mIn: cute.Tensor):</span>
+<span id="cb246-31"><a href="#cb246-31" aria-hidden="true" tabindex="-1"></a>    M, N <span class="op">=</span> mIn.shape[<span class="dv">0</span>], mIn.shape[<span class="dv">1</span>]</span>
+<span id="cb246-32"><a href="#cb246-32" aria-hidden="true" tabindex="-1"></a>    transpose_padded_kernel(mOut, mIn).launch(</span>
+<span id="cb246-33"><a href="#cb246-33" aria-hidden="true" tabindex="-1"></a>        grid<span class="op">=</span>(N <span class="op">//</span> TILE, M <span class="op">//</span> TILE, <span class="dv">1</span>), block<span class="op">=</span>(TILE, BLOCK_ROWS, <span class="dv">1</span>)</span>
+<span id="cb246-34"><a href="#cb246-34" aria-hidden="true" tabindex="-1"></a>    )</span></code></pre></div>
 </div>
+</details>
 <p>With <code>tidy = 2</code>, <code>tidx = 0</code> and
 <code>j = 8</code>, the first loop writes the first word of row 10 at
 offset
@@ -708,14 +825,21 @@ whole tile in its transposed position.</p>
 starts two bytes past the 16 B boundary required by the matrix load
 instruction <code>ldmatrix</code>. The smallest positive padding that
 preserves alignment is eight FP16 elements, for a pitch of 144 B.</p>
-<p><strong>Pipeline depth.</strong> A stage with two
+<p><strong>Pipeline depth.</strong> While the block multiplies one pair
+of tiles, it can load the next pair into another part of shared memory.
+Each space reserved for one pair is a <em>stage</em>. More stages let
+the copies start earlier, as we will see in <a
+href="ch08.html#ch07:intuition">Chapter 8</a>. A stage with two
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">128\times64</annotation></semantics></math>
 FP16 tiles uses 32 KiB. The extra 4 KiB of padding raises that to 36
 KiB. With B300’s 227 KiB limit per CTA, the tiles alone fit seven stages
 before padding and six afterward. Barriers and other buffers also draw
 from that budget.</p>
-<p><strong>Descriptor format.</strong> A swizzle saves the padding. When
-the Tensor Memory Accelerator (TMA) writes a tile and a Tensor Core
+<p><strong>Descriptor format.</strong> A swizzle saves the padding. A
+descriptor is a small record that tells an instruction how to interpret
+a region of memory. A copy instruction needs to know where to put the
+values, and the multiply needs to know where to find them. When the
+Tensor Memory Accelerator (TMA) writes a tile and a Tensor Core
 instruction reads it, both descriptors must specify the same physical
 layout. The 128B mode, for example, has encoding 1 in a Hopper
 <code>wgmma</code> descriptor and 2 in a Blackwell <code>tcgen05</code>
@@ -860,11 +984,22 @@ alt="In an untransposed FP16 ldmatrix.x1 load, lane 1 supplies the address of ro
 lane 1 supplies the address of row 1. It receives columns 2 and 3 of row
 0. Lanes 4–7 receive row 1.</figcaption>
 </figure>
-<p>Lane 1 supplies the start address of row 1. The crossbar delivers
-that row to lanes 4–7. Lane 1 itself receives two values from
-<strong>row 0</strong>. The row addresses determine which banks the
-instruction uses. The destination lanes determine where each value
-appears in the register <strong>fragment</strong>.</p>
+<p>To find a register's contents, group the receiving lanes in fours.
+The quotient gives the row and the remainder picks a pair within it.
+This calculation is for the untransposed <code>.x1</code> case.</p>
+<div class="sourceCode" id="cb247"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb247-1"><a href="#cb247-1" aria-hidden="true" tabindex="-1"></a>lane <span class="op">=</span> <span class="dv">1</span></span>
+<span id="cb247-2"><a href="#cb247-2" aria-hidden="true" tabindex="-1"></a>row, pair <span class="op">=</span> <span class="bu">divmod</span>(lane, <span class="dv">4</span>)</span>
+<span id="cb247-3"><a href="#cb247-3" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(row, (<span class="dv">2</span> <span class="op">*</span> pair, <span class="dv">2</span> <span class="op">*</span> pair <span class="op">+</span> <span class="dv">1</span>))  <span class="co"># 0 (2, 3)</span></span></code></pre></div>
+<p>Changing <code>lane</code> to 4 gives the first pair of row 1.
+Together those two values occupy one 32-bit register. We can therefore
+work out which data the multiply receives even before we study the <a
+href="ch07.html#ch04:step9">multiply instruction</a>. Lane 1 supplies the start
+address of row 1. The crossbar delivers that row to lanes 4–7. Lane 1
+itself receives two values from <strong>row 0</strong>. The row
+addresses determine which banks the instruction uses. The destination
+lanes determine where each value appears in the register
+<strong>fragment</strong>.</p>
 <p>The PTX instruction
 <code>ldmatrix.sync.aligned.m8n8.x{1,2,4}{.trans}.shared.b16</code>
 corresponds to <code>warp.LdMatrix8x8x16bOp</code> in CuTe Python. The
@@ -887,13 +1022,13 @@ one matrix.</p>
 <p>ldsm_x4.cuh · raw PTX ldmatrix.x4 4-register output constraint ·
 hardware ISA reference (sm_75+)</p>
 </div>
-<div class="sourceCode" id="cb123"><pre
-class="sourceCode cpp"><code class="sourceCode cpp"><span id="cb123-1"><a href="#cb123-1" aria-hidden="true" tabindex="-1"></a>__device__ <span class="kw">inline</span> <span class="dt">void</span> ldsm_x4<span class="op">(</span><span class="dt">uint32_t</span> smem_int_ptr<span class="op">,</span></span>
-<span id="cb123-2"><a href="#cb123-2" aria-hidden="true" tabindex="-1"></a>                               <span class="dt">uint32_t</span><span class="op">&amp;</span> d0<span class="op">,</span> <span class="dt">uint32_t</span><span class="op">&amp;</span> d1<span class="op">,</span> <span class="dt">uint32_t</span><span class="op">&amp;</span> d2<span class="op">,</span> <span class="dt">uint32_t</span><span class="op">&amp;</span> d3<span class="op">)</span> <span class="op">{</span></span>
-<span id="cb123-3"><a href="#cb123-3" aria-hidden="true" tabindex="-1"></a>    <span class="kw">asm</span> <span class="at">volatile</span> <span class="op">(</span><span class="st">&quot;ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];</span><span class="sc">\n</span><span class="st">&quot;</span></span>
-<span id="cb123-4"><a href="#cb123-4" aria-hidden="true" tabindex="-1"></a>                  <span class="op">:</span> <span class="st">&quot;=r&quot;</span><span class="op">(</span>d0<span class="op">),</span> <span class="st">&quot;=r&quot;</span><span class="op">(</span>d1<span class="op">),</span> <span class="st">&quot;=r&quot;</span><span class="op">(</span>d2<span class="op">),</span> <span class="st">&quot;=r&quot;</span><span class="op">(</span>d3<span class="op">)</span></span>
-<span id="cb123-5"><a href="#cb123-5" aria-hidden="true" tabindex="-1"></a>                  <span class="op">:</span>  <span class="st">&quot;r&quot;</span><span class="op">(</span>smem_int_ptr<span class="op">));</span></span>
-<span id="cb123-6"><a href="#cb123-6" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
+<div class="sourceCode" id="cb248"><pre
+class="sourceCode cpp"><code class="sourceCode cpp"><span id="cb248-1"><a href="#cb248-1" aria-hidden="true" tabindex="-1"></a>__device__ <span class="kw">inline</span> <span class="dt">void</span> ldsm_x4<span class="op">(</span><span class="dt">uint32_t</span> smem_int_ptr<span class="op">,</span></span>
+<span id="cb248-2"><a href="#cb248-2" aria-hidden="true" tabindex="-1"></a>                               <span class="dt">uint32_t</span><span class="op">&amp;</span> d0<span class="op">,</span> <span class="dt">uint32_t</span><span class="op">&amp;</span> d1<span class="op">,</span> <span class="dt">uint32_t</span><span class="op">&amp;</span> d2<span class="op">,</span> <span class="dt">uint32_t</span><span class="op">&amp;</span> d3<span class="op">)</span> <span class="op">{</span></span>
+<span id="cb248-3"><a href="#cb248-3" aria-hidden="true" tabindex="-1"></a>    <span class="kw">asm</span> <span class="at">volatile</span> <span class="op">(</span><span class="st">&quot;ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];</span><span class="sc">\n</span><span class="st">&quot;</span></span>
+<span id="cb248-4"><a href="#cb248-4" aria-hidden="true" tabindex="-1"></a>                  <span class="op">:</span> <span class="st">&quot;=r&quot;</span><span class="op">(</span>d0<span class="op">),</span> <span class="st">&quot;=r&quot;</span><span class="op">(</span>d1<span class="op">),</span> <span class="st">&quot;=r&quot;</span><span class="op">(</span>d2<span class="op">),</span> <span class="st">&quot;=r&quot;</span><span class="op">(</span>d3<span class="op">)</span></span>
+<span id="cb248-5"><a href="#cb248-5" aria-hidden="true" tabindex="-1"></a>                  <span class="op">:</span>  <span class="st">&quot;r&quot;</span><span class="op">(</span>smem_int_ptr<span class="op">));</span></span>
+<span id="cb248-6"><a href="#cb248-6" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
 </div>
 <p>The lab divides a
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>16</mn><mo>×</mo><mn>16</mn></mrow><annotation encoding="application/x-tex">16\times16</annotation></semantics></math>
@@ -936,6 +1071,24 @@ within it. The diagram gives
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>r</mi><mo>=</mo><mn>8</mn><mo stretchy="false" form="prefix">(</mo><mi>j</mi><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>2</mn></mrow><mo stretchy="false" form="postfix">)</mo><mo>+</mo><mi>i</mi></mrow><annotation encoding="application/x-tex">r=8(j\bmod2)+i</annotation></semantics></math>
 and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>c</mi><mo>=</mo><msub><mi>k</mi><mn>0</mn></msub><mo>+</mo><mn>8</mn><mo stretchy="false" form="prefix">⌊</mo><mi>j</mi><mi>/</mi><mn>2</mn><mo stretchy="false" form="postfix">⌋</mo></mrow><annotation encoding="application/x-tex">c=k_0+8\lfloor j/2\rfloor</annotation></semantics></math>.</p>
+<p>In the offset test, <code>comp</code> describes the swizzled 16×64
+tile. Given a row and column, <code>cute.crd2idx</code> returns the
+offset in elements from the start of that tile. Shifting right by three
+divides the lane number by eight. Keeping the low three bits with
+<code>&amp; 7</code> gives the remainder.</p>
+<div class="sourceCode" id="cb249"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb249-1"><a href="#cb249-1" aria-hidden="true" tabindex="-1"></a>j <span class="op">=</span> lane <span class="op">&gt;&gt;</span> <span class="dv">3</span></span>
+<span id="cb249-2"><a href="#cb249-2" aria-hidden="true" tabindex="-1"></a>i <span class="op">=</span> lane <span class="op">&amp;</span> <span class="dv">7</span></span>
+<span id="cb249-3"><a href="#cb249-3" aria-hidden="true" tabindex="-1"></a>r <span class="op">=</span> (j <span class="op">&amp;</span> <span class="dv">1</span>) <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> i</span>
+<span id="cb249-4"><a href="#cb249-4" aria-hidden="true" tabindex="-1"></a>c <span class="op">=</span> k0 <span class="op">+</span> (j <span class="op">&gt;&gt;</span> <span class="dv">1</span>) <span class="op">*</span> <span class="dv">8</span></span>
+<span id="cb249-5"><a href="#cb249-5" aria-hidden="true" tabindex="-1"></a>gOut[lane] <span class="op">=</span> cute.crd2idx((r, c), comp)</span></code></pre></div>
+<p>For lane 13, <code>j = 1</code> and <code>i = 5</code>. The low bit
+of <code>j</code> selects the lower half of the tile. The other bit is
+zero, so the column remains <code>k0</code>. This test writes the
+computed <strong>element offset</strong> to <code>gOut</code>. It lets
+us check the address independently of the instruction that will load the
+data. The host checks the eight offsets from lanes 8 through 15 and two
+more offsets at known coordinates.</p>
 <figure>
 <img src="../web/ch06-ldmatrix-phases.gif"
 alt="Lane 13 supplies element offset 832 in the plain layout and 872 with make_swizzle(3, 3, 3). Spreading the rows among the bank groups reduces each matrix load from eight wavefronts to one, so the four phases take four wavefronts in all." />
@@ -945,6 +1098,35 @@ Spreading the rows among the bank groups reduces each matrix load from
 eight wavefronts to one, so the four phases take four wavefronts in
 all.</figcaption>
 </figure>
+<details class="implementation" data-lines="130-155"><summary><span>Computing the row addresses of all 32 lanes</span><span class="line-count">26 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch06_swizzle_cute_b300.py.txt" download="ch06_swizzle_cute_b300.py">Download ch06_swizzle_cute_b300.py</a></div>
+<div class="sourceCode" id="cb250"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb250-1"><a href="#cb250-1" aria-hidden="true" tabindex="-1"></a>    <span class="at">@cute.kernel</span></span>
+<span id="cb250-2"><a href="#cb250-2" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> swizzle_offset_kernel(gOut: cute.Tensor, gSpot: cute.Tensor, k0: cutlass.Int32):</span>
+<span id="cb250-3"><a href="#cb250-3" aria-hidden="true" tabindex="-1"></a>        lane, _, _ <span class="op">=</span> arch.thread_idx()</span>
+<span id="cb250-4"><a href="#cb250-4" aria-hidden="true" tabindex="-1"></a>        sw <span class="op">=</span> cute.make_swizzle(<span class="dv">3</span>, <span class="dv">3</span>, <span class="dv">3</span>)</span>
+<span id="cb250-5"><a href="#cb250-5" aria-hidden="true" tabindex="-1"></a>        outer <span class="op">=</span> cute.make_layout((<span class="dv">16</span>, <span class="dv">64</span>), stride<span class="op">=</span>(<span class="dv">64</span>, <span class="dv">1</span>))</span>
+<span id="cb250-6"><a href="#cb250-6" aria-hidden="true" tabindex="-1"></a>        comp <span class="op">=</span> cute.make_composed_layout(sw, <span class="dv">0</span>, outer)</span>
+<span id="cb250-7"><a href="#cb250-7" aria-hidden="true" tabindex="-1"></a>        j <span class="op">=</span> lane <span class="op">&gt;&gt;</span> <span class="dv">3</span></span>
+<span id="cb250-8"><a href="#cb250-8" aria-hidden="true" tabindex="-1"></a>        i <span class="op">=</span> lane <span class="op">&amp;</span> <span class="dv">7</span></span>
+<span id="cb250-9"><a href="#cb250-9" aria-hidden="true" tabindex="-1"></a>        r <span class="op">=</span> (j <span class="op">&amp;</span> <span class="dv">1</span>) <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> i</span>
+<span id="cb250-10"><a href="#cb250-10" aria-hidden="true" tabindex="-1"></a>        c <span class="op">=</span> k0 <span class="op">+</span> (j <span class="op">&gt;&gt;</span> <span class="dv">1</span>) <span class="op">*</span> <span class="dv">8</span></span>
+<span id="cb250-11"><a href="#cb250-11" aria-hidden="true" tabindex="-1"></a>        gOut[lane] <span class="op">=</span> cute.crd2idx((r, c), comp)</span>
+<span id="cb250-12"><a href="#cb250-12" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> lane <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb250-13"><a href="#cb250-13" aria-hidden="true" tabindex="-1"></a>            sA <span class="op">=</span> cute.tile_to_shape(</span>
+<span id="cb250-14"><a href="#cb250-14" aria-hidden="true" tabindex="-1"></a>                cute.make_composed_layout(cute.make_swizzle(<span class="dv">3</span>, <span class="dv">3</span>, <span class="dv">3</span>), <span class="dv">0</span>, cute.make_layout((<span class="dv">8</span>, <span class="dv">64</span>), stride<span class="op">=</span>(<span class="dv">64</span>, <span class="dv">1</span>))),</span>
+<span id="cb250-15"><a href="#cb250-15" aria-hidden="true" tabindex="-1"></a>                (<span class="dv">128</span>, <span class="dv">64</span>), (<span class="dv">0</span>, <span class="dv">1</span>),</span>
+<span id="cb250-16"><a href="#cb250-16" aria-hidden="true" tabindex="-1"></a>            )</span>
+<span id="cb250-17"><a href="#cb250-17" aria-hidden="true" tabindex="-1"></a>            sA_b <span class="op">=</span> cute.tile_to_shape(</span>
+<span id="cb250-18"><a href="#cb250-18" aria-hidden="true" tabindex="-1"></a>                cute.make_composed_layout(cute.make_swizzle(<span class="dv">3</span>, <span class="dv">4</span>, <span class="dv">3</span>), <span class="dv">0</span>, cute.make_layout((<span class="dv">8</span>, <span class="dv">128</span>), stride<span class="op">=</span>(<span class="dv">128</span>, <span class="dv">1</span>))),</span>
+<span id="cb250-19"><a href="#cb250-19" aria-hidden="true" tabindex="-1"></a>                (<span class="dv">128</span>, <span class="dv">128</span>), (<span class="dv">0</span>, <span class="dv">1</span>),</span>
+<span id="cb250-20"><a href="#cb250-20" aria-hidden="true" tabindex="-1"></a>            )</span>
+<span id="cb250-21"><a href="#cb250-21" aria-hidden="true" tabindex="-1"></a>            gSpot[<span class="dv">0</span>] <span class="op">=</span> cute.crd2idx((<span class="dv">5</span>, <span class="dv">18</span>), sA)       <span class="co"># 378 FP16 elements</span></span>
+<span id="cb250-22"><a href="#cb250-22" aria-hidden="true" tabindex="-1"></a>            gSpot[<span class="dv">1</span>] <span class="op">=</span> cute.crd2idx((<span class="dv">5</span>, <span class="dv">2</span> <span class="op">*</span> <span class="dv">18</span>), sA_b) <span class="co"># 756 bytes = 2 * 378</span></span>
+<span id="cb250-23"><a href="#cb250-23" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb250-24"><a href="#cb250-24" aria-hidden="true" tabindex="-1"></a>    <span class="at">@cute.jit</span></span>
+<span id="cb250-25"><a href="#cb250-25" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> launch_ldsm_offs(mOut: cute.Tensor, mSpot: cute.Tensor, k0: cutlass.Int32):</span>
+<span id="cb250-26"><a href="#cb250-26" aria-hidden="true" tabindex="-1"></a>        swizzle_offset_kernel(mOut, mSpot, k0).launch(grid<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">1</span>, <span class="dv">1</span>), block<span class="op">=</span>(<span class="dv">32</span>, <span class="dv">1</span>, <span class="dv">1</span>))</span></code></pre></div>
+</details>
 <p>Each aligned 16 B row occupies one group of four banks. Its group
 number is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>=</mo><mo stretchy="false" form="prefix">⌊</mo><mtext mathvariant="normal">addr</mtext><mi>/</mi><mn>16</mn><mo stretchy="false" form="postfix">⌋</mo><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>8</mn></mrow></mrow><annotation encoding="application/x-tex">k=\lfloor\text{addr}/16\rfloor\bmod8</annotation></semantics></math>.
@@ -1116,6 +1298,17 @@ original offset would overwrite chunk 0.</p>
 <p>The transpose swaps individual words. Here the same rule applies to
 whole 16 B chunks. In row 5, XOR with the row number flips the bits
 worth 4 and 1 in the chunk number.</p>
+<p>Write the column as a chunk number and a position within that chunk.
+Each FP16 value uses two bytes, so eight of them fit in one 16 B
+load.</p>
+<div class="sourceCode" id="cb251"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb251-1"><a href="#cb251-1" aria-hidden="true" tabindex="-1"></a>row, column <span class="op">=</span> <span class="dv">5</span>, <span class="dv">18</span></span>
+<span id="cb251-2"><a href="#cb251-2" aria-hidden="true" tabindex="-1"></a>chunk, element <span class="op">=</span> <span class="bu">divmod</span>(column, <span class="dv">8</span>)</span>
+<span id="cb251-3"><a href="#cb251-3" aria-hidden="true" tabindex="-1"></a>slot <span class="op">=</span> chunk <span class="op">^</span> (row <span class="op">&amp;</span> <span class="dv">7</span>)</span>
+<span id="cb251-4"><a href="#cb251-4" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(slot, element, <span class="dv">64</span> <span class="op">*</span> row <span class="op">+</span> <span class="dv">8</span> <span class="op">*</span> slot <span class="op">+</span> element)  <span class="co"># 7 2 378</span></span></code></pre></div>
+<p>Column 18 is two values past the beginning of chunk 2. Its new home
+is still two values past the beginning of a chunk, this time in slot
+7.</p>
 <figure id="c06-chunk-pairs" class="visual">
 <img src="../figures/c06-chunk-pairs.png"
 alt="XOR with 5 exchanges chunks 0 and 5, 1 and 4, 2 and 7, and 3 and 6. The third FP16 value of chunk 2 stays third when the chunk moves to slot 7." />
@@ -1312,18 +1505,18 @@ the chunk, the third element)</td>
 <p>swizzle_bitmask_model.py · exact bit-mask semantics of
 cute.make_swizzle(B, M, S) · verified against B300</p>
 </div>
-<div class="sourceCode" id="cb124"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb124-1"><a href="#cb124-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> make_swizzle_masks(B: <span class="bu">int</span>, M: <span class="bu">int</span>, S: <span class="bu">int</span>):</span>
-<span id="cb124-2"><a href="#cb124-2" aria-hidden="true" tabindex="-1"></a>    <span class="cf">assert</span> M <span class="op">&gt;=</span> <span class="dv">0</span> <span class="kw">and</span> B <span class="op">&gt;=</span> <span class="dv">0</span> <span class="kw">and</span> <span class="bu">abs</span>(S) <span class="op">&gt;=</span> B, <span class="st">&quot;|S| &gt;= B required to keep YYY and ZZZ disjoint&quot;</span></span>
-<span id="cb124-3"><a href="#cb124-3" aria-hidden="true" tabindex="-1"></a>    bit_msk <span class="op">=</span> (<span class="dv">1</span> <span class="op">&lt;&lt;</span> B) <span class="op">-</span> <span class="dv">1</span></span>
-<span id="cb124-4"><a href="#cb124-4" aria-hidden="true" tabindex="-1"></a>    yyy_msk <span class="op">=</span> bit_msk <span class="op">&lt;&lt;</span> (M <span class="op">+</span> <span class="bu">max</span>(<span class="dv">0</span>, S))          <span class="co"># source key bits (read-only)</span></span>
-<span id="cb124-5"><a href="#cb124-5" aria-hidden="true" tabindex="-1"></a>    zzz_msk <span class="op">=</span> bit_msk <span class="op">&lt;&lt;</span> (M <span class="op">-</span> <span class="bu">min</span>(<span class="dv">0</span>, S))          <span class="co"># target chunk bits (XORed in place)</span></span>
-<span id="cb124-6"><a href="#cb124-6" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> yyy_msk, zzz_msk</span>
-<span id="cb124-7"><a href="#cb124-7" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb124-8"><a href="#cb124-8" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> apply_swizzle(offset: <span class="bu">int</span>, B: <span class="bu">int</span>, M: <span class="bu">int</span>, S: <span class="bu">int</span>) <span class="op">-&gt;</span> <span class="bu">int</span>:</span>
-<span id="cb124-9"><a href="#cb124-9" aria-hidden="true" tabindex="-1"></a>    yyy_msk, _ <span class="op">=</span> make_swizzle_masks(B, M, S)</span>
-<span id="cb124-10"><a href="#cb124-10" aria-hidden="true" tabindex="-1"></a>    shifted <span class="op">=</span> (offset <span class="op">&amp;</span> yyy_msk) <span class="op">&gt;&gt;</span> S <span class="cf">if</span> S <span class="op">&gt;=</span> <span class="dv">0</span> <span class="cf">else</span> (offset <span class="op">&amp;</span> yyy_msk) <span class="op">&lt;&lt;</span> (<span class="op">-</span>S)</span>
-<span id="cb124-11"><a href="#cb124-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> offset <span class="op">^</span> shifted                       <span class="co"># 338 -&gt; 378 for (3,3,3); 676 -&gt; 756 for (3,4,3)</span></span></code></pre></div>
+<div class="sourceCode" id="cb252"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb252-1"><a href="#cb252-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> make_swizzle_masks(B: <span class="bu">int</span>, M: <span class="bu">int</span>, S: <span class="bu">int</span>):</span>
+<span id="cb252-2"><a href="#cb252-2" aria-hidden="true" tabindex="-1"></a>    <span class="cf">assert</span> M <span class="op">&gt;=</span> <span class="dv">0</span> <span class="kw">and</span> B <span class="op">&gt;=</span> <span class="dv">0</span> <span class="kw">and</span> <span class="bu">abs</span>(S) <span class="op">&gt;=</span> B, <span class="st">&quot;|S| &gt;= B required to keep YYY and ZZZ disjoint&quot;</span></span>
+<span id="cb252-3"><a href="#cb252-3" aria-hidden="true" tabindex="-1"></a>    bit_msk <span class="op">=</span> (<span class="dv">1</span> <span class="op">&lt;&lt;</span> B) <span class="op">-</span> <span class="dv">1</span></span>
+<span id="cb252-4"><a href="#cb252-4" aria-hidden="true" tabindex="-1"></a>    yyy_msk <span class="op">=</span> bit_msk <span class="op">&lt;&lt;</span> (M <span class="op">+</span> <span class="bu">max</span>(<span class="dv">0</span>, S))          <span class="co"># source key bits (read-only)</span></span>
+<span id="cb252-5"><a href="#cb252-5" aria-hidden="true" tabindex="-1"></a>    zzz_msk <span class="op">=</span> bit_msk <span class="op">&lt;&lt;</span> (M <span class="op">-</span> <span class="bu">min</span>(<span class="dv">0</span>, S))          <span class="co"># target chunk bits (XORed in place)</span></span>
+<span id="cb252-6"><a href="#cb252-6" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> yyy_msk, zzz_msk</span>
+<span id="cb252-7"><a href="#cb252-7" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb252-8"><a href="#cb252-8" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> apply_swizzle(offset: <span class="bu">int</span>, B: <span class="bu">int</span>, M: <span class="bu">int</span>, S: <span class="bu">int</span>) <span class="op">-&gt;</span> <span class="bu">int</span>:</span>
+<span id="cb252-9"><a href="#cb252-9" aria-hidden="true" tabindex="-1"></a>    yyy_msk, _ <span class="op">=</span> make_swizzle_masks(B, M, S)</span>
+<span id="cb252-10"><a href="#cb252-10" aria-hidden="true" tabindex="-1"></a>    shifted <span class="op">=</span> (offset <span class="op">&amp;</span> yyy_msk) <span class="op">&gt;&gt;</span> S <span class="cf">if</span> S <span class="op">&gt;=</span> <span class="dv">0</span> <span class="cf">else</span> (offset <span class="op">&amp;</span> yyy_msk) <span class="op">&lt;&lt;</span> (<span class="op">-</span>S)</span>
+<span id="cb252-11"><a href="#cb252-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> offset <span class="op">^</span> shifted                       <span class="co"># 338 -&gt; 378 for (3,3,3); 676 -&gt; 756 for (3,4,3)</span></span></code></pre></div>
 </div>
 <p>Each mask has
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>B</mi><annotation encoding="application/x-tex">B</annotation></semantics></math>
@@ -1364,33 +1557,45 @@ Both the writer and the reader must use the same rule.</p>
 <code>cute.make_swizzle(5, 0, 5)</code> composed with a row stride of 32
 eliminates the extra column. The two loops and the barrier stay
 unchanged.</p>
+<p>Here are the two lines that replace the padded layout in the earlier
+kernel.</p>
+<div class="sourceCode" id="cb253"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb253-1"><a href="#cb253-1" aria-hidden="true" tabindex="-1"></a>base <span class="op">=</span> cute.make_layout((TILE, TILE), stride<span class="op">=</span>(TILE, <span class="dv">1</span>))</span>
+<span id="cb253-2"><a href="#cb253-2" aria-hidden="true" tabindex="-1"></a>s_layout <span class="op">=</span> cute.make_composed_layout(cute.make_swizzle(<span class="dv">5</span>, <span class="dv">0</span>, <span class="dv">5</span>), <span class="dv">0</span>, base)</span></code></pre></div>
+<p>Read the second line from the right. First <code>base</code> puts
+<code>(2, 0)</code> at word 64. Adding the middle argument, zero, leaves
+64. Finally the swizzle moves the word to 66. If only the writer applied
+the swizzle, the reader would still fetch word 64, which now holds the
+value from column 2.</p>
+<details class="implementation"><summary><span>Transpose with XOR swizzling</span><span class="line-count">20 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch06_swizzle_cute_b300.py.txt" download="ch06_swizzle_cute_b300.py">Download ch06_swizzle_cute_b300.py</a></div>
 <div class="code-block">
 <div class="code-title">
 <p>transpose_swizzled.py · CuTe Python swizzled transpose
 (labs/ch06_swizzle_cute_b300.py) · verified on B300</p>
 </div>
-<div class="sourceCode" id="cb125"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb125-1"><a href="#cb125-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb125-2"><a href="#cb125-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> transpose_swizzled_kernel(gOut: cute.Tensor, gIn: cute.Tensor):</span>
-<span id="cb125-3"><a href="#cb125-3" aria-hidden="true" tabindex="-1"></a>    tidx, tidy, _ <span class="op">=</span> arch.thread_idx()</span>
-<span id="cb125-4"><a href="#cb125-4" aria-hidden="true" tabindex="-1"></a>    bidx, bidy, _ <span class="op">=</span> arch.block_idx()</span>
-<span id="cb125-5"><a href="#cb125-5" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cmem.SmemAllocator()</span>
-<span id="cb125-6"><a href="#cb125-6" aria-hidden="true" tabindex="-1"></a>    base <span class="op">=</span> cute.make_layout((TILE, TILE), stride<span class="op">=</span>(TILE, <span class="dv">1</span>))</span>
-<span id="cb125-7"><a href="#cb125-7" aria-hidden="true" tabindex="-1"></a>    <span class="co"># Swizzle(5, 0, 5) XORs row bits [9:5] into column bits [4:0] with 0 padding words</span></span>
-<span id="cb125-8"><a href="#cb125-8" aria-hidden="true" tabindex="-1"></a>    s_layout <span class="op">=</span> cute.make_composed_layout(cute.make_swizzle(<span class="dv">5</span>, <span class="dv">0</span>, <span class="dv">5</span>), <span class="dv">0</span>, base)</span>
-<span id="cb125-9"><a href="#cb125-9" aria-hidden="true" tabindex="-1"></a>    tile <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, s_layout, <span class="dv">128</span>)</span>
-<span id="cb125-10"><a href="#cb125-10" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb125-11"><a href="#cb125-11" aria-hidden="true" tabindex="-1"></a>    x <span class="op">=</span> bidx <span class="op">*</span> TILE <span class="op">+</span> tidx</span>
-<span id="cb125-12"><a href="#cb125-12" aria-hidden="true" tabindex="-1"></a>    y <span class="op">=</span> bidy <span class="op">*</span> TILE <span class="op">+</span> tidy</span>
-<span id="cb125-13"><a href="#cb125-13" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">0</span>, TILE, BLOCK_ROWS):</span>
-<span id="cb125-14"><a href="#cb125-14" aria-hidden="true" tabindex="-1"></a>        tile[(tidy <span class="op">+</span> j, tidx)] <span class="op">=</span> gIn[(y <span class="op">+</span> j, x)]</span>
-<span id="cb125-15"><a href="#cb125-15" aria-hidden="true" tabindex="-1"></a>    arch.sync_threads()</span>
-<span id="cb125-16"><a href="#cb125-16" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb125-17"><a href="#cb125-17" aria-hidden="true" tabindex="-1"></a>    ox <span class="op">=</span> bidy <span class="op">*</span> TILE <span class="op">+</span> tidx</span>
-<span id="cb125-18"><a href="#cb125-18" aria-hidden="true" tabindex="-1"></a>    oy <span class="op">=</span> bidx <span class="op">*</span> TILE <span class="op">+</span> tidy</span>
-<span id="cb125-19"><a href="#cb125-19" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">0</span>, TILE, BLOCK_ROWS):</span>
-<span id="cb125-20"><a href="#cb125-20" aria-hidden="true" tabindex="-1"></a>        gOut[(oy <span class="op">+</span> j, ox)] <span class="op">=</span> tile[(tidx, tidy <span class="op">+</span> j)]</span></code></pre></div>
+<div class="sourceCode" id="cb254"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb254-1"><a href="#cb254-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb254-2"><a href="#cb254-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> transpose_swizzled_kernel(gOut: cute.Tensor, gIn: cute.Tensor):</span>
+<span id="cb254-3"><a href="#cb254-3" aria-hidden="true" tabindex="-1"></a>    tidx, tidy, _ <span class="op">=</span> arch.thread_idx()</span>
+<span id="cb254-4"><a href="#cb254-4" aria-hidden="true" tabindex="-1"></a>    bidx, bidy, _ <span class="op">=</span> arch.block_idx()</span>
+<span id="cb254-5"><a href="#cb254-5" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cmem.SmemAllocator()</span>
+<span id="cb254-6"><a href="#cb254-6" aria-hidden="true" tabindex="-1"></a>    base <span class="op">=</span> cute.make_layout((TILE, TILE), stride<span class="op">=</span>(TILE, <span class="dv">1</span>))</span>
+<span id="cb254-7"><a href="#cb254-7" aria-hidden="true" tabindex="-1"></a>    <span class="co"># Swizzle(5, 0, 5) XORs row bits [9:5] into column bits [4:0] with 0 padding words</span></span>
+<span id="cb254-8"><a href="#cb254-8" aria-hidden="true" tabindex="-1"></a>    s_layout <span class="op">=</span> cute.make_composed_layout(cute.make_swizzle(<span class="dv">5</span>, <span class="dv">0</span>, <span class="dv">5</span>), <span class="dv">0</span>, base)</span>
+<span id="cb254-9"><a href="#cb254-9" aria-hidden="true" tabindex="-1"></a>    tile <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, s_layout, <span class="dv">128</span>)</span>
+<span id="cb254-10"><a href="#cb254-10" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb254-11"><a href="#cb254-11" aria-hidden="true" tabindex="-1"></a>    x <span class="op">=</span> bidx <span class="op">*</span> TILE <span class="op">+</span> tidx</span>
+<span id="cb254-12"><a href="#cb254-12" aria-hidden="true" tabindex="-1"></a>    y <span class="op">=</span> bidy <span class="op">*</span> TILE <span class="op">+</span> tidy</span>
+<span id="cb254-13"><a href="#cb254-13" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">0</span>, TILE, BLOCK_ROWS):</span>
+<span id="cb254-14"><a href="#cb254-14" aria-hidden="true" tabindex="-1"></a>        tile[(tidy <span class="op">+</span> j, tidx)] <span class="op">=</span> gIn[(y <span class="op">+</span> j, x)]</span>
+<span id="cb254-15"><a href="#cb254-15" aria-hidden="true" tabindex="-1"></a>    arch.sync_threads()</span>
+<span id="cb254-16"><a href="#cb254-16" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb254-17"><a href="#cb254-17" aria-hidden="true" tabindex="-1"></a>    ox <span class="op">=</span> bidy <span class="op">*</span> TILE <span class="op">+</span> tidx</span>
+<span id="cb254-18"><a href="#cb254-18" aria-hidden="true" tabindex="-1"></a>    oy <span class="op">=</span> bidx <span class="op">*</span> TILE <span class="op">+</span> tidy</span>
+<span id="cb254-19"><a href="#cb254-19" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">0</span>, TILE, BLOCK_ROWS):</span>
+<span id="cb254-20"><a href="#cb254-20" aria-hidden="true" tabindex="-1"></a>        gOut[(oy <span class="op">+</span> j, ox)] <span class="op">=</span> tile[(tidx, tidy <span class="op">+</span> j)]</span></code></pre></div>
 </div>
+</details>
 <p>At a row width of 64 FP32 words, bit 5 becomes part of the column.
 The old key reads bits 5–9 and now includes only four row bits. Row 16
 starts at word 1,024, whose first set bit is bit 10, so it gets the same
@@ -1831,6 +2036,14 @@ to 4 restores alignment and uses all three row bits.</p>
 locate each value. When TMA copies a row of 256 FP16 elements into
 shared memory, its swizzle must match the reader’s CuTe layout. How can
 a TMA swizzle cover a 512 B row if the widest mode spans only 128 B?</p>
+<p>Until now, one thread per element has computed a shared-memory
+destination. With the <strong>Tensor Memory Accelerator</strong> (TMA),
+one thread can request an entire rectangular region. The hardware uses a
+<em>tensor map</em> to find the source rows and to place each chunk in
+the destination. If the map specifies a swizzle, the hardware performs
+that permutation as part of the copy. The reader must reconstruct the
+same addresses. <a href="ch08.html#ch07:tma">Chapter 8</a> follows the copy from
+the request to the point where the data is safe to read.</p>
 <p>During a copy from global to shared memory, Hopper and Blackwell TMA
 reorder 16 B chunks within a <strong>swizzle span</strong>. The modes
 <code>CU_TENSOR_MAP_SWIZZLE_32B</code>, <code>64B</code> and
@@ -1842,27 +2055,41 @@ per element. It repeats an eight-row pattern sixteen times and aligns
 the buffer to 1,024 B so the reader can compute the swizzle relative to
 its start. <a href="ch08.html#ch07">Chapter 8</a> builds the tensor map from this
 layout.</p>
+<p>Within one strip the smallest repeating layout, called an
+<em>atom</em> here, has eight rows. Rows 0 and 8 use the same
+permutation, but row 8 starts 1,024 B later. Tiling repeats the pattern
+while advancing the starting address.</p>
+<div class="sourceCode" id="cb255"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb255-1"><a href="#cb255-1" aria-hidden="true" tabindex="-1"></a>atom_sw128 <span class="op">=</span> cute.make_composed_layout(</span>
+<span id="cb255-2"><a href="#cb255-2" aria-hidden="true" tabindex="-1"></a>    cute.make_swizzle(<span class="dv">3</span>, <span class="dv">3</span>, <span class="dv">3</span>), <span class="dv">0</span>, cute.make_layout((<span class="dv">8</span>, <span class="dv">64</span>), stride<span class="op">=</span>(<span class="dv">64</span>, <span class="dv">1</span>))</span>
+<span id="cb255-3"><a href="#cb255-3" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb255-4"><a href="#cb255-4" aria-hidden="true" tabindex="-1"></a>sA_layout <span class="op">=</span> cute.tile_to_shape(atom_sw128, (<span class="dv">128</span>, <span class="dv">64</span>), (<span class="dv">0</span>, <span class="dv">1</span>))</span>
+<span id="cb255-5"><a href="#cb255-5" aria-hidden="true" tabindex="-1"></a>sA <span class="op">=</span> smem.allocate_tensor(cutlass.BFloat16, sA_layout, <span class="dv">1024</span>)</span></code></pre></div>
+<p>Only the first dimension grows, from 8 to 128. The second stays at
+64, so each row still fits the selected swizzle span.</p>
+<details class="implementation"><summary><span>Building and allocating the 128 B swizzled tile</span><span class="line-count">14 lines</span></summary><div class="code-actions"></div>
 <div class="code-block">
 <div class="code-title">
 <p>tma_swizzle_128b_smem.py · CuTe Python 1024 B-aligned SWIZZLE_128B
 SMEM tile · verified on B300</p>
 </div>
-<div class="sourceCode" id="cb126"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb126-1"><a href="#cb126-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass</span>
-<span id="cb126-2"><a href="#cb126-2" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass.cute <span class="im">as</span> cute</span>
-<span id="cb126-3"><a href="#cb126-3" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass.memory <span class="im">as</span> cmem</span>
-<span id="cb126-4"><a href="#cb126-4" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb126-5"><a href="#cb126-5" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb126-6"><a href="#cb126-6" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> alloc_tma_sw128_tile():</span>
-<span id="cb126-7"><a href="#cb126-7" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cmem.SmemAllocator()</span>
-<span id="cb126-8"><a href="#cb126-8" aria-hidden="true" tabindex="-1"></a>    <span class="co"># One 8x64 BF16 K-major atom = 8 rows x 128 B = 1,024 B; tiled to 128x64 (16,384 B)</span></span>
-<span id="cb126-9"><a href="#cb126-9" aria-hidden="true" tabindex="-1"></a>    atom_sw128 <span class="op">=</span> cute.make_composed_layout(</span>
-<span id="cb126-10"><a href="#cb126-10" aria-hidden="true" tabindex="-1"></a>        cute.make_swizzle(<span class="dv">3</span>, <span class="dv">3</span>, <span class="dv">3</span>), <span class="dv">0</span>, cute.make_layout((<span class="dv">8</span>, <span class="dv">64</span>), stride<span class="op">=</span>(<span class="dv">64</span>, <span class="dv">1</span>))</span>
-<span id="cb126-11"><a href="#cb126-11" aria-hidden="true" tabindex="-1"></a>    )</span>
-<span id="cb126-12"><a href="#cb126-12" aria-hidden="true" tabindex="-1"></a>    sA_layout <span class="op">=</span> cute.tile_to_shape(atom_sw128, (<span class="dv">128</span>, <span class="dv">64</span>), (<span class="dv">0</span>, <span class="dv">1</span>))</span>
-<span id="cb126-13"><a href="#cb126-13" aria-hidden="true" tabindex="-1"></a>    <span class="co"># 1,024 B alignment guarantees relative element swizzle == TMA absolute byte Swizzle(3, 4, 3)</span></span>
-<span id="cb126-14"><a href="#cb126-14" aria-hidden="true" tabindex="-1"></a>    sA <span class="op">=</span> smem.allocate_tensor(cutlass.BFloat16, sA_layout, <span class="dv">1024</span>)</span></code></pre></div>
+<div class="sourceCode" id="cb256"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb256-1"><a href="#cb256-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass</span>
+<span id="cb256-2"><a href="#cb256-2" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass.cute <span class="im">as</span> cute</span>
+<span id="cb256-3"><a href="#cb256-3" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass.memory <span class="im">as</span> cmem</span>
+<span id="cb256-4"><a href="#cb256-4" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb256-5"><a href="#cb256-5" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb256-6"><a href="#cb256-6" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> alloc_tma_sw128_tile():</span>
+<span id="cb256-7"><a href="#cb256-7" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cmem.SmemAllocator()</span>
+<span id="cb256-8"><a href="#cb256-8" aria-hidden="true" tabindex="-1"></a>    <span class="co"># One 8x64 BF16 K-major atom = 8 rows x 128 B = 1,024 B; tiled to 128x64 (16,384 B)</span></span>
+<span id="cb256-9"><a href="#cb256-9" aria-hidden="true" tabindex="-1"></a>    atom_sw128 <span class="op">=</span> cute.make_composed_layout(</span>
+<span id="cb256-10"><a href="#cb256-10" aria-hidden="true" tabindex="-1"></a>        cute.make_swizzle(<span class="dv">3</span>, <span class="dv">3</span>, <span class="dv">3</span>), <span class="dv">0</span>, cute.make_layout((<span class="dv">8</span>, <span class="dv">64</span>), stride<span class="op">=</span>(<span class="dv">64</span>, <span class="dv">1</span>))</span>
+<span id="cb256-11"><a href="#cb256-11" aria-hidden="true" tabindex="-1"></a>    )</span>
+<span id="cb256-12"><a href="#cb256-12" aria-hidden="true" tabindex="-1"></a>    sA_layout <span class="op">=</span> cute.tile_to_shape(atom_sw128, (<span class="dv">128</span>, <span class="dv">64</span>), (<span class="dv">0</span>, <span class="dv">1</span>))</span>
+<span id="cb256-13"><a href="#cb256-13" aria-hidden="true" tabindex="-1"></a>    <span class="co"># 1,024 B alignment guarantees relative element swizzle == TMA absolute byte Swizzle(3, 4, 3)</span></span>
+<span id="cb256-14"><a href="#cb256-14" aria-hidden="true" tabindex="-1"></a>    sA <span class="op">=</span> smem.allocate_tensor(cutlass.BFloat16, sA_layout, <span class="dv">1024</span>)</span></code></pre></div>
 </div>
+</details>
 <p>Each box covers 64 contiguous BF16 values in each of 128 rows, or 16
 KiB. The tensor map lists the unit-stride dimension first, so our
 row-major
@@ -2299,6 +2526,17 @@ given. CuTe evaluates
 It calls <code>base</code> to find the ordinary offset, adds the middle
 offset (zero here) and applies <code>swz</code> to the resulting
 integer.</p>
+<p>For the row-major tile, the two calculations can be checked
+separately inside the CuTe function.</p>
+<div class="sourceCode" id="cb258"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb258-1"><a href="#cb258-1" aria-hidden="true" tabindex="-1"></a>base <span class="op">=</span> cute.make_layout((<span class="dv">8</span>, <span class="dv">64</span>), stride<span class="op">=</span>(<span class="dv">64</span>, <span class="dv">1</span>))</span>
+<span id="cb258-2"><a href="#cb258-2" aria-hidden="true" tabindex="-1"></a>comp <span class="op">=</span> cute.make_composed_layout(cute.make_swizzle(<span class="dv">3</span>, <span class="dv">3</span>, <span class="dv">3</span>), <span class="dv">0</span>, base)</span>
+<span id="cb258-3"><a href="#cb258-3" aria-hidden="true" tabindex="-1"></a>before <span class="op">=</span> cute.crd2idx((<span class="dv">5</span>, <span class="dv">18</span>), base)</span>
+<span id="cb258-4"><a href="#cb258-4" aria-hidden="true" tabindex="-1"></a>after <span class="op">=</span> cute.crd2idx((<span class="dv">5</span>, <span class="dv">18</span>), comp)</span></code></pre></div>
+<p>Both calls start from the same coordinate. If <code>before</code> is
+already wrong, inspect the shape and stride. If it is 338 but
+<code>after</code> differs from 378, the first lookup worked and we can
+concentrate on the swizzle.</p>
 <div class="formula">
 <p><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mrow><mi>physical</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>r</mi><mo>,</mo><mi>c</mi><mo stretchy="false" form="postfix">)</mo><mo>=</mo><mrow><mi>Swizzle</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mrow><mi>Layout</mi><mo>&#8289;</mo></mrow><mo stretchy="false" form="prefix">(</mo><mi>r</mi><mo>,</mo><mi>c</mi><mo stretchy="false" form="postfix">)</mo><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">\operatorname{physical}(r,c)=\operatorname{Swizzle}(\operatorname{Layout}(r,c))</annotation></semantics></math></p>
 <p>The CuTe DSL docs write
@@ -2336,65 +2574,88 @@ The CPU model checks one cell, all eight chunks of a phase and the two
 units across
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>14</mn></msup><annotation encoding="application/x-tex">2^{14}</annotation></semantics></math>
 offsets.</p>
+<details class="implementation"><summary><span>Constructing the element and byte layouts in CuTe</span><span class="line-count">21 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch06_swizzle_cute_b300.py.txt" download="ch06_swizzle_cute_b300.py">Download ch06_swizzle_cute_b300.py</a></div>
 <div class="code-block">
 <div class="code-title">
 <p>smem_layouts.py · CuTe Python element &amp; byte ComposedLayouts
 (labs/ch06_swizzle_cute_b300.py) · verified on B300</p>
 </div>
-<div class="sourceCode" id="cb128"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb128-1"><a href="#cb128-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass</span>
-<span id="cb128-2"><a href="#cb128-2" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass.cute <span class="im">as</span> cute</span>
-<span id="cb128-3"><a href="#cb128-3" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb128-4"><a href="#cb128-4" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
-<span id="cb128-5"><a href="#cb128-5" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> build_layouts():</span>
-<span id="cb128-6"><a href="#cb128-6" aria-hidden="true" tabindex="-1"></a>    <span class="co"># (a) Element-offset swizzle: 8 x 64 FP16/BF16 K-major atom tiled to (128, 64)</span></span>
-<span id="cb128-7"><a href="#cb128-7" aria-hidden="true" tabindex="-1"></a>    atom_elem <span class="op">=</span> cute.make_composed_layout(</span>
-<span id="cb128-8"><a href="#cb128-8" aria-hidden="true" tabindex="-1"></a>        cute.make_swizzle(<span class="dv">3</span>, <span class="dv">3</span>, <span class="dv">3</span>), <span class="dv">0</span>, cute.make_layout((<span class="dv">8</span>, <span class="dv">64</span>), stride<span class="op">=</span>(<span class="dv">64</span>, <span class="dv">1</span>))</span>
-<span id="cb128-9"><a href="#cb128-9" aria-hidden="true" tabindex="-1"></a>    )</span>
-<span id="cb128-10"><a href="#cb128-10" aria-hidden="true" tabindex="-1"></a>    sA <span class="op">=</span> cute.tile_to_shape(atom_elem, (<span class="dv">128</span>, <span class="dv">64</span>), (<span class="dv">0</span>, <span class="dv">1</span>))</span>
-<span id="cb128-11"><a href="#cb128-11" aria-hidden="true" tabindex="-1"></a>    <span class="bu">print</span>(<span class="st">&quot;sA =&quot;</span>, sA)          <span class="co"># S&lt;3,3,3&gt; o 0 o ((8,16),(64,1)):((64,512),(1,0))</span></span>
-<span id="cb128-12"><a href="#cb128-12" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb128-13"><a href="#cb128-13" aria-hidden="true" tabindex="-1"></a>    <span class="co"># (b) Byte-address swizzle (TMA SWIZZLE_128B on 1024 B-aligned SMEM): 8 x 128 B tiled to (128, 128)</span></span>
-<span id="cb128-14"><a href="#cb128-14" aria-hidden="true" tabindex="-1"></a>    atom_bytes <span class="op">=</span> cute.make_composed_layout(</span>
-<span id="cb128-15"><a href="#cb128-15" aria-hidden="true" tabindex="-1"></a>        cute.make_swizzle(<span class="dv">3</span>, <span class="dv">4</span>, <span class="dv">3</span>), <span class="dv">0</span>, cute.make_layout((<span class="dv">8</span>, <span class="dv">128</span>), stride<span class="op">=</span>(<span class="dv">128</span>, <span class="dv">1</span>))</span>
-<span id="cb128-16"><a href="#cb128-16" aria-hidden="true" tabindex="-1"></a>    )</span>
-<span id="cb128-17"><a href="#cb128-17" aria-hidden="true" tabindex="-1"></a>    sA_bytes <span class="op">=</span> cute.tile_to_shape(atom_bytes, (<span class="dv">128</span>, <span class="dv">128</span>), (<span class="dv">0</span>, <span class="dv">1</span>))</span>
-<span id="cb128-18"><a href="#cb128-18" aria-hidden="true" tabindex="-1"></a>    <span class="bu">print</span>(<span class="st">&quot;sA_bytes =&quot;</span>, sA_bytes)  <span class="co"># S&lt;3,4,3&gt; o 0 o ((8,16),(128,1)):((128,1024),(1,0))</span></span>
-<span id="cb128-19"><a href="#cb128-19" aria-hidden="true" tabindex="-1"></a>    <span class="co"># At (5, 18): crd2idx((5, 18), sA) == 378, and crd2idx((5, 36), sA_bytes) == 756 == 2 * 378</span></span>
-<span id="cb128-20"><a href="#cb128-20" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb128-21"><a href="#cb128-21" aria-hidden="true" tabindex="-1"></a>build_layouts()</span></code></pre></div>
+<div class="sourceCode" id="cb259"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb259-1"><a href="#cb259-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass</span>
+<span id="cb259-2"><a href="#cb259-2" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass.cute <span class="im">as</span> cute</span>
+<span id="cb259-3"><a href="#cb259-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb259-4"><a href="#cb259-4" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
+<span id="cb259-5"><a href="#cb259-5" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> build_layouts():</span>
+<span id="cb259-6"><a href="#cb259-6" aria-hidden="true" tabindex="-1"></a>    <span class="co"># (a) Element-offset swizzle: 8 x 64 FP16/BF16 K-major atom tiled to (128, 64)</span></span>
+<span id="cb259-7"><a href="#cb259-7" aria-hidden="true" tabindex="-1"></a>    atom_elem <span class="op">=</span> cute.make_composed_layout(</span>
+<span id="cb259-8"><a href="#cb259-8" aria-hidden="true" tabindex="-1"></a>        cute.make_swizzle(<span class="dv">3</span>, <span class="dv">3</span>, <span class="dv">3</span>), <span class="dv">0</span>, cute.make_layout((<span class="dv">8</span>, <span class="dv">64</span>), stride<span class="op">=</span>(<span class="dv">64</span>, <span class="dv">1</span>))</span>
+<span id="cb259-9"><a href="#cb259-9" aria-hidden="true" tabindex="-1"></a>    )</span>
+<span id="cb259-10"><a href="#cb259-10" aria-hidden="true" tabindex="-1"></a>    sA <span class="op">=</span> cute.tile_to_shape(atom_elem, (<span class="dv">128</span>, <span class="dv">64</span>), (<span class="dv">0</span>, <span class="dv">1</span>))</span>
+<span id="cb259-11"><a href="#cb259-11" aria-hidden="true" tabindex="-1"></a>    <span class="bu">print</span>(<span class="st">&quot;sA =&quot;</span>, sA)          <span class="co"># S&lt;3,3,3&gt; o 0 o ((8,16),(64,1)):((64,512),(1,0))</span></span>
+<span id="cb259-12"><a href="#cb259-12" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb259-13"><a href="#cb259-13" aria-hidden="true" tabindex="-1"></a>    <span class="co"># (b) Byte-address swizzle (TMA SWIZZLE_128B on 1024 B-aligned SMEM): 8 x 128 B tiled to (128, 128)</span></span>
+<span id="cb259-14"><a href="#cb259-14" aria-hidden="true" tabindex="-1"></a>    atom_bytes <span class="op">=</span> cute.make_composed_layout(</span>
+<span id="cb259-15"><a href="#cb259-15" aria-hidden="true" tabindex="-1"></a>        cute.make_swizzle(<span class="dv">3</span>, <span class="dv">4</span>, <span class="dv">3</span>), <span class="dv">0</span>, cute.make_layout((<span class="dv">8</span>, <span class="dv">128</span>), stride<span class="op">=</span>(<span class="dv">128</span>, <span class="dv">1</span>))</span>
+<span id="cb259-16"><a href="#cb259-16" aria-hidden="true" tabindex="-1"></a>    )</span>
+<span id="cb259-17"><a href="#cb259-17" aria-hidden="true" tabindex="-1"></a>    sA_bytes <span class="op">=</span> cute.tile_to_shape(atom_bytes, (<span class="dv">128</span>, <span class="dv">128</span>), (<span class="dv">0</span>, <span class="dv">1</span>))</span>
+<span id="cb259-18"><a href="#cb259-18" aria-hidden="true" tabindex="-1"></a>    <span class="bu">print</span>(<span class="st">&quot;sA_bytes =&quot;</span>, sA_bytes)  <span class="co"># S&lt;3,4,3&gt; o 0 o ((8,16),(128,1)):((128,1024),(1,0))</span></span>
+<span id="cb259-19"><a href="#cb259-19" aria-hidden="true" tabindex="-1"></a>    <span class="co"># At (5, 18): crd2idx((5, 18), sA) == 378, and crd2idx((5, 36), sA_bytes) == 756 == 2 * 378</span></span>
+<span id="cb259-20"><a href="#cb259-20" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb259-21"><a href="#cb259-21" aria-hidden="true" tabindex="-1"></a>build_layouts()</span></code></pre></div>
 </div>
+</details>
+<p>Why is the byte version <code>(3, 4, 3)</code>? Multiplying an
+element offset by two shifts every field one bit to the left. The key
+and the chunk number stay three bits wide and three bits apart. There is
+now one extra low bit to leave alone.</p>
+<div class="sourceCode" id="cb260"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb260-1"><a href="#cb260-1" aria-hidden="true" tabindex="-1"></a>gSpot[<span class="dv">0</span>] <span class="op">=</span> cute.crd2idx((<span class="dv">5</span>, <span class="dv">18</span>), sA)</span>
+<span id="cb260-2"><a href="#cb260-2" aria-hidden="true" tabindex="-1"></a>gSpot[<span class="dv">1</span>] <span class="op">=</span> cute.crd2idx((<span class="dv">5</span>, <span class="dv">2</span> <span class="op">*</span> <span class="dv">18</span>), sA_b)</span></code></pre></div>
+<p>The GPU test calls its byte layout <code>sA_b</code>. It writes 378
+and 756 into two output cells so the host can check both. The same
+identity gives a useful CPU test over many offsets. Using the Python
+<code>apply_swizzle</code> function defined <a
+href="#ch06:cute-swizzle">above</a>, we can check all
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>2</mn><mn>14</mn></msup><annotation encoding="application/x-tex">2^{14}</annotation></semantics></math>
+cases without a GPU.</p>
+<div class="sourceCode" id="cb261"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb261-1"><a href="#cb261-1" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> o <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">1</span> <span class="op">&lt;&lt;</span> <span class="dv">14</span>):</span>
+<span id="cb261-2"><a href="#cb261-2" aria-hidden="true" tabindex="-1"></a>    elem <span class="op">=</span> apply_swizzle(o, <span class="dv">3</span>, <span class="dv">3</span>, <span class="dv">3</span>)</span>
+<span id="cb261-3"><a href="#cb261-3" aria-hidden="true" tabindex="-1"></a>    byte <span class="op">=</span> apply_swizzle(<span class="dv">2</span> <span class="op">*</span> o, <span class="dv">3</span>, <span class="dv">4</span>, <span class="dv">3</span>)</span>
+<span id="cb261-4"><a href="#cb261-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">assert</span> <span class="dv">2</span> <span class="op">*</span> elem <span class="op">==</span> byte</span></code></pre></div>
+<details class="implementation"><summary><span>CPU checks for offsets, units and bank conflicts</span><span class="line-count">24 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch06_swizzle_verifier.py.txt" download="ch06_swizzle_verifier.py">Download ch06_swizzle_verifier.py</a></div>
 <div class="code-block">
 <div class="code-title">
 <p>swz_check.py · pure Python (a short version of this chapter's
 reference model) · runs on a CPU</p>
 </div>
-<div class="sourceCode" id="cb129"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb129-1"><a href="#cb129-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> swizzle(o, B, M, S):                     <span class="co"># exact model of cute.make_swizzle(B, M, S)</span></span>
-<span id="cb129-2"><a href="#cb129-2" aria-hidden="true" tabindex="-1"></a>    <span class="cf">assert</span> <span class="bu">abs</span>(S) <span class="op">&gt;=</span> B</span>
-<span id="cb129-3"><a href="#cb129-3" aria-hidden="true" tabindex="-1"></a>    yyy <span class="op">=</span> ((<span class="dv">1</span> <span class="op">&lt;&lt;</span> B) <span class="op">-</span> <span class="dv">1</span>) <span class="op">&lt;&lt;</span> (M <span class="op">+</span> <span class="bu">max</span>(<span class="dv">0</span>, S))</span>
-<span id="cb129-4"><a href="#cb129-4" aria-hidden="true" tabindex="-1"></a>    t <span class="op">=</span> o <span class="op">&amp;</span> yyy</span>
-<span id="cb129-5"><a href="#cb129-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> o <span class="op">^</span> (t <span class="op">&gt;&gt;</span> S <span class="cf">if</span> S <span class="op">&gt;=</span> <span class="dv">0</span> <span class="cf">else</span> t <span class="op">&lt;&lt;</span> <span class="op">-</span>S)</span>
-<span id="cb129-6"><a href="#cb129-6" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb129-7"><a href="#cb129-7" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> bank(byte_addr):</span>
-<span id="cb129-8"><a href="#cb129-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> (byte_addr <span class="op">//</span> <span class="dv">4</span>) <span class="op">%</span> <span class="dv">32</span></span>
-<span id="cb129-9"><a href="#cb129-9" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb129-10"><a href="#cb129-10" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> layout_80(r, c):                        <span class="co"># tile_to_shape(make_swizzle(3,3,3) o (8,64):(64,1), (128,64))</span></span>
-<span id="cb129-11"><a href="#cb129-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> swizzle(r <span class="op">*</span> <span class="dv">64</span> <span class="op">+</span> c, <span class="dv">3</span>, <span class="dv">3</span>, <span class="dv">3</span>)     <span class="co"># rows past 8 use the same formula, because bits 8-6 = r mod 8</span></span>
-<span id="cb129-12"><a href="#cb129-12" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb129-13"><a href="#cb129-13" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> ldsm_phase_ways(rows, k):               <span class="co"># one phase: 8 rows x 16 B (chunk k)</span></span>
-<span id="cb129-14"><a href="#cb129-14" aria-hidden="true" tabindex="-1"></a>    words <span class="op">=</span> {}</span>
-<span id="cb129-15"><a href="#cb129-15" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> r <span class="kw">in</span> rows:</span>
-<span id="cb129-16"><a href="#cb129-16" aria-hidden="true" tabindex="-1"></a>        a <span class="op">=</span> <span class="dv">2</span> <span class="op">*</span> layout_80(r, <span class="dv">8</span> <span class="op">*</span> k)         <span class="co"># fp16 -&gt; byte</span></span>
-<span id="cb129-17"><a href="#cb129-17" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> w <span class="kw">in</span> <span class="bu">range</span>(a <span class="op">//</span> <span class="dv">4</span>, a <span class="op">//</span> <span class="dv">4</span> <span class="op">+</span> <span class="dv">4</span>):</span>
-<span id="cb129-18"><a href="#cb129-18" aria-hidden="true" tabindex="-1"></a>            words.setdefault(w <span class="op">%</span> <span class="dv">32</span>, <span class="bu">set</span>()).add(w)</span>
-<span id="cb129-19"><a href="#cb129-19" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">max</span>(<span class="bu">len</span>(s) <span class="cf">for</span> s <span class="kw">in</span> words.values())</span>
-<span id="cb129-20"><a href="#cb129-20" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb129-21"><a href="#cb129-21" aria-hidden="true" tabindex="-1"></a><span class="cf">assert</span> layout_80(<span class="dv">5</span>, <span class="dv">18</span>) <span class="op">==</span> <span class="dv">378</span></span>
-<span id="cb129-22"><a href="#cb129-22" aria-hidden="true" tabindex="-1"></a><span class="cf">assert</span> <span class="bu">all</span>(ldsm_phase_ways(<span class="bu">range</span>(r0, r0 <span class="op">+</span> <span class="dv">8</span>), k) <span class="op">==</span> <span class="dv">1</span> <span class="cf">for</span> r0 <span class="kw">in</span> (<span class="dv">0</span>, <span class="dv">8</span>, <span class="dv">64</span>) <span class="cf">for</span> k <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">8</span>))</span>
-<span id="cb129-23"><a href="#cb129-23" aria-hidden="true" tabindex="-1"></a><span class="cf">assert</span> <span class="bu">all</span>(<span class="dv">2</span> <span class="op">*</span> swizzle(o, <span class="dv">3</span>, <span class="dv">3</span>, <span class="dv">3</span>) <span class="op">==</span> swizzle(<span class="dv">2</span> <span class="op">*</span> o, <span class="dv">3</span>, <span class="dv">4</span>, <span class="dv">3</span>) <span class="cf">for</span> o <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">1</span> <span class="op">&lt;&lt;</span> <span class="dv">14</span>))</span>
-<span id="cb129-24"><a href="#cb129-24" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">&quot;make_swizzle(3, 3, 3) o (128,64):(64,1): ldmatrix 1-way, byte and element forms match OK&quot;</span>)</span></code></pre></div>
+<div class="sourceCode" id="cb262"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb262-1"><a href="#cb262-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> swizzle(o, B, M, S):                     <span class="co"># exact model of cute.make_swizzle(B, M, S)</span></span>
+<span id="cb262-2"><a href="#cb262-2" aria-hidden="true" tabindex="-1"></a>    <span class="cf">assert</span> <span class="bu">abs</span>(S) <span class="op">&gt;=</span> B</span>
+<span id="cb262-3"><a href="#cb262-3" aria-hidden="true" tabindex="-1"></a>    yyy <span class="op">=</span> ((<span class="dv">1</span> <span class="op">&lt;&lt;</span> B) <span class="op">-</span> <span class="dv">1</span>) <span class="op">&lt;&lt;</span> (M <span class="op">+</span> <span class="bu">max</span>(<span class="dv">0</span>, S))</span>
+<span id="cb262-4"><a href="#cb262-4" aria-hidden="true" tabindex="-1"></a>    t <span class="op">=</span> o <span class="op">&amp;</span> yyy</span>
+<span id="cb262-5"><a href="#cb262-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> o <span class="op">^</span> (t <span class="op">&gt;&gt;</span> S <span class="cf">if</span> S <span class="op">&gt;=</span> <span class="dv">0</span> <span class="cf">else</span> t <span class="op">&lt;&lt;</span> <span class="op">-</span>S)</span>
+<span id="cb262-6"><a href="#cb262-6" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb262-7"><a href="#cb262-7" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> bank(byte_addr):</span>
+<span id="cb262-8"><a href="#cb262-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> (byte_addr <span class="op">//</span> <span class="dv">4</span>) <span class="op">%</span> <span class="dv">32</span></span>
+<span id="cb262-9"><a href="#cb262-9" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb262-10"><a href="#cb262-10" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> layout_80(r, c):                        <span class="co"># tile_to_shape(make_swizzle(3,3,3) o (8,64):(64,1), (128,64))</span></span>
+<span id="cb262-11"><a href="#cb262-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> swizzle(r <span class="op">*</span> <span class="dv">64</span> <span class="op">+</span> c, <span class="dv">3</span>, <span class="dv">3</span>, <span class="dv">3</span>)     <span class="co"># rows past 8 use the same formula, because bits 8-6 = r mod 8</span></span>
+<span id="cb262-12"><a href="#cb262-12" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb262-13"><a href="#cb262-13" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> ldsm_phase_ways(rows, k):               <span class="co"># one phase: 8 rows x 16 B (chunk k)</span></span>
+<span id="cb262-14"><a href="#cb262-14" aria-hidden="true" tabindex="-1"></a>    words <span class="op">=</span> {}</span>
+<span id="cb262-15"><a href="#cb262-15" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> r <span class="kw">in</span> rows:</span>
+<span id="cb262-16"><a href="#cb262-16" aria-hidden="true" tabindex="-1"></a>        a <span class="op">=</span> <span class="dv">2</span> <span class="op">*</span> layout_80(r, <span class="dv">8</span> <span class="op">*</span> k)         <span class="co"># fp16 -&gt; byte</span></span>
+<span id="cb262-17"><a href="#cb262-17" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> w <span class="kw">in</span> <span class="bu">range</span>(a <span class="op">//</span> <span class="dv">4</span>, a <span class="op">//</span> <span class="dv">4</span> <span class="op">+</span> <span class="dv">4</span>):</span>
+<span id="cb262-18"><a href="#cb262-18" aria-hidden="true" tabindex="-1"></a>            words.setdefault(w <span class="op">%</span> <span class="dv">32</span>, <span class="bu">set</span>()).add(w)</span>
+<span id="cb262-19"><a href="#cb262-19" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">max</span>(<span class="bu">len</span>(s) <span class="cf">for</span> s <span class="kw">in</span> words.values())</span>
+<span id="cb262-20"><a href="#cb262-20" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb262-21"><a href="#cb262-21" aria-hidden="true" tabindex="-1"></a><span class="cf">assert</span> layout_80(<span class="dv">5</span>, <span class="dv">18</span>) <span class="op">==</span> <span class="dv">378</span></span>
+<span id="cb262-22"><a href="#cb262-22" aria-hidden="true" tabindex="-1"></a><span class="cf">assert</span> <span class="bu">all</span>(ldsm_phase_ways(<span class="bu">range</span>(r0, r0 <span class="op">+</span> <span class="dv">8</span>), k) <span class="op">==</span> <span class="dv">1</span> <span class="cf">for</span> r0 <span class="kw">in</span> (<span class="dv">0</span>, <span class="dv">8</span>, <span class="dv">64</span>) <span class="cf">for</span> k <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">8</span>))</span>
+<span id="cb262-23"><a href="#cb262-23" aria-hidden="true" tabindex="-1"></a><span class="cf">assert</span> <span class="bu">all</span>(<span class="dv">2</span> <span class="op">*</span> swizzle(o, <span class="dv">3</span>, <span class="dv">3</span>, <span class="dv">3</span>) <span class="op">==</span> swizzle(<span class="dv">2</span> <span class="op">*</span> o, <span class="dv">3</span>, <span class="dv">4</span>, <span class="dv">3</span>) <span class="cf">for</span> o <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">1</span> <span class="op">&lt;&lt;</span> <span class="dv">14</span>))</span>
+<span id="cb262-24"><a href="#cb262-24" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">&quot;make_swizzle(3, 3, 3) o (128,64):(64,1): ldmatrix 1-way, byte and element forms match OK&quot;</span>)</span></code></pre></div>
 </div>
+</details>
 <p>The final check measures both offsets from zero. The two layouts
 agree that element 378 begins at byte 756. Does that still hold if the
 buffer moves?</p>
@@ -2430,6 +2691,17 @@ Rows 0 through 7 give keys <code>0, 2, 4, 6, 0, 2, 4, 6</code>. The
 pairs
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>0</mn><mo>,</mo><mn>4</mn><mo stretchy="false" form="postfix">)</mo><mo>,</mo><mo stretchy="false" form="prefix">(</mo><mn>1</mn><mo>,</mo><mn>5</mn><mo stretchy="false" form="postfix">)</mo><mo>,</mo><mo stretchy="false" form="prefix">(</mo><mn>2</mn><mo>,</mo><mn>6</mn><mo stretchy="false" form="postfix">)</mo><mo>,</mo><mo stretchy="false" form="prefix">(</mo><mn>3</mn><mo>,</mo><mn>7</mn><mo stretchy="false" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(0,4),(1,5),(2,6),(3,7)</annotation></semantics></math>
 each give a <strong>2-way</strong> conflict.</p>
+<p>Try the two candidate keys on the first chunk of each row. Here
+<code>128 * r</code> counts FP16 elements, so bit 7 is the lowest row
+bit.</p>
+<div class="sourceCode" id="cb263"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb263-1"><a href="#cb263-1" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> shift <span class="kw">in</span> (<span class="dv">6</span>, <span class="dv">7</span>):</span>
+<span id="cb263-2"><a href="#cb263-2" aria-hidden="true" tabindex="-1"></a>    <span class="bu">print</span>([((<span class="dv">128</span> <span class="op">*</span> r) <span class="op">&gt;&gt;</span> shift) <span class="op">&amp;</span> <span class="dv">7</span> <span class="cf">for</span> r <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">8</span>)])</span>
+<span id="cb263-3"><a href="#cb263-3" aria-hidden="true" tabindex="-1"></a><span class="co"># [0, 2, 4, 6, 0, 2, 4, 6]</span></span>
+<span id="cb263-4"><a href="#cb263-4" aria-hidden="true" tabindex="-1"></a><span class="co"># [0, 1, 2, 3, 4, 5, 6, 7]</span></span></code></pre></div>
+<p>At shift 6 the low bit of every key is zero. Only four keys are
+possible. Moving the key to bit 7 gives each row its own group
+again.</p>
 <p><code>make_swizzle(3, 3, 4)</code> moves the key up one bit to bits
 9–7 of the offset, where it reads all three low row bits. Row 4 now gets
 slot 4 at element
@@ -2985,19 +3257,27 @@ changes the distance between the fields, moving the key alone.</p>
 </section>
 <section id="ch06:labs-drills" class="level2">
 <h2>13. Labs and exercises</h2>
-<p>Before running the CPU verifier, write down your predictions for
-three cases in <code>ex06_swizzle_banks.md</code>. Which banks serve a
-column at pitch 33? Where does offset 64 land in problem 4? Which rows
-collide at 256 B per row? Check the bank tables for 32 different banks,
-offset 72 and pairs of rows four apart.</p>
+<p>Start with the <a
+href="../exercises.html#ex06-smem-bank-conflicts-padding-vs-swizzle">bank conflict
+exercises</a> in <code>exercises/problems/ex06_swizzle_banks.md</code>.
+Which banks serve a column at a pitch of 33 words? Where does offset 64
+land in problem 4? Write down your predictions before running the first
+command.</p>
 <div class="code-block">
 <div class="code-title">
 <p>Run commands (from the book root, CPU only)</p>
 </div>
-<div class="sourceCode" id="cb130"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb130-1"><a href="#cb130-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch06_swizzle_verifier.py                 <span class="co"># print the swizzle and bank tables</span></span>
-<span id="cb130-2"><a href="#cb130-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-m</span> pytest <span class="at">-q</span> exercises/test_part1.py <span class="at">-k</span> ex06   <span class="co"># tests for the ex06 solutions</span></span></code></pre></div>
+<div class="sourceCode" id="cb264"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb264-1"><a href="#cb264-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch06_swizzle_verifier.py                 <span class="co"># print the swizzle and bank tables</span></span>
+<span id="cb264-2"><a href="#cb264-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-m</span> pytest <span class="at">-q</span> exercises/test_part1.py <span class="at">-k</span> ex06   <span class="co"># tests for the ex06 solutions</span></span></code></pre></div>
 </div>
+<p>At a pitch of 132 B, the verifier reports <code>1</code> in the 4 B
+column test. All 32 lanes reach different banks, so one wavefront serves
+them all. In the trace for row 1, <code>000001001000</code> is 72 in
+decimal. Now double the row width from 128 B to 256 B while keeping the
+same swizzle. Which rows collide? Rows four apart now collide. The
+second command checks that the conflict degree doubles and falls back to
+one when the key shifts up a bit.</p>
 <section id="ch06:b300-measured" class="level3 unnumbered">
 <h3 class="unnumbered">From 32 wavefronts to one on B300</h3>
 <div class="callout callout-info">
@@ -3018,19 +3298,247 @@ Compute 2025.3.1.</p>
 How much does that save in the full transpose? Test [A] times the entire
 kernel, while [A2] isolates the column reads. Test [C] checks the
 addresses behind the matrix loads in [B].</p>
+<p>Start with the correctness check in test [A]. The lab builds all
+three kernels from a single function. The mode is known at compile time,
+so the choice of layout is made before the GPU starts copying
+values.</p>
+<div class="sourceCode" id="cb265"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb265-1"><a href="#cb265-1" aria-hidden="true" tabindex="-1"></a>ref <span class="op">=</span> x.t().contiguous()</span>
+<span id="cb265-2"><a href="#cb265-2" aria-hidden="true" tabindex="-1"></a>err <span class="op">=</span> (y <span class="op">-</span> ref).<span class="bu">abs</span>().<span class="bu">max</span>().item()</span>
+<span id="cb265-3"><a href="#cb265-3" aria-hidden="true" tabindex="-1"></a><span class="cf">assert</span> err <span class="op">==</span> <span class="fl">0.0</span>, <span class="ss">f&quot;</span><span class="sc">{</span>mode<span class="sc">}</span><span class="ss"> max_err=</span><span class="sc">{</span>err<span class="sc">}</span><span class="ss">&quot;</span></span></code></pre></div>
+<p>A transpose only moves values, so the maximum error should be exactly
+zero after each launch. Earlier we put 17 at <code>x[2, 0]</code>. The
+lab fills the matrix with consecutive integers modulo 9,973, so that
+same position holds <code>(2 * 4096) % 9973 = 8192</code>. If the check
+fails, trace the write and read of that word. Does 8192 arrive at
+<code>y[0, 2]</code>?</p>
+<details class="implementation" data-lines="33-68"><summary><span>The benchmark kernel for all three transpose layouts</span><span class="line-count">36 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch06_swizzle_cute_b300.py.txt" download="ch06_swizzle_cute_b300.py">Download ch06_swizzle_cute_b300.py</a></div>
+<div class="sourceCode" id="cb266"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb266-1"><a href="#cb266-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> make_transpose_runner(mode: <span class="bu">str</span>):</span>
+<span id="cb266-2"><a href="#cb266-2" aria-hidden="true" tabindex="-1"></a>    <span class="at">@cute.kernel</span></span>
+<span id="cb266-3"><a href="#cb266-3" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> transpose_kernel(gOut: cute.Tensor, gIn: cute.Tensor):</span>
+<span id="cb266-4"><a href="#cb266-4" aria-hidden="true" tabindex="-1"></a>        tidx, tidy, _ <span class="op">=</span> arch.thread_idx()</span>
+<span id="cb266-5"><a href="#cb266-5" aria-hidden="true" tabindex="-1"></a>        bidx, bidy, _ <span class="op">=</span> arch.block_idx()</span>
+<span id="cb266-6"><a href="#cb266-6" aria-hidden="true" tabindex="-1"></a>        smem <span class="op">=</span> cmem.SmemAllocator()</span>
+<span id="cb266-7"><a href="#cb266-7" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> cutlass.const_expr(mode <span class="op">==</span> <span class="st">&quot;plain&quot;</span>):</span>
+<span id="cb266-8"><a href="#cb266-8" aria-hidden="true" tabindex="-1"></a>            s_layout <span class="op">=</span> cute.make_layout((TILE, TILE), stride<span class="op">=</span>(TILE, <span class="dv">1</span>))</span>
+<span id="cb266-9"><a href="#cb266-9" aria-hidden="true" tabindex="-1"></a>        <span class="cf">elif</span> cutlass.const_expr(mode <span class="op">==</span> <span class="st">&quot;pad&quot;</span>):</span>
+<span id="cb266-10"><a href="#cb266-10" aria-hidden="true" tabindex="-1"></a>            s_layout <span class="op">=</span> cute.make_layout((TILE, TILE), stride<span class="op">=</span>(TILE <span class="op">+</span> <span class="dv">1</span>, <span class="dv">1</span>))</span>
+<span id="cb266-11"><a href="#cb266-11" aria-hidden="true" tabindex="-1"></a>        <span class="cf">else</span>:</span>
+<span id="cb266-12"><a href="#cb266-12" aria-hidden="true" tabindex="-1"></a>            base <span class="op">=</span> cute.make_layout((TILE, TILE), stride<span class="op">=</span>(TILE, <span class="dv">1</span>))</span>
+<span id="cb266-13"><a href="#cb266-13" aria-hidden="true" tabindex="-1"></a>            s_layout <span class="op">=</span> cute.make_composed_layout(cute.make_swizzle(<span class="dv">5</span>, <span class="dv">0</span>, <span class="dv">5</span>), <span class="dv">0</span>, base)</span>
+<span id="cb266-14"><a href="#cb266-14" aria-hidden="true" tabindex="-1"></a>        tile <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, s_layout, <span class="dv">128</span>)</span>
+<span id="cb266-15"><a href="#cb266-15" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb266-16"><a href="#cb266-16" aria-hidden="true" tabindex="-1"></a>        x <span class="op">=</span> bidx <span class="op">*</span> TILE <span class="op">+</span> tidx</span>
+<span id="cb266-17"><a href="#cb266-17" aria-hidden="true" tabindex="-1"></a>        y <span class="op">=</span> bidy <span class="op">*</span> TILE <span class="op">+</span> tidy</span>
+<span id="cb266-18"><a href="#cb266-18" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">0</span>, TILE, BLOCK_ROWS):</span>
+<span id="cb266-19"><a href="#cb266-19" aria-hidden="true" tabindex="-1"></a>            tile[(tidy <span class="op">+</span> j, tidx)] <span class="op">=</span> gIn[(y <span class="op">+</span> j, x)]</span>
+<span id="cb266-20"><a href="#cb266-20" aria-hidden="true" tabindex="-1"></a>        arch.sync_threads()</span>
+<span id="cb266-21"><a href="#cb266-21" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb266-22"><a href="#cb266-22" aria-hidden="true" tabindex="-1"></a>        ox <span class="op">=</span> bidy <span class="op">*</span> TILE <span class="op">+</span> tidx</span>
+<span id="cb266-23"><a href="#cb266-23" aria-hidden="true" tabindex="-1"></a>        oy <span class="op">=</span> bidx <span class="op">*</span> TILE <span class="op">+</span> tidy</span>
+<span id="cb266-24"><a href="#cb266-24" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">0</span>, TILE, BLOCK_ROWS):</span>
+<span id="cb266-25"><a href="#cb266-25" aria-hidden="true" tabindex="-1"></a>            gOut[(oy <span class="op">+</span> j, ox)] <span class="op">=</span> tile[(tidx, tidy <span class="op">+</span> j)]</span>
+<span id="cb266-26"><a href="#cb266-26" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb266-27"><a href="#cb266-27" aria-hidden="true" tabindex="-1"></a>    <span class="at">@cute.jit</span></span>
+<span id="cb266-28"><a href="#cb266-28" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> launch(mOut: cute.Tensor, mIn: cute.Tensor):</span>
+<span id="cb266-29"><a href="#cb266-29" aria-hidden="true" tabindex="-1"></a>        M <span class="op">=</span> mIn.shape[<span class="dv">0</span>]</span>
+<span id="cb266-30"><a href="#cb266-30" aria-hidden="true" tabindex="-1"></a>        N <span class="op">=</span> mIn.shape[<span class="dv">1</span>]</span>
+<span id="cb266-31"><a href="#cb266-31" aria-hidden="true" tabindex="-1"></a>        transpose_kernel(mOut, mIn).launch(</span>
+<span id="cb266-32"><a href="#cb266-32" aria-hidden="true" tabindex="-1"></a>            grid<span class="op">=</span>(N <span class="op">//</span> TILE, M <span class="op">//</span> TILE, <span class="dv">1</span>),</span>
+<span id="cb266-33"><a href="#cb266-33" aria-hidden="true" tabindex="-1"></a>            block<span class="op">=</span>(TILE, BLOCK_ROWS, <span class="dv">1</span>),</span>
+<span id="cb266-34"><a href="#cb266-34" aria-hidden="true" tabindex="-1"></a>        )</span>
+<span id="cb266-35"><a href="#cb266-35" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb266-36"><a href="#cb266-36" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> launch</span></code></pre></div>
+</details>
+<p>Test [A2] spends most of its time repeating this shared-memory read.
+All lanes of the warp advance to the next column together on each
+repetition <code>r</code>.</p>
+<div class="sourceCode" id="cb267"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb267-1"><a href="#cb267-1" aria-hidden="true" tabindex="-1"></a>col <span class="op">=</span> (tidy <span class="op">+</span> j <span class="op">+</span> r) <span class="op">&amp;</span> (TILE <span class="op">-</span> <span class="dv">1</span>)</span>
+<span id="cb267-2"><a href="#cb267-2" aria-hidden="true" tabindex="-1"></a>acc <span class="op">=</span> acc <span class="op">+</span> tile[(tidx, col)]</span></code></pre></div>
+<p>For <code>TILE = 32</code> the mask wraps column 32 back to 0. The
+column changes, but the distance between adjacent lanes in the plain
+layout is always 32 words. Expect a larger speedup here than in [A],
+which still has to read and write global memory.</p>
+<details class="implementation" data-lines="74-106"><summary><span>Isolating column reads in shared memory</span><span class="line-count">33 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch06_swizzle_cute_b300.py.txt" download="ch06_swizzle_cute_b300.py">Download ch06_swizzle_cute_b300.py</a></div>
+<div class="sourceCode" id="cb268"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb268-1"><a href="#cb268-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> make_colread_runner(mode: <span class="bu">str</span>, reps: <span class="bu">int</span> <span class="op">=</span> <span class="dv">4096</span>):</span>
+<span id="cb268-2"><a href="#cb268-2" aria-hidden="true" tabindex="-1"></a>    <span class="at">@cute.kernel</span></span>
+<span id="cb268-3"><a href="#cb268-3" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> colread_kernel(gOut: cute.Tensor):</span>
+<span id="cb268-4"><a href="#cb268-4" aria-hidden="true" tabindex="-1"></a>        tidx, tidy, _ <span class="op">=</span> arch.thread_idx()</span>
+<span id="cb268-5"><a href="#cb268-5" aria-hidden="true" tabindex="-1"></a>        bidx, _, _ <span class="op">=</span> arch.block_idx()</span>
+<span id="cb268-6"><a href="#cb268-6" aria-hidden="true" tabindex="-1"></a>        smem <span class="op">=</span> cmem.SmemAllocator()</span>
+<span id="cb268-7"><a href="#cb268-7" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> cutlass.const_expr(mode <span class="op">==</span> <span class="st">&quot;plain&quot;</span>):</span>
+<span id="cb268-8"><a href="#cb268-8" aria-hidden="true" tabindex="-1"></a>            s_layout <span class="op">=</span> cute.make_layout((TILE, TILE), stride<span class="op">=</span>(TILE, <span class="dv">1</span>))</span>
+<span id="cb268-9"><a href="#cb268-9" aria-hidden="true" tabindex="-1"></a>        <span class="cf">elif</span> cutlass.const_expr(mode <span class="op">==</span> <span class="st">&quot;pad&quot;</span>):</span>
+<span id="cb268-10"><a href="#cb268-10" aria-hidden="true" tabindex="-1"></a>            s_layout <span class="op">=</span> cute.make_layout((TILE, TILE), stride<span class="op">=</span>(TILE <span class="op">+</span> <span class="dv">1</span>, <span class="dv">1</span>))</span>
+<span id="cb268-11"><a href="#cb268-11" aria-hidden="true" tabindex="-1"></a>        <span class="cf">else</span>:</span>
+<span id="cb268-12"><a href="#cb268-12" aria-hidden="true" tabindex="-1"></a>            base <span class="op">=</span> cute.make_layout((TILE, TILE), stride<span class="op">=</span>(TILE, <span class="dv">1</span>))</span>
+<span id="cb268-13"><a href="#cb268-13" aria-hidden="true" tabindex="-1"></a>            s_layout <span class="op">=</span> cute.make_composed_layout(cute.make_swizzle(<span class="dv">5</span>, <span class="dv">0</span>, <span class="dv">5</span>), <span class="dv">0</span>, base)</span>
+<span id="cb268-14"><a href="#cb268-14" aria-hidden="true" tabindex="-1"></a>        tile <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, s_layout, <span class="dv">128</span>)</span>
+<span id="cb268-15"><a href="#cb268-15" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb268-16"><a href="#cb268-16" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">0</span>, TILE, BLOCK_ROWS):</span>
+<span id="cb268-17"><a href="#cb268-17" aria-hidden="true" tabindex="-1"></a>            tile[(tidy <span class="op">+</span> j, tidx)] <span class="op">=</span> cutlass.Float32((tidy <span class="op">+</span> j) <span class="op">*</span> TILE <span class="op">+</span> tidx)</span>
+<span id="cb268-18"><a href="#cb268-18" aria-hidden="true" tabindex="-1"></a>        arch.sync_threads()</span>
+<span id="cb268-19"><a href="#cb268-19" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb268-20"><a href="#cb268-20" aria-hidden="true" tabindex="-1"></a>        acc <span class="op">=</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
+<span id="cb268-21"><a href="#cb268-21" aria-hidden="true" tabindex="-1"></a>        r <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>)</span>
+<span id="cb268-22"><a href="#cb268-22" aria-hidden="true" tabindex="-1"></a>        <span class="cf">while</span> r <span class="op">&lt;</span> reps:</span>
+<span id="cb268-23"><a href="#cb268-23" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">0</span>, TILE, BLOCK_ROWS):</span>
+<span id="cb268-24"><a href="#cb268-24" aria-hidden="true" tabindex="-1"></a>                col <span class="op">=</span> (tidy <span class="op">+</span> j <span class="op">+</span> r) <span class="op">&amp;</span> (TILE <span class="op">-</span> <span class="dv">1</span>)</span>
+<span id="cb268-25"><a href="#cb268-25" aria-hidden="true" tabindex="-1"></a>                acc <span class="op">=</span> acc <span class="op">+</span> tile[(tidx, col)]</span>
+<span id="cb268-26"><a href="#cb268-26" aria-hidden="true" tabindex="-1"></a>            r <span class="op">=</span> r <span class="op">+</span> <span class="dv">1</span></span>
+<span id="cb268-27"><a href="#cb268-27" aria-hidden="true" tabindex="-1"></a>        gOut[bidx <span class="op">*</span> <span class="dv">256</span> <span class="op">+</span> tidy <span class="op">*</span> <span class="dv">32</span> <span class="op">+</span> tidx] <span class="op">=</span> acc</span>
+<span id="cb268-28"><a href="#cb268-28" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb268-29"><a href="#cb268-29" aria-hidden="true" tabindex="-1"></a>    <span class="at">@cute.jit</span></span>
+<span id="cb268-30"><a href="#cb268-30" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> launch(mOut: cute.Tensor):</span>
+<span id="cb268-31"><a href="#cb268-31" aria-hidden="true" tabindex="-1"></a>        colread_kernel(mOut).launch(grid<span class="op">=</span>(<span class="dv">592</span>, <span class="dv">1</span>, <span class="dv">1</span>), block<span class="op">=</span>(TILE, BLOCK_ROWS, <span class="dv">1</span>))</span>
+<span id="cb268-32"><a href="#cb268-32" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb268-33"><a href="#cb268-33" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> launch</span></code></pre></div>
+</details>
+<p>For [B], find the parameter that selects the four-matrix load studied
+in this chapter.</p>
+<div class="sourceCode" id="cb269"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb269-1"><a href="#cb269-1" aria-hidden="true" tabindex="-1"></a>ld_atom <span class="op">=</span> cute.make_copy_atom(</span>
+<span id="cb269-2"><a href="#cb269-2" aria-hidden="true" tabindex="-1"></a>    warp.LdMatrix8x8x16bOp(transpose<span class="op">=</span><span class="va">False</span>, num_matrices<span class="op">=</span><span class="dv">4</span>), cutlass.Float16</span>
+<span id="cb269-3"><a href="#cb269-3" aria-hidden="true" tabindex="-1"></a>)</span></code></pre></div>
+<p>The value 4 specifies how many matrices the warp loads together. Each
+matrix still needs eight row addresses. Test [C] gives us a way to check
+individual addresses, including lane 13 at offset 872, before
+interpreting the time for the entire warp.</p>
+<details class="implementation" data-lines="52-98"><summary><span>Loading four matrices with and without the swizzle</span><span class="line-count">47 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch06_tma_wavefronts_cute_b300.py.txt" download="ch06_tma_wavefronts_cute_b300.py">Download ch06_tma_wavefronts_cute_b300.py</a></div>
+<div class="sourceCode" id="cb270"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb270-1"><a href="#cb270-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> make_ldmatrix_bench(swizzled: <span class="bu">bool</span>):</span>
+<span id="cb270-2"><a href="#cb270-2" aria-hidden="true" tabindex="-1"></a>    <span class="at">@cute.kernel</span></span>
+<span id="cb270-3"><a href="#cb270-3" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> ldmatrix_kernel(gOut: cute.Tensor, reps: cutlass.Int32):</span>
+<span id="cb270-4"><a href="#cb270-4" aria-hidden="true" tabindex="-1"></a>        lane, _, _ <span class="op">=</span> arch.thread_idx()</span>
+<span id="cb270-5"><a href="#cb270-5" aria-hidden="true" tabindex="-1"></a>        bidx, _, _ <span class="op">=</span> arch.block_idx()</span>
+<span id="cb270-6"><a href="#cb270-6" aria-hidden="true" tabindex="-1"></a>        smem <span class="op">=</span> cmem.SmemAllocator()</span>
+<span id="cb270-7"><a href="#cb270-7" aria-hidden="true" tabindex="-1"></a>        base <span class="op">=</span> cute.make_layout((<span class="dv">8</span>, <span class="dv">64</span>), stride<span class="op">=</span>(<span class="dv">64</span>, <span class="dv">1</span>))</span>
+<span id="cb270-8"><a href="#cb270-8" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> cutlass.const_expr(swizzled):</span>
+<span id="cb270-9"><a href="#cb270-9" aria-hidden="true" tabindex="-1"></a>            atom_s <span class="op">=</span> cute.make_composed_layout(cute.make_swizzle(<span class="dv">3</span>, <span class="dv">3</span>, <span class="dv">3</span>), <span class="dv">0</span>, base)</span>
+<span id="cb270-10"><a href="#cb270-10" aria-hidden="true" tabindex="-1"></a>            s_lay <span class="op">=</span> cute.tile_to_shape(atom_s, (<span class="dv">128</span>, <span class="dv">64</span>), (<span class="dv">0</span>, <span class="dv">1</span>))</span>
+<span id="cb270-11"><a href="#cb270-11" aria-hidden="true" tabindex="-1"></a>        <span class="cf">else</span>:</span>
+<span id="cb270-12"><a href="#cb270-12" aria-hidden="true" tabindex="-1"></a>            s_lay <span class="op">=</span> cute.make_ordered_layout((<span class="dv">128</span>, <span class="dv">64</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>))</span>
+<span id="cb270-13"><a href="#cb270-13" aria-hidden="true" tabindex="-1"></a>        sA <span class="op">=</span> smem.allocate_tensor(cutlass.Float16, s_lay, <span class="dv">128</span>)</span>
+<span id="cb270-14"><a href="#cb270-14" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb270-15"><a href="#cb270-15" aria-hidden="true" tabindex="-1"></a>        <span class="co"># Populate 128x64 FP16 tile deterministically with one 32-lane warp</span></span>
+<span id="cb270-16"><a href="#cb270-16" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> r <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">128</span>):</span>
+<span id="cb270-17"><a href="#cb270-17" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> c_base <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">0</span>, <span class="dv">64</span>, <span class="dv">32</span>):</span>
+<span id="cb270-18"><a href="#cb270-18" aria-hidden="true" tabindex="-1"></a>                sA[r, c_base <span class="op">+</span> lane] <span class="op">=</span> cutlass.Float16((r <span class="op">*</span> <span class="dv">64</span> <span class="op">+</span> c_base <span class="op">+</span> lane) <span class="op">&amp;</span> <span class="dv">31</span>) <span class="op">*</span> cutlass.Float16(<span class="fl">0.03125</span>)</span>
+<span id="cb270-19"><a href="#cb270-19" aria-hidden="true" tabindex="-1"></a>        arch.sync_threads()</span>
+<span id="cb270-20"><a href="#cb270-20" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb270-21"><a href="#cb270-21" aria-hidden="true" tabindex="-1"></a>        mma_op <span class="op">=</span> warp.MmaF16BF16Op(cutlass.Float16, cutlass.Float32, (<span class="dv">16</span>, <span class="dv">8</span>, <span class="dv">16</span>))</span>
+<span id="cb270-22"><a href="#cb270-22" aria-hidden="true" tabindex="-1"></a>        tiled_mma <span class="op">=</span> cute.make_tiled_mma(mma_op, cute.make_layout((<span class="dv">1</span>, <span class="dv">1</span>, <span class="dv">1</span>)), permutation_mnk<span class="op">=</span>(<span class="dv">16</span>, <span class="dv">16</span>, <span class="dv">16</span>))</span>
+<span id="cb270-23"><a href="#cb270-23" aria-hidden="true" tabindex="-1"></a>        thr_mma <span class="op">=</span> tiled_mma.get_slice(lane)</span>
+<span id="cb270-24"><a href="#cb270-24" aria-hidden="true" tabindex="-1"></a>        ld_atom <span class="op">=</span> cute.make_copy_atom(warp.LdMatrix8x8x16bOp(transpose<span class="op">=</span><span class="va">False</span>, num_matrices<span class="op">=</span><span class="dv">4</span>), cutlass.Float16)</span>
+<span id="cb270-25"><a href="#cb270-25" aria-hidden="true" tabindex="-1"></a>        s2r_A <span class="op">=</span> cute.make_tiled_copy_A(ld_atom, tiled_mma)</span>
+<span id="cb270-26"><a href="#cb270-26" aria-hidden="true" tabindex="-1"></a>        thr_copy <span class="op">=</span> s2r_A.get_slice(lane)</span>
+<span id="cb270-27"><a href="#cb270-27" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb270-28"><a href="#cb270-28" aria-hidden="true" tabindex="-1"></a>        tCsA <span class="op">=</span> thr_mma.partition_A(sA)</span>
+<span id="cb270-29"><a href="#cb270-29" aria-hidden="true" tabindex="-1"></a>        tCrA <span class="op">=</span> tiled_mma.make_fragment_A(tCsA)</span>
+<span id="cb270-30"><a href="#cb270-30" aria-hidden="true" tabindex="-1"></a>        tAsA <span class="op">=</span> thr_copy.partition_S(sA)</span>
+<span id="cb270-31"><a href="#cb270-31" aria-hidden="true" tabindex="-1"></a>        tArA <span class="op">=</span> thr_copy.retile(tCrA)</span>
+<span id="cb270-32"><a href="#cb270-32" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb270-33"><a href="#cb270-33" aria-hidden="true" tabindex="-1"></a>        acc <span class="op">=</span> cutlass.Float16(<span class="fl">0.0</span>)</span>
+<span id="cb270-34"><a href="#cb270-34" aria-hidden="true" tabindex="-1"></a>        it <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>)</span>
+<span id="cb270-35"><a href="#cb270-35" aria-hidden="true" tabindex="-1"></a>        <span class="cf">while</span> it <span class="op">&lt;</span> reps:</span>
+<span id="cb270-36"><a href="#cb270-36" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> kb <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">4</span>):</span>
+<span id="cb270-37"><a href="#cb270-37" aria-hidden="true" tabindex="-1"></a>                cute.copy(s2r_A, tAsA[<span class="va">None</span>, <span class="va">None</span>, kb], tArA[<span class="va">None</span>, <span class="va">None</span>, kb])</span>
+<span id="cb270-38"><a href="#cb270-38" aria-hidden="true" tabindex="-1"></a>                <span class="cf">for</span> mb <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
+<span id="cb270-39"><a href="#cb270-39" aria-hidden="true" tabindex="-1"></a>                    acc <span class="op">=</span> acc <span class="op">+</span> tCrA[(<span class="dv">0</span>, mb, kb)]</span>
+<span id="cb270-40"><a href="#cb270-40" aria-hidden="true" tabindex="-1"></a>            it <span class="op">=</span> it <span class="op">+</span> <span class="dv">1</span></span>
+<span id="cb270-41"><a href="#cb270-41" aria-hidden="true" tabindex="-1"></a>        gOut[bidx <span class="op">*</span> <span class="dv">32</span> <span class="op">+</span> lane] <span class="op">=</span> acc</span>
+<span id="cb270-42"><a href="#cb270-42" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb270-43"><a href="#cb270-43" aria-hidden="true" tabindex="-1"></a>    <span class="at">@cute.jit</span></span>
+<span id="cb270-44"><a href="#cb270-44" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> launch(mOut: cute.Tensor, reps: cutlass.Int32):</span>
+<span id="cb270-45"><a href="#cb270-45" aria-hidden="true" tabindex="-1"></a>        ldmatrix_kernel(mOut, reps).launch(grid<span class="op">=</span>(<span class="dv">1184</span>, <span class="dv">1</span>, <span class="dv">1</span>), block<span class="op">=</span>(<span class="dv">32</span>, <span class="dv">1</span>, <span class="dv">1</span>))</span>
+<span id="cb270-46"><a href="#cb270-46" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb270-47"><a href="#cb270-47" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> launch</span></code></pre></div>
+</details>
+<details class="implementation" data-lines="112-171"><summary><span>Checking the offsets and comparing them on the host</span><span class="line-count">60 lines</span></summary><div class="code-actions"><a class="lab-file" href="../web/listings/labs/ch06_swizzle_cute_b300.py.txt" download="ch06_swizzle_cute_b300.py">Download ch06_swizzle_cute_b300.py</a></div>
+<div class="sourceCode" id="cb271"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb271-1"><a href="#cb271-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> run_layout_and_swizzle_checks():</span>
+<span id="cb271-2"><a href="#cb271-2" aria-hidden="true" tabindex="-1"></a>    <span class="at">@cute.jit</span></span>
+<span id="cb271-3"><a href="#cb271-3" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> build_layouts():</span>
+<span id="cb271-4"><a href="#cb271-4" aria-hidden="true" tabindex="-1"></a>        <span class="co"># (a) Element-offset composition: Swizzle&lt;3,3,3&gt; on FP16 offsets (position-independent)</span></span>
+<span id="cb271-5"><a href="#cb271-5" aria-hidden="true" tabindex="-1"></a>        sw <span class="op">=</span> cute.make_swizzle(<span class="dv">3</span>, <span class="dv">3</span>, <span class="dv">3</span>)</span>
+<span id="cb271-6"><a href="#cb271-6" aria-hidden="true" tabindex="-1"></a>        outer <span class="op">=</span> cute.make_layout((<span class="dv">8</span>, <span class="dv">64</span>), stride<span class="op">=</span>(<span class="dv">64</span>, <span class="dv">1</span>))</span>
+<span id="cb271-7"><a href="#cb271-7" aria-hidden="true" tabindex="-1"></a>        atom <span class="op">=</span> cute.make_composed_layout(sw, <span class="dv">0</span>, outer)</span>
+<span id="cb271-8"><a href="#cb271-8" aria-hidden="true" tabindex="-1"></a>        sA <span class="op">=</span> cute.tile_to_shape(atom, (<span class="dv">128</span>, <span class="dv">64</span>), (<span class="dv">0</span>, <span class="dv">1</span>))</span>
+<span id="cb271-9"><a href="#cb271-9" aria-hidden="true" tabindex="-1"></a>        <span class="bu">print</span>(<span class="st">&quot;  build_layouts sA =&quot;</span>, sA)</span>
+<span id="cb271-10"><a href="#cb271-10" aria-hidden="true" tabindex="-1"></a>        <span class="co"># (b) Byte-address composition: Swizzle&lt;3,4,3&gt; (SWIZZLE_128B on byte offsets = 2 * elem offset)</span></span>
+<span id="cb271-11"><a href="#cb271-11" aria-hidden="true" tabindex="-1"></a>        sw_bytes <span class="op">=</span> cute.make_swizzle(<span class="dv">3</span>, <span class="dv">4</span>, <span class="dv">3</span>)</span>
+<span id="cb271-12"><a href="#cb271-12" aria-hidden="true" tabindex="-1"></a>        outer_bytes <span class="op">=</span> cute.make_layout((<span class="dv">8</span>, <span class="dv">128</span>), stride<span class="op">=</span>(<span class="dv">128</span>, <span class="dv">1</span>))</span>
+<span id="cb271-13"><a href="#cb271-13" aria-hidden="true" tabindex="-1"></a>        sA_bytes <span class="op">=</span> cute.tile_to_shape(cute.make_composed_layout(sw_bytes, <span class="dv">0</span>, outer_bytes), (<span class="dv">128</span>, <span class="dv">128</span>), (<span class="dv">0</span>, <span class="dv">1</span>))</span>
+<span id="cb271-14"><a href="#cb271-14" aria-hidden="true" tabindex="-1"></a>        <span class="bu">print</span>(<span class="st">&quot;  build_layouts sA_bytes =&quot;</span>, sA_bytes)</span>
+<span id="cb271-15"><a href="#cb271-15" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb271-16"><a href="#cb271-16" aria-hidden="true" tabindex="-1"></a>    build_layouts()</span>
+<span id="cb271-17"><a href="#cb271-17" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb271-18"><a href="#cb271-18" aria-hidden="true" tabindex="-1"></a>    <span class="co"># Verify Swizzle(3,3,3) composed layout on GPU for (5, 18) and all 32 ldmatrix.x4 lanes</span></span>
+<span id="cb271-19"><a href="#cb271-19" aria-hidden="true" tabindex="-1"></a>    <span class="at">@cute.kernel</span></span>
+<span id="cb271-20"><a href="#cb271-20" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> swizzle_offset_kernel(gOut: cute.Tensor, gSpot: cute.Tensor, k0: cutlass.Int32):</span>
+<span id="cb271-21"><a href="#cb271-21" aria-hidden="true" tabindex="-1"></a>        lane, _, _ <span class="op">=</span> arch.thread_idx()</span>
+<span id="cb271-22"><a href="#cb271-22" aria-hidden="true" tabindex="-1"></a>        sw <span class="op">=</span> cute.make_swizzle(<span class="dv">3</span>, <span class="dv">3</span>, <span class="dv">3</span>)</span>
+<span id="cb271-23"><a href="#cb271-23" aria-hidden="true" tabindex="-1"></a>        outer <span class="op">=</span> cute.make_layout((<span class="dv">16</span>, <span class="dv">64</span>), stride<span class="op">=</span>(<span class="dv">64</span>, <span class="dv">1</span>))</span>
+<span id="cb271-24"><a href="#cb271-24" aria-hidden="true" tabindex="-1"></a>        comp <span class="op">=</span> cute.make_composed_layout(sw, <span class="dv">0</span>, outer)</span>
+<span id="cb271-25"><a href="#cb271-25" aria-hidden="true" tabindex="-1"></a>        j <span class="op">=</span> lane <span class="op">&gt;&gt;</span> <span class="dv">3</span></span>
+<span id="cb271-26"><a href="#cb271-26" aria-hidden="true" tabindex="-1"></a>        i <span class="op">=</span> lane <span class="op">&amp;</span> <span class="dv">7</span></span>
+<span id="cb271-27"><a href="#cb271-27" aria-hidden="true" tabindex="-1"></a>        r <span class="op">=</span> (j <span class="op">&amp;</span> <span class="dv">1</span>) <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> i</span>
+<span id="cb271-28"><a href="#cb271-28" aria-hidden="true" tabindex="-1"></a>        c <span class="op">=</span> k0 <span class="op">+</span> (j <span class="op">&gt;&gt;</span> <span class="dv">1</span>) <span class="op">*</span> <span class="dv">8</span></span>
+<span id="cb271-29"><a href="#cb271-29" aria-hidden="true" tabindex="-1"></a>        gOut[lane] <span class="op">=</span> cute.crd2idx((r, c), comp)</span>
+<span id="cb271-30"><a href="#cb271-30" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> lane <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb271-31"><a href="#cb271-31" aria-hidden="true" tabindex="-1"></a>            sA <span class="op">=</span> cute.tile_to_shape(</span>
+<span id="cb271-32"><a href="#cb271-32" aria-hidden="true" tabindex="-1"></a>                cute.make_composed_layout(cute.make_swizzle(<span class="dv">3</span>, <span class="dv">3</span>, <span class="dv">3</span>), <span class="dv">0</span>, cute.make_layout((<span class="dv">8</span>, <span class="dv">64</span>), stride<span class="op">=</span>(<span class="dv">64</span>, <span class="dv">1</span>))),</span>
+<span id="cb271-33"><a href="#cb271-33" aria-hidden="true" tabindex="-1"></a>                (<span class="dv">128</span>, <span class="dv">64</span>), (<span class="dv">0</span>, <span class="dv">1</span>),</span>
+<span id="cb271-34"><a href="#cb271-34" aria-hidden="true" tabindex="-1"></a>            )</span>
+<span id="cb271-35"><a href="#cb271-35" aria-hidden="true" tabindex="-1"></a>            sA_b <span class="op">=</span> cute.tile_to_shape(</span>
+<span id="cb271-36"><a href="#cb271-36" aria-hidden="true" tabindex="-1"></a>                cute.make_composed_layout(cute.make_swizzle(<span class="dv">3</span>, <span class="dv">4</span>, <span class="dv">3</span>), <span class="dv">0</span>, cute.make_layout((<span class="dv">8</span>, <span class="dv">128</span>), stride<span class="op">=</span>(<span class="dv">128</span>, <span class="dv">1</span>))),</span>
+<span id="cb271-37"><a href="#cb271-37" aria-hidden="true" tabindex="-1"></a>                (<span class="dv">128</span>, <span class="dv">128</span>), (<span class="dv">0</span>, <span class="dv">1</span>),</span>
+<span id="cb271-38"><a href="#cb271-38" aria-hidden="true" tabindex="-1"></a>            )</span>
+<span id="cb271-39"><a href="#cb271-39" aria-hidden="true" tabindex="-1"></a>            gSpot[<span class="dv">0</span>] <span class="op">=</span> cute.crd2idx((<span class="dv">5</span>, <span class="dv">18</span>), sA)       <span class="co"># 378 FP16 elements</span></span>
+<span id="cb271-40"><a href="#cb271-40" aria-hidden="true" tabindex="-1"></a>            gSpot[<span class="dv">1</span>] <span class="op">=</span> cute.crd2idx((<span class="dv">5</span>, <span class="dv">2</span> <span class="op">*</span> <span class="dv">18</span>), sA_b) <span class="co"># 756 bytes = 2 * 378</span></span>
+<span id="cb271-41"><a href="#cb271-41" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb271-42"><a href="#cb271-42" aria-hidden="true" tabindex="-1"></a>    <span class="at">@cute.jit</span></span>
+<span id="cb271-43"><a href="#cb271-43" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> launch_ldsm_offs(mOut: cute.Tensor, mSpot: cute.Tensor, k0: cutlass.Int32):</span>
+<span id="cb271-44"><a href="#cb271-44" aria-hidden="true" tabindex="-1"></a>        swizzle_offset_kernel(mOut, mSpot, k0).launch(grid<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">1</span>, <span class="dv">1</span>), block<span class="op">=</span>(<span class="dv">32</span>, <span class="dv">1</span>, <span class="dv">1</span>))</span>
+<span id="cb271-45"><a href="#cb271-45" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb271-46"><a href="#cb271-46" aria-hidden="true" tabindex="-1"></a>    out <span class="op">=</span> torch.zeros(<span class="dv">32</span>, device<span class="op">=</span><span class="st">&quot;cuda&quot;</span>, dtype<span class="op">=</span>torch.int32)</span>
+<span id="cb271-47"><a href="#cb271-47" aria-hidden="true" tabindex="-1"></a>    spot <span class="op">=</span> torch.zeros(<span class="dv">2</span>, device<span class="op">=</span><span class="st">&quot;cuda&quot;</span>, dtype<span class="op">=</span>torch.int32)</span>
+<span id="cb271-48"><a href="#cb271-48" aria-hidden="true" tabindex="-1"></a>    m_out <span class="op">=</span> from_dlpack(out)</span>
+<span id="cb271-49"><a href="#cb271-49" aria-hidden="true" tabindex="-1"></a>    m_spot <span class="op">=</span> from_dlpack(spot)</span>
+<span id="cb271-50"><a href="#cb271-50" aria-hidden="true" tabindex="-1"></a>    fn <span class="op">=</span> cute.<span class="bu">compile</span>(launch_ldsm_offs, m_out, m_spot, cutlass.Int32(<span class="dv">0</span>))</span>
+<span id="cb271-51"><a href="#cb271-51" aria-hidden="true" tabindex="-1"></a>    fn(m_out, m_spot, cutlass.Int32(<span class="dv">0</span>))</span>
+<span id="cb271-52"><a href="#cb271-52" aria-hidden="true" tabindex="-1"></a>    torch.cuda.synchronize()</span>
+<span id="cb271-53"><a href="#cb271-53" aria-hidden="true" tabindex="-1"></a>    offs_k0 <span class="op">=</span> out.cpu().tolist()</span>
+<span id="cb271-54"><a href="#cb271-54" aria-hidden="true" tabindex="-1"></a>    spot_vals <span class="op">=</span> spot.cpu().tolist()</span>
+<span id="cb271-55"><a href="#cb271-55" aria-hidden="true" tabindex="-1"></a>    expected_m1 <span class="op">=</span> [<span class="dv">512</span>, <span class="dv">584</span>, <span class="dv">656</span>, <span class="dv">728</span>, <span class="dv">800</span>, <span class="dv">872</span>, <span class="dv">944</span>, <span class="dv">1016</span>]</span>
+<span id="cb271-56"><a href="#cb271-56" aria-hidden="true" tabindex="-1"></a>    <span class="cf">assert</span> offs_k0[<span class="dv">8</span>:<span class="dv">16</span>] <span class="op">==</span> expected_m1, <span class="ss">f&quot;got </span><span class="sc">{</span>offs_k0[<span class="dv">8</span>:<span class="dv">16</span>]<span class="sc">}</span><span class="ss">, expected </span><span class="sc">{</span>expected_m1<span class="sc">}</span><span class="ss">&quot;</span></span>
+<span id="cb271-57"><a href="#cb271-57" aria-hidden="true" tabindex="-1"></a>    <span class="cf">assert</span> offs_k0[<span class="dv">13</span>] <span class="op">==</span> <span class="dv">872</span>, <span class="ss">f&quot;lane 13 expected 872, got </span><span class="sc">{</span>offs_k0[<span class="dv">13</span>]<span class="sc">}</span><span class="ss">&quot;</span></span>
+<span id="cb271-58"><a href="#cb271-58" aria-hidden="true" tabindex="-1"></a>    <span class="cf">assert</span> spot_vals <span class="op">==</span> [<span class="dv">378</span>, <span class="dv">756</span>], <span class="ss">f&quot;expected [378, 756], got </span><span class="sc">{</span>spot_vals<span class="sc">}</span><span class="ss">&quot;</span></span>
+<span id="cb271-59"><a href="#cb271-59" aria-hidden="true" tabindex="-1"></a>    <span class="bu">print</span>(<span class="ss">f&quot;  ldmatrix.x4 k0=0 matrix-1 swizzled offsets (lanes 8..15): </span><span class="sc">{</span>offs_k0[<span class="dv">8</span>:<span class="dv">16</span>]<span class="sc">}</span><span class="ss"> (matches chapter)&quot;</span>)</span>
+<span id="cb271-60"><a href="#cb271-60" aria-hidden="true" tabindex="-1"></a>    <span class="bu">print</span>(<span class="ss">f&quot;  (5, 18) swizzled offsets: elem=</span><span class="sc">{</span>spot_vals[<span class="dv">0</span>]<span class="sc">}</span><span class="ss">, byte=</span><span class="sc">{</span>spot_vals[<span class="dv">1</span>]<span class="sc">}</span><span class="ss"> (= 2 * </span><span class="sc">{</span>spot_vals[<span class="dv">0</span>]<span class="sc">}</span><span class="ss">) PASS&quot;</span>)</span></code></pre></div>
+</details>
+<p>The first command runs [A], [A2] and [C]. The second runs [B] and
+compares the sums each lane accumulated from the plain and swizzled
+loads. The last command profiles just the stride-32 case. Replace
+<code>stride_32</code> with <code>stride_1</code> and then
+<code>broadcast</code> to compare three access patterns with the same
+number of lanes.</p>
 <div class="code-block">
 <div class="code-title">
 <p>Run CuTe Python B300 benchmarks &amp; Nsight Compute wavefront checks
 · B300 (sm_103a)</p>
 </div>
-<div class="sourceCode" id="cb131"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb131-1"><a href="#cb131-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch06_swizzle_cute_b300.py</span>
-<span id="cb131-2"><a href="#cb131-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch06_tma_wavefronts_cute_b300.py <span class="at">--only</span> ldmatrix</span>
-<span id="cb131-3"><a href="#cb131-3" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb131-4"><a href="#cb131-4" aria-hidden="true" tabindex="-1"></a><span class="co"># Hardware SMEM wavefront verification across strides 1..33 and broadcast (Nsight Compute 2025.3.1)</span></span>
-<span id="cb131-5"><a href="#cb131-5" aria-hidden="true" tabindex="-1"></a><span class="ex">ncu</span> <span class="at">--target-processes</span> all <span class="at">--kernel-name</span> regex:smem_stride_kernel <span class="dt">\</span></span>
-<span id="cb131-6"><a href="#cb131-6" aria-hidden="true" tabindex="-1"></a>    <span class="at">--metrics</span> l1tex__data_pipe_lsu_wavefronts_mem_shared_op_ld.sum,smsp__inst_executed_op_shared_ld.sum <span class="dt">\</span></span>
-<span id="cb131-7"><a href="#cb131-7" aria-hidden="true" tabindex="-1"></a>    python labs/ch06_tma_wavefronts_cute_b300.py <span class="at">--only</span> stride_32</span></code></pre></div>
+<div class="sourceCode" id="cb272"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb272-1"><a href="#cb272-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch06_swizzle_cute_b300.py</span>
+<span id="cb272-2"><a href="#cb272-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch06_tma_wavefronts_cute_b300.py <span class="at">--only</span> ldmatrix</span>
+<span id="cb272-3"><a href="#cb272-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb272-4"><a href="#cb272-4" aria-hidden="true" tabindex="-1"></a><span class="co"># Count shared-memory wavefronts at stride 32 (Nsight Compute 2025.3.1)</span></span>
+<span id="cb272-5"><a href="#cb272-5" aria-hidden="true" tabindex="-1"></a><span class="ex">ncu</span> <span class="at">--target-processes</span> all <span class="at">--kernel-name</span> regex:smem_stride_kernel <span class="dt">\</span></span>
+<span id="cb272-6"><a href="#cb272-6" aria-hidden="true" tabindex="-1"></a>    <span class="at">--metrics</span> l1tex__data_pipe_lsu_wavefronts_mem_shared_op_ld.sum,smsp__inst_executed_op_shared_ld.sum <span class="dt">\</span></span>
+<span id="cb272-7"><a href="#cb272-7" aria-hidden="true" tabindex="-1"></a>    python labs/ch06_tma_wavefronts_cute_b300.py <span class="at">--only</span> stride_32</span></code></pre></div>
 </div>
 <div class="code-block">
 <div class="code-title">
@@ -3233,8 +3741,8 @@ the B300 run.</p>
 <div class="code-title">
 <p>Practice tests · from the book root</p>
 </div>
-<div class="sourceCode" id="cb133"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb133-1"><a href="#cb133-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-m</span> pytest <span class="at">-q</span> exercises/test_practice_ch06.py exercises/test_practice_ch06_extra.py</span></code></pre></div>
+<div class="sourceCode" id="cb274"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb274-1"><a href="#cb274-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-m</span> pytest <span class="at">-q</span> exercises/test_practice_ch06.py exercises/test_practice_ch06_extra.py</span></code></pre></div>
 </div>
 </div>
 <div id="ch06:p04" class="practice">
@@ -3306,18 +3814,18 @@ words count once.</p>
 <div class="code-title">
 <p>Solution code · plain Python</p>
 </div>
-<div class="sourceCode" id="cb135"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb135-1"><a href="#cb135-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> math</span>
-<span id="cb135-2"><a href="#cb135-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb135-3"><a href="#cb135-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> strides_with_ways(ways, max_stride<span class="op">=</span><span class="dv">64</span>):</span>
-<span id="cb135-4"><a href="#cb135-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> [s <span class="cf">for</span> s <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">1</span>, max_stride <span class="op">+</span> <span class="dv">1</span>) <span class="cf">if</span> math.gcd(s, <span class="dv">32</span>) <span class="op">==</span> ways]</span>
-<span id="cb135-5"><a href="#cb135-5" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb135-6"><a href="#cb135-6" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> phase_ways(byte_addrs, access_bytes<span class="op">=</span><span class="dv">4</span>):</span>
-<span id="cb135-7"><a href="#cb135-7" aria-hidden="true" tabindex="-1"></a>    words <span class="op">=</span> {}</span>
-<span id="cb135-8"><a href="#cb135-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> a <span class="kw">in</span> byte_addrs:                                  <span class="co"># for each access, the 4 B words it touches</span></span>
-<span id="cb135-9"><a href="#cb135-9" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> w <span class="kw">in</span> <span class="bu">range</span>(a <span class="op">//</span> <span class="dv">4</span>, (a <span class="op">+</span> access_bytes <span class="op">-</span> <span class="dv">1</span>) <span class="op">//</span> <span class="dv">4</span> <span class="op">+</span> <span class="dv">1</span>):</span>
-<span id="cb135-10"><a href="#cb135-10" aria-hidden="true" tabindex="-1"></a>            words.setdefault(w <span class="op">%</span> <span class="dv">32</span>, <span class="bu">set</span>()).add(w)        <span class="co"># per bank: a set of different words</span></span>
-<span id="cb135-11"><a href="#cb135-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">max</span>(<span class="bu">len</span>(v) <span class="cf">for</span> v <span class="kw">in</span> words.values())            <span class="co"># the most crowded bank</span></span></code></pre></div>
+<div class="sourceCode" id="cb276"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb276-1"><a href="#cb276-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> math</span>
+<span id="cb276-2"><a href="#cb276-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb276-3"><a href="#cb276-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> strides_with_ways(ways, max_stride<span class="op">=</span><span class="dv">64</span>):</span>
+<span id="cb276-4"><a href="#cb276-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> [s <span class="cf">for</span> s <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">1</span>, max_stride <span class="op">+</span> <span class="dv">1</span>) <span class="cf">if</span> math.gcd(s, <span class="dv">32</span>) <span class="op">==</span> ways]</span>
+<span id="cb276-5"><a href="#cb276-5" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb276-6"><a href="#cb276-6" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> phase_ways(byte_addrs, access_bytes<span class="op">=</span><span class="dv">4</span>):</span>
+<span id="cb276-7"><a href="#cb276-7" aria-hidden="true" tabindex="-1"></a>    words <span class="op">=</span> {}</span>
+<span id="cb276-8"><a href="#cb276-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> a <span class="kw">in</span> byte_addrs:                                  <span class="co"># for each access, the 4 B words it touches</span></span>
+<span id="cb276-9"><a href="#cb276-9" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> w <span class="kw">in</span> <span class="bu">range</span>(a <span class="op">//</span> <span class="dv">4</span>, (a <span class="op">+</span> access_bytes <span class="op">-</span> <span class="dv">1</span>) <span class="op">//</span> <span class="dv">4</span> <span class="op">+</span> <span class="dv">1</span>):</span>
+<span id="cb276-10"><a href="#cb276-10" aria-hidden="true" tabindex="-1"></a>            words.setdefault(w <span class="op">%</span> <span class="dv">32</span>, <span class="bu">set</span>()).add(w)        <span class="co"># per bank: a set of different words</span></span>
+<span id="cb276-11"><a href="#cb276-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">max</span>(<span class="bu">len</span>(v) <span class="cf">for</span> v <span class="kw">in</span> words.values())            <span class="co"># the most crowded bank</span></span></code></pre></div>
 </div>
 <p><code>strides_with_ways(8)</code> returns
 <code>[8, 24, 40, 56]</code>. The second function takes
@@ -3413,10 +3921,10 @@ applied twice. Are any safe for this load?</p>
 <div class="code-title">
 <p>Three candidates (plain Python pseudocode)</p>
 </div>
-<div class="sourceCode" id="cb136"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb136-1"><a href="#cb136-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> A(o): <span class="cf">return</span> o <span class="op">^</span> ((o <span class="op">&amp;</span> <span class="bn">0x1C0</span>) <span class="op">&lt;&lt;</span> <span class="dv">3</span>)           <span class="co"># direction?</span></span>
-<span id="cb136-2"><a href="#cb136-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> B(o): <span class="cf">return</span> o <span class="op">^</span> ((o <span class="op">&amp;</span> <span class="bn">0x038</span>) <span class="op">&gt;&gt;</span> <span class="dv">3</span>)           <span class="co"># mask?</span></span>
-<span id="cb136-3"><a href="#cb136-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> C(byte_addr): <span class="cf">return</span> swizzle(byte_addr, <span class="dv">3</span>, <span class="dv">3</span>, <span class="dv">3</span>)   <span class="co"># unit? (make_swizzle(3, 3, 3))</span></span></code></pre></div>
+<div class="sourceCode" id="cb277"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb277-1"><a href="#cb277-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> A(o): <span class="cf">return</span> o <span class="op">^</span> ((o <span class="op">&amp;</span> <span class="bn">0x1C0</span>) <span class="op">&lt;&lt;</span> <span class="dv">3</span>)           <span class="co"># direction?</span></span>
+<span id="cb277-2"><a href="#cb277-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> B(o): <span class="cf">return</span> o <span class="op">^</span> ((o <span class="op">&amp;</span> <span class="bn">0x038</span>) <span class="op">&gt;&gt;</span> <span class="dv">3</span>)           <span class="co"># mask?</span></span>
+<span id="cb277-3"><a href="#cb277-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> C(byte_addr): <span class="cf">return</span> swizzle(byte_addr, <span class="dv">3</span>, <span class="dv">3</span>, <span class="dv">3</span>)   <span class="co"># unit? (make_swizzle(3, 3, 3))</span></span></code></pre></div>
 </div>
 <ul>
 <li>(a) Check A and B on element offsets 0–511 and C on bytes 0–1,023.
@@ -3524,21 +4032,21 @@ addresses, one for each 16 B read in the phase.</p>
 <div class="code-title">
 <p>Solution code · plain Python</p>
 </div>
-<div class="sourceCode" id="cb137"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb137-1"><a href="#cb137-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> ldsm_x4_offsets(k0, row_elems<span class="op">=</span><span class="dv">64</span>, sw<span class="op">=</span><span class="va">None</span>):</span>
-<span id="cb137-2"><a href="#cb137-2" aria-hidden="true" tabindex="-1"></a>    out <span class="op">=</span> []</span>
-<span id="cb137-3"><a href="#cb137-3" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> lane <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">32</span>):</span>
-<span id="cb137-4"><a href="#cb137-4" aria-hidden="true" tabindex="-1"></a>        j, i <span class="op">=</span> lane <span class="op">&gt;&gt;</span> <span class="dv">3</span>, lane <span class="op">&amp;</span> <span class="dv">7</span>        <span class="co"># matrix number, row inside the matrix</span></span>
-<span id="cb137-5"><a href="#cb137-5" aria-hidden="true" tabindex="-1"></a>        r <span class="op">=</span> (j <span class="op">&amp;</span> <span class="dv">1</span>) <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> i               <span class="co"># matrices 1 and 3 cover the lower 8 rows</span></span>
-<span id="cb137-6"><a href="#cb137-6" aria-hidden="true" tabindex="-1"></a>        c <span class="op">=</span> k0 <span class="op">+</span> (j <span class="op">&gt;&gt;</span> <span class="dv">1</span>) <span class="op">*</span> <span class="dv">8</span>             <span class="co"># matrices 2 and 3 cover the right 8 columns</span></span>
-<span id="cb137-7"><a href="#cb137-7" aria-hidden="true" tabindex="-1"></a>        off <span class="op">=</span> r <span class="op">*</span> row_elems <span class="op">+</span> c</span>
-<span id="cb137-8"><a href="#cb137-8" aria-hidden="true" tabindex="-1"></a>        out.append(sw(off) <span class="cf">if</span> sw <span class="cf">else</span> off)</span>
-<span id="cb137-9"><a href="#cb137-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> out</span>
-<span id="cb137-10"><a href="#cb137-10" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb137-11"><a href="#cb137-11" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> x4_wavefronts(k0, row_elems<span class="op">=</span><span class="dv">64</span>, sw<span class="op">=</span><span class="va">None</span>):</span>
-<span id="cb137-12"><a href="#cb137-12" aria-hidden="true" tabindex="-1"></a>    offs <span class="op">=</span> ldsm_x4_offsets(k0, row_elems, sw)</span>
-<span id="cb137-13"><a href="#cb137-13" aria-hidden="true" tabindex="-1"></a>    addrs <span class="op">=</span> [<span class="dv">2</span> <span class="op">*</span> o <span class="cf">for</span> o <span class="kw">in</span> offs]                       <span class="co"># fp16 to byte</span></span>
-<span id="cb137-14"><a href="#cb137-14" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">sum</span>(phase_ways(addrs[p:p <span class="op">+</span> <span class="dv">8</span>], <span class="dv">16</span>) <span class="cf">for</span> p <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">0</span>, <span class="dv">32</span>, <span class="dv">8</span>))   <span class="co"># 16 B access, 4 phases</span></span></code></pre></div>
+<div class="sourceCode" id="cb278"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb278-1"><a href="#cb278-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> ldsm_x4_offsets(k0, row_elems<span class="op">=</span><span class="dv">64</span>, sw<span class="op">=</span><span class="va">None</span>):</span>
+<span id="cb278-2"><a href="#cb278-2" aria-hidden="true" tabindex="-1"></a>    out <span class="op">=</span> []</span>
+<span id="cb278-3"><a href="#cb278-3" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> lane <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">32</span>):</span>
+<span id="cb278-4"><a href="#cb278-4" aria-hidden="true" tabindex="-1"></a>        j, i <span class="op">=</span> lane <span class="op">&gt;&gt;</span> <span class="dv">3</span>, lane <span class="op">&amp;</span> <span class="dv">7</span>        <span class="co"># matrix number, row inside the matrix</span></span>
+<span id="cb278-5"><a href="#cb278-5" aria-hidden="true" tabindex="-1"></a>        r <span class="op">=</span> (j <span class="op">&amp;</span> <span class="dv">1</span>) <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> i               <span class="co"># matrices 1 and 3 cover the lower 8 rows</span></span>
+<span id="cb278-6"><a href="#cb278-6" aria-hidden="true" tabindex="-1"></a>        c <span class="op">=</span> k0 <span class="op">+</span> (j <span class="op">&gt;&gt;</span> <span class="dv">1</span>) <span class="op">*</span> <span class="dv">8</span>             <span class="co"># matrices 2 and 3 cover the right 8 columns</span></span>
+<span id="cb278-7"><a href="#cb278-7" aria-hidden="true" tabindex="-1"></a>        off <span class="op">=</span> r <span class="op">*</span> row_elems <span class="op">+</span> c</span>
+<span id="cb278-8"><a href="#cb278-8" aria-hidden="true" tabindex="-1"></a>        out.append(sw(off) <span class="cf">if</span> sw <span class="cf">else</span> off)</span>
+<span id="cb278-9"><a href="#cb278-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> out</span>
+<span id="cb278-10"><a href="#cb278-10" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb278-11"><a href="#cb278-11" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> x4_wavefronts(k0, row_elems<span class="op">=</span><span class="dv">64</span>, sw<span class="op">=</span><span class="va">None</span>):</span>
+<span id="cb278-12"><a href="#cb278-12" aria-hidden="true" tabindex="-1"></a>    offs <span class="op">=</span> ldsm_x4_offsets(k0, row_elems, sw)</span>
+<span id="cb278-13"><a href="#cb278-13" aria-hidden="true" tabindex="-1"></a>    addrs <span class="op">=</span> [<span class="dv">2</span> <span class="op">*</span> o <span class="cf">for</span> o <span class="kw">in</span> offs]                       <span class="co"># fp16 to byte</span></span>
+<span id="cb278-14"><a href="#cb278-14" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">sum</span>(phase_ways(addrs[p:p <span class="op">+</span> <span class="dv">8</span>], <span class="dv">16</span>) <span class="cf">for</span> p <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">0</span>, <span class="dv">32</span>, <span class="dv">8</span>))   <span class="co"># 16 B access, 4 phases</span></span></code></pre></div>
 </div>
 <p>The CuTe Python version passes the same row and column to
 <code>cute.crd2idx</code>. The composed layout handles the
@@ -3549,18 +4057,18 @@ href="#ch06:pitfalls">same mapping</a> for the tile.</p>
 <p>ldsm_row_addr_sw.py · CuTe Python with Swizzle(3, 3, 3)
 (labs/ch06_swizzle_cute_b300.py) · verified on B300</p>
 </div>
-<div class="sourceCode" id="cb138"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb138-1"><a href="#cb138-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb138-2"><a href="#cb138-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> ldsm_row_offset_sw(gOut: cute.Tensor, k0: cutlass.Int32):</span>
-<span id="cb138-3"><a href="#cb138-3" aria-hidden="true" tabindex="-1"></a>    lane, _, _ <span class="op">=</span> arch.thread_idx()</span>
-<span id="cb138-4"><a href="#cb138-4" aria-hidden="true" tabindex="-1"></a>    sw <span class="op">=</span> cute.make_swizzle(<span class="dv">3</span>, <span class="dv">3</span>, <span class="dv">3</span>)</span>
-<span id="cb138-5"><a href="#cb138-5" aria-hidden="true" tabindex="-1"></a>    outer <span class="op">=</span> cute.make_layout((<span class="dv">16</span>, <span class="dv">64</span>), stride<span class="op">=</span>(<span class="dv">64</span>, <span class="dv">1</span>))   <span class="co"># row pitch 64 half = 128 B</span></span>
-<span id="cb138-6"><a href="#cb138-6" aria-hidden="true" tabindex="-1"></a>    comp <span class="op">=</span> cute.make_composed_layout(sw, <span class="dv">0</span>, outer)       <span class="co"># XOR bits 8-6 into bits 5-3</span></span>
-<span id="cb138-7"><a href="#cb138-7" aria-hidden="true" tabindex="-1"></a>    j <span class="op">=</span> lane <span class="op">&gt;&gt;</span> <span class="dv">3</span>                                        <span class="co"># matrix number 0..3</span></span>
-<span id="cb138-8"><a href="#cb138-8" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> lane <span class="op">&amp;</span> <span class="dv">7</span>                                         <span class="co"># row 0..7 inside that matrix</span></span>
-<span id="cb138-9"><a href="#cb138-9" aria-hidden="true" tabindex="-1"></a>    r <span class="op">=</span> (j <span class="op">&amp;</span> <span class="dv">1</span>) <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> i                                  <span class="co"># matrices 1 and 3 cover lower 8 rows</span></span>
-<span id="cb138-10"><a href="#cb138-10" aria-hidden="true" tabindex="-1"></a>    c <span class="op">=</span> k0 <span class="op">+</span> (j <span class="op">&gt;&gt;</span> <span class="dv">1</span>) <span class="op">*</span> <span class="dv">8</span>                                <span class="co"># matrices 2 and 3 cover right 8 cols</span></span>
-<span id="cb138-11"><a href="#cb138-11" aria-hidden="true" tabindex="-1"></a>    gOut[lane] <span class="op">=</span> cute.crd2idx((r, c), comp)              <span class="co"># swizzled element offset (lane 13 -&gt; 872)</span></span></code></pre></div>
+<div class="sourceCode" id="cb279"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb279-1"><a href="#cb279-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb279-2"><a href="#cb279-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> ldsm_row_offset_sw(gOut: cute.Tensor, k0: cutlass.Int32):</span>
+<span id="cb279-3"><a href="#cb279-3" aria-hidden="true" tabindex="-1"></a>    lane, _, _ <span class="op">=</span> arch.thread_idx()</span>
+<span id="cb279-4"><a href="#cb279-4" aria-hidden="true" tabindex="-1"></a>    sw <span class="op">=</span> cute.make_swizzle(<span class="dv">3</span>, <span class="dv">3</span>, <span class="dv">3</span>)</span>
+<span id="cb279-5"><a href="#cb279-5" aria-hidden="true" tabindex="-1"></a>    outer <span class="op">=</span> cute.make_layout((<span class="dv">16</span>, <span class="dv">64</span>), stride<span class="op">=</span>(<span class="dv">64</span>, <span class="dv">1</span>))   <span class="co"># row pitch 64 half = 128 B</span></span>
+<span id="cb279-6"><a href="#cb279-6" aria-hidden="true" tabindex="-1"></a>    comp <span class="op">=</span> cute.make_composed_layout(sw, <span class="dv">0</span>, outer)       <span class="co"># XOR bits 8-6 into bits 5-3</span></span>
+<span id="cb279-7"><a href="#cb279-7" aria-hidden="true" tabindex="-1"></a>    j <span class="op">=</span> lane <span class="op">&gt;&gt;</span> <span class="dv">3</span>                                        <span class="co"># matrix number 0..3</span></span>
+<span id="cb279-8"><a href="#cb279-8" aria-hidden="true" tabindex="-1"></a>    i <span class="op">=</span> lane <span class="op">&amp;</span> <span class="dv">7</span>                                         <span class="co"># row 0..7 inside that matrix</span></span>
+<span id="cb279-9"><a href="#cb279-9" aria-hidden="true" tabindex="-1"></a>    r <span class="op">=</span> (j <span class="op">&amp;</span> <span class="dv">1</span>) <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> i                                  <span class="co"># matrices 1 and 3 cover lower 8 rows</span></span>
+<span id="cb279-10"><a href="#cb279-10" aria-hidden="true" tabindex="-1"></a>    c <span class="op">=</span> k0 <span class="op">+</span> (j <span class="op">&gt;&gt;</span> <span class="dv">1</span>) <span class="op">*</span> <span class="dv">8</span>                                <span class="co"># matrices 2 and 3 cover right 8 cols</span></span>
+<span id="cb279-11"><a href="#cb279-11" aria-hidden="true" tabindex="-1"></a>    gOut[lane] <span class="op">=</span> cute.crd2idx((r, c), comp)              <span class="co"># swizzled element offset (lane 13 -&gt; 872)</span></span></code></pre></div>
 </div>
 <p>At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>k</mi><mn>0</mn></msub><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">k_0=0</annotation></semantics></math>,
