@@ -43,16 +43,19 @@ low-precision kernel.</li>
 restart the sum. Four nonzero products suffice to tell them apart.</p>
 <p>Consider <code>C[70, 5]</code> in the top-left
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>×</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">128\times256</annotation></semantics></math>
-output tile. Row 70 of
+output tile. At positions 0, 1, 64 and 65, row 70 of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>A</mi><annotation encoding="application/x-tex">A</annotation></semantics></math>
-and column 5 of
+contains 1, 2, 3 and 4. Column 5 of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>B</mi><annotation encoding="application/x-tex">B</annotation></semantics></math>
-contain the following values, with zeros everywhere else.</p>
-<pre class="text"><code>                    tile 0         tile 1
-K position          0    1        64   65
-A, row 70           1    2         3    4
-B, column 5         5    6         7    8
-products            5   12        21   32</code></pre>
+contains 5, 6, 7 and 8 at the same positions. All other entries in that
+row and column are zero.</p>
+<figure id="c09-four-products" class="visual">
+<img src="../figures/c09-four-products.png"
+alt="Only four products contribute to the cell in row 70, column 5. The first tile contributes 17 and the second adds 53, giving 70 at K = 128." />
+<figcaption aria-hidden="true">Only four products contribute to the cell
+in row 70, column 5. The first tile contributes 17 and the second adds
+53, giving 70 at K = 128.</figcaption>
+</figure>
 <p>At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">K=64</annotation></semantics></math>
 only the first tile contributes, so both versions give
@@ -235,30 +238,33 @@ dimension of each input. The host builds the operation with
 <p>labs/ch08_tmem_lifecycle_cute_b300.py · CuTe Python
 tcgen05.MmaF16BF16Op + cute.gemm · sm_103a</p>
 </div>
-<div class="sourceCode" id="cb284"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb284-1"><a href="#cb284-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Host (@cute.jit): bind Blackwell 1-CTA 128x256x16 UMMA op (0 accumulator GPRs!)</span></span>
-<span id="cb284-2"><a href="#cb284-2" aria-hidden="true" tabindex="-1"></a>mma_op <span class="op">=</span> tcgen05.MmaF16BF16Op(</span>
-<span id="cb284-3"><a href="#cb284-3" aria-hidden="true" tabindex="-1"></a>    cutlass.Float16, cutlass.Float32,              <span class="co"># A/B dtype, FP32 TMEM accumulator dtype</span></span>
-<span id="cb284-4"><a href="#cb284-4" aria-hidden="true" tabindex="-1"></a>    (<span class="dv">128</span>, <span class="dv">256</span>, <span class="dv">16</span>),                                <span class="co"># M in {64, 128} (1-CTA), N in 8..256 step 8, K_inst = 16</span></span>
-<span id="cb284-5"><a href="#cb284-5" aria-hidden="true" tabindex="-1"></a>    tcgen05.CtaGroup.ONE,                          <span class="co"># CtaGroup.TWO pairs 2 CTAs for M in {128, 256}, N step 16</span></span>
-<span id="cb284-6"><a href="#cb284-6" aria-hidden="true" tabindex="-1"></a>    tcgen05.OperandSource.SMEM,                    <span class="co"># A from SMEM descriptor (or TMEM); B from SMEM descriptor</span></span>
-<span id="cb284-7"><a href="#cb284-7" aria-hidden="true" tabindex="-1"></a>    OperandMajorMode.K, OperandMajorMode.K,        <span class="co"># K-major swizzled SMEM tiles</span></span>
-<span id="cb284-8"><a href="#cb284-8" aria-hidden="true" tabindex="-1"></a>)</span>
-<span id="cb284-9"><a href="#cb284-9" aria-hidden="true" tabindex="-1"></a>tiled_mma <span class="op">=</span> cute.make_tiled_mma(mma_op)</span>
-<span id="cb284-10"><a href="#cb284-10" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb284-11"><a href="#cb284-11" aria-hidden="true" tabindex="-1"></a><span class="co"># Device (@cute.kernel): 4 UMMA slices per BK=64 tile; cute.gemm elects 1 lane internally</span></span>
-<span id="cb284-12"><a href="#cb284-12" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> kblk <span class="kw">in</span> cutlass.<span class="bu">range</span>(<span class="dv">4</span>, unroll_full<span class="op">=</span><span class="va">True</span>):</span>
-<span id="cb284-13"><a href="#cb284-13" aria-hidden="true" tabindex="-1"></a>    tiled_mma.<span class="bu">set</span>(tcgen05.Field.ACCUMULATE, (k_tile <span class="op">!=</span> <span class="dv">0</span>) <span class="kw">or</span> (kblk <span class="op">!=</span> <span class="dv">0</span>))</span>
-<span id="cb284-14"><a href="#cb284-14" aria-hidden="true" tabindex="-1"></a>    cute.gemm(tiled_mma, tCtAcc, tCrA[<span class="va">None</span>, <span class="va">None</span>, kblk, <span class="dv">0</span>], tCrB[<span class="va">None</span>, <span class="va">None</span>, kblk, <span class="dv">0</span>], tCtAcc)</span></code></pre></div>
+<div class="sourceCode" id="cb191"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb191-1"><a href="#cb191-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Host (@cute.jit): bind Blackwell 1-CTA 128x256x16 UMMA op (0 accumulator GPRs!)</span></span>
+<span id="cb191-2"><a href="#cb191-2" aria-hidden="true" tabindex="-1"></a>mma_op <span class="op">=</span> tcgen05.MmaF16BF16Op(</span>
+<span id="cb191-3"><a href="#cb191-3" aria-hidden="true" tabindex="-1"></a>    cutlass.Float16, cutlass.Float32,              <span class="co"># A/B dtype, FP32 TMEM accumulator dtype</span></span>
+<span id="cb191-4"><a href="#cb191-4" aria-hidden="true" tabindex="-1"></a>    (<span class="dv">128</span>, <span class="dv">256</span>, <span class="dv">16</span>),                                <span class="co"># M in {64, 128} (1-CTA), N in 8..256 step 8, K_inst = 16</span></span>
+<span id="cb191-5"><a href="#cb191-5" aria-hidden="true" tabindex="-1"></a>    tcgen05.CtaGroup.ONE,                          <span class="co"># CtaGroup.TWO pairs 2 CTAs for M in {128, 256}, N step 16</span></span>
+<span id="cb191-6"><a href="#cb191-6" aria-hidden="true" tabindex="-1"></a>    tcgen05.OperandSource.SMEM,                    <span class="co"># A from SMEM descriptor (or TMEM); B from SMEM descriptor</span></span>
+<span id="cb191-7"><a href="#cb191-7" aria-hidden="true" tabindex="-1"></a>    OperandMajorMode.K, OperandMajorMode.K,        <span class="co"># K-major swizzled SMEM tiles</span></span>
+<span id="cb191-8"><a href="#cb191-8" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb191-9"><a href="#cb191-9" aria-hidden="true" tabindex="-1"></a>tiled_mma <span class="op">=</span> cute.make_tiled_mma(mma_op)</span>
+<span id="cb191-10"><a href="#cb191-10" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb191-11"><a href="#cb191-11" aria-hidden="true" tabindex="-1"></a><span class="co"># Device (@cute.kernel): 4 UMMA slices per BK=64 tile; cute.gemm elects 1 lane internally</span></span>
+<span id="cb191-12"><a href="#cb191-12" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> kblk <span class="kw">in</span> cutlass.<span class="bu">range</span>(<span class="dv">4</span>, unroll_full<span class="op">=</span><span class="va">True</span>):</span>
+<span id="cb191-13"><a href="#cb191-13" aria-hidden="true" tabindex="-1"></a>    tiled_mma.<span class="bu">set</span>(tcgen05.Field.ACCUMULATE, (k_tile <span class="op">!=</span> <span class="dv">0</span>) <span class="kw">or</span> (kblk <span class="op">!=</span> <span class="dv">0</span>))</span>
+<span id="cb191-14"><a href="#cb191-14" aria-hidden="true" tabindex="-1"></a>    cute.gemm(tiled_mma, tCtAcc, tCrA[<span class="va">None</span>, <span class="va">None</span>, kblk, <span class="dv">0</span>], tCrB[<span class="va">None</span>, <span class="va">None</span>, kblk, <span class="dv">0</span>], tCtAcc)</span></code></pre></div>
 </div>
 <p>In <code>cute.gemm(tiled_mma, acc, A, B, acc)</code>,
 <code>tCtAcc</code> serves as both the destination and the source of the
 old sum. The <code>ACCUMULATE</code> flag determines whether the Tensor
 Core includes that sum.</p>
-<pre class="text"><code>k_tile                  0                 1
-kblk              0   1   2   3     0   1   2   3
-ACCUMULATE        F   T   T   T     T   T   T   T
-C[70,5] after    17  17  17  17    70  70  70  70</code></pre>
+<figure id="c09-accumulate" class="visual">
+<img src="../figures/c09-accumulate.png"
+alt="The first MMA writes 17. At the start of tile 1, kblk returns to zero but accumulation stays enabled. The MMA adds 53 to the previous 17, giving 70." />
+<figcaption aria-hidden="true">The first MMA writes 17. At the start of
+tile 1, kblk returns to zero but accumulation stays enabled. The MMA
+adds 53 to the previous 17, giving 70.</figcaption>
+</figure>
 <p>The second occurrence of <code>kblk=0</code> covers positions 64–79.
 Since <code>k_tile=1</code>, the flag stays true and the instruction
 adds 53 to the previous 17.</p>
@@ -509,14 +515,14 @@ tile.</p>
 <div class="code-title">
 <p>Which thread receives a cell with 32x32b.x8 and warps 0–3?</p>
 </div>
-<div class="sourceCode" id="cb287"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb287-1"><a href="#cb287-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> reader(row, col):</span>
-<span id="cb287-2"><a href="#cb287-2" aria-hidden="true" tabindex="-1"></a>    warp, lane <span class="op">=</span> <span class="bu">divmod</span>(row, <span class="dv">32</span>)</span>
-<span id="cb287-3"><a href="#cb287-3" aria-hidden="true" tabindex="-1"></a>    load, slot <span class="op">=</span> <span class="bu">divmod</span>(col, <span class="dv">8</span>)</span>
-<span id="cb287-4"><a href="#cb287-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> warp, lane, load, slot</span>
-<span id="cb287-5"><a href="#cb287-5" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb287-6"><a href="#cb287-6" aria-hidden="true" tabindex="-1"></a><span class="cf">assert</span> reader(<span class="dv">70</span>, <span class="dv">5</span>) <span class="op">==</span> (<span class="dv">2</span>, <span class="dv">6</span>, <span class="dv">0</span>, <span class="dv">5</span>)</span>
-<span id="cb287-7"><a href="#cb287-7" aria-hidden="true" tabindex="-1"></a><span class="cf">assert</span> reader(<span class="dv">70</span>, <span class="dv">13</span>) <span class="op">==</span> (<span class="dv">2</span>, <span class="dv">6</span>, <span class="dv">1</span>, <span class="dv">5</span>)</span></code></pre></div>
+<div class="sourceCode" id="cb193"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb193-1"><a href="#cb193-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> reader(row, col):</span>
+<span id="cb193-2"><a href="#cb193-2" aria-hidden="true" tabindex="-1"></a>    warp, lane <span class="op">=</span> <span class="bu">divmod</span>(row, <span class="dv">32</span>)</span>
+<span id="cb193-3"><a href="#cb193-3" aria-hidden="true" tabindex="-1"></a>    load, slot <span class="op">=</span> <span class="bu">divmod</span>(col, <span class="dv">8</span>)</span>
+<span id="cb193-4"><a href="#cb193-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> warp, lane, load, slot</span>
+<span id="cb193-5"><a href="#cb193-5" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb193-6"><a href="#cb193-6" aria-hidden="true" tabindex="-1"></a><span class="cf">assert</span> reader(<span class="dv">70</span>, <span class="dv">5</span>) <span class="op">==</span> (<span class="dv">2</span>, <span class="dv">6</span>, <span class="dv">0</span>, <span class="dv">5</span>)</span>
+<span id="cb193-7"><a href="#cb193-7" aria-hidden="true" tabindex="-1"></a><span class="cf">assert</span> reader(<span class="dv">70</span>, <span class="dv">13</span>) <span class="op">==</span> (<span class="dv">2</span>, <span class="dv">6</span>, <span class="dv">1</span>, <span class="dv">5</span>)</span></code></pre></div>
 </div>
 <p>Changing column 5 to 13 changes only the load number. Moving down
 from row 70 to 71 changes only the lane. The <a
@@ -665,11 +671,13 @@ copy</a> from shared memory to TMEM writes <strong>all 512
 bytes</strong> into each of four groups of 32 rows, or
 <em>quadrants</em>. Within a quadrant, 512 bytes spread over 32 rows
 give 16 bytes per row, or four adjacent 32-bit cells.</p>
-<pre class="text"><code>TMEM rows     columns used for the first 64 positions of A
-  0–31        [      512 bytes in four columns      ]
- 32–63        [      same 512 bytes again           ]
- 64–95        [      same 512 bytes again           ]
- 96–127       [      same 512 bytes again           ]</code></pre>
+<figure id="c09-scale-copy" class="visual">
+<img src="../figures/c09-scale-copy.png"
+alt="The same 512 bytes of A scales go to all four TMEM quadrants. Each copy spans 32 rows and four columns. The next 64 positions along K use the next four columns." />
+<figcaption aria-hidden="true">The same 512 bytes of A scales go to all
+four TMEM quadrants. Each copy spans 32 rows and four columns. The next
+64 positions along K use the next four columns.</figcaption>
+</figure>
 <p>All four quadrants use the same four column indices. At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>B</mi><mi>K</mi></msub><mo>=</mo><mn>256</mn></mrow><annotation encoding="application/x-tex">B_K=256</annotation></semantics></math>,
 four such transfers side by side take <strong>16 columns</strong> for
@@ -758,9 +766,13 @@ provide 512 columns per SM (<code>Sm100TmemCapacityColumns</code>), or
 <p>With epilogue warps 0–3, warp 2 reads row 70. Moving the epilogue to
 warps 4–7 assigns rows 64–95 to warp 6. With warps 2–5, warp 2 reads
 them again. In each case lane 6 receives row 70.</p>
-<pre class="text"><code>warp ID                     0     1     2     3     4     5     6     7
-first row                   0    32    64    96     0    32    64    96
-can read row 70?                        yes                     yes</code></pre>
+<figure id="c09-warp-rows" class="visual">
+<img src="../figures/c09-warp-rows.png"
+alt="Warps 2 and 6 can both read TMEM row 70. With the epilogue assigned to warps 2–5, warp 2 reads it in lane 6." />
+<figcaption aria-hidden="true">Warps 2 and 6 can both read TMEM row 70.
+With the epilogue assigned to warps 2–5, warp 2 reads it in lane
+6.</figcaption>
+</figure>
 <p>For <code>tcgen05.ld.32x32b</code> each warp can read any allocated
 column, but its CTA warp ID fixes its quadrant,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>q</mi><mo>=</mo><mtext mathvariant="monospace">𝚠𝚊𝚛𝚙_𝚒𝚍</mtext><mrow><mspace width="0.222em"></mspace><mrow><mi>mod</mi><mo>&#8289;</mo></mrow><mspace width="0.222em"></mspace><mn>4</mn></mrow></mrow><annotation encoding="application/x-tex">q=\texttt{warp\_id}\bmod4</annotation></semantics></math>.
@@ -812,17 +824,17 @@ and the destination row in <code>store_row_chunk</code>.</p>
 <div class="code-title">
 <p>epilogue_t2r.py · CuTe Python · review target · sm_100a/sm_103a</p>
 </div>
-<div class="sourceCode" id="cb290"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb290-1"><a href="#cb290-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Roles: warp 0 = TMA, warp 1 = MMA, warps 2..5 = epilogue (before: 4..7)</span></span>
-<span id="cb290-2"><a href="#cb290-2" aria-hidden="true" tabindex="-1"></a>copy_atom <span class="op">=</span> cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition.x8), cutlass.Float32)</span>
-<span id="cb290-3"><a href="#cb290-3" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> warp_id <span class="op">&gt;=</span> <span class="dv">2</span> <span class="kw">and</span> warp_id <span class="op">&lt;=</span> <span class="dv">5</span>:</span>
-<span id="cb290-4"><a href="#cb290-4" aria-hidden="true" tabindex="-1"></a>    w <span class="op">=</span> warp_id <span class="op">-</span> <span class="dv">4</span>                                          <span class="co"># ← copied from the old code</span></span>
-<span id="cb290-5"><a href="#cb290-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> col <span class="kw">in</span> cutlass.<span class="bu">range</span>(<span class="dv">0</span>, <span class="dv">256</span>, <span class="dv">8</span>):</span>
-<span id="cb290-6"><a href="#cb290-6" aria-hidden="true" tabindex="-1"></a>        <span class="co"># Low-level TMEM lane address: upper 16 bits = 32*w (uint32), lower 16 bits = col</span></span>
-<span id="cb290-7"><a href="#cb290-7" aria-hidden="true" tabindex="-1"></a>        taddr <span class="op">=</span> tmem_d <span class="op">+</span> (cutlass.Uint32(<span class="dv">32</span> <span class="op">*</span> w) <span class="op">&lt;&lt;</span> <span class="dv">16</span>) <span class="op">+</span> col</span>
-<span id="cb290-8"><a href="#cb290-8" aria-hidden="true" tabindex="-1"></a>        cute.copy(copy_atom, tmem_slice_at(taddr), r_frag)   <span class="co"># lowers to tcgen05.ld.32x32b.x8</span></span>
-<span id="cb290-9"><a href="#cb290-9" aria-hidden="true" tabindex="-1"></a>        cute.arch.fence_view_async_tmem_load()               <span class="co"># lowers to tcgen05.wait::ld</span></span>
-<span id="cb290-10"><a href="#cb290-10" aria-hidden="true" tabindex="-1"></a>        store_row_chunk(<span class="dv">32</span> <span class="op">*</span> w <span class="op">+</span> lane_id, col, r_frag)       <span class="co"># row number = 32*w + lane</span></span></code></pre></div>
+<div class="sourceCode" id="cb194"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb194-1"><a href="#cb194-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Roles: warp 0 = TMA, warp 1 = MMA, warps 2..5 = epilogue (before: 4..7)</span></span>
+<span id="cb194-2"><a href="#cb194-2" aria-hidden="true" tabindex="-1"></a>copy_atom <span class="op">=</span> cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition.x8), cutlass.Float32)</span>
+<span id="cb194-3"><a href="#cb194-3" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> warp_id <span class="op">&gt;=</span> <span class="dv">2</span> <span class="kw">and</span> warp_id <span class="op">&lt;=</span> <span class="dv">5</span>:</span>
+<span id="cb194-4"><a href="#cb194-4" aria-hidden="true" tabindex="-1"></a>    w <span class="op">=</span> warp_id <span class="op">-</span> <span class="dv">4</span>                                          <span class="co"># ← copied from the old code</span></span>
+<span id="cb194-5"><a href="#cb194-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> col <span class="kw">in</span> cutlass.<span class="bu">range</span>(<span class="dv">0</span>, <span class="dv">256</span>, <span class="dv">8</span>):</span>
+<span id="cb194-6"><a href="#cb194-6" aria-hidden="true" tabindex="-1"></a>        <span class="co"># Low-level TMEM lane address: upper 16 bits = 32*w (uint32), lower 16 bits = col</span></span>
+<span id="cb194-7"><a href="#cb194-7" aria-hidden="true" tabindex="-1"></a>        taddr <span class="op">=</span> tmem_d <span class="op">+</span> (cutlass.Uint32(<span class="dv">32</span> <span class="op">*</span> w) <span class="op">&lt;&lt;</span> <span class="dv">16</span>) <span class="op">+</span> col</span>
+<span id="cb194-8"><a href="#cb194-8" aria-hidden="true" tabindex="-1"></a>        cute.copy(copy_atom, tmem_slice_at(taddr), r_frag)   <span class="co"># lowers to tcgen05.ld.32x32b.x8</span></span>
+<span id="cb194-9"><a href="#cb194-9" aria-hidden="true" tabindex="-1"></a>        cute.arch.fence_view_async_tmem_load()               <span class="co"># lowers to tcgen05.wait::ld</span></span>
+<span id="cb194-10"><a href="#cb194-10" aria-hidden="true" tabindex="-1"></a>        store_row_chunk(<span class="dv">32</span> <span class="op">*</span> w <span class="op">+</span> lane_id, col, r_frag)       <span class="co"># row number = 32*w + lane</span></span></code></pre></div>
 </div>
 <p>(a) From the hardware rule alone, which rows can each of the four
 epilogue warps read?</p>
@@ -918,16 +930,16 @@ read. Both the load and the store need <code>warp_id % 4</code>.</p>
 <div class="code-title">
 <p>epilogue_t2r_fixed.py · CuTe Python · fixed</p>
 </div>
-<div class="sourceCode" id="cb291"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb291-1"><a href="#cb291-1" aria-hidden="true" tabindex="-1"></a>copy_atom <span class="op">=</span> cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition.x8), cutlass.Float32)</span>
-<span id="cb291-2"><a href="#cb291-2" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> warp_id <span class="op">&gt;=</span> <span class="dv">2</span> <span class="kw">and</span> warp_id <span class="op">&lt;=</span> <span class="dv">5</span>:</span>
-<span id="cb291-3"><a href="#cb291-3" aria-hidden="true" tabindex="-1"></a>    q <span class="op">=</span> warp_id <span class="op">%</span> <span class="dv">4</span>                                          <span class="co"># TMEM lane quadrant = warp_id % 4</span></span>
-<span id="cb291-4"><a href="#cb291-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> col <span class="kw">in</span> cutlass.<span class="bu">range</span>(<span class="dv">0</span>, <span class="dv">256</span>, <span class="dv">8</span>):</span>
-<span id="cb291-5"><a href="#cb291-5" aria-hidden="true" tabindex="-1"></a>        taddr <span class="op">=</span> tmem_d <span class="op">+</span> (cutlass.Uint32(<span class="dv">32</span> <span class="op">*</span> q) <span class="op">&lt;&lt;</span> <span class="dv">16</span>) <span class="op">+</span> col</span>
-<span id="cb291-6"><a href="#cb291-6" aria-hidden="true" tabindex="-1"></a>        cute.copy(copy_atom, tmem_slice_at(taddr), r_frag)   <span class="co"># lowers to tcgen05.ld.32x32b.x8</span></span>
-<span id="cb291-7"><a href="#cb291-7" aria-hidden="true" tabindex="-1"></a>        cute.arch.fence_view_async_tmem_load()               <span class="co"># lowers to tcgen05.wait::ld</span></span>
-<span id="cb291-8"><a href="#cb291-8" aria-hidden="true" tabindex="-1"></a>        store_row_chunk(<span class="dv">32</span> <span class="op">*</span> q <span class="op">+</span> lane_id, col, r_frag)       <span class="co"># row number = 32*q + lane</span></span>
-<span id="cb291-9"><a href="#cb291-9" aria-hidden="true" tabindex="-1"></a><span class="co"># Idiomatic CuTe Python: tcgen05.make_tmem_copy(copy_atom, tAcc).get_slice(tidx) computes q = warp_id % 4 automatically.</span></span></code></pre></div>
+<div class="sourceCode" id="cb195"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb195-1"><a href="#cb195-1" aria-hidden="true" tabindex="-1"></a>copy_atom <span class="op">=</span> cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition.x8), cutlass.Float32)</span>
+<span id="cb195-2"><a href="#cb195-2" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> warp_id <span class="op">&gt;=</span> <span class="dv">2</span> <span class="kw">and</span> warp_id <span class="op">&lt;=</span> <span class="dv">5</span>:</span>
+<span id="cb195-3"><a href="#cb195-3" aria-hidden="true" tabindex="-1"></a>    q <span class="op">=</span> warp_id <span class="op">%</span> <span class="dv">4</span>                                          <span class="co"># TMEM lane quadrant = warp_id % 4</span></span>
+<span id="cb195-4"><a href="#cb195-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> col <span class="kw">in</span> cutlass.<span class="bu">range</span>(<span class="dv">0</span>, <span class="dv">256</span>, <span class="dv">8</span>):</span>
+<span id="cb195-5"><a href="#cb195-5" aria-hidden="true" tabindex="-1"></a>        taddr <span class="op">=</span> tmem_d <span class="op">+</span> (cutlass.Uint32(<span class="dv">32</span> <span class="op">*</span> q) <span class="op">&lt;&lt;</span> <span class="dv">16</span>) <span class="op">+</span> col</span>
+<span id="cb195-6"><a href="#cb195-6" aria-hidden="true" tabindex="-1"></a>        cute.copy(copy_atom, tmem_slice_at(taddr), r_frag)   <span class="co"># lowers to tcgen05.ld.32x32b.x8</span></span>
+<span id="cb195-7"><a href="#cb195-7" aria-hidden="true" tabindex="-1"></a>        cute.arch.fence_view_async_tmem_load()               <span class="co"># lowers to tcgen05.wait::ld</span></span>
+<span id="cb195-8"><a href="#cb195-8" aria-hidden="true" tabindex="-1"></a>        store_row_chunk(<span class="dv">32</span> <span class="op">*</span> q <span class="op">+</span> lane_id, col, r_frag)       <span class="co"># row number = 32*q + lane</span></span>
+<span id="cb195-9"><a href="#cb195-9" aria-hidden="true" tabindex="-1"></a><span class="co"># Idiomatic CuTe Python: tcgen05.make_tmem_copy(copy_atom, tAcc).get_slice(tidx) computes q = warp_id % 4 automatically.</span></span></code></pre></div>
 </div>
 <p>Warps 4–7 still map to quadrants 0–3. Other assignments work too,
 provided the warp IDs give four different remainders modulo 4. Warps 2,
@@ -1071,56 +1083,56 @@ load.</p>
 <p>labs/ch08_tmem_lifecycle_cute_b300.py · CuTe Python
 (nvidia-cutlass-dsl 4.9.0) · sm_103a · B300-verified</p>
 </div>
-<div class="sourceCode" id="cb292"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb292-1"><a href="#cb292-1" aria-hidden="true" tabindex="-1"></a><span class="co"># (0) Init mbarriers (1 arrival each) and TMEM allocator (wraps arch.alloc_tmem / retrieve_tmem_ptr)</span></span>
-<span id="cb292-2"><a href="#cb292-2" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> warp_idx <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb292-3"><a href="#cb292-3" aria-hidden="true" tabindex="-1"></a>    <span class="cf">with</span> cute.arch.elect_one():</span>
-<span id="cb292-4"><a href="#cb292-4" aria-hidden="true" tabindex="-1"></a>        cute.arch.mbarrier_init(tma_mbar, <span class="dv">1</span>)</span>
-<span id="cb292-5"><a href="#cb292-5" aria-hidden="true" tabindex="-1"></a>        cute.arch.mbarrier_init(mma_mbar, <span class="dv">1</span>)</span>
-<span id="cb292-6"><a href="#cb292-6" aria-hidden="true" tabindex="-1"></a>cute.arch.mbarrier_init_fence()</span>
-<span id="cb292-7"><a href="#cb292-7" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb292-8"><a href="#cb292-8" aria-hidden="true" tabindex="-1"></a>tmem_barrier <span class="op">=</span> pipeline.NamedBarrier(barrier_id<span class="op">=</span><span class="dv">1</span>, num_threads<span class="op">=</span><span class="dv">128</span>)</span>
-<span id="cb292-9"><a href="#cb292-9" aria-hidden="true" tabindex="-1"></a>tmem_holding_buf <span class="op">=</span> smem.allocate_array(cutlass.Int32, <span class="dv">1</span>)</span>
-<span id="cb292-10"><a href="#cb292-10" aria-hidden="true" tabindex="-1"></a>tmem <span class="op">=</span> cutlass.memory.TmemAllocator(</span>
-<span id="cb292-11"><a href="#cb292-11" aria-hidden="true" tabindex="-1"></a>    tmem_holding_buf, barrier_for_retrieve<span class="op">=</span>tmem_barrier, allocator_warp_id<span class="op">=</span><span class="dv">0</span></span>
-<span id="cb292-12"><a href="#cb292-12" aria-hidden="true" tabindex="-1"></a>)</span>
-<span id="cb292-13"><a href="#cb292-13" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb292-14"><a href="#cb292-14" aria-hidden="true" tabindex="-1"></a><span class="co"># (1) Alloc: warp 0 runs tcgen05.alloc(256) (128x256 FP32 accumulator) and publishes ptr via NamedBarrier</span></span>
-<span id="cb292-15"><a href="#cb292-15" aria-hidden="true" tabindex="-1"></a>tmem.allocate(<span class="dv">256</span>)</span>
-<span id="cb292-16"><a href="#cb292-16" aria-hidden="true" tabindex="-1"></a>tmem.wait_for_alloc()</span>
-<span id="cb292-17"><a href="#cb292-17" aria-hidden="true" tabindex="-1"></a>tmem_ptr <span class="op">=</span> tmem.retrieve_ptr(cutlass.Float32)</span>
-<span id="cb292-18"><a href="#cb292-18" aria-hidden="true" tabindex="-1"></a>tCtAcc <span class="op">=</span> cute.make_tensor(tmem_ptr, tiled_mma.make_fragment_C(acc_shape).layout)</span>
-<span id="cb292-19"><a href="#cb292-19" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb292-20"><a href="#cb292-20" aria-hidden="true" tabindex="-1"></a><span class="co"># (2) + (3) Mainloop: TMA load -&gt; 4x tcgen05.mma along K -&gt; tcgen05.commit -&gt; mbarrier_wait</span></span>
-<span id="cb292-21"><a href="#cb292-21" aria-hidden="true" tabindex="-1"></a>phase <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>)</span>
-<span id="cb292-22"><a href="#cb292-22" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> k_tile <span class="kw">in</span> cutlass.<span class="bu">range</span>(num_k_tiles):</span>
-<span id="cb292-23"><a href="#cb292-23" aria-hidden="true" tabindex="-1"></a>    <span class="co"># (TMA producer on warp 0 fills sA, sB and arrives on tma_mbar; omitted for brevity)</span></span>
-<span id="cb292-24"><a href="#cb292-24" aria-hidden="true" tabindex="-1"></a>    cute.arch.mbarrier_wait(tma_mbar, phase)</span>
-<span id="cb292-25"><a href="#cb292-25" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> warp_idx <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb292-26"><a href="#cb292-26" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> kblk <span class="kw">in</span> cutlass.<span class="bu">range</span>(num_kblks, unroll_full<span class="op">=</span><span class="va">True</span>):</span>
-<span id="cb292-27"><a href="#cb292-27" aria-hidden="true" tabindex="-1"></a>            tiled_mma.<span class="bu">set</span>(tcgen05.Field.ACCUMULATE, (k_tile <span class="op">!=</span> <span class="dv">0</span>) <span class="kw">or</span> (kblk <span class="op">!=</span> <span class="dv">0</span>))</span>
-<span id="cb292-28"><a href="#cb292-28" aria-hidden="true" tabindex="-1"></a>            cute.gemm(tiled_mma, tCtAcc, tCrA[<span class="va">None</span>, <span class="va">None</span>, kblk, <span class="dv">0</span>], tCrB[<span class="va">None</span>, <span class="va">None</span>, kblk, <span class="dv">0</span>], tCtAcc)</span>
-<span id="cb292-29"><a href="#cb292-29" aria-hidden="true" tabindex="-1"></a>        <span class="cf">with</span> cute.arch.elect_one():</span>
-<span id="cb292-30"><a href="#cb292-30" aria-hidden="true" tabindex="-1"></a>            tcgen05.commit(mma_mbar, <span class="va">None</span>, tcgen05.CtaGroup.ONE)  <span class="co"># arrives on mma_mbar when MMAs finish</span></span>
-<span id="cb292-31"><a href="#cb292-31" aria-hidden="true" tabindex="-1"></a>    cute.arch.mbarrier_wait(mma_mbar, phase)</span>
-<span id="cb292-32"><a href="#cb292-32" aria-hidden="true" tabindex="-1"></a>    phase <span class="op">=</span> phase <span class="op">^</span> <span class="dv">1</span></span>
-<span id="cb292-33"><a href="#cb292-33" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb292-34"><a href="#cb292-34" aria-hidden="true" tabindex="-1"></a><span class="co"># (4) Epilogue: relinquish alloc permit, TMEM -&gt; RMEM via tcgen05.Ld32x32bOp(x8), then store to GMEM</span></span>
-<span id="cb292-35"><a href="#cb292-35" aria-hidden="true" tabindex="-1"></a>tmem.relinquish_alloc_permit()</span>
-<span id="cb292-36"><a href="#cb292-36" aria-hidden="true" tabindex="-1"></a>cute.arch.fence_view_async_tmem_load()</span>
-<span id="cb292-37"><a href="#cb292-37" aria-hidden="true" tabindex="-1"></a>copy_atom_t2r <span class="op">=</span> cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition.x8), cutlass.Float32)</span>
-<span id="cb292-38"><a href="#cb292-38" aria-hidden="true" tabindex="-1"></a>tiled_copy_t2r <span class="op">=</span> tcgen05.make_tmem_copy(copy_atom_t2r, tCtAcc[((<span class="va">None</span>, <span class="va">None</span>), <span class="dv">0</span>, <span class="dv">0</span>)])</span>
-<span id="cb292-39"><a href="#cb292-39" aria-hidden="true" tabindex="-1"></a>thr_copy_t2r <span class="op">=</span> tiled_copy_t2r.get_slice(tidx)</span>
-<span id="cb292-40"><a href="#cb292-40" aria-hidden="true" tabindex="-1"></a>tTR_tAcc <span class="op">=</span> thr_copy_t2r.partition_S(tCtAcc[((<span class="va">None</span>, <span class="va">None</span>), <span class="dv">0</span>, <span class="dv">0</span>)])</span>
-<span id="cb292-41"><a href="#cb292-41" aria-hidden="true" tabindex="-1"></a>tTR_gC   <span class="op">=</span> thr_copy_t2r.partition_D(tCgC[((<span class="va">None</span>, <span class="va">None</span>), <span class="dv">0</span>, <span class="dv">0</span>)])</span>
-<span id="cb292-42"><a href="#cb292-42" aria-hidden="true" tabindex="-1"></a>tTR_rAcc <span class="op">=</span> cute.make_rmem_tensor(tTR_gC.shape, cutlass.Float32)</span>
-<span id="cb292-43"><a href="#cb292-43" aria-hidden="true" tabindex="-1"></a>cute.copy(tiled_copy_t2r, tTR_tAcc, tTR_rAcc)                     <span class="co"># lowers to tcgen05.ld.32x32b.x8</span></span>
-<span id="cb292-44"><a href="#cb292-44" aria-hidden="true" tabindex="-1"></a>cute.arch.fence_view_async_tmem_load()                            <span class="co"># lowers to tcgen05.wait::ld</span></span>
-<span id="cb292-45"><a href="#cb292-45" aria-hidden="true" tabindex="-1"></a>cute.autovec_copy(tTR_rAcc, tTR_gC)</span>
-<span id="cb292-46"><a href="#cb292-46" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb292-47"><a href="#cb292-47" aria-hidden="true" tabindex="-1"></a><span class="co"># (5) Sync all 128 threads before deallocating TMEM (lowers to tcgen05.dealloc)</span></span>
-<span id="cb292-48"><a href="#cb292-48" aria-hidden="true" tabindex="-1"></a>cute.arch.sync_threads()</span>
-<span id="cb292-49"><a href="#cb292-49" aria-hidden="true" tabindex="-1"></a>tmem.free(tmem_ptr)</span></code></pre></div>
+<div class="sourceCode" id="cb196"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb196-1"><a href="#cb196-1" aria-hidden="true" tabindex="-1"></a><span class="co"># (0) Init mbarriers (1 arrival each) and TMEM allocator (wraps arch.alloc_tmem / retrieve_tmem_ptr)</span></span>
+<span id="cb196-2"><a href="#cb196-2" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> warp_idx <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb196-3"><a href="#cb196-3" aria-hidden="true" tabindex="-1"></a>    <span class="cf">with</span> cute.arch.elect_one():</span>
+<span id="cb196-4"><a href="#cb196-4" aria-hidden="true" tabindex="-1"></a>        cute.arch.mbarrier_init(tma_mbar, <span class="dv">1</span>)</span>
+<span id="cb196-5"><a href="#cb196-5" aria-hidden="true" tabindex="-1"></a>        cute.arch.mbarrier_init(mma_mbar, <span class="dv">1</span>)</span>
+<span id="cb196-6"><a href="#cb196-6" aria-hidden="true" tabindex="-1"></a>cute.arch.mbarrier_init_fence()</span>
+<span id="cb196-7"><a href="#cb196-7" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb196-8"><a href="#cb196-8" aria-hidden="true" tabindex="-1"></a>tmem_barrier <span class="op">=</span> pipeline.NamedBarrier(barrier_id<span class="op">=</span><span class="dv">1</span>, num_threads<span class="op">=</span><span class="dv">128</span>)</span>
+<span id="cb196-9"><a href="#cb196-9" aria-hidden="true" tabindex="-1"></a>tmem_holding_buf <span class="op">=</span> smem.allocate_array(cutlass.Int32, <span class="dv">1</span>)</span>
+<span id="cb196-10"><a href="#cb196-10" aria-hidden="true" tabindex="-1"></a>tmem <span class="op">=</span> cutlass.memory.TmemAllocator(</span>
+<span id="cb196-11"><a href="#cb196-11" aria-hidden="true" tabindex="-1"></a>    tmem_holding_buf, barrier_for_retrieve<span class="op">=</span>tmem_barrier, allocator_warp_id<span class="op">=</span><span class="dv">0</span></span>
+<span id="cb196-12"><a href="#cb196-12" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb196-13"><a href="#cb196-13" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb196-14"><a href="#cb196-14" aria-hidden="true" tabindex="-1"></a><span class="co"># (1) Alloc: warp 0 runs tcgen05.alloc(256) (128x256 FP32 accumulator) and publishes ptr via NamedBarrier</span></span>
+<span id="cb196-15"><a href="#cb196-15" aria-hidden="true" tabindex="-1"></a>tmem.allocate(<span class="dv">256</span>)</span>
+<span id="cb196-16"><a href="#cb196-16" aria-hidden="true" tabindex="-1"></a>tmem.wait_for_alloc()</span>
+<span id="cb196-17"><a href="#cb196-17" aria-hidden="true" tabindex="-1"></a>tmem_ptr <span class="op">=</span> tmem.retrieve_ptr(cutlass.Float32)</span>
+<span id="cb196-18"><a href="#cb196-18" aria-hidden="true" tabindex="-1"></a>tCtAcc <span class="op">=</span> cute.make_tensor(tmem_ptr, tiled_mma.make_fragment_C(acc_shape).layout)</span>
+<span id="cb196-19"><a href="#cb196-19" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb196-20"><a href="#cb196-20" aria-hidden="true" tabindex="-1"></a><span class="co"># (2) + (3) Mainloop: TMA load -&gt; 4x tcgen05.mma along K -&gt; tcgen05.commit -&gt; mbarrier_wait</span></span>
+<span id="cb196-21"><a href="#cb196-21" aria-hidden="true" tabindex="-1"></a>phase <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>)</span>
+<span id="cb196-22"><a href="#cb196-22" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> k_tile <span class="kw">in</span> cutlass.<span class="bu">range</span>(num_k_tiles):</span>
+<span id="cb196-23"><a href="#cb196-23" aria-hidden="true" tabindex="-1"></a>    <span class="co"># (TMA producer on warp 0 fills sA, sB and arrives on tma_mbar; omitted for brevity)</span></span>
+<span id="cb196-24"><a href="#cb196-24" aria-hidden="true" tabindex="-1"></a>    cute.arch.mbarrier_wait(tma_mbar, phase)</span>
+<span id="cb196-25"><a href="#cb196-25" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> warp_idx <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb196-26"><a href="#cb196-26" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> kblk <span class="kw">in</span> cutlass.<span class="bu">range</span>(num_kblks, unroll_full<span class="op">=</span><span class="va">True</span>):</span>
+<span id="cb196-27"><a href="#cb196-27" aria-hidden="true" tabindex="-1"></a>            tiled_mma.<span class="bu">set</span>(tcgen05.Field.ACCUMULATE, (k_tile <span class="op">!=</span> <span class="dv">0</span>) <span class="kw">or</span> (kblk <span class="op">!=</span> <span class="dv">0</span>))</span>
+<span id="cb196-28"><a href="#cb196-28" aria-hidden="true" tabindex="-1"></a>            cute.gemm(tiled_mma, tCtAcc, tCrA[<span class="va">None</span>, <span class="va">None</span>, kblk, <span class="dv">0</span>], tCrB[<span class="va">None</span>, <span class="va">None</span>, kblk, <span class="dv">0</span>], tCtAcc)</span>
+<span id="cb196-29"><a href="#cb196-29" aria-hidden="true" tabindex="-1"></a>        <span class="cf">with</span> cute.arch.elect_one():</span>
+<span id="cb196-30"><a href="#cb196-30" aria-hidden="true" tabindex="-1"></a>            tcgen05.commit(mma_mbar, <span class="va">None</span>, tcgen05.CtaGroup.ONE)  <span class="co"># arrives on mma_mbar when MMAs finish</span></span>
+<span id="cb196-31"><a href="#cb196-31" aria-hidden="true" tabindex="-1"></a>    cute.arch.mbarrier_wait(mma_mbar, phase)</span>
+<span id="cb196-32"><a href="#cb196-32" aria-hidden="true" tabindex="-1"></a>    phase <span class="op">=</span> phase <span class="op">^</span> <span class="dv">1</span></span>
+<span id="cb196-33"><a href="#cb196-33" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb196-34"><a href="#cb196-34" aria-hidden="true" tabindex="-1"></a><span class="co"># (4) Epilogue: relinquish alloc permit, TMEM -&gt; RMEM via tcgen05.Ld32x32bOp(x8), then store to GMEM</span></span>
+<span id="cb196-35"><a href="#cb196-35" aria-hidden="true" tabindex="-1"></a>tmem.relinquish_alloc_permit()</span>
+<span id="cb196-36"><a href="#cb196-36" aria-hidden="true" tabindex="-1"></a>cute.arch.fence_view_async_tmem_load()</span>
+<span id="cb196-37"><a href="#cb196-37" aria-hidden="true" tabindex="-1"></a>copy_atom_t2r <span class="op">=</span> cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition.x8), cutlass.Float32)</span>
+<span id="cb196-38"><a href="#cb196-38" aria-hidden="true" tabindex="-1"></a>tiled_copy_t2r <span class="op">=</span> tcgen05.make_tmem_copy(copy_atom_t2r, tCtAcc[((<span class="va">None</span>, <span class="va">None</span>), <span class="dv">0</span>, <span class="dv">0</span>)])</span>
+<span id="cb196-39"><a href="#cb196-39" aria-hidden="true" tabindex="-1"></a>thr_copy_t2r <span class="op">=</span> tiled_copy_t2r.get_slice(tidx)</span>
+<span id="cb196-40"><a href="#cb196-40" aria-hidden="true" tabindex="-1"></a>tTR_tAcc <span class="op">=</span> thr_copy_t2r.partition_S(tCtAcc[((<span class="va">None</span>, <span class="va">None</span>), <span class="dv">0</span>, <span class="dv">0</span>)])</span>
+<span id="cb196-41"><a href="#cb196-41" aria-hidden="true" tabindex="-1"></a>tTR_gC   <span class="op">=</span> thr_copy_t2r.partition_D(tCgC[((<span class="va">None</span>, <span class="va">None</span>), <span class="dv">0</span>, <span class="dv">0</span>)])</span>
+<span id="cb196-42"><a href="#cb196-42" aria-hidden="true" tabindex="-1"></a>tTR_rAcc <span class="op">=</span> cute.make_rmem_tensor(tTR_gC.shape, cutlass.Float32)</span>
+<span id="cb196-43"><a href="#cb196-43" aria-hidden="true" tabindex="-1"></a>cute.copy(tiled_copy_t2r, tTR_tAcc, tTR_rAcc)                     <span class="co"># lowers to tcgen05.ld.32x32b.x8</span></span>
+<span id="cb196-44"><a href="#cb196-44" aria-hidden="true" tabindex="-1"></a>cute.arch.fence_view_async_tmem_load()                            <span class="co"># lowers to tcgen05.wait::ld</span></span>
+<span id="cb196-45"><a href="#cb196-45" aria-hidden="true" tabindex="-1"></a>cute.autovec_copy(tTR_rAcc, tTR_gC)</span>
+<span id="cb196-46"><a href="#cb196-46" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb196-47"><a href="#cb196-47" aria-hidden="true" tabindex="-1"></a><span class="co"># (5) Sync all 128 threads before deallocating TMEM (lowers to tcgen05.dealloc)</span></span>
+<span id="cb196-48"><a href="#cb196-48" aria-hidden="true" tabindex="-1"></a>cute.arch.sync_threads()</span>
+<span id="cb196-49"><a href="#cb196-49" aria-hidden="true" tabindex="-1"></a>tmem.free(tmem_ptr)</span></code></pre></div>
 </div>
 <p>The named barrier publishes the TMEM address to all 128 threads. For
 the first tile, <code>phase</code> is 0. Warp 0 issues four MMAs, and
@@ -1177,9 +1189,13 @@ tiles and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>8</mn><mo>×</mo><mn>4</mn><mo>=</mo><mn>32</mn></mrow><annotation encoding="application/x-tex">8\times4=32</annotation></semantics></math>
 instructions. Only the first instruction of tile 0 sets
 <code>enable-input-d</code> to false.</p>
-<pre class="text"><code>tile           0  1  2  3    4  5  6  7
-slot           0  1  2  3    0  1  2  3
-phase          0  0  0  0    1  1  1  1</code></pre>
+<figure id="c09-slot-phase" class="visual">
+<img src="../figures/c09-slot-phase.png"
+alt="Tile 4 reuses slot 0 after tile 0 releases it. The phase changes from 0 to 1 on the second trip through the four slots. All eight tiles contribute to the same sum." />
+<figcaption aria-hidden="true">Tile 4 reuses slot 0 after tile 0
+releases it. The phase changes from 0 to 1 on the second trip through
+the four slots. All eight tiles contribute to the same sum.</figcaption>
+</figure>
 <p>Tile 4 returns to slot 0. Its new phase lets the consumer distinguish
 this transfer from tile 0. Each tile ends with a
 <code>tcgen05.commit</code> to <code>mma2tma[tile % 4]</code>. One more
@@ -1203,17 +1219,17 @@ flag differ when the inner loop restarts?</p>
 <div class="code-title">
 <p>mainloop_flag.py · CuTe Python · review target</p>
 </div>
-<div class="sourceCode" id="cb294"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb294-1"><a href="#cb294-1" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> tile <span class="kw">in</span> cutlass.<span class="bu">range</span>(k_tiles):                          <span class="co"># k_tiles = 64</span></span>
-<span id="cb294-2"><a href="#cb294-2" aria-hidden="true" tabindex="-1"></a>    cute.arch.mbarrier_wait(full_bar[stage], phase)          <span class="co"># the A/B stage is full</span></span>
-<span id="cb294-3"><a href="#cb294-3" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> k <span class="kw">in</span> cutlass.<span class="bu">range</span>(<span class="dv">4</span>, unroll_full<span class="op">=</span><span class="va">True</span>):             <span class="co"># BK / K_inst = 4 times</span></span>
-<span id="cb294-4"><a href="#cb294-4" aria-hidden="true" tabindex="-1"></a>        tiled_mma.<span class="bu">set</span>(tcgen05.Field.ACCUMULATE, k <span class="op">!=</span> <span class="dv">0</span>)      <span class="co"># ← (A)</span></span>
-<span id="cb294-5"><a href="#cb294-5" aria-hidden="true" tabindex="-1"></a>        cute.gemm(tiled_mma, tCtAcc, tCrA[<span class="va">None</span>, <span class="va">None</span>, k, stage], tCrB[<span class="va">None</span>, <span class="va">None</span>, k, stage], tCtAcc)</span>
-<span id="cb294-6"><a href="#cb294-6" aria-hidden="true" tabindex="-1"></a>    <span class="cf">with</span> cute.arch.elect_one():</span>
-<span id="cb294-7"><a href="#cb294-7" aria-hidden="true" tabindex="-1"></a>        tcgen05.commit(empty_bar[stage])                     <span class="co"># release the stage</span></span>
-<span id="cb294-8"><a href="#cb294-8" aria-hidden="true" tabindex="-1"></a>    stage <span class="op">=</span> (stage <span class="op">+</span> <span class="dv">1</span>) <span class="op">%</span> STAGES</span>
-<span id="cb294-9"><a href="#cb294-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> stage <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb294-10"><a href="#cb294-10" aria-hidden="true" tabindex="-1"></a>        phase <span class="op">^=</span> <span class="dv">1</span></span></code></pre></div>
+<div class="sourceCode" id="cb197"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb197-1"><a href="#cb197-1" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> tile <span class="kw">in</span> cutlass.<span class="bu">range</span>(k_tiles):                          <span class="co"># k_tiles = 64</span></span>
+<span id="cb197-2"><a href="#cb197-2" aria-hidden="true" tabindex="-1"></a>    cute.arch.mbarrier_wait(full_bar[stage], phase)          <span class="co"># the A/B stage is full</span></span>
+<span id="cb197-3"><a href="#cb197-3" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> k <span class="kw">in</span> cutlass.<span class="bu">range</span>(<span class="dv">4</span>, unroll_full<span class="op">=</span><span class="va">True</span>):             <span class="co"># BK / K_inst = 4 times</span></span>
+<span id="cb197-4"><a href="#cb197-4" aria-hidden="true" tabindex="-1"></a>        tiled_mma.<span class="bu">set</span>(tcgen05.Field.ACCUMULATE, k <span class="op">!=</span> <span class="dv">0</span>)      <span class="co"># ← (A)</span></span>
+<span id="cb197-5"><a href="#cb197-5" aria-hidden="true" tabindex="-1"></a>        cute.gemm(tiled_mma, tCtAcc, tCrA[<span class="va">None</span>, <span class="va">None</span>, k, stage], tCrB[<span class="va">None</span>, <span class="va">None</span>, k, stage], tCtAcc)</span>
+<span id="cb197-6"><a href="#cb197-6" aria-hidden="true" tabindex="-1"></a>    <span class="cf">with</span> cute.arch.elect_one():</span>
+<span id="cb197-7"><a href="#cb197-7" aria-hidden="true" tabindex="-1"></a>        tcgen05.commit(empty_bar[stage])                     <span class="co"># release the stage</span></span>
+<span id="cb197-8"><a href="#cb197-8" aria-hidden="true" tabindex="-1"></a>    stage <span class="op">=</span> (stage <span class="op">+</span> <span class="dv">1</span>) <span class="op">%</span> STAGES</span>
+<span id="cb197-9"><a href="#cb197-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> stage <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb197-10"><a href="#cb197-10" aria-hidden="true" tabindex="-1"></a>        phase <span class="op">^=</span> <span class="dv">1</span></span></code></pre></div>
 </div>
 <p>(a) At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>=</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">K=4096</annotation></semantics></math>,
@@ -1313,20 +1329,20 @@ or remember whether this is the first instruction for this output.</p>
 <div class="code-title">
 <p>mainloop_flag_fixed.py · CuTe Python · fixed</p>
 </div>
-<div class="sourceCode" id="cb295"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb295-1"><a href="#cb295-1" aria-hidden="true" tabindex="-1"></a><span class="co"># set first = True at the start of each output tile</span></span>
-<span id="cb295-2"><a href="#cb295-2" aria-hidden="true" tabindex="-1"></a>first <span class="op">=</span> <span class="va">True</span></span>
-<span id="cb295-3"><a href="#cb295-3" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> tile <span class="kw">in</span> cutlass.<span class="bu">range</span>(k_tiles):</span>
-<span id="cb295-4"><a href="#cb295-4" aria-hidden="true" tabindex="-1"></a>    cute.arch.mbarrier_wait(full_bar[stage], phase)</span>
-<span id="cb295-5"><a href="#cb295-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> k <span class="kw">in</span> cutlass.<span class="bu">range</span>(<span class="dv">4</span>, unroll_full<span class="op">=</span><span class="va">True</span>):</span>
-<span id="cb295-6"><a href="#cb295-6" aria-hidden="true" tabindex="-1"></a>        tiled_mma.<span class="bu">set</span>(tcgen05.Field.ACCUMULATE, <span class="kw">not</span> first)   <span class="co"># overwrite only on the first MMA of this output tile</span></span>
-<span id="cb295-7"><a href="#cb295-7" aria-hidden="true" tabindex="-1"></a>        cute.gemm(tiled_mma, tCtAcc, tCrA[<span class="va">None</span>, <span class="va">None</span>, k, stage], tCrB[<span class="va">None</span>, <span class="va">None</span>, k, stage], tCtAcc)</span>
-<span id="cb295-8"><a href="#cb295-8" aria-hidden="true" tabindex="-1"></a>        first <span class="op">=</span> <span class="va">False</span></span>
-<span id="cb295-9"><a href="#cb295-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">with</span> cute.arch.elect_one():</span>
-<span id="cb295-10"><a href="#cb295-10" aria-hidden="true" tabindex="-1"></a>        tcgen05.commit(empty_bar[stage])</span>
-<span id="cb295-11"><a href="#cb295-11" aria-hidden="true" tabindex="-1"></a>    stage <span class="op">=</span> (stage <span class="op">+</span> <span class="dv">1</span>) <span class="op">%</span> STAGES</span>
-<span id="cb295-12"><a href="#cb295-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> stage <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb295-13"><a href="#cb295-13" aria-hidden="true" tabindex="-1"></a>        phase <span class="op">^=</span> <span class="dv">1</span></span></code></pre></div>
+<div class="sourceCode" id="cb198"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb198-1"><a href="#cb198-1" aria-hidden="true" tabindex="-1"></a><span class="co"># set first = True at the start of each output tile</span></span>
+<span id="cb198-2"><a href="#cb198-2" aria-hidden="true" tabindex="-1"></a>first <span class="op">=</span> <span class="va">True</span></span>
+<span id="cb198-3"><a href="#cb198-3" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> tile <span class="kw">in</span> cutlass.<span class="bu">range</span>(k_tiles):</span>
+<span id="cb198-4"><a href="#cb198-4" aria-hidden="true" tabindex="-1"></a>    cute.arch.mbarrier_wait(full_bar[stage], phase)</span>
+<span id="cb198-5"><a href="#cb198-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> k <span class="kw">in</span> cutlass.<span class="bu">range</span>(<span class="dv">4</span>, unroll_full<span class="op">=</span><span class="va">True</span>):</span>
+<span id="cb198-6"><a href="#cb198-6" aria-hidden="true" tabindex="-1"></a>        tiled_mma.<span class="bu">set</span>(tcgen05.Field.ACCUMULATE, <span class="kw">not</span> first)   <span class="co"># overwrite only on the first MMA of this output tile</span></span>
+<span id="cb198-7"><a href="#cb198-7" aria-hidden="true" tabindex="-1"></a>        cute.gemm(tiled_mma, tCtAcc, tCrA[<span class="va">None</span>, <span class="va">None</span>, k, stage], tCrB[<span class="va">None</span>, <span class="va">None</span>, k, stage], tCtAcc)</span>
+<span id="cb198-8"><a href="#cb198-8" aria-hidden="true" tabindex="-1"></a>        first <span class="op">=</span> <span class="va">False</span></span>
+<span id="cb198-9"><a href="#cb198-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">with</span> cute.arch.elect_one():</span>
+<span id="cb198-10"><a href="#cb198-10" aria-hidden="true" tabindex="-1"></a>        tcgen05.commit(empty_bar[stage])</span>
+<span id="cb198-11"><a href="#cb198-11" aria-hidden="true" tabindex="-1"></a>    stage <span class="op">=</span> (stage <span class="op">+</span> <span class="dv">1</span>) <span class="op">%</span> STAGES</span>
+<span id="cb198-12"><a href="#cb198-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> stage <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb198-13"><a href="#cb198-13" aria-hidden="true" tabindex="-1"></a>        phase <span class="op">^=</span> <span class="dv">1</span></span></code></pre></div>
 </div>
 <p>A persistent kernel resets <code>first = True</code> inside the loop
 over output tiles. A double-buffered accumulator needs separate state
@@ -1357,86 +1373,86 @@ input and accumulator lifetimes.</p>
 <p>blackwell_gemm_dsl.py · CuTe DSL (CUTLASS DSL 4.x) · sm_100a/sm_103a
 · skeleton based on the official guide</p>
 </div>
-<div class="sourceCode" id="cb296"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb296-1"><a href="#cb296-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass</span>
-<span id="cb296-2"><a href="#cb296-2" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass.cute <span class="im">as</span> cute</span>
-<span id="cb296-3"><a href="#cb296-3" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> cutlass.cute.nvgpu <span class="im">import</span> cpasync, tcgen05, OperandMajorMode</span>
-<span id="cb296-4"><a href="#cb296-4" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass.utils.blackwell_helpers <span class="im">as</span> sm100_utils</span>
-<span id="cb296-5"><a href="#cb296-5" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb296-6"><a href="#cb296-6" aria-hidden="true" tabindex="-1"></a>mma_tiler_mnk <span class="op">=</span> (<span class="dv">128</span>, <span class="dv">256</span>, <span class="dv">64</span>)   <span class="co"># CTA tile: M=128, N=256, BK=64  → 4 MMAs along K (K_inst=16)</span></span>
-<span id="cb296-7"><a href="#cb296-7" aria-hidden="true" tabindex="-1"></a>num_stages    <span class="op">=</span> <span class="dv">4</span>                <span class="co"># A/B SMEM stages (16 KiB + 32 KiB = 48 KiB per stage)</span></span>
-<span id="cb296-8"><a href="#cb296-8" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb296-9"><a href="#cb296-9" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span>                                            <span class="co"># ── host: runs in Python, builds and launches the kernel</span></span>
-<span id="cb296-10"><a href="#cb296-10" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> host_function(a: cute.Tensor, b: cute.Tensor, c: cute.Tensor):</span>
-<span id="cb296-11"><a href="#cb296-11" aria-hidden="true" tabindex="-1"></a>    <span class="co"># (1) Describe one hardware instruction: tcgen05.mma.cta_group::1.kind::f16, 128x256x16</span></span>
-<span id="cb296-12"><a href="#cb296-12" aria-hidden="true" tabindex="-1"></a>    op <span class="op">=</span> tcgen05.MmaF16BF16Op(</span>
-<span id="cb296-13"><a href="#cb296-13" aria-hidden="true" tabindex="-1"></a>        cutlass.Float16, cutlass.Float32,            <span class="co"># A/B dtype, accumulator dtype (FP32 in TMEM)</span></span>
-<span id="cb296-14"><a href="#cb296-14" aria-hidden="true" tabindex="-1"></a>        (<span class="dv">128</span>, <span class="dv">256</span>, <span class="dv">16</span>),                              <span class="co"># instruction shape (M, N, K)</span></span>
-<span id="cb296-15"><a href="#cb296-15" aria-hidden="true" tabindex="-1"></a>        tcgen05.CtaGroup.ONE,                        <span class="co"># 1-CTA. TWO means a CTA pair (M = 128/256)</span></span>
-<span id="cb296-16"><a href="#cb296-16" aria-hidden="true" tabindex="-1"></a>        tcgen05.OperandSource.SMEM,                  <span class="co"># A from an SMEM descriptor (TMEM also works)</span></span>
-<span id="cb296-17"><a href="#cb296-17" aria-hidden="true" tabindex="-1"></a>        OperandMajorMode.K, OperandMajorMode.K)      <span class="co"># A and B are both K-major</span></span>
-<span id="cb296-18"><a href="#cb296-18" aria-hidden="true" tabindex="-1"></a>    tiled_mma <span class="op">=</span> cute.make_tiled_mma(op)              <span class="co"># The tcgen05 atom is large, so the tiled MMA is usually &quot;trivial&quot;</span></span>
-<span id="cb296-19"><a href="#cb296-19" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb296-20"><a href="#cb296-20" aria-hidden="true" tabindex="-1"></a>    <span class="co"># (2) Staged SMEM layout with a 128B swizzle (Chapter 6)</span></span>
-<span id="cb296-21"><a href="#cb296-21" aria-hidden="true" tabindex="-1"></a>    a_smem_layout <span class="op">=</span> sm100_utils.make_smem_layout_a(tiled_mma, mma_tiler_mnk, a.element_type, num_stages)</span>
-<span id="cb296-22"><a href="#cb296-22" aria-hidden="true" tabindex="-1"></a>    b_smem_layout <span class="op">=</span> sm100_utils.make_smem_layout_b(tiled_mma, mma_tiler_mnk, b.element_type, num_stages)</span>
-<span id="cb296-23"><a href="#cb296-23" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb296-24"><a href="#cb296-24" aria-hidden="true" tabindex="-1"></a>    <span class="co"># (3) GMEM → SMEM TMA atom (Chapter 8). For 2-CTA, use CtaGroup.TWO</span></span>
-<span id="cb296-25"><a href="#cb296-25" aria-hidden="true" tabindex="-1"></a>    copy_op <span class="op">=</span> cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)</span>
-<span id="cb296-26"><a href="#cb296-26" aria-hidden="true" tabindex="-1"></a>    tma_a <span class="op">=</span> cute.nvgpu.make_tiled_tma_atom_A(copy_op, a, a_smem_layout, mma_tiler_mnk, tiled_mma)</span>
-<span id="cb296-27"><a href="#cb296-27" aria-hidden="true" tabindex="-1"></a>    tma_b <span class="op">=</span> cute.nvgpu.make_tiled_tma_atom_B(copy_op, b, b_smem_layout, mma_tiler_mnk, tiled_mma)</span>
-<span id="cb296-28"><a href="#cb296-28" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb296-29"><a href="#cb296-29" aria-hidden="true" tabindex="-1"></a>    grid <span class="op">=</span> cute.ceil_div((<span class="op">*</span>c.layout.shape, <span class="dv">1</span>), mma_tiler_mnk[:<span class="dv">2</span>])</span>
-<span id="cb296-30"><a href="#cb296-30" aria-hidden="true" tabindex="-1"></a>    kernel(tiled_mma, tma_a, tma_b, c).launch(grid<span class="op">=</span>grid, block<span class="op">=</span>(<span class="dv">128</span>, <span class="dv">1</span>, <span class="dv">1</span>))</span>
-<span id="cb296-31"><a href="#cb296-31" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb296-32"><a href="#cb296-32" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span>                                         <span class="co"># ── device: compiled to GPU code</span></span>
-<span id="cb296-33"><a href="#cb296-33" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> kernel(tiled_mma: cute.TiledMma, tma_a: cpasync.TmaInfo, tma_b: cpasync.TmaInfo, mC: cute.Tensor):</span>
-<span id="cb296-34"><a href="#cb296-34" aria-hidden="true" tabindex="-1"></a>    bidx, bidy, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb296-35"><a href="#cb296-35" aria-hidden="true" tabindex="-1"></a>    mma_coord_mnk <span class="op">=</span> (bidx, bidy, <span class="va">None</span>)</span>
-<span id="cb296-36"><a href="#cb296-36" aria-hidden="true" tabindex="-1"></a>    mA, mB <span class="op">=</span> tma_a.tma_tensor, tma_b.tma_tensor      <span class="co"># Global tensors live inside the TMA descriptor</span></span>
-<span id="cb296-37"><a href="#cb296-37" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb296-38"><a href="#cb296-38" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
-<span id="cb296-39"><a href="#cb296-39" aria-hidden="true" tabindex="-1"></a>    sA <span class="op">=</span> smem.allocate_tensor(...)                   <span class="co"># Staged SMEM for A and B (+ pipeline barriers)</span></span>
-<span id="cb296-40"><a href="#cb296-40" aria-hidden="true" tabindex="-1"></a>    sB <span class="op">=</span> smem.allocate_tensor(...)</span>
-<span id="cb296-41"><a href="#cb296-41" aria-hidden="true" tabindex="-1"></a>    tmem <span class="op">=</span> cutlass.memory.TmemAllocator(...)</span>
-<span id="cb296-42"><a href="#cb296-42" aria-hidden="true" tabindex="-1"></a>    tmem.allocate(num_columns<span class="op">=</span><span class="dv">256</span>)                   <span class="co"># tcgen05.alloc: a power of two from 32 to 512; one 128×256 FP32 accumulator = 256 columns</span></span>
-<span id="cb296-43"><a href="#cb296-43" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb296-44"><a href="#cb296-44" aria-hidden="true" tabindex="-1"></a>    <span class="co"># CTA tile → MMA partition (local_tile / partition from Chapter 2)</span></span>
-<span id="cb296-45"><a href="#cb296-45" aria-hidden="true" tabindex="-1"></a>    gA <span class="op">=</span> cute.local_tile(mA, mma_tiler_mnk, mma_coord_mnk, proj<span class="op">=</span>(<span class="dv">1</span>, <span class="va">None</span>, <span class="dv">1</span>))   <span class="co"># (BM, BK, k)</span></span>
-<span id="cb296-46"><a href="#cb296-46" aria-hidden="true" tabindex="-1"></a>    gB <span class="op">=</span> cute.local_tile(mB, mma_tiler_mnk, mma_coord_mnk, proj<span class="op">=</span>(<span class="va">None</span>, <span class="dv">1</span>, <span class="dv">1</span>))   <span class="co"># (BN, BK, k)</span></span>
-<span id="cb296-47"><a href="#cb296-47" aria-hidden="true" tabindex="-1"></a>    gC <span class="op">=</span> cute.local_tile(mC, mma_tiler_mnk, mma_coord_mnk, proj<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">1</span>, <span class="va">None</span>))   <span class="co"># (BM, BN)</span></span>
-<span id="cb296-48"><a href="#cb296-48" aria-hidden="true" tabindex="-1"></a>    thr_mma <span class="op">=</span> tiled_mma.get_slice(<span class="dv">0</span>)</span>
-<span id="cb296-49"><a href="#cb296-49" aria-hidden="true" tabindex="-1"></a>    tCgA, tCgB, tCgC <span class="op">=</span> thr_mma.partition_A(gA), thr_mma.partition_B(gB), thr_mma.partition_C(gC)</span>
-<span id="cb296-50"><a href="#cb296-50" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb296-51"><a href="#cb296-51" aria-hidden="true" tabindex="-1"></a>    tCrA <span class="op">=</span> tiled_mma.make_fragment_A(sA)             <span class="co"># &quot;fragment&quot; here is a view of the SMEM descriptor, not register values</span></span>
-<span id="cb296-52"><a href="#cb296-52" aria-hidden="true" tabindex="-1"></a>    tCrB <span class="op">=</span> tiled_mma.make_fragment_B(sB)</span>
-<span id="cb296-53"><a href="#cb296-53" aria-hidden="true" tabindex="-1"></a>    acc_shape <span class="op">=</span> tiled_mma.partition_shape_C(mma_tiler_mnk[:<span class="dv">2</span>])     <span class="co"># (MMA, 1, 1) = 128x256</span></span>
-<span id="cb296-54"><a href="#cb296-54" aria-hidden="true" tabindex="-1"></a>    tCtAcc <span class="op">=</span> tiled_mma.make_fragment_C(acc_shape)                  <span class="co"># only the layout is set</span></span>
-<span id="cb296-55"><a href="#cb296-55" aria-hidden="true" tabindex="-1"></a>    tmem.wait_for_alloc()</span>
-<span id="cb296-56"><a href="#cb296-56" aria-hidden="true" tabindex="-1"></a>    tmem_ptr <span class="op">=</span> tmem.retrieve_ptr(cutlass.Float32)                  <span class="co"># Read the TMEM address written to SMEM</span></span>
-<span id="cb296-57"><a href="#cb296-57" aria-hidden="true" tabindex="-1"></a>    tCtAcc <span class="op">=</span> cute.make_tensor(tmem_ptr, tCtAcc.layout)             <span class="co"># The accumulator is now a TMEM tensor</span></span>
-<span id="cb296-58"><a href="#cb296-58" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb296-59"><a href="#cb296-59" aria-hidden="true" tabindex="-1"></a>    <span class="co"># (The TMA producer warp and the single-thread MMA issue are left out of this skeleton)</span></span>
-<span id="cb296-60"><a href="#cb296-60" aria-hidden="true" tabindex="-1"></a>    num_k_tiles <span class="op">=</span> cute.size(gA, mode<span class="op">=</span>[<span class="dv">2</span>])</span>
-<span id="cb296-61"><a href="#cb296-61" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> k_tile_idx <span class="kw">in</span> cutlass.<span class="bu">range</span>(num_k_tiles):</span>
-<span id="cb296-62"><a href="#cb296-62" aria-hidden="true" tabindex="-1"></a>        <span class="co"># (TMA producer side: tAgA[k] → tAsA[stage], tBgB[k] → tBsB[stage] - omitted)</span></span>
-<span id="cb296-63"><a href="#cb296-63" aria-hidden="true" tabindex="-1"></a>        ab_full <span class="op">=</span> ab_consumer.wait_and_advance()     <span class="co"># PipelineTmaUmma: wait until the data arrives</span></span>
-<span id="cb296-64"><a href="#cb296-64" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> kblk <span class="kw">in</span> cutlass.<span class="bu">range</span>(<span class="dv">4</span>, unroll_full<span class="op">=</span><span class="va">True</span>):</span>
-<span id="cb296-65"><a href="#cb296-65" aria-hidden="true" tabindex="-1"></a>            tiled_mma.<span class="bu">set</span>(tcgen05.Field.ACCUMULATE, (k_tile_idx <span class="op">!=</span> <span class="dv">0</span>) <span class="kw">or</span> (kblk <span class="op">!=</span> <span class="dv">0</span>))</span>
-<span id="cb296-66"><a href="#cb296-66" aria-hidden="true" tabindex="-1"></a>            tile_crd <span class="op">=</span> (<span class="va">None</span>, <span class="va">None</span>, kblk, ab_full.index)</span>
-<span id="cb296-67"><a href="#cb296-67" aria-hidden="true" tabindex="-1"></a>            cute.gemm(tiled_mma, tCtAcc, tCrA[tile_crd], tCrB[tile_crd], tCtAcc)</span>
-<span id="cb296-68"><a href="#cb296-68" aria-hidden="true" tabindex="-1"></a>        ab_full.release()                            <span class="co"># tcgen05.commit → return the SMEM stage</span></span>
-<span id="cb296-69"><a href="#cb296-69" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb296-70"><a href="#cb296-70" aria-hidden="true" tabindex="-1"></a>    <span class="co"># Wait on the accumulation-done barrier (MMA → epilogue; tcgen05.commit arrives on it)</span></span>
-<span id="cb296-71"><a href="#cb296-71" aria-hidden="true" tabindex="-1"></a>    <span class="co"># epilogue: TMEM → RMEM (tcgen05.ld.32x32b.x64) → GMEM</span></span>
-<span id="cb296-72"><a href="#cb296-72" aria-hidden="true" tabindex="-1"></a>    copy_atom_t2r <span class="op">=</span> cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition.x64), cutlass.Float32)</span>
-<span id="cb296-73"><a href="#cb296-73" aria-hidden="true" tabindex="-1"></a>    tiled_copy_t2r <span class="op">=</span> tcgen05.make_tmem_copy(copy_atom_t2r, tCtAcc[(<span class="va">None</span>, <span class="va">None</span>), <span class="dv">0</span>, <span class="dv">0</span>])</span>
-<span id="cb296-74"><a href="#cb296-74" aria-hidden="true" tabindex="-1"></a>    thr_copy_t2r <span class="op">=</span> tiled_copy_t2r.get_slice(tidx)</span>
-<span id="cb296-75"><a href="#cb296-75" aria-hidden="true" tabindex="-1"></a>    tTR_tAcc <span class="op">=</span> thr_copy_t2r.partition_S(tCtAcc)      <span class="co"># TMEM slice this thread reads (its own lane)</span></span>
-<span id="cb296-76"><a href="#cb296-76" aria-hidden="true" tabindex="-1"></a>    tTR_gC   <span class="op">=</span> thr_copy_t2r.partition_D(tCgC)        <span class="co"># GMEM location for the same slice</span></span>
-<span id="cb296-77"><a href="#cb296-77" aria-hidden="true" tabindex="-1"></a>    tTR_rAcc <span class="op">=</span> cute.make_rmem_tensor(tTR_gC[<span class="va">None</span>, <span class="va">None</span>, <span class="dv">0</span>].shape, cutlass.Float32)</span>
-<span id="cb296-78"><a href="#cb296-78" aria-hidden="true" tabindex="-1"></a>    <span class="co"># for i ...: cute.copy(tiled_copy_t2r, tTR_tAcc[None, None, i], tTR_rAcc) → convert → store</span></span>
-<span id="cb296-79"><a href="#cb296-79" aria-hidden="true" tabindex="-1"></a>    <span class="co"># tmem.relinquish_alloc_permit(); tmem.free(...)   # after the epilogue finishes</span></span></code></pre></div>
+<div class="sourceCode" id="cb199"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb199-1"><a href="#cb199-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass</span>
+<span id="cb199-2"><a href="#cb199-2" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass.cute <span class="im">as</span> cute</span>
+<span id="cb199-3"><a href="#cb199-3" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> cutlass.cute.nvgpu <span class="im">import</span> cpasync, tcgen05, OperandMajorMode</span>
+<span id="cb199-4"><a href="#cb199-4" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> cutlass.utils.blackwell_helpers <span class="im">as</span> sm100_utils</span>
+<span id="cb199-5"><a href="#cb199-5" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb199-6"><a href="#cb199-6" aria-hidden="true" tabindex="-1"></a>mma_tiler_mnk <span class="op">=</span> (<span class="dv">128</span>, <span class="dv">256</span>, <span class="dv">64</span>)   <span class="co"># CTA tile: M=128, N=256, BK=64  → 4 MMAs along K (K_inst=16)</span></span>
+<span id="cb199-7"><a href="#cb199-7" aria-hidden="true" tabindex="-1"></a>num_stages    <span class="op">=</span> <span class="dv">4</span>                <span class="co"># A/B SMEM stages (16 KiB + 32 KiB = 48 KiB per stage)</span></span>
+<span id="cb199-8"><a href="#cb199-8" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb199-9"><a href="#cb199-9" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span>                                            <span class="co"># ── host: runs in Python, builds and launches the kernel</span></span>
+<span id="cb199-10"><a href="#cb199-10" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> host_function(a: cute.Tensor, b: cute.Tensor, c: cute.Tensor):</span>
+<span id="cb199-11"><a href="#cb199-11" aria-hidden="true" tabindex="-1"></a>    <span class="co"># (1) Describe one hardware instruction: tcgen05.mma.cta_group::1.kind::f16, 128x256x16</span></span>
+<span id="cb199-12"><a href="#cb199-12" aria-hidden="true" tabindex="-1"></a>    op <span class="op">=</span> tcgen05.MmaF16BF16Op(</span>
+<span id="cb199-13"><a href="#cb199-13" aria-hidden="true" tabindex="-1"></a>        cutlass.Float16, cutlass.Float32,            <span class="co"># A/B dtype, accumulator dtype (FP32 in TMEM)</span></span>
+<span id="cb199-14"><a href="#cb199-14" aria-hidden="true" tabindex="-1"></a>        (<span class="dv">128</span>, <span class="dv">256</span>, <span class="dv">16</span>),                              <span class="co"># instruction shape (M, N, K)</span></span>
+<span id="cb199-15"><a href="#cb199-15" aria-hidden="true" tabindex="-1"></a>        tcgen05.CtaGroup.ONE,                        <span class="co"># 1-CTA. TWO means a CTA pair (M = 128/256)</span></span>
+<span id="cb199-16"><a href="#cb199-16" aria-hidden="true" tabindex="-1"></a>        tcgen05.OperandSource.SMEM,                  <span class="co"># A from an SMEM descriptor (TMEM also works)</span></span>
+<span id="cb199-17"><a href="#cb199-17" aria-hidden="true" tabindex="-1"></a>        OperandMajorMode.K, OperandMajorMode.K)      <span class="co"># A and B are both K-major</span></span>
+<span id="cb199-18"><a href="#cb199-18" aria-hidden="true" tabindex="-1"></a>    tiled_mma <span class="op">=</span> cute.make_tiled_mma(op)              <span class="co"># The tcgen05 atom is large, so the tiled MMA is usually &quot;trivial&quot;</span></span>
+<span id="cb199-19"><a href="#cb199-19" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb199-20"><a href="#cb199-20" aria-hidden="true" tabindex="-1"></a>    <span class="co"># (2) Staged SMEM layout with a 128B swizzle (Chapter 6)</span></span>
+<span id="cb199-21"><a href="#cb199-21" aria-hidden="true" tabindex="-1"></a>    a_smem_layout <span class="op">=</span> sm100_utils.make_smem_layout_a(tiled_mma, mma_tiler_mnk, a.element_type, num_stages)</span>
+<span id="cb199-22"><a href="#cb199-22" aria-hidden="true" tabindex="-1"></a>    b_smem_layout <span class="op">=</span> sm100_utils.make_smem_layout_b(tiled_mma, mma_tiler_mnk, b.element_type, num_stages)</span>
+<span id="cb199-23"><a href="#cb199-23" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb199-24"><a href="#cb199-24" aria-hidden="true" tabindex="-1"></a>    <span class="co"># (3) GMEM → SMEM TMA atom (Chapter 8). For 2-CTA, use CtaGroup.TWO</span></span>
+<span id="cb199-25"><a href="#cb199-25" aria-hidden="true" tabindex="-1"></a>    copy_op <span class="op">=</span> cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)</span>
+<span id="cb199-26"><a href="#cb199-26" aria-hidden="true" tabindex="-1"></a>    tma_a <span class="op">=</span> cute.nvgpu.make_tiled_tma_atom_A(copy_op, a, a_smem_layout, mma_tiler_mnk, tiled_mma)</span>
+<span id="cb199-27"><a href="#cb199-27" aria-hidden="true" tabindex="-1"></a>    tma_b <span class="op">=</span> cute.nvgpu.make_tiled_tma_atom_B(copy_op, b, b_smem_layout, mma_tiler_mnk, tiled_mma)</span>
+<span id="cb199-28"><a href="#cb199-28" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb199-29"><a href="#cb199-29" aria-hidden="true" tabindex="-1"></a>    grid <span class="op">=</span> cute.ceil_div((<span class="op">*</span>c.layout.shape, <span class="dv">1</span>), mma_tiler_mnk[:<span class="dv">2</span>])</span>
+<span id="cb199-30"><a href="#cb199-30" aria-hidden="true" tabindex="-1"></a>    kernel(tiled_mma, tma_a, tma_b, c).launch(grid<span class="op">=</span>grid, block<span class="op">=</span>(<span class="dv">128</span>, <span class="dv">1</span>, <span class="dv">1</span>))</span>
+<span id="cb199-31"><a href="#cb199-31" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb199-32"><a href="#cb199-32" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span>                                         <span class="co"># ── device: compiled to GPU code</span></span>
+<span id="cb199-33"><a href="#cb199-33" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> kernel(tiled_mma: cute.TiledMma, tma_a: cpasync.TmaInfo, tma_b: cpasync.TmaInfo, mC: cute.Tensor):</span>
+<span id="cb199-34"><a href="#cb199-34" aria-hidden="true" tabindex="-1"></a>    bidx, bidy, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb199-35"><a href="#cb199-35" aria-hidden="true" tabindex="-1"></a>    mma_coord_mnk <span class="op">=</span> (bidx, bidy, <span class="va">None</span>)</span>
+<span id="cb199-36"><a href="#cb199-36" aria-hidden="true" tabindex="-1"></a>    mA, mB <span class="op">=</span> tma_a.tma_tensor, tma_b.tma_tensor      <span class="co"># Global tensors live inside the TMA descriptor</span></span>
+<span id="cb199-37"><a href="#cb199-37" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb199-38"><a href="#cb199-38" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
+<span id="cb199-39"><a href="#cb199-39" aria-hidden="true" tabindex="-1"></a>    sA <span class="op">=</span> smem.allocate_tensor(...)                   <span class="co"># Staged SMEM for A and B (+ pipeline barriers)</span></span>
+<span id="cb199-40"><a href="#cb199-40" aria-hidden="true" tabindex="-1"></a>    sB <span class="op">=</span> smem.allocate_tensor(...)</span>
+<span id="cb199-41"><a href="#cb199-41" aria-hidden="true" tabindex="-1"></a>    tmem <span class="op">=</span> cutlass.memory.TmemAllocator(...)</span>
+<span id="cb199-42"><a href="#cb199-42" aria-hidden="true" tabindex="-1"></a>    tmem.allocate(num_columns<span class="op">=</span><span class="dv">256</span>)                   <span class="co"># tcgen05.alloc: a power of two from 32 to 512; one 128×256 FP32 accumulator = 256 columns</span></span>
+<span id="cb199-43"><a href="#cb199-43" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb199-44"><a href="#cb199-44" aria-hidden="true" tabindex="-1"></a>    <span class="co"># CTA tile → MMA partition (local_tile / partition from Chapter 2)</span></span>
+<span id="cb199-45"><a href="#cb199-45" aria-hidden="true" tabindex="-1"></a>    gA <span class="op">=</span> cute.local_tile(mA, mma_tiler_mnk, mma_coord_mnk, proj<span class="op">=</span>(<span class="dv">1</span>, <span class="va">None</span>, <span class="dv">1</span>))   <span class="co"># (BM, BK, k)</span></span>
+<span id="cb199-46"><a href="#cb199-46" aria-hidden="true" tabindex="-1"></a>    gB <span class="op">=</span> cute.local_tile(mB, mma_tiler_mnk, mma_coord_mnk, proj<span class="op">=</span>(<span class="va">None</span>, <span class="dv">1</span>, <span class="dv">1</span>))   <span class="co"># (BN, BK, k)</span></span>
+<span id="cb199-47"><a href="#cb199-47" aria-hidden="true" tabindex="-1"></a>    gC <span class="op">=</span> cute.local_tile(mC, mma_tiler_mnk, mma_coord_mnk, proj<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">1</span>, <span class="va">None</span>))   <span class="co"># (BM, BN)</span></span>
+<span id="cb199-48"><a href="#cb199-48" aria-hidden="true" tabindex="-1"></a>    thr_mma <span class="op">=</span> tiled_mma.get_slice(<span class="dv">0</span>)</span>
+<span id="cb199-49"><a href="#cb199-49" aria-hidden="true" tabindex="-1"></a>    tCgA, tCgB, tCgC <span class="op">=</span> thr_mma.partition_A(gA), thr_mma.partition_B(gB), thr_mma.partition_C(gC)</span>
+<span id="cb199-50"><a href="#cb199-50" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb199-51"><a href="#cb199-51" aria-hidden="true" tabindex="-1"></a>    tCrA <span class="op">=</span> tiled_mma.make_fragment_A(sA)             <span class="co"># &quot;fragment&quot; here is a view of the SMEM descriptor, not register values</span></span>
+<span id="cb199-52"><a href="#cb199-52" aria-hidden="true" tabindex="-1"></a>    tCrB <span class="op">=</span> tiled_mma.make_fragment_B(sB)</span>
+<span id="cb199-53"><a href="#cb199-53" aria-hidden="true" tabindex="-1"></a>    acc_shape <span class="op">=</span> tiled_mma.partition_shape_C(mma_tiler_mnk[:<span class="dv">2</span>])     <span class="co"># (MMA, 1, 1) = 128x256</span></span>
+<span id="cb199-54"><a href="#cb199-54" aria-hidden="true" tabindex="-1"></a>    tCtAcc <span class="op">=</span> tiled_mma.make_fragment_C(acc_shape)                  <span class="co"># only the layout is set</span></span>
+<span id="cb199-55"><a href="#cb199-55" aria-hidden="true" tabindex="-1"></a>    tmem.wait_for_alloc()</span>
+<span id="cb199-56"><a href="#cb199-56" aria-hidden="true" tabindex="-1"></a>    tmem_ptr <span class="op">=</span> tmem.retrieve_ptr(cutlass.Float32)                  <span class="co"># Read the TMEM address written to SMEM</span></span>
+<span id="cb199-57"><a href="#cb199-57" aria-hidden="true" tabindex="-1"></a>    tCtAcc <span class="op">=</span> cute.make_tensor(tmem_ptr, tCtAcc.layout)             <span class="co"># The accumulator is now a TMEM tensor</span></span>
+<span id="cb199-58"><a href="#cb199-58" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb199-59"><a href="#cb199-59" aria-hidden="true" tabindex="-1"></a>    <span class="co"># (The TMA producer warp and the single-thread MMA issue are left out of this skeleton)</span></span>
+<span id="cb199-60"><a href="#cb199-60" aria-hidden="true" tabindex="-1"></a>    num_k_tiles <span class="op">=</span> cute.size(gA, mode<span class="op">=</span>[<span class="dv">2</span>])</span>
+<span id="cb199-61"><a href="#cb199-61" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> k_tile_idx <span class="kw">in</span> cutlass.<span class="bu">range</span>(num_k_tiles):</span>
+<span id="cb199-62"><a href="#cb199-62" aria-hidden="true" tabindex="-1"></a>        <span class="co"># (TMA producer side: tAgA[k] → tAsA[stage], tBgB[k] → tBsB[stage] - omitted)</span></span>
+<span id="cb199-63"><a href="#cb199-63" aria-hidden="true" tabindex="-1"></a>        ab_full <span class="op">=</span> ab_consumer.wait_and_advance()     <span class="co"># PipelineTmaUmma: wait until the data arrives</span></span>
+<span id="cb199-64"><a href="#cb199-64" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> kblk <span class="kw">in</span> cutlass.<span class="bu">range</span>(<span class="dv">4</span>, unroll_full<span class="op">=</span><span class="va">True</span>):</span>
+<span id="cb199-65"><a href="#cb199-65" aria-hidden="true" tabindex="-1"></a>            tiled_mma.<span class="bu">set</span>(tcgen05.Field.ACCUMULATE, (k_tile_idx <span class="op">!=</span> <span class="dv">0</span>) <span class="kw">or</span> (kblk <span class="op">!=</span> <span class="dv">0</span>))</span>
+<span id="cb199-66"><a href="#cb199-66" aria-hidden="true" tabindex="-1"></a>            tile_crd <span class="op">=</span> (<span class="va">None</span>, <span class="va">None</span>, kblk, ab_full.index)</span>
+<span id="cb199-67"><a href="#cb199-67" aria-hidden="true" tabindex="-1"></a>            cute.gemm(tiled_mma, tCtAcc, tCrA[tile_crd], tCrB[tile_crd], tCtAcc)</span>
+<span id="cb199-68"><a href="#cb199-68" aria-hidden="true" tabindex="-1"></a>        ab_full.release()                            <span class="co"># tcgen05.commit → return the SMEM stage</span></span>
+<span id="cb199-69"><a href="#cb199-69" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb199-70"><a href="#cb199-70" aria-hidden="true" tabindex="-1"></a>    <span class="co"># Wait on the accumulation-done barrier (MMA → epilogue; tcgen05.commit arrives on it)</span></span>
+<span id="cb199-71"><a href="#cb199-71" aria-hidden="true" tabindex="-1"></a>    <span class="co"># epilogue: TMEM → RMEM (tcgen05.ld.32x32b.x64) → GMEM</span></span>
+<span id="cb199-72"><a href="#cb199-72" aria-hidden="true" tabindex="-1"></a>    copy_atom_t2r <span class="op">=</span> cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition.x64), cutlass.Float32)</span>
+<span id="cb199-73"><a href="#cb199-73" aria-hidden="true" tabindex="-1"></a>    tiled_copy_t2r <span class="op">=</span> tcgen05.make_tmem_copy(copy_atom_t2r, tCtAcc[(<span class="va">None</span>, <span class="va">None</span>), <span class="dv">0</span>, <span class="dv">0</span>])</span>
+<span id="cb199-74"><a href="#cb199-74" aria-hidden="true" tabindex="-1"></a>    thr_copy_t2r <span class="op">=</span> tiled_copy_t2r.get_slice(tidx)</span>
+<span id="cb199-75"><a href="#cb199-75" aria-hidden="true" tabindex="-1"></a>    tTR_tAcc <span class="op">=</span> thr_copy_t2r.partition_S(tCtAcc)      <span class="co"># TMEM slice this thread reads (its own lane)</span></span>
+<span id="cb199-76"><a href="#cb199-76" aria-hidden="true" tabindex="-1"></a>    tTR_gC   <span class="op">=</span> thr_copy_t2r.partition_D(tCgC)        <span class="co"># GMEM location for the same slice</span></span>
+<span id="cb199-77"><a href="#cb199-77" aria-hidden="true" tabindex="-1"></a>    tTR_rAcc <span class="op">=</span> cute.make_rmem_tensor(tTR_gC[<span class="va">None</span>, <span class="va">None</span>, <span class="dv">0</span>].shape, cutlass.Float32)</span>
+<span id="cb199-78"><a href="#cb199-78" aria-hidden="true" tabindex="-1"></a>    <span class="co"># for i ...: cute.copy(tiled_copy_t2r, tTR_tAcc[None, None, i], tTR_rAcc) → convert → store</span></span>
+<span id="cb199-79"><a href="#cb199-79" aria-hidden="true" tabindex="-1"></a>    <span class="co"># tmem.relinquish_alloc_permit(); tmem.free(...)   # after the epilogue finishes</span></span></code></pre></div>
 </div>
 <p>In <code>local_tile</code>, <code>proj</code> selects which of the
 three axes
@@ -1477,44 +1493,44 @@ separate storage for the TMEM pointer. The excerpt below comes from
 <p>dense_gemm.py · CuTe Python (nvidia-cutlass-dsl 4.9.0) ·
 PipelineTmaUmma and TmemAllocator wiring</p>
 </div>
-<div class="sourceCode" id="cb297"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb297-1"><a href="#cb297-1" aria-hidden="true" tabindex="-1"></a>tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb297-2"><a href="#cb297-2" aria-hidden="true" tabindex="-1"></a>smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
-<span id="cb297-3"><a href="#cb297-3" aria-hidden="true" tabindex="-1"></a>ab_mbar_buf <span class="op">=</span> smem.allocate_array(cutlass.Int64, <span class="va">self</span>.num_ab_stage <span class="op">*</span> <span class="dv">2</span>)</span>
-<span id="cb297-4"><a href="#cb297-4" aria-hidden="true" tabindex="-1"></a>tmem_holding_buf <span class="op">=</span> smem.allocate_array(cutlass.Int32, <span class="dv">1</span>)</span>
-<span id="cb297-5"><a href="#cb297-5" aria-hidden="true" tabindex="-1"></a>tmem_dealloc_mbar <span class="op">=</span> smem.allocate_array(cutlass.Int64, <span class="dv">1</span>)</span>
-<span id="cb297-6"><a href="#cb297-6" aria-hidden="true" tabindex="-1"></a>...</span>
-<span id="cb297-7"><a href="#cb297-7" aria-hidden="true" tabindex="-1"></a>ab_producer, ab_consumer <span class="op">=</span> pipeline.PipelineTmaUmma.create(</span>
-<span id="cb297-8"><a href="#cb297-8" aria-hidden="true" tabindex="-1"></a>    barrier_storage<span class="op">=</span>ab_mbar_buf,</span>
-<span id="cb297-9"><a href="#cb297-9" aria-hidden="true" tabindex="-1"></a>    num_stages<span class="op">=</span><span class="va">self</span>.num_ab_stage,</span>
-<span id="cb297-10"><a href="#cb297-10" aria-hidden="true" tabindex="-1"></a>    producer_group<span class="op">=</span>ab_pipeline_producer_group,</span>
-<span id="cb297-11"><a href="#cb297-11" aria-hidden="true" tabindex="-1"></a>    consumer_group<span class="op">=</span>ab_pipeline_consumer_group,</span>
-<span id="cb297-12"><a href="#cb297-12" aria-hidden="true" tabindex="-1"></a>    tx_count<span class="op">=</span><span class="va">self</span>.num_tma_load_bytes,</span>
-<span id="cb297-13"><a href="#cb297-13" aria-hidden="true" tabindex="-1"></a>    cta_layout_vmnk<span class="op">=</span>cluster_layout_vmnk,</span>
-<span id="cb297-14"><a href="#cb297-14" aria-hidden="true" tabindex="-1"></a>    defer_sync<span class="op">=</span><span class="va">True</span>,</span>
-<span id="cb297-15"><a href="#cb297-15" aria-hidden="true" tabindex="-1"></a>).make_participants()</span>
-<span id="cb297-16"><a href="#cb297-16" aria-hidden="true" tabindex="-1"></a>...</span>
-<span id="cb297-17"><a href="#cb297-17" aria-hidden="true" tabindex="-1"></a>tmem <span class="op">=</span> cutlass.memory.TmemAllocator(</span>
-<span id="cb297-18"><a href="#cb297-18" aria-hidden="true" tabindex="-1"></a>    tmem_holding_buf,</span>
-<span id="cb297-19"><a href="#cb297-19" aria-hidden="true" tabindex="-1"></a>    barrier_for_retrieve<span class="op">=</span>tmem_alloc_barrier,</span>
-<span id="cb297-20"><a href="#cb297-20" aria-hidden="true" tabindex="-1"></a>    is_two_cta<span class="op">=</span>use_2cta_instrs,</span>
-<span id="cb297-21"><a href="#cb297-21" aria-hidden="true" tabindex="-1"></a>    two_cta_tmem_dealloc_mbar_ptr<span class="op">=</span>tmem_dealloc_mbar,</span>
-<span id="cb297-22"><a href="#cb297-22" aria-hidden="true" tabindex="-1"></a>)</span>
-<span id="cb297-23"><a href="#cb297-23" aria-hidden="true" tabindex="-1"></a>...</span>
-<span id="cb297-24"><a href="#cb297-24" aria-hidden="true" tabindex="-1"></a>sA <span class="op">=</span> smem.allocate_tensor(</span>
-<span id="cb297-25"><a href="#cb297-25" aria-hidden="true" tabindex="-1"></a>    element_type<span class="op">=</span><span class="va">self</span>.a_dtype,</span>
-<span id="cb297-26"><a href="#cb297-26" aria-hidden="true" tabindex="-1"></a>    layout<span class="op">=</span>a_smem_layout_staged.outer,</span>
-<span id="cb297-27"><a href="#cb297-27" aria-hidden="true" tabindex="-1"></a>    byte_alignment<span class="op">=</span><span class="dv">128</span>,</span>
-<span id="cb297-28"><a href="#cb297-28" aria-hidden="true" tabindex="-1"></a>    swizzle<span class="op">=</span>a_smem_layout_staged.inner,</span>
-<span id="cb297-29"><a href="#cb297-29" aria-hidden="true" tabindex="-1"></a>)</span>
-<span id="cb297-30"><a href="#cb297-30" aria-hidden="true" tabindex="-1"></a>...</span>
-<span id="cb297-31"><a href="#cb297-31" aria-hidden="true" tabindex="-1"></a><span class="co"># Conditionally wait for AB buffer empty</span></span>
-<span id="cb297-32"><a href="#cb297-32" aria-hidden="true" tabindex="-1"></a>producer_handle <span class="op">=</span> ab_producer.acquire_and_advance()</span>
-<span id="cb297-33"><a href="#cb297-33" aria-hidden="true" tabindex="-1"></a>...</span>
-<span id="cb297-34"><a href="#cb297-34" aria-hidden="true" tabindex="-1"></a><span class="co"># Conditionally wait for AB buffer full</span></span>
-<span id="cb297-35"><a href="#cb297-35" aria-hidden="true" tabindex="-1"></a>consumer_handle <span class="op">=</span> ab_consumer.wait_and_advance(peek_ab_full_status)</span>
-<span id="cb297-36"><a href="#cb297-36" aria-hidden="true" tabindex="-1"></a>...</span>
-<span id="cb297-37"><a href="#cb297-37" aria-hidden="true" tabindex="-1"></a>consumer_handle.release()</span></code></pre></div>
+<div class="sourceCode" id="cb200"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb200-1"><a href="#cb200-1" aria-hidden="true" tabindex="-1"></a>tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb200-2"><a href="#cb200-2" aria-hidden="true" tabindex="-1"></a>smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
+<span id="cb200-3"><a href="#cb200-3" aria-hidden="true" tabindex="-1"></a>ab_mbar_buf <span class="op">=</span> smem.allocate_array(cutlass.Int64, <span class="va">self</span>.num_ab_stage <span class="op">*</span> <span class="dv">2</span>)</span>
+<span id="cb200-4"><a href="#cb200-4" aria-hidden="true" tabindex="-1"></a>tmem_holding_buf <span class="op">=</span> smem.allocate_array(cutlass.Int32, <span class="dv">1</span>)</span>
+<span id="cb200-5"><a href="#cb200-5" aria-hidden="true" tabindex="-1"></a>tmem_dealloc_mbar <span class="op">=</span> smem.allocate_array(cutlass.Int64, <span class="dv">1</span>)</span>
+<span id="cb200-6"><a href="#cb200-6" aria-hidden="true" tabindex="-1"></a>...</span>
+<span id="cb200-7"><a href="#cb200-7" aria-hidden="true" tabindex="-1"></a>ab_producer, ab_consumer <span class="op">=</span> pipeline.PipelineTmaUmma.create(</span>
+<span id="cb200-8"><a href="#cb200-8" aria-hidden="true" tabindex="-1"></a>    barrier_storage<span class="op">=</span>ab_mbar_buf,</span>
+<span id="cb200-9"><a href="#cb200-9" aria-hidden="true" tabindex="-1"></a>    num_stages<span class="op">=</span><span class="va">self</span>.num_ab_stage,</span>
+<span id="cb200-10"><a href="#cb200-10" aria-hidden="true" tabindex="-1"></a>    producer_group<span class="op">=</span>ab_pipeline_producer_group,</span>
+<span id="cb200-11"><a href="#cb200-11" aria-hidden="true" tabindex="-1"></a>    consumer_group<span class="op">=</span>ab_pipeline_consumer_group,</span>
+<span id="cb200-12"><a href="#cb200-12" aria-hidden="true" tabindex="-1"></a>    tx_count<span class="op">=</span><span class="va">self</span>.num_tma_load_bytes,</span>
+<span id="cb200-13"><a href="#cb200-13" aria-hidden="true" tabindex="-1"></a>    cta_layout_vmnk<span class="op">=</span>cluster_layout_vmnk,</span>
+<span id="cb200-14"><a href="#cb200-14" aria-hidden="true" tabindex="-1"></a>    defer_sync<span class="op">=</span><span class="va">True</span>,</span>
+<span id="cb200-15"><a href="#cb200-15" aria-hidden="true" tabindex="-1"></a>).make_participants()</span>
+<span id="cb200-16"><a href="#cb200-16" aria-hidden="true" tabindex="-1"></a>...</span>
+<span id="cb200-17"><a href="#cb200-17" aria-hidden="true" tabindex="-1"></a>tmem <span class="op">=</span> cutlass.memory.TmemAllocator(</span>
+<span id="cb200-18"><a href="#cb200-18" aria-hidden="true" tabindex="-1"></a>    tmem_holding_buf,</span>
+<span id="cb200-19"><a href="#cb200-19" aria-hidden="true" tabindex="-1"></a>    barrier_for_retrieve<span class="op">=</span>tmem_alloc_barrier,</span>
+<span id="cb200-20"><a href="#cb200-20" aria-hidden="true" tabindex="-1"></a>    is_two_cta<span class="op">=</span>use_2cta_instrs,</span>
+<span id="cb200-21"><a href="#cb200-21" aria-hidden="true" tabindex="-1"></a>    two_cta_tmem_dealloc_mbar_ptr<span class="op">=</span>tmem_dealloc_mbar,</span>
+<span id="cb200-22"><a href="#cb200-22" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb200-23"><a href="#cb200-23" aria-hidden="true" tabindex="-1"></a>...</span>
+<span id="cb200-24"><a href="#cb200-24" aria-hidden="true" tabindex="-1"></a>sA <span class="op">=</span> smem.allocate_tensor(</span>
+<span id="cb200-25"><a href="#cb200-25" aria-hidden="true" tabindex="-1"></a>    element_type<span class="op">=</span><span class="va">self</span>.a_dtype,</span>
+<span id="cb200-26"><a href="#cb200-26" aria-hidden="true" tabindex="-1"></a>    layout<span class="op">=</span>a_smem_layout_staged.outer,</span>
+<span id="cb200-27"><a href="#cb200-27" aria-hidden="true" tabindex="-1"></a>    byte_alignment<span class="op">=</span><span class="dv">128</span>,</span>
+<span id="cb200-28"><a href="#cb200-28" aria-hidden="true" tabindex="-1"></a>    swizzle<span class="op">=</span>a_smem_layout_staged.inner,</span>
+<span id="cb200-29"><a href="#cb200-29" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb200-30"><a href="#cb200-30" aria-hidden="true" tabindex="-1"></a>...</span>
+<span id="cb200-31"><a href="#cb200-31" aria-hidden="true" tabindex="-1"></a><span class="co"># Conditionally wait for AB buffer empty</span></span>
+<span id="cb200-32"><a href="#cb200-32" aria-hidden="true" tabindex="-1"></a>producer_handle <span class="op">=</span> ab_producer.acquire_and_advance()</span>
+<span id="cb200-33"><a href="#cb200-33" aria-hidden="true" tabindex="-1"></a>...</span>
+<span id="cb200-34"><a href="#cb200-34" aria-hidden="true" tabindex="-1"></a><span class="co"># Conditionally wait for AB buffer full</span></span>
+<span id="cb200-35"><a href="#cb200-35" aria-hidden="true" tabindex="-1"></a>consumer_handle <span class="op">=</span> ab_consumer.wait_and_advance(peek_ab_full_status)</span>
+<span id="cb200-36"><a href="#cb200-36" aria-hidden="true" tabindex="-1"></a>...</span>
+<span id="cb200-37"><a href="#cb200-37" aria-hidden="true" tabindex="-1"></a>consumer_handle.release()</span></code></pre></div>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
@@ -1579,10 +1595,15 @@ memory.</p>
 <p>Blackwell’s <code>cta_group::2</code> lets the pair split that work.
 Each CTA loads half of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>B</mi><annotation encoding="application/x-tex">B</annotation></semantics></math>
-and both use the entire tile.</p>
-<pre class="text"><code>                 A rows       B columns loaded     C rows written
-CTA 0              0–127            0–127              0–127
-CTA 1            128–255          128–255            128–255</code></pre>
+and both use the entire tile. CTA 0 writes rows 0–127 of the result and
+CTA 1 writes rows 128–255.</p>
+<figure id="c09-pair-tiles" class="visual">
+<img src="../figures/c09-pair-tiles.png"
+alt="CTA 0 loads column 5 of B for both output tiles. Row 70 of A contributes to CTA 0’s result, and row 198 contributes to CTA 1’s result at local row 70." />
+<figcaption aria-hidden="true">CTA 0 loads column 5 of B for both output
+tiles. Row 70 of A contributes to CTA 0’s result, and row 198
+contributes to CTA 1’s result at local row 70.</figcaption>
+</figure>
 <p>Column 5 is in CTA 0’s half. CTA 1 still gets the result for row 198
 in its own TMEM, at local row
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>198</mn><mo>−</mo><mn>128</mn><mo>=</mo><mn>70</mn></mrow><annotation encoding="application/x-tex">198-128=70</annotation></semantics></math>.
@@ -1749,12 +1770,14 @@ Colfax Part 2 specify which CTAs receive each operand and which need a
 completion signal.</p>
 <p>The layout <code>make_layout(cluster_shape)</code> assigns rank
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>r</mi><mo>=</mo><mi>x</mi><mo>+</mo><mn>4</mn><mi>y</mi></mrow><annotation encoding="application/x-tex">r=x+4y</annotation></semantics></math>.
-Brackets group the two CTAs sharing one multiply.</p>
-<pre class="text"><code>           x=0  1     2  3
-y=0        [ 0  1]   [ 2  3]
-y=1        [ 4  5]   [ 6  7]
-y=2        [ 8  9]   [10 11]
-y=3        [12 13]   [14 15]</code></pre>
+Each horizontal pair shares one multiply.</p>
+<figure id="c09-cluster-pairs" class="visual">
+<img src="../figures/c09-cluster-pairs.png"
+alt="Each box encloses one CTA pair in a 4 × 4 cluster. Rank 5 shares a multiply with rank 4, the even-ranked leader in the same row." />
+<figcaption aria-hidden="true">Each box encloses one CTA pair in a 4 × 4
+cluster. Rank 5 shares a multiply with rank 4, the even-ranked leader in
+the same row.</figcaption>
+</figure>
 <p>For a set
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>S</mi><annotation encoding="application/x-tex">S</annotation></semantics></math>
 of ranks, bit
@@ -1812,21 +1835,21 @@ requires opting into a nonportable size.</p>
 <p>labs/ch08_cluster_mcast_cute_b300.py · 2-CTA multicast masks &amp;
 PipelineTmaUmma commit (+ PTX lowering)</p>
 </div>
-<div class="sourceCode" id="cb300"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb300-1"><a href="#cb300-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> cluster_masks(cx: <span class="bu">int</span>, cy: <span class="bu">int</span>, use_2cta: <span class="bu">bool</span>, rank: <span class="bu">int</span> <span class="op">=</span> <span class="dv">0</span>) <span class="op">-&gt;</span> <span class="bu">tuple</span>[<span class="bu">int</span>, <span class="bu">int</span>, <span class="bu">int</span>, <span class="bu">int</span>]:</span>
-<span id="cb300-2"><a href="#cb300-2" aria-hidden="true" tabindex="-1"></a>    ax <span class="op">=</span> <span class="dv">2</span> <span class="cf">if</span> use_2cta <span class="cf">else</span> <span class="dv">1</span></span>
-<span id="cb300-3"><a href="#cb300-3" aria-hidden="true" tabindex="-1"></a>    x0, y0 <span class="op">=</span> rank <span class="op">%</span> cx, rank <span class="op">//</span> cx</span>
-<span id="cb300-4"><a href="#cb300-4" aria-hidden="true" tabindex="-1"></a>    mask_a <span class="op">=</span> <span class="bu">sum</span>(<span class="dv">1</span> <span class="op">&lt;&lt;</span> (x0 <span class="op">+</span> cx <span class="op">*</span> y) <span class="cf">for</span> y <span class="kw">in</span> <span class="bu">range</span>(cy))                                  <span class="co"># same x column</span></span>
-<span id="cb300-5"><a href="#cb300-5" aria-hidden="true" tabindex="-1"></a>    mask_b <span class="op">=</span> <span class="bu">sum</span>(<span class="dv">1</span> <span class="op">&lt;&lt;</span> (x <span class="op">+</span> cx <span class="op">*</span> y0) <span class="cf">for</span> x <span class="kw">in</span> <span class="bu">range</span>(cx) <span class="cf">if</span> (<span class="kw">not</span> use_2cta) <span class="kw">or</span> (x <span class="op">%</span> <span class="dv">2</span> <span class="op">==</span> x0 <span class="op">%</span> <span class="dv">2</span>))</span>
-<span id="cb300-6"><a href="#cb300-6" aria-hidden="true" tabindex="-1"></a>    mask_c <span class="op">=</span> <span class="bu">sum</span>(<span class="dv">1</span> <span class="op">&lt;&lt;</span> (x <span class="op">+</span> cx <span class="op">*</span> y) <span class="cf">for</span> y <span class="kw">in</span> <span class="bu">range</span>(cy) <span class="cf">for</span> x <span class="kw">in</span> <span class="bu">range</span>(cx)</span>
-<span id="cb300-7"><a href="#cb300-7" aria-hidden="true" tabindex="-1"></a>                 <span class="cf">if</span> (x <span class="op">//</span> ax <span class="op">==</span> x0 <span class="op">//</span> ax) <span class="kw">or</span> (y <span class="op">==</span> y0))                                  <span class="co"># same MMA col or row</span></span>
-<span id="cb300-8"><a href="#cb300-8" aria-hidden="true" tabindex="-1"></a>    arrivals <span class="op">=</span> (cx <span class="op">//</span> ax) <span class="op">+</span> cy <span class="op">-</span> <span class="dv">1</span></span>
-<span id="cb300-9"><a href="#cb300-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> mask_a, mask_b, mask_c, arrivals    <span class="co"># (0x1111, 0x0005, 0x333f, 5) for 4x4, use_2cta=True</span></span>
-<span id="cb300-10"><a href="#cb300-10" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb300-11"><a href="#cb300-11" aria-hidden="true" tabindex="-1"></a><span class="co"># Inside @cute.kernel (or PipelineTmaUmma.consumer_release):</span></span>
-<span id="cb300-12"><a href="#cb300-12" aria-hidden="true" tabindex="-1"></a><span class="cf">with</span> cute.arch.elect_one():</span>
-<span id="cb300-13"><a href="#cb300-13" aria-hidden="true" tabindex="-1"></a>    tcgen05.commit(empty_mbar, mask_c, tcgen05.CtaGroup.TWO)</span>
-<span id="cb300-14"><a href="#cb300-14" aria-hidden="true" tabindex="-1"></a><span class="co"># Emits PTX: tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [mbar], cta_mask;</span></span></code></pre></div>
+<div class="sourceCode" id="cb201"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb201-1"><a href="#cb201-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> cluster_masks(cx: <span class="bu">int</span>, cy: <span class="bu">int</span>, use_2cta: <span class="bu">bool</span>, rank: <span class="bu">int</span> <span class="op">=</span> <span class="dv">0</span>) <span class="op">-&gt;</span> <span class="bu">tuple</span>[<span class="bu">int</span>, <span class="bu">int</span>, <span class="bu">int</span>, <span class="bu">int</span>]:</span>
+<span id="cb201-2"><a href="#cb201-2" aria-hidden="true" tabindex="-1"></a>    ax <span class="op">=</span> <span class="dv">2</span> <span class="cf">if</span> use_2cta <span class="cf">else</span> <span class="dv">1</span></span>
+<span id="cb201-3"><a href="#cb201-3" aria-hidden="true" tabindex="-1"></a>    x0, y0 <span class="op">=</span> rank <span class="op">%</span> cx, rank <span class="op">//</span> cx</span>
+<span id="cb201-4"><a href="#cb201-4" aria-hidden="true" tabindex="-1"></a>    mask_a <span class="op">=</span> <span class="bu">sum</span>(<span class="dv">1</span> <span class="op">&lt;&lt;</span> (x0 <span class="op">+</span> cx <span class="op">*</span> y) <span class="cf">for</span> y <span class="kw">in</span> <span class="bu">range</span>(cy))                                  <span class="co"># same x column</span></span>
+<span id="cb201-5"><a href="#cb201-5" aria-hidden="true" tabindex="-1"></a>    mask_b <span class="op">=</span> <span class="bu">sum</span>(<span class="dv">1</span> <span class="op">&lt;&lt;</span> (x <span class="op">+</span> cx <span class="op">*</span> y0) <span class="cf">for</span> x <span class="kw">in</span> <span class="bu">range</span>(cx) <span class="cf">if</span> (<span class="kw">not</span> use_2cta) <span class="kw">or</span> (x <span class="op">%</span> <span class="dv">2</span> <span class="op">==</span> x0 <span class="op">%</span> <span class="dv">2</span>))</span>
+<span id="cb201-6"><a href="#cb201-6" aria-hidden="true" tabindex="-1"></a>    mask_c <span class="op">=</span> <span class="bu">sum</span>(<span class="dv">1</span> <span class="op">&lt;&lt;</span> (x <span class="op">+</span> cx <span class="op">*</span> y) <span class="cf">for</span> y <span class="kw">in</span> <span class="bu">range</span>(cy) <span class="cf">for</span> x <span class="kw">in</span> <span class="bu">range</span>(cx)</span>
+<span id="cb201-7"><a href="#cb201-7" aria-hidden="true" tabindex="-1"></a>                 <span class="cf">if</span> (x <span class="op">//</span> ax <span class="op">==</span> x0 <span class="op">//</span> ax) <span class="kw">or</span> (y <span class="op">==</span> y0))                                  <span class="co"># same MMA col or row</span></span>
+<span id="cb201-8"><a href="#cb201-8" aria-hidden="true" tabindex="-1"></a>    arrivals <span class="op">=</span> (cx <span class="op">//</span> ax) <span class="op">+</span> cy <span class="op">-</span> <span class="dv">1</span></span>
+<span id="cb201-9"><a href="#cb201-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> mask_a, mask_b, mask_c, arrivals    <span class="co"># (0x1111, 0x0005, 0x333f, 5) for 4x4, use_2cta=True</span></span>
+<span id="cb201-10"><a href="#cb201-10" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb201-11"><a href="#cb201-11" aria-hidden="true" tabindex="-1"></a><span class="co"># Inside @cute.kernel (or PipelineTmaUmma.consumer_release):</span></span>
+<span id="cb201-12"><a href="#cb201-12" aria-hidden="true" tabindex="-1"></a><span class="cf">with</span> cute.arch.elect_one():</span>
+<span id="cb201-13"><a href="#cb201-13" aria-hidden="true" tabindex="-1"></a>    tcgen05.commit(empty_mbar, mask_c, tcgen05.CtaGroup.TWO)</span>
+<span id="cb201-14"><a href="#cb201-14" aria-hidden="true" tabindex="-1"></a><span class="co"># Emits PTX: tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [mbar], cta_mask;</span></span></code></pre></div>
 </div>
 <figure>
 <img src="../web/ch08-mcast-masks.gif"
@@ -2296,15 +2319,15 @@ prebuilt images from a wheel.</p>
 <p>dispatch_matrix.py · CuTe Python target compilation &amp; runtime
 capability dispatch</p>
 </div>
-<div class="sourceCode" id="cb301"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb301-1"><a href="#cb301-1" aria-hidden="true" tabindex="-1"></a>major, minor <span class="op">=</span> torch.cuda.get_device_capability()   <span class="co"># (10, 0) on B200, (10, 3) on B300</span></span>
-<span id="cb301-2"><a href="#cb301-2" aria-hidden="true" tabindex="-1"></a>compiled_bf16 <span class="op">=</span> cute.<span class="bu">compile</span>(launch_bf16, a, b, c, options<span class="op">=</span><span class="st">&quot;--gpu-architecture=sm_100f&quot;</span>)   <span class="co"># A: runs on both</span></span>
-<span id="cb301-3"><a href="#cb301-3" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb301-4"><a href="#cb301-4" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> (major, minor) <span class="op">==</span> (<span class="dv">10</span>, <span class="dv">0</span>):                       <span class="co"># B200 (SM100)</span></span>
-<span id="cb301-5"><a href="#cb301-5" aria-hidden="true" tabindex="-1"></a>    compiled_int8 <span class="op">=</span> cute.<span class="bu">compile</span>(launch_int8, a_i8, b_i8, c_i32, options<span class="op">=</span><span class="st">&quot;--gpu-architecture=sm_100a&quot;</span>)</span>
-<span id="cb301-6"><a href="#cb301-6" aria-hidden="true" tabindex="-1"></a><span class="cf">elif</span> (major, minor) <span class="op">==</span> (<span class="dv">10</span>, <span class="dv">3</span>):                     <span class="co"># B300 (SM103)</span></span>
-<span id="cb301-7"><a href="#cb301-7" aria-hidden="true" tabindex="-1"></a>    compiled_k96  <span class="op">=</span> cute.<span class="bu">compile</span>(launch_nvfp4_k96, a_fp4, b_fp4, sfa, sfb, c, options<span class="op">=</span><span class="st">&quot;--gpu-architecture=sm_103a&quot;</span>)</span>
-<span id="cb301-8"><a href="#cb301-8" aria-hidden="true" tabindex="-1"></a>    compiled_amax <span class="op">=</span> cute.<span class="bu">compile</span>(launch_ld_red_epilogue, c, amax_out, options<span class="op">=</span><span class="st">&quot;--gpu-architecture=sm_103f&quot;</span>)</span></code></pre></div>
+<div class="sourceCode" id="cb202"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb202-1"><a href="#cb202-1" aria-hidden="true" tabindex="-1"></a>major, minor <span class="op">=</span> torch.cuda.get_device_capability()   <span class="co"># (10, 0) on B200, (10, 3) on B300</span></span>
+<span id="cb202-2"><a href="#cb202-2" aria-hidden="true" tabindex="-1"></a>compiled_bf16 <span class="op">=</span> cute.<span class="bu">compile</span>(launch_bf16, a, b, c, options<span class="op">=</span><span class="st">&quot;--gpu-architecture=sm_100f&quot;</span>)   <span class="co"># A: runs on both</span></span>
+<span id="cb202-3"><a href="#cb202-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb202-4"><a href="#cb202-4" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> (major, minor) <span class="op">==</span> (<span class="dv">10</span>, <span class="dv">0</span>):                       <span class="co"># B200 (SM100)</span></span>
+<span id="cb202-5"><a href="#cb202-5" aria-hidden="true" tabindex="-1"></a>    compiled_int8 <span class="op">=</span> cute.<span class="bu">compile</span>(launch_int8, a_i8, b_i8, c_i32, options<span class="op">=</span><span class="st">&quot;--gpu-architecture=sm_100a&quot;</span>)</span>
+<span id="cb202-6"><a href="#cb202-6" aria-hidden="true" tabindex="-1"></a><span class="cf">elif</span> (major, minor) <span class="op">==</span> (<span class="dv">10</span>, <span class="dv">3</span>):                     <span class="co"># B300 (SM103)</span></span>
+<span id="cb202-7"><a href="#cb202-7" aria-hidden="true" tabindex="-1"></a>    compiled_k96  <span class="op">=</span> cute.<span class="bu">compile</span>(launch_nvfp4_k96, a_fp4, b_fp4, sfa, sfb, c, options<span class="op">=</span><span class="st">&quot;--gpu-architecture=sm_103a&quot;</span>)</span>
+<span id="cb202-8"><a href="#cb202-8" aria-hidden="true" tabindex="-1"></a>    compiled_amax <span class="op">=</span> cute.<span class="bu">compile</span>(launch_ld_red_epilogue, c, amax_out, options<span class="op">=</span><span class="st">&quot;--gpu-architecture=sm_103f&quot;</span>)</span></code></pre></div>
 </div>
 <p>On B200, use the
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>=</mo><mn>64</mn></mrow><annotation encoding="application/x-tex">K=64</annotation></semantics></math>
@@ -2816,30 +2839,30 @@ has one row for this vector in <code>quantize_mx</code> and two in
 (UE4M3 scale path, the default) · the helpers, grids, and constants are
 in the lab file</p>
 </div>
-<div class="sourceCode" id="cb302"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb302-1"><a href="#cb302-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> quantize_mx(x, elem, block<span class="op">=</span><span class="dv">32</span>):              <span class="co"># elem: &#39;e4m3&#39; (MXFP8) | &#39;e2m1&#39; (MXFP4)</span></span>
-<span id="cb302-2"><a href="#cb302-2" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> elem <span class="op">==</span> <span class="st">&quot;e4m3&quot;</span>:</span>
-<span id="cb302-3"><a href="#cb302-3" aria-hidden="true" tabindex="-1"></a>        pos, emax <span class="op">=</span> E4M3_POS, E4M3_EMAX</span>
-<span id="cb302-4"><a href="#cb302-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">else</span>:</span>
-<span id="cb302-5"><a href="#cb302-5" aria-hidden="true" tabindex="-1"></a>        pos, emax <span class="op">=</span> E2M1_POS, E2M1_EMAX</span>
-<span id="cb302-6"><a href="#cb302-6" aria-hidden="true" tabindex="-1"></a>    xb <span class="op">=</span> _blocks(x, block)</span>
-<span id="cb302-7"><a href="#cb302-7" aria-hidden="true" tabindex="-1"></a>    amax <span class="op">=</span> np.<span class="bu">abs</span>(xb).<span class="bu">max</span>(axis<span class="op">=</span><span class="dv">1</span>)</span>
-<span id="cb302-8"><a href="#cb302-8" aria-hidden="true" tabindex="-1"></a>    exp <span class="op">=</span> _pow2_scale_exponent(amax, emax)           <span class="co"># OCP MX rule: floor(log2(amax)) - emax</span></span>
-<span id="cb302-9"><a href="#cb302-9" aria-hidden="true" tabindex="-1"></a>    scale <span class="op">=</span> <span class="fl">2.0</span> <span class="op">**</span> exp.astype(np.float64)            <span class="co"># value on the E8M0 grid (a power of 2)</span></span>
-<span id="cb302-10"><a href="#cb302-10" aria-hidden="true" tabindex="-1"></a>    q, _ <span class="op">=</span> round_to_grid(xb <span class="op">/</span> scale[:, <span class="va">None</span>], pos)   <span class="co"># RNE with saturation</span></span>
-<span id="cb302-11"><a href="#cb302-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> (q <span class="op">*</span> scale[:, <span class="va">None</span>]).reshape(np.shape(x))  <span class="co"># dequantize</span></span>
-<span id="cb302-12"><a href="#cb302-12" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb302-13"><a href="#cb302-13" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> quantize_nvfp4(x, block<span class="op">=</span><span class="dv">16</span>, tensor_scale<span class="op">=</span><span class="va">True</span>):</span>
-<span id="cb302-14"><a href="#cb302-14" aria-hidden="true" tabindex="-1"></a>    xb <span class="op">=</span> _blocks(x, block)</span>
-<span id="cb302-15"><a href="#cb302-15" aria-hidden="true" tabindex="-1"></a>    amax_t <span class="op">=</span> <span class="bu">float</span>(np.<span class="bu">abs</span>(xb).<span class="bu">max</span>())</span>
-<span id="cb302-16"><a href="#cb302-16" aria-hidden="true" tabindex="-1"></a>    s_enc <span class="op">=</span> <span class="bu">float</span>(np.float32((<span class="fl">6.0</span> <span class="op">*</span> <span class="fl">448.0</span>) <span class="op">/</span> amax_t)) <span class="cf">if</span> (tensor_scale <span class="kw">and</span> amax_t <span class="op">&gt;</span> <span class="dv">0</span>) <span class="cf">else</span> <span class="fl">1.0</span></span>
-<span id="cb302-17"><a href="#cb302-17" aria-hidden="true" tabindex="-1"></a>    amax_b <span class="op">=</span> np.<span class="bu">abs</span>(xb).<span class="bu">max</span>(axis<span class="op">=</span><span class="dv">1</span>)</span>
-<span id="cb302-18"><a href="#cb302-18" aria-hidden="true" tabindex="-1"></a>    target <span class="op">=</span> (amax_b <span class="op">/</span> E2M1_MAX) <span class="op">*</span> s_enc             <span class="co"># ideal block scale to store</span></span>
-<span id="cb302-19"><a href="#cb302-19" aria-hidden="true" tabindex="-1"></a>    stored, _ <span class="op">=</span> round_to_grid(target, E4M3_POS)      <span class="co"># E4M3 scale, with saturation and subnormals</span></span>
-<span id="cb302-20"><a href="#cb302-20" aria-hidden="true" tabindex="-1"></a>    real <span class="op">=</span> stored <span class="op">/</span> s_enc                            <span class="co"># scale that is really multiplied</span></span>
-<span id="cb302-21"><a href="#cb302-21" aria-hidden="true" tabindex="-1"></a>    safe <span class="op">=</span> np.where(real <span class="op">&gt;</span> <span class="dv">0</span>, real, <span class="fl">1.0</span>)             <span class="co"># zero-block guard: no division by 0</span></span>
-<span id="cb302-22"><a href="#cb302-22" aria-hidden="true" tabindex="-1"></a>    q, _ <span class="op">=</span> round_to_grid(np.where(real[:, <span class="va">None</span>] <span class="op">&gt;</span> <span class="dv">0</span>, xb <span class="op">/</span> safe[:, <span class="va">None</span>], <span class="fl">0.0</span>), E2M1_POS)</span>
-<span id="cb302-23"><a href="#cb302-23" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> (q <span class="op">*</span> real[:, <span class="va">None</span>]).reshape(np.shape(x))</span></code></pre></div>
+<div class="sourceCode" id="cb203"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb203-1"><a href="#cb203-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> quantize_mx(x, elem, block<span class="op">=</span><span class="dv">32</span>):              <span class="co"># elem: &#39;e4m3&#39; (MXFP8) | &#39;e2m1&#39; (MXFP4)</span></span>
+<span id="cb203-2"><a href="#cb203-2" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> elem <span class="op">==</span> <span class="st">&quot;e4m3&quot;</span>:</span>
+<span id="cb203-3"><a href="#cb203-3" aria-hidden="true" tabindex="-1"></a>        pos, emax <span class="op">=</span> E4M3_POS, E4M3_EMAX</span>
+<span id="cb203-4"><a href="#cb203-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">else</span>:</span>
+<span id="cb203-5"><a href="#cb203-5" aria-hidden="true" tabindex="-1"></a>        pos, emax <span class="op">=</span> E2M1_POS, E2M1_EMAX</span>
+<span id="cb203-6"><a href="#cb203-6" aria-hidden="true" tabindex="-1"></a>    xb <span class="op">=</span> _blocks(x, block)</span>
+<span id="cb203-7"><a href="#cb203-7" aria-hidden="true" tabindex="-1"></a>    amax <span class="op">=</span> np.<span class="bu">abs</span>(xb).<span class="bu">max</span>(axis<span class="op">=</span><span class="dv">1</span>)</span>
+<span id="cb203-8"><a href="#cb203-8" aria-hidden="true" tabindex="-1"></a>    exp <span class="op">=</span> _pow2_scale_exponent(amax, emax)           <span class="co"># OCP MX rule: floor(log2(amax)) - emax</span></span>
+<span id="cb203-9"><a href="#cb203-9" aria-hidden="true" tabindex="-1"></a>    scale <span class="op">=</span> <span class="fl">2.0</span> <span class="op">**</span> exp.astype(np.float64)            <span class="co"># value on the E8M0 grid (a power of 2)</span></span>
+<span id="cb203-10"><a href="#cb203-10" aria-hidden="true" tabindex="-1"></a>    q, _ <span class="op">=</span> round_to_grid(xb <span class="op">/</span> scale[:, <span class="va">None</span>], pos)   <span class="co"># RNE with saturation</span></span>
+<span id="cb203-11"><a href="#cb203-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> (q <span class="op">*</span> scale[:, <span class="va">None</span>]).reshape(np.shape(x))  <span class="co"># dequantize</span></span>
+<span id="cb203-12"><a href="#cb203-12" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb203-13"><a href="#cb203-13" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> quantize_nvfp4(x, block<span class="op">=</span><span class="dv">16</span>, tensor_scale<span class="op">=</span><span class="va">True</span>):</span>
+<span id="cb203-14"><a href="#cb203-14" aria-hidden="true" tabindex="-1"></a>    xb <span class="op">=</span> _blocks(x, block)</span>
+<span id="cb203-15"><a href="#cb203-15" aria-hidden="true" tabindex="-1"></a>    amax_t <span class="op">=</span> <span class="bu">float</span>(np.<span class="bu">abs</span>(xb).<span class="bu">max</span>())</span>
+<span id="cb203-16"><a href="#cb203-16" aria-hidden="true" tabindex="-1"></a>    s_enc <span class="op">=</span> <span class="bu">float</span>(np.float32((<span class="fl">6.0</span> <span class="op">*</span> <span class="fl">448.0</span>) <span class="op">/</span> amax_t)) <span class="cf">if</span> (tensor_scale <span class="kw">and</span> amax_t <span class="op">&gt;</span> <span class="dv">0</span>) <span class="cf">else</span> <span class="fl">1.0</span></span>
+<span id="cb203-17"><a href="#cb203-17" aria-hidden="true" tabindex="-1"></a>    amax_b <span class="op">=</span> np.<span class="bu">abs</span>(xb).<span class="bu">max</span>(axis<span class="op">=</span><span class="dv">1</span>)</span>
+<span id="cb203-18"><a href="#cb203-18" aria-hidden="true" tabindex="-1"></a>    target <span class="op">=</span> (amax_b <span class="op">/</span> E2M1_MAX) <span class="op">*</span> s_enc             <span class="co"># ideal block scale to store</span></span>
+<span id="cb203-19"><a href="#cb203-19" aria-hidden="true" tabindex="-1"></a>    stored, _ <span class="op">=</span> round_to_grid(target, E4M3_POS)      <span class="co"># E4M3 scale, with saturation and subnormals</span></span>
+<span id="cb203-20"><a href="#cb203-20" aria-hidden="true" tabindex="-1"></a>    real <span class="op">=</span> stored <span class="op">/</span> s_enc                            <span class="co"># scale that is really multiplied</span></span>
+<span id="cb203-21"><a href="#cb203-21" aria-hidden="true" tabindex="-1"></a>    safe <span class="op">=</span> np.where(real <span class="op">&gt;</span> <span class="dv">0</span>, real, <span class="fl">1.0</span>)             <span class="co"># zero-block guard: no division by 0</span></span>
+<span id="cb203-22"><a href="#cb203-22" aria-hidden="true" tabindex="-1"></a>    q, _ <span class="op">=</span> round_to_grid(np.where(real[:, <span class="va">None</span>] <span class="op">&gt;</span> <span class="dv">0</span>, xb <span class="op">/</span> safe[:, <span class="va">None</span>], <span class="fl">0.0</span>), E2M1_POS)</span>
+<span id="cb203-23"><a href="#cb203-23" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> (q <span class="op">*</span> real[:, <span class="va">None</span>]).reshape(np.shape(x))</span></code></pre></div>
 </div>
 <p>In row 70 of the original example, position 64 begins group 4 at 16
 values per scale. A depth-64 instruction starts a second MMA here. On
@@ -2858,18 +2881,18 @@ from <code>mma_tiler_mn</code> with the instruction depth of 96.</p>
 <p>labs/ch08_evidence/kernels/sm103_fp4_blockscaled_gemm.py · SM103
 operation and scale pointers</p>
 </div>
-<div class="sourceCode" id="cb303"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb303-1"><a href="#cb303-1" aria-hidden="true" tabindex="-1"></a>mma_op <span class="op">=</span> tcgen05.SM103MmaMXF4NVF4Op(</span>
-<span id="cb303-2"><a href="#cb303-2" aria-hidden="true" tabindex="-1"></a>    sf_dtype,</span>
-<span id="cb303-3"><a href="#cb303-3" aria-hidden="true" tabindex="-1"></a>    (<span class="op">*</span>mma_tiler_mn, <span class="dv">96</span>),</span>
-<span id="cb303-4"><a href="#cb303-4" aria-hidden="true" tabindex="-1"></a>    cta_group,</span>
-<span id="cb303-5"><a href="#cb303-5" aria-hidden="true" tabindex="-1"></a>    a_source,</span>
-<span id="cb303-6"><a href="#cb303-6" aria-hidden="true" tabindex="-1"></a>)</span>
-<span id="cb303-7"><a href="#cb303-7" aria-hidden="true" tabindex="-1"></a>tiled_mma <span class="op">=</span> cute.make_tiled_mma(cute.make_mma_atom(mma_op))</span>
-<span id="cb303-8"><a href="#cb303-8" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb303-9"><a href="#cb303-9" aria-hidden="true" tabindex="-1"></a><span class="co"># Inside the K loop, after selecting the scale block for this MMA</span></span>
-<span id="cb303-10"><a href="#cb303-10" aria-hidden="true" tabindex="-1"></a>tiled_mma.<span class="bu">set</span>(tcgen05.Field.SFA, tCtSFA_mma[sf_kblock_coord].iterator)</span>
-<span id="cb303-11"><a href="#cb303-11" aria-hidden="true" tabindex="-1"></a>tiled_mma.<span class="bu">set</span>(tcgen05.Field.SFB, tCtSFB_mma[sf_kblock_coord].iterator)</span></code></pre></div>
+<div class="sourceCode" id="cb204"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb204-1"><a href="#cb204-1" aria-hidden="true" tabindex="-1"></a>mma_op <span class="op">=</span> tcgen05.SM103MmaMXF4NVF4Op(</span>
+<span id="cb204-2"><a href="#cb204-2" aria-hidden="true" tabindex="-1"></a>    sf_dtype,</span>
+<span id="cb204-3"><a href="#cb204-3" aria-hidden="true" tabindex="-1"></a>    (<span class="op">*</span>mma_tiler_mn, <span class="dv">96</span>),</span>
+<span id="cb204-4"><a href="#cb204-4" aria-hidden="true" tabindex="-1"></a>    cta_group,</span>
+<span id="cb204-5"><a href="#cb204-5" aria-hidden="true" tabindex="-1"></a>    a_source,</span>
+<span id="cb204-6"><a href="#cb204-6" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb204-7"><a href="#cb204-7" aria-hidden="true" tabindex="-1"></a>tiled_mma <span class="op">=</span> cute.make_tiled_mma(cute.make_mma_atom(mma_op))</span>
+<span id="cb204-8"><a href="#cb204-8" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb204-9"><a href="#cb204-9" aria-hidden="true" tabindex="-1"></a><span class="co"># Inside the K loop, after selecting the scale block for this MMA</span></span>
+<span id="cb204-10"><a href="#cb204-10" aria-hidden="true" tabindex="-1"></a>tiled_mma.<span class="bu">set</span>(tcgen05.Field.SFA, tCtSFA_mma[sf_kblock_coord].iterator)</span>
+<span id="cb204-11"><a href="#cb204-11" aria-hidden="true" tabindex="-1"></a>tiled_mma.<span class="bu">set</span>(tcgen05.Field.SFB, tCtSFB_mma[sf_kblock_coord].iterator)</span></code></pre></div>
 </div>
 <p>In the K loop, <code>sf_stride</code> is
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>96</mn><mi>/</mi><mn>16</mn><mo>=</mo><mn>6</mn></mrow><annotation encoding="application/x-tex">96/16=6</annotation></semantics></math>.
@@ -3301,9 +3324,9 @@ lab</a> supplies runnable kernels.</p>
 <div class="code-title">
 <p>Run command (from the book root)</p>
 </div>
-<div class="sourceCode" id="cb305"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb305-1"><a href="#cb305-1" aria-hidden="true" tabindex="-1"></a><span class="co"># CPU lab: the last line must print ALL CHECKS PASSED</span></span>
-<span id="cb305-2"><a href="#cb305-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> labs/ch08_blackwell_nvfp4_tcgen05.py</span></code></pre></div>
+<div class="sourceCode" id="cb206"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb206-1"><a href="#cb206-1" aria-hidden="true" tabindex="-1"></a><span class="co"># CPU lab: the last line must print ALL CHECKS PASSED</span></span>
+<span id="cb206-2"><a href="#cb206-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> labs/ch08_blackwell_nvfp4_tcgen05.py</span></code></pre></div>
 </div>
 <p>Set <code>amax=10</code> in part C. Match the outputs <a
 href="#ch08:hand-calculation-1-the-value-10-in-t">8, 9.75 and 10</a> to
@@ -3330,20 +3353,20 @@ V13.4.92), Python 3.13.5, PyTorch 2.13.0+cu130,
 <div class="code-title">
 <p>shell · book root on B300 · build and run</p>
 </div>
-<div class="sourceCode" id="cb306"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb306-1"><a href="#cb306-1" aria-hidden="true" tabindex="-1"></a><span class="co"># 1. Quantization lab (PyTorch on the GPU, checked against the NumPy oracle)</span></span>
-<span id="cb306-2"><a href="#cb306-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="at">-I</span> labs/ch08_quant_gemm_b300.py                       <span class="co"># last line: ALL CHECKS PASSED</span></span>
-<span id="cb306-3"><a href="#cb306-3" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb306-4"><a href="#cb306-4" aria-hidden="true" tabindex="-1"></a><span class="co"># 2. CuTe Python standalone TMEM lifecycle + accumulate &amp; lane-quadrant bug diagnostics</span></span>
-<span id="cb306-5"><a href="#cb306-5" aria-hidden="true" tabindex="-1"></a><span class="co">#    (log: labs/ch08_evidence/raw/ch08_tmem_lifecycle_cute_b300.log)</span></span>
-<span id="cb306-6"><a href="#cb306-6" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> labs/ch08_tmem_lifecycle_cute_b300.py                 <span class="co"># last line: ALL CHECKS PASSED</span></span>
-<span id="cb306-7"><a href="#cb306-7" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb306-8"><a href="#cb306-8" aria-hidden="true" tabindex="-1"></a><span class="co"># 3. CuTe Python 1x1..4x4 cluster multicast &amp; 2-CTA DenseGemmKernel sweep on 8192^3 BF16</span></span>
-<span id="cb306-9"><a href="#cb306-9" aria-hidden="true" tabindex="-1"></a><span class="co">#    (log: labs/ch08_evidence/raw/ch08_cluster_mcast_cute_b300.log)</span></span>
-<span id="cb306-10"><a href="#cb306-10" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> labs/ch08_cluster_mcast_cute_b300.py                  <span class="co"># last line: ALL CUTE PYTHON CLUSTER MULTICAST CHECKS PASSED</span></span>
-<span id="cb306-11"><a href="#cb306-11" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb306-12"><a href="#cb306-12" aria-hidden="true" tabindex="-1"></a><span class="co"># 4. Full multi-precision &amp; SM100 (K=64) vs SM103 (K=96) CuTe Python NVFP4 sweep</span></span>
-<span id="cb306-13"><a href="#cb306-13" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> labs/ch08_lowprec_peak_sweep_b300.py                  <span class="co"># last line: ALL CHECKS PASSED</span></span></code></pre></div>
+<div class="sourceCode" id="cb207"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb207-1"><a href="#cb207-1" aria-hidden="true" tabindex="-1"></a><span class="co"># 1. Quantization lab (PyTorch on the GPU, checked against the NumPy oracle)</span></span>
+<span id="cb207-2"><a href="#cb207-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="at">-I</span> labs/ch08_quant_gemm_b300.py                       <span class="co"># last line: ALL CHECKS PASSED</span></span>
+<span id="cb207-3"><a href="#cb207-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb207-4"><a href="#cb207-4" aria-hidden="true" tabindex="-1"></a><span class="co"># 2. CuTe Python standalone TMEM lifecycle + accumulate &amp; lane-quadrant bug diagnostics</span></span>
+<span id="cb207-5"><a href="#cb207-5" aria-hidden="true" tabindex="-1"></a><span class="co">#    (log: labs/ch08_evidence/raw/ch08_tmem_lifecycle_cute_b300.log)</span></span>
+<span id="cb207-6"><a href="#cb207-6" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> labs/ch08_tmem_lifecycle_cute_b300.py                 <span class="co"># last line: ALL CHECKS PASSED</span></span>
+<span id="cb207-7"><a href="#cb207-7" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb207-8"><a href="#cb207-8" aria-hidden="true" tabindex="-1"></a><span class="co"># 3. CuTe Python 1x1..4x4 cluster multicast &amp; 2-CTA DenseGemmKernel sweep on 8192^3 BF16</span></span>
+<span id="cb207-9"><a href="#cb207-9" aria-hidden="true" tabindex="-1"></a><span class="co">#    (log: labs/ch08_evidence/raw/ch08_cluster_mcast_cute_b300.log)</span></span>
+<span id="cb207-10"><a href="#cb207-10" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> labs/ch08_cluster_mcast_cute_b300.py                  <span class="co"># last line: ALL CUTE PYTHON CLUSTER MULTICAST CHECKS PASSED</span></span>
+<span id="cb207-11"><a href="#cb207-11" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb207-12"><a href="#cb207-12" aria-hidden="true" tabindex="-1"></a><span class="co"># 4. Full multi-precision &amp; SM100 (K=64) vs SM103 (K=96) CuTe Python NVFP4 sweep</span></span>
+<span id="cb207-13"><a href="#cb207-13" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> labs/ch08_lowprec_peak_sweep_b300.py                  <span class="co"># last line: ALL CHECKS PASSED</span></span></code></pre></div>
 </div>
 <p>The script <code>labs/ch08_quant_gemm_b300.py</code> checks the GPU
 quantizers against NumPy before timing the Tensor Core GEMMs. The two
@@ -4067,6 +4090,13 @@ CTA)</strong></th>
 </tbody>
 </table>
 </div>
+<figure id="c09-column-budget" class="visual">
+<img src="../figures/c09-column-budget.png"
+alt="Both candidates store 224 columns of sums. At width 224 the second group of B scales pushes the request past 256 columns. Two stages of width 112 fit exactly." />
+<figcaption aria-hidden="true">Both candidates store 224 columns of
+sums. At width 224 the second group of B scales pushes the request past
+256 columns. Two stages of width 112 fit exactly.</figcaption>
+</figure>
 <p><strong>(c)</strong> With two stages and the minimum 32 scale
 columns, each stage can use
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>256</mn><mo>−</mo><mn>32</mn><mo stretchy="false" form="postfix">)</mo><mi>/</mi><mn>2</mn><mo>=</mo><mn>112</mn></mrow><annotation encoding="application/x-tex">(256-32)/2=112</annotation></semantics></math>
@@ -4196,6 +4226,13 @@ Rounding up to
 puts the cutoff at
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mn>2</mn><mrow><mi>−</mi><mn>11</mn></mrow></msup><mo>≈</mo><mn>0.000488</mn></mrow><annotation encoding="application/x-tex">2^{-11}\approx0.000488</annotation></semantics></math>,
 just below the smallest magnitude, 0.0005.</p>
+<figure id="c09-zero-cutoff" class="visual">
+<img src="../figures/c09-zero-cutoff.png"
+alt="MXFP4 rounds 35 of the 64 inputs to zero. With separate NVFP4 scales, all of groups 0 and 2 survive. Only the nine losses in the outlier’s group remain." />
+<figcaption aria-hidden="true">MXFP4 rounds 35 of the 64 inputs to zero.
+With separate NVFP4 scales, all of groups 0 and 2 survive. Only the nine
+losses in the outlier’s group remain.</figcaption>
+</figure>
 <p><strong>(c)</strong> The sum of squares in group 0 is 3.4. In group
 1, subtracting
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msup><mn>0.45</mn><mn>2</mn></msup><annotation encoding="application/x-tex">0.45^2</annotation></semantics></math>
@@ -4495,10 +4532,19 @@ in TMEM and pairs CTAs in the backward pass.</p>
 </main>
 <script src="../nav.js"></script>
 <script src="../web/visuals/draw.js"></script>
+<script src="../web/visuals/c09-four-products.js"></script>
+<script src="../web/visuals/c09-accumulate.js"></script>
 <script src="../web/visuals/c09-tmem-address.js"></script>
+<script src="../web/visuals/c09-scale-copy.js"></script>
+<script src="../web/visuals/c09-warp-rows.js"></script>
 <script src="../web/visuals/c09-barrier-handoffs.js"></script>
+<script src="../web/visuals/c09-slot-phase.js"></script>
+<script src="../web/visuals/c09-pair-tiles.js"></script>
 <script src="../web/visuals/c09-pair-loads.js"></script>
+<script src="../web/visuals/c09-cluster-pairs.js"></script>
 <script src="../web/visuals/c09-nvfp4-decode.js"></script>
+<script src="../web/visuals/c09-column-budget.js"></script>
+<script src="../web/visuals/c09-zero-cutoff.js"></script>
 <script src="../web/visuals/viewer.js"></script>
 </body>
 </html>

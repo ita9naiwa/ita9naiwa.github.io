@@ -81,9 +81,13 @@ one operation after the other for 64 steps costs
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="false" form="prefix">(</mo><mn>300</mn><mo>+</mo><mn>500</mn><mo stretchy="false" form="postfix">)</mo><mo>×</mo><mn>64</mn><mo>=</mo><mn>51</mn><mo>,</mo><mn>200</mn></mrow><annotation encoding="application/x-tex">(300+500)\times64=51{,}200</annotation></semantics></math>
 units. With two buffers, the load of tile 1 starts at time 300, just as
 the multiply starts on tile 0.</p>
-<pre class="text"><code>time           0       300     600   800      1100   1300
-slot 0         |load 0 |multiply 0   |load 2  |      |multiply 2 ...
-slot 1                 |load 1 |     |multiply 1     |</code></pre>
+<figure id="c08-double-buffer" class="visual">
+<img src="../figures/c08-double-buffer.png"
+alt="The producer waits from time 600 to 800 for slot 0. Tile 1 is already in slot 1, so the next multiply starts on time." />
+<figcaption aria-hidden="true">The producer waits from time 600 to 800
+for slot 0. Tile 1 is already in slot 1, so the next multiply starts on
+time.</figcaption>
+</figure>
 <p>The <strong>producer</strong> finishes loading tile 1 at time 600. It
 has to wait another 200 units before it can load tile 2 into slot 0,
 because the <strong>consumer</strong> is still reading tile 0. The delay
@@ -133,41 +137,41 @@ second keeps thread 7 from overwriting it too soon.</p>
 <p>labs/ch07_tma_pipeline_cute_b300.py · cp.async 2-stage double buffer
 · CuTe Python (4.9.0) · ran on B300 (sm_103a)</p>
 </div>
-<div class="sourceCode" id="cb249"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb249-1"><a href="#cb249-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb249-2"><a href="#cb249-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> stream_tiles_kernel(gIn: cute.Tensor, gOut: cute.Tensor, ntiles: cutlass.Int32):</span>
-<span id="cb249-3"><a href="#cb249-3" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> arch.thread_idx()</span>
-<span id="cb249-4"><a href="#cb249-4" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> arch.block_idx()</span>
-<span id="cb249-5"><a href="#cb249-5" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cmem.SmemAllocator()</span>
-<span id="cb249-6"><a href="#cb249-6" aria-hidden="true" tabindex="-1"></a>    <span class="co"># 2 stages x TILE x 4 floats (16 B per thread, 128 B aligned)</span></span>
-<span id="cb249-7"><a href="#cb249-7" aria-hidden="true" tabindex="-1"></a>    sBuf <span class="op">=</span> smem.allocate_tensor(</span>
-<span id="cb249-8"><a href="#cb249-8" aria-hidden="true" tabindex="-1"></a>        cutlass.Float32, cute.make_layout((<span class="dv">2</span>, TILE, <span class="dv">4</span>), stride<span class="op">=</span>(TILE <span class="op">*</span> <span class="dv">4</span>, <span class="dv">4</span>, <span class="dv">1</span>)), <span class="dv">128</span></span>
-<span id="cb249-9"><a href="#cb249-9" aria-hidden="true" tabindex="-1"></a>    )</span>
-<span id="cb249-10"><a href="#cb249-10" aria-hidden="true" tabindex="-1"></a>    atom <span class="op">=</span> cute.make_copy_atom(cpasync.CopyG2SOp(), cutlass.Float32, num_bits_per_copy<span class="op">=</span><span class="dv">128</span>)</span>
-<span id="cb249-11"><a href="#cb249-11" aria-hidden="true" tabindex="-1"></a>    tc <span class="op">=</span> cute.make_tiled_copy_tv(</span>
-<span id="cb249-12"><a href="#cb249-12" aria-hidden="true" tabindex="-1"></a>        atom, cute.make_layout((TILE, <span class="dv">1</span>), stride<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">1</span>)), cute.make_layout((<span class="dv">1</span>, <span class="dv">4</span>), stride<span class="op">=</span>(<span class="dv">4</span>, <span class="dv">1</span>))</span>
-<span id="cb249-13"><a href="#cb249-13" aria-hidden="true" tabindex="-1"></a>    ).get_slice(tidx)</span>
-<span id="cb249-14"><a href="#cb249-14" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb249-15"><a href="#cb249-15" aria-hidden="true" tabindex="-1"></a>    <span class="co"># Prologue: issue tile 0 into stage 0 and commit group #1</span></span>
-<span id="cb249-16"><a href="#cb249-16" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> ntiles <span class="op">&gt;</span> <span class="dv">0</span>:</span>
-<span id="cb249-17"><a href="#cb249-17" aria-hidden="true" tabindex="-1"></a>        cute.copy(atom, tc.partition_S(gIn[(<span class="dv">0</span>, <span class="va">None</span>, <span class="va">None</span>)]), tc.partition_D(sBuf[(<span class="dv">0</span>, <span class="va">None</span>, <span class="va">None</span>)]))</span>
-<span id="cb249-18"><a href="#cb249-18" aria-hidden="true" tabindex="-1"></a>    arch.cp_async_commit_group()</span>
-<span id="cb249-19"><a href="#cb249-19" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb249-20"><a href="#cb249-20" aria-hidden="true" tabindex="-1"></a>    acc <span class="op">=</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
-<span id="cb249-21"><a href="#cb249-21" aria-hidden="true" tabindex="-1"></a>    k <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>)</span>
-<span id="cb249-22"><a href="#cb249-22" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> k <span class="op">&lt;</span> ntiles:</span>
-<span id="cb249-23"><a href="#cb249-23" aria-hidden="true" tabindex="-1"></a>        nxt <span class="op">=</span> k <span class="op">+</span> <span class="dv">1</span></span>
-<span id="cb249-24"><a href="#cb249-24" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> nxt <span class="op">&lt;</span> ntiles:                                <span class="co"># send the next tile to the other buffer</span></span>
-<span id="cb249-25"><a href="#cb249-25" aria-hidden="true" tabindex="-1"></a>            cute.copy(atom, tc.partition_S(gIn[(nxt, <span class="va">None</span>, <span class="va">None</span>)]), tc.partition_D(sBuf[(nxt <span class="op">&amp;</span> <span class="dv">1</span>, <span class="va">None</span>, <span class="va">None</span>)]))</span>
-<span id="cb249-26"><a href="#cb249-26" aria-hidden="true" tabindex="-1"></a>        arch.cp_async_commit_group()                    <span class="co"># commit even when nxt == ntiles (keeps group count)</span></span>
-<span id="cb249-27"><a href="#cb249-27" aria-hidden="true" tabindex="-1"></a>        arch.cp_async_wait_group(<span class="dv">1</span>)                     <span class="co"># at most 1 group in flight -&gt; tile k has arrived</span></span>
-<span id="cb249-28"><a href="#cb249-28" aria-hidden="true" tabindex="-1"></a>        arch.sync_threads()                             <span class="co"># cross-thread visibility before reading peer data</span></span>
-<span id="cb249-29"><a href="#cb249-29" aria-hidden="true" tabindex="-1"></a>        peer <span class="op">=</span> (tidx <span class="op">*</span> <span class="dv">7</span>) <span class="op">%</span> TILE</span>
-<span id="cb249-30"><a href="#cb249-30" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">4</span>):</span>
-<span id="cb249-31"><a href="#cb249-31" aria-hidden="true" tabindex="-1"></a>            acc <span class="op">=</span> acc <span class="op">+</span> sBuf[(k <span class="op">&amp;</span> <span class="dv">1</span>, peer, j)]</span>
-<span id="cb249-32"><a href="#cb249-32" aria-hidden="true" tabindex="-1"></a>        arch.sync_threads()                             <span class="co"># all threads finish reading before stage is reused</span></span>
-<span id="cb249-33"><a href="#cb249-33" aria-hidden="true" tabindex="-1"></a>        k <span class="op">=</span> k <span class="op">+</span> <span class="dv">1</span></span>
-<span id="cb249-34"><a href="#cb249-34" aria-hidden="true" tabindex="-1"></a>    gOut[bidx <span class="op">*</span> TILE <span class="op">+</span> tidx] <span class="op">=</span> acc</span></code></pre></div>
+<div class="sourceCode" id="cb168"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb168-1"><a href="#cb168-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb168-2"><a href="#cb168-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> stream_tiles_kernel(gIn: cute.Tensor, gOut: cute.Tensor, ntiles: cutlass.Int32):</span>
+<span id="cb168-3"><a href="#cb168-3" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> arch.thread_idx()</span>
+<span id="cb168-4"><a href="#cb168-4" aria-hidden="true" tabindex="-1"></a>    bidx, _, _ <span class="op">=</span> arch.block_idx()</span>
+<span id="cb168-5"><a href="#cb168-5" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cmem.SmemAllocator()</span>
+<span id="cb168-6"><a href="#cb168-6" aria-hidden="true" tabindex="-1"></a>    <span class="co"># 2 stages x TILE x 4 floats (16 B per thread, 128 B aligned)</span></span>
+<span id="cb168-7"><a href="#cb168-7" aria-hidden="true" tabindex="-1"></a>    sBuf <span class="op">=</span> smem.allocate_tensor(</span>
+<span id="cb168-8"><a href="#cb168-8" aria-hidden="true" tabindex="-1"></a>        cutlass.Float32, cute.make_layout((<span class="dv">2</span>, TILE, <span class="dv">4</span>), stride<span class="op">=</span>(TILE <span class="op">*</span> <span class="dv">4</span>, <span class="dv">4</span>, <span class="dv">1</span>)), <span class="dv">128</span></span>
+<span id="cb168-9"><a href="#cb168-9" aria-hidden="true" tabindex="-1"></a>    )</span>
+<span id="cb168-10"><a href="#cb168-10" aria-hidden="true" tabindex="-1"></a>    atom <span class="op">=</span> cute.make_copy_atom(cpasync.CopyG2SOp(), cutlass.Float32, num_bits_per_copy<span class="op">=</span><span class="dv">128</span>)</span>
+<span id="cb168-11"><a href="#cb168-11" aria-hidden="true" tabindex="-1"></a>    tc <span class="op">=</span> cute.make_tiled_copy_tv(</span>
+<span id="cb168-12"><a href="#cb168-12" aria-hidden="true" tabindex="-1"></a>        atom, cute.make_layout((TILE, <span class="dv">1</span>), stride<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">1</span>)), cute.make_layout((<span class="dv">1</span>, <span class="dv">4</span>), stride<span class="op">=</span>(<span class="dv">4</span>, <span class="dv">1</span>))</span>
+<span id="cb168-13"><a href="#cb168-13" aria-hidden="true" tabindex="-1"></a>    ).get_slice(tidx)</span>
+<span id="cb168-14"><a href="#cb168-14" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb168-15"><a href="#cb168-15" aria-hidden="true" tabindex="-1"></a>    <span class="co"># Prologue: issue tile 0 into stage 0 and commit group #1</span></span>
+<span id="cb168-16"><a href="#cb168-16" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> ntiles <span class="op">&gt;</span> <span class="dv">0</span>:</span>
+<span id="cb168-17"><a href="#cb168-17" aria-hidden="true" tabindex="-1"></a>        cute.copy(atom, tc.partition_S(gIn[(<span class="dv">0</span>, <span class="va">None</span>, <span class="va">None</span>)]), tc.partition_D(sBuf[(<span class="dv">0</span>, <span class="va">None</span>, <span class="va">None</span>)]))</span>
+<span id="cb168-18"><a href="#cb168-18" aria-hidden="true" tabindex="-1"></a>    arch.cp_async_commit_group()</span>
+<span id="cb168-19"><a href="#cb168-19" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb168-20"><a href="#cb168-20" aria-hidden="true" tabindex="-1"></a>    acc <span class="op">=</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
+<span id="cb168-21"><a href="#cb168-21" aria-hidden="true" tabindex="-1"></a>    k <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>)</span>
+<span id="cb168-22"><a href="#cb168-22" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> k <span class="op">&lt;</span> ntiles:</span>
+<span id="cb168-23"><a href="#cb168-23" aria-hidden="true" tabindex="-1"></a>        nxt <span class="op">=</span> k <span class="op">+</span> <span class="dv">1</span></span>
+<span id="cb168-24"><a href="#cb168-24" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> nxt <span class="op">&lt;</span> ntiles:                                <span class="co"># send the next tile to the other buffer</span></span>
+<span id="cb168-25"><a href="#cb168-25" aria-hidden="true" tabindex="-1"></a>            cute.copy(atom, tc.partition_S(gIn[(nxt, <span class="va">None</span>, <span class="va">None</span>)]), tc.partition_D(sBuf[(nxt <span class="op">&amp;</span> <span class="dv">1</span>, <span class="va">None</span>, <span class="va">None</span>)]))</span>
+<span id="cb168-26"><a href="#cb168-26" aria-hidden="true" tabindex="-1"></a>        arch.cp_async_commit_group()                    <span class="co"># commit even when nxt == ntiles (keeps group count)</span></span>
+<span id="cb168-27"><a href="#cb168-27" aria-hidden="true" tabindex="-1"></a>        arch.cp_async_wait_group(<span class="dv">1</span>)                     <span class="co"># at most 1 group in flight -&gt; tile k has arrived</span></span>
+<span id="cb168-28"><a href="#cb168-28" aria-hidden="true" tabindex="-1"></a>        arch.sync_threads()                             <span class="co"># cross-thread visibility before reading peer data</span></span>
+<span id="cb168-29"><a href="#cb168-29" aria-hidden="true" tabindex="-1"></a>        peer <span class="op">=</span> (tidx <span class="op">*</span> <span class="dv">7</span>) <span class="op">%</span> TILE</span>
+<span id="cb168-30"><a href="#cb168-30" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">4</span>):</span>
+<span id="cb168-31"><a href="#cb168-31" aria-hidden="true" tabindex="-1"></a>            acc <span class="op">=</span> acc <span class="op">+</span> sBuf[(k <span class="op">&amp;</span> <span class="dv">1</span>, peer, j)]</span>
+<span id="cb168-32"><a href="#cb168-32" aria-hidden="true" tabindex="-1"></a>        arch.sync_threads()                             <span class="co"># all threads finish reading before stage is reused</span></span>
+<span id="cb168-33"><a href="#cb168-33" aria-hidden="true" tabindex="-1"></a>        k <span class="op">=</span> k <span class="op">+</span> <span class="dv">1</span></span>
+<span id="cb168-34"><a href="#cb168-34" aria-hidden="true" tabindex="-1"></a>    gOut[bidx <span class="op">*</span> TILE <span class="op">+</span> tidx] <span class="op">=</span> acc</span></code></pre></div>
 </div>
 <div class="code-block">
 <div class="code-title">
@@ -192,12 +196,13 @@ can safely overwrite float 28.</p>
 <code>wait_group(1)</code> even on the last iteration when <a
 href="ch07.html#ch04:step8">Chapter 7</a> needed <code>wait_group(0)</code>? A
 four-tile run has five commits.</p>
-<pre class="text"><code>iteration       just committed      wait covers       read
-prologue        1  tile 0                -              -
-k = 0           2  tile 1                1           tile 0
-k = 1           3  tile 2              1..2           tile 1
-k = 2           4  tile 3              1..3           tile 2
-k = 3           5  empty               1..4           tile 3</code></pre>
+<figure id="c08-last-commit" class="visual">
+<img src="../figures/c08-last-commit.png"
+alt="At the last wait, empty group 5 is the newest group. The wait covers all four real copies, including the one that supplies tile 3." />
+<figcaption aria-hidden="true">At the last wait, empty group 5 is the
+newest group. The wait covers all four real copies, including the one
+that supplies tile 3.</figcaption>
+</figure>
 <p>At <code>k = 3</code> there is no next tile, but the commit outside
 the <code>if</code> still creates an empty group 5. The wait now covers
 groups 1–4. Without that empty commit, group 4 could still be copying
@@ -358,14 +363,14 @@ guaranteed complete reaches
 <div class="code-title">
 <p>Reference code (excerpt)</p>
 </div>
-<div class="sourceCode" id="cb252"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb252-1"><a href="#cb252-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> guaranteed_complete(committed, wait_n):</span>
-<span id="cb252-2"><a href="#cb252-2" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">max</span>(<span class="dv">0</span>, committed <span class="op">-</span> wait_n)</span>
-<span id="cb252-3"><a href="#cb252-3" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb252-4"><a href="#cb252-4" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> multistage_tile_ready(k, stages, wait_n, wait_before_commit):</span>
-<span id="cb252-5"><a href="#cb252-5" aria-hidden="true" tabindex="-1"></a>    <span class="co"># The prologue commits groups 1 to S-1. Iteration k commits one more group.</span></span>
-<span id="cb252-6"><a href="#cb252-6" aria-hidden="true" tabindex="-1"></a>    committed <span class="op">=</span> (stages <span class="op">-</span> <span class="dv">1</span>) <span class="op">+</span> k <span class="op">+</span> (<span class="dv">0</span> <span class="cf">if</span> wait_before_commit <span class="cf">else</span> <span class="dv">1</span>)</span>
-<span id="cb252-7"><a href="#cb252-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> guaranteed_complete(committed, wait_n) <span class="op">&gt;=</span> k <span class="op">+</span> <span class="dv">1</span>   <span class="co"># tile k is in group k+1</span></span></code></pre></div>
+<div class="sourceCode" id="cb170"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb170-1"><a href="#cb170-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> guaranteed_complete(committed, wait_n):</span>
+<span id="cb170-2"><a href="#cb170-2" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">max</span>(<span class="dv">0</span>, committed <span class="op">-</span> wait_n)</span>
+<span id="cb170-3"><a href="#cb170-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb170-4"><a href="#cb170-4" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> multistage_tile_ready(k, stages, wait_n, wait_before_commit):</span>
+<span id="cb170-5"><a href="#cb170-5" aria-hidden="true" tabindex="-1"></a>    <span class="co"># The prologue commits groups 1 to S-1. Iteration k commits one more group.</span></span>
+<span id="cb170-6"><a href="#cb170-6" aria-hidden="true" tabindex="-1"></a>    committed <span class="op">=</span> (stages <span class="op">-</span> <span class="dv">1</span>) <span class="op">+</span> k <span class="op">+</span> (<span class="dv">0</span> <span class="cf">if</span> wait_before_commit <span class="cf">else</span> <span class="dv">1</span>)</span>
+<span id="cb170-7"><a href="#cb170-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> guaranteed_complete(committed, wait_n) <span class="op">&gt;=</span> k <span class="op">+</span> <span class="dv">1</span>   <span class="co"># tile k is in group k+1</span></span></code></pre></div>
 </div>
 <p>At <code>k=0</code> with four stages and <code>wait_n=3</code>,
 changing only <code>wait_before_commit</code> changes the answer. The
@@ -397,15 +402,29 @@ and the producer have also arrived, the consumer can proceed.</p>
 <h3>3.1 What changes when a tile arrives?</h3>
 <p>With <code>init(1)</code>, the barrier starts with one thread arrival
 pending and no bytes outstanding.</p>
-<pre class="text"><code>                            thread arrivals due    bytes due    phase bit
-after init                           1                   0          0
-producer announces both tiles        0              16,384          0
-A arrives                            0               8,192          0
-B arrives                       0 -&gt; 1                   0          1</code></pre>
-<p>The 1 in the last line belongs to the next use of the buffer. Each
-round is a <strong>phase</strong>. As soon as both counts reach zero,
-the barrier resets for the next phase and flips the low bit of the phase
-number, called the <em>parity</em>.</p>
+<figure id="c08-barrier" class="visual">
+<img src="../figures/c08-barrier.png"
+alt="The producer has arrived and A has supplied 8 KiB. The remaining 8 KiB from B still holds phase zero open. Both counts must reach zero." />
+<figcaption aria-hidden="true">The producer has arrived and A has
+supplied 8 KiB. The remaining 8 KiB from B still holds phase zero open.
+Both counts must reach zero.</figcaption>
+</figure>
+<figure id="ch07-fig02">
+<img src="../web/color/ch07-fig02.svg" class="colorfig"
+alt="Figure 1. After arch.mbarrier_arrive_and_expect_tx registers one arrival and 16,384 B, TMA reports each delivery through complete_tx. The last delivery flips the phase bit to 1, resets pending to 1 and lets mbarrier_try_wait(bar, 0) succeed." />
+<figcaption aria-hidden="true"><strong>Figure 1.</strong> After
+<code>arch.mbarrier_arrive_and_expect_tx</code> registers one arrival
+and 16,384 B, TMA reports each delivery through
+<code>complete_tx</code>. The last delivery flips the phase bit to 1,
+resets <code>pending</code> to 1 and lets
+<code>mbarrier_try_wait(bar, 0)</code> succeed.</figcaption>
+</figure>
+<p>When
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>B</mi><annotation encoding="application/x-tex">B</annotation></semantics></math>
+arrives, the pending count returns to 1 for the next use of the buffer.
+Each round is a <strong>phase</strong>. As soon as both counts reach
+zero, the barrier resets for the next phase and flips the low bit of the
+phase number, called the <em>parity</em>.</p>
 <p>The <strong>expected arrival count</strong> gives the number of
 arrivals needed per phase, here the 1 passed to <code>init</code>. The
 <strong>pending arrival count</strong> tells us how many arrivals we
@@ -584,23 +603,6 @@ after the flip.</p>
 plain <code>arrive</code> would have left both counts at zero. The phase
 would have ended immediately, letting the consumer read an empty slot
 (Figure <a href="#ch07-fig02">1</a>).</p>
-<figure id="c08-barrier" class="visual">
-<img src="../figures/c08-barrier.png"
-alt="The producer has arrived and A has supplied 8 KiB. The remaining 8 KiB from B still holds phase zero open. Both counts must reach zero." />
-<figcaption aria-hidden="true">The producer has arrived and A has
-supplied 8 KiB. The remaining 8 KiB from B still holds phase zero open.
-Both counts must reach zero.</figcaption>
-</figure>
-<figure id="ch07-fig02">
-<img src="../web/color/ch07-fig02.svg" class="colorfig"
-alt="Figure 1. After arch.mbarrier_arrive_and_expect_tx registers one arrival and 16,384 B, TMA reports each delivery through complete_tx. The last delivery flips the phase bit to 1, resets pending to 1 and lets mbarrier_try_wait(bar, 0) succeed." />
-<figcaption aria-hidden="true"><strong>Figure 1.</strong> After
-<code>arch.mbarrier_arrive_and_expect_tx</code> registers one arrival
-and 16,384 B, TMA reports each delivery through
-<code>complete_tx</code>. The last delivery flips the phase bit to 1,
-resets <code>pending</code> to 1 and lets
-<code>mbarrier_try_wait(bar, 0)</code> succeed.</figcaption>
-</figure>
 <div id="ch07:p03" class="practice quickdrill">
 <div class="practice-title">
 <p><strong>Quick Drill 2 · ★★★</strong> Can getting the byte count wrong
@@ -738,16 +740,16 @@ just ended.</p>
 <div class="code-title">
 <p>Reference code (excerpt)</p>
 </div>
-<div class="sourceCode" id="cb254"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb254-1"><a href="#cb254-1" aria-hidden="true" tabindex="-1"></a><span class="kw">class</span> MBarrier:</span>
-<span id="cb254-2"><a href="#cb254-2" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> <span class="fu">__init__</span>(<span class="va">self</span>, count):</span>
-<span id="cb254-3"><a href="#cb254-3" aria-hidden="true" tabindex="-1"></a>        <span class="va">self</span>.expected <span class="op">=</span> <span class="va">self</span>.pending <span class="op">=</span> count<span class="op">;</span> <span class="va">self</span>.tx <span class="op">=</span> <span class="dv">0</span><span class="op">;</span> <span class="va">self</span>.phase <span class="op">=</span> <span class="dv">0</span></span>
-<span id="cb254-4"><a href="#cb254-4" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> _maybe_complete(<span class="va">self</span>):</span>
-<span id="cb254-5"><a href="#cb254-5" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> <span class="va">self</span>.pending <span class="op">==</span> <span class="dv">0</span> <span class="kw">and</span> <span class="va">self</span>.tx <span class="op">==</span> <span class="dv">0</span>:     <span class="co"># thread condition AND byte condition</span></span>
-<span id="cb254-6"><a href="#cb254-6" aria-hidden="true" tabindex="-1"></a>            <span class="va">self</span>.phase <span class="op">+=</span> <span class="dv">1</span><span class="op">;</span> <span class="va">self</span>.pending <span class="op">=</span> <span class="va">self</span>.expected   <span class="co"># automatic re-arm</span></span>
-<span id="cb254-7"><a href="#cb254-7" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> arrive_expect_tx(<span class="va">self</span>, n): <span class="va">self</span>.tx <span class="op">+=</span> n<span class="op">;</span> <span class="va">self</span>.pending <span class="op">-=</span> <span class="dv">1</span><span class="op">;</span> <span class="va">self</span>._maybe_complete()</span>
-<span id="cb254-8"><a href="#cb254-8" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> complete_tx(<span class="va">self</span>, n):      <span class="va">self</span>.tx <span class="op">-=</span> n<span class="op">;</span>  <span class="va">self</span>._maybe_complete()</span>
-<span id="cb254-9"><a href="#cb254-9" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> try_wait_parity(<span class="va">self</span>, p):  <span class="cf">return</span> (<span class="va">self</span>.phase <span class="op">&amp;</span> <span class="dv">1</span>) <span class="op">!=</span> p</span></code></pre></div>
+<div class="sourceCode" id="cb171"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb171-1"><a href="#cb171-1" aria-hidden="true" tabindex="-1"></a><span class="kw">class</span> MBarrier:</span>
+<span id="cb171-2"><a href="#cb171-2" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> <span class="fu">__init__</span>(<span class="va">self</span>, count):</span>
+<span id="cb171-3"><a href="#cb171-3" aria-hidden="true" tabindex="-1"></a>        <span class="va">self</span>.expected <span class="op">=</span> <span class="va">self</span>.pending <span class="op">=</span> count<span class="op">;</span> <span class="va">self</span>.tx <span class="op">=</span> <span class="dv">0</span><span class="op">;</span> <span class="va">self</span>.phase <span class="op">=</span> <span class="dv">0</span></span>
+<span id="cb171-4"><a href="#cb171-4" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> _maybe_complete(<span class="va">self</span>):</span>
+<span id="cb171-5"><a href="#cb171-5" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> <span class="va">self</span>.pending <span class="op">==</span> <span class="dv">0</span> <span class="kw">and</span> <span class="va">self</span>.tx <span class="op">==</span> <span class="dv">0</span>:     <span class="co"># thread condition AND byte condition</span></span>
+<span id="cb171-6"><a href="#cb171-6" aria-hidden="true" tabindex="-1"></a>            <span class="va">self</span>.phase <span class="op">+=</span> <span class="dv">1</span><span class="op">;</span> <span class="va">self</span>.pending <span class="op">=</span> <span class="va">self</span>.expected   <span class="co"># automatic re-arm</span></span>
+<span id="cb171-7"><a href="#cb171-7" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> arrive_expect_tx(<span class="va">self</span>, n): <span class="va">self</span>.tx <span class="op">+=</span> n<span class="op">;</span> <span class="va">self</span>.pending <span class="op">-=</span> <span class="dv">1</span><span class="op">;</span> <span class="va">self</span>._maybe_complete()</span>
+<span id="cb171-8"><a href="#cb171-8" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> complete_tx(<span class="va">self</span>, n):      <span class="va">self</span>.tx <span class="op">-=</span> n<span class="op">;</span>  <span class="va">self</span>._maybe_complete()</span>
+<span id="cb171-9"><a href="#cb171-9" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> try_wait_parity(<span class="va">self</span>, p):  <span class="cf">return</span> (<span class="va">self</span>.phase <span class="op">&amp;</span> <span class="dv">1</span>) <span class="op">!=</span> p</span></code></pre></div>
 </div>
 <p>On a fresh <code>MBarrier(1)</code>,
 <code>arrive_expect_tx(4096)</code> followed by two calls to
@@ -877,26 +879,26 @@ the transfer between registering its bytes and waiting for them.</p>
 <p>labs/ch07_tma_pipeline_cute_b300.py · CuTe Python mbarrier, remote
 arrive &amp; proxy fences (+ PTX lowering)</p>
 </div>
-<div class="sourceCode" id="cb255"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb255-1"><a href="#cb255-1" aria-hidden="true" tabindex="-1"></a><span class="co"># 1. Initialize barrier and publish across generic -&gt; async/cluster proxies</span></span>
-<span id="cb255-2"><a href="#cb255-2" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb255-3"><a href="#cb255-3" aria-hidden="true" tabindex="-1"></a>    arch.mbarrier_init(bar_ptr, arrive_count)                 <span class="co"># PTX: mbarrier.init.shared::cta.b64 [bar], count;</span></span>
-<span id="cb255-4"><a href="#cb255-4" aria-hidden="true" tabindex="-1"></a>    arch.mbarrier_init_fence()                                <span class="co"># PTX: fence.mbarrier_init.release.cluster;</span></span>
-<span id="cb255-5"><a href="#cb255-5" aria-hidden="true" tabindex="-1"></a>arch.sync_threads()                                           <span class="co"># PTX: bar.sync 0; (use cluster_arrive/wait in clusters)</span></span>
-<span id="cb255-6"><a href="#cb255-6" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb255-7"><a href="#cb255-7" aria-hidden="true" tabindex="-1"></a><span class="co"># 2. Elected producer lane registers 1 arrival + transaction_bytes in one atomic step</span></span>
-<span id="cb255-8"><a href="#cb255-8" aria-hidden="true" tabindex="-1"></a><span class="cf">with</span> arch.elect_one():                                        <span class="co"># PTX: elect.sync _|P0, 0xffffffff;</span></span>
-<span id="cb255-9"><a href="#cb255-9" aria-hidden="true" tabindex="-1"></a>    arch.mbarrier_arrive_and_expect_tx(bar_ptr, tx_bytes)     <span class="co"># PTX: mbarrier.arrive.expect_tx.shared::cta.b64 _, [bar], tx;</span></span>
-<span id="cb255-10"><a href="#cb255-10" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb255-11"><a href="#cb255-11" aria-hidden="true" tabindex="-1"></a><span class="co"># 3. Wait until phase with parity &#39;phase&#39; completes (.acquire visibility on TMA bytes)</span></span>
-<span id="cb255-12"><a href="#cb255-12" aria-hidden="true" tabindex="-1"></a>arch.mbarrier_wait(bar_ptr, phase)                            <span class="co"># PTX: mbarrier.try_wait.parity.shared::cta.b64 P1, [bar], phase, 0x989680;</span></span>
-<span id="cb255-13"><a href="#cb255-13" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb255-14"><a href="#cb255-14" aria-hidden="true" tabindex="-1"></a><span class="co"># 4. Remote arrive on peer CTA&#39;s mbarrier inside a cluster ([04b_cluster_remote_arrive] on B300)</span></span>
-<span id="cb255-15"><a href="#cb255-15" aria-hidden="true" tabindex="-1"></a>arch.mbarrier_arrive(bar_ptr, peer_cta_rank_in_cluster<span class="op">=</span>peer)  <span class="co"># PTX: mapa.shared::cluster.u32 r, bar, peer; mbarrier.arrive.shared::cluster.b64 _, [r];</span></span>
-<span id="cb255-16"><a href="#cb255-16" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb255-17"><a href="#cb255-17" aria-hidden="true" tabindex="-1"></a><span class="co"># 5. Epilogue generic SMEM write -&gt; TMA S2G store (CopyBulkTensorTileS2GOp)</span></span>
-<span id="cb255-18"><a href="#cb255-18" aria-hidden="true" tabindex="-1"></a>arch.fence_proxy(<span class="st">&quot;async.shared&quot;</span>, space<span class="op">=</span><span class="st">&quot;cta&quot;</span>)                 <span class="co"># PTX: fence.proxy.async.shared::cta;</span></span>
-<span id="cb255-19"><a href="#cb255-19" aria-hidden="true" tabindex="-1"></a>arch.sync_threads()                                           <span class="co"># all threads finish SMEM writes before elected thread issues TMA store</span></span></code></pre></div>
+<div class="sourceCode" id="cb172"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb172-1"><a href="#cb172-1" aria-hidden="true" tabindex="-1"></a><span class="co"># 1. Initialize barrier and publish across generic -&gt; async/cluster proxies</span></span>
+<span id="cb172-2"><a href="#cb172-2" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb172-3"><a href="#cb172-3" aria-hidden="true" tabindex="-1"></a>    arch.mbarrier_init(bar_ptr, arrive_count)                 <span class="co"># PTX: mbarrier.init.shared::cta.b64 [bar], count;</span></span>
+<span id="cb172-4"><a href="#cb172-4" aria-hidden="true" tabindex="-1"></a>    arch.mbarrier_init_fence()                                <span class="co"># PTX: fence.mbarrier_init.release.cluster;</span></span>
+<span id="cb172-5"><a href="#cb172-5" aria-hidden="true" tabindex="-1"></a>arch.sync_threads()                                           <span class="co"># PTX: bar.sync 0; (use cluster_arrive/wait in clusters)</span></span>
+<span id="cb172-6"><a href="#cb172-6" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb172-7"><a href="#cb172-7" aria-hidden="true" tabindex="-1"></a><span class="co"># 2. Elected producer lane registers 1 arrival + transaction_bytes in one atomic step</span></span>
+<span id="cb172-8"><a href="#cb172-8" aria-hidden="true" tabindex="-1"></a><span class="cf">with</span> arch.elect_one():                                        <span class="co"># PTX: elect.sync _|P0, 0xffffffff;</span></span>
+<span id="cb172-9"><a href="#cb172-9" aria-hidden="true" tabindex="-1"></a>    arch.mbarrier_arrive_and_expect_tx(bar_ptr, tx_bytes)     <span class="co"># PTX: mbarrier.arrive.expect_tx.shared::cta.b64 _, [bar], tx;</span></span>
+<span id="cb172-10"><a href="#cb172-10" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb172-11"><a href="#cb172-11" aria-hidden="true" tabindex="-1"></a><span class="co"># 3. Wait until phase with parity &#39;phase&#39; completes (.acquire visibility on TMA bytes)</span></span>
+<span id="cb172-12"><a href="#cb172-12" aria-hidden="true" tabindex="-1"></a>arch.mbarrier_wait(bar_ptr, phase)                            <span class="co"># PTX: mbarrier.try_wait.parity.shared::cta.b64 P1, [bar], phase, 0x989680;</span></span>
+<span id="cb172-13"><a href="#cb172-13" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb172-14"><a href="#cb172-14" aria-hidden="true" tabindex="-1"></a><span class="co"># 4. Remote arrive on peer CTA&#39;s mbarrier inside a cluster ([04b_cluster_remote_arrive] on B300)</span></span>
+<span id="cb172-15"><a href="#cb172-15" aria-hidden="true" tabindex="-1"></a>arch.mbarrier_arrive(bar_ptr, peer_cta_rank_in_cluster<span class="op">=</span>peer)  <span class="co"># PTX: mapa.shared::cluster.u32 r, bar, peer; mbarrier.arrive.shared::cluster.b64 _, [r];</span></span>
+<span id="cb172-16"><a href="#cb172-16" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb172-17"><a href="#cb172-17" aria-hidden="true" tabindex="-1"></a><span class="co"># 5. Epilogue generic SMEM write -&gt; TMA S2G store (CopyBulkTensorTileS2GOp)</span></span>
+<span id="cb172-18"><a href="#cb172-18" aria-hidden="true" tabindex="-1"></a>arch.fence_proxy(<span class="st">&quot;async.shared&quot;</span>, space<span class="op">=</span><span class="st">&quot;cta&quot;</span>)                 <span class="co"># PTX: fence.proxy.async.shared::cta;</span></span>
+<span id="cb172-19"><a href="#cb172-19" aria-hidden="true" tabindex="-1"></a>arch.sync_threads()                                           <span class="co"># all threads finish SMEM writes before elected thread issues TMA store</span></span></code></pre></div>
 </div>
 <p>In snippet 2, <code>arch.elect_one()</code> selects a lane
 <strong>per participating warp</strong>. Four participating warps
@@ -953,11 +955,39 @@ including the padding positions.</figcaption>
 <p><strong>Axis order.</strong> The fastest axis comes first in the
 tensor map. The lab tensor and a larger packed tensor have the following
 fields.</p>
-<pre class="text"><code>                              lab                     larger example
-shape (batch, M, K)           (8, 256, 256)           (8, 4096, 4096)
-globalDim (K, M, batch)      [256, 256, 8]           [4096, 4096, 8]
-globalStrides (bytes)        [512, 131072]           [8192, 33554432]
-boxDim                       [64, 128, 1]            [64, 128, 1]</code></pre>
+<div class="tablewrap">
+<table>
+<thead>
+<tr>
+<th style="text-align: left;"><strong>Field</strong></th>
+<th style="text-align: left;"><strong>Lab</strong></th>
+<th style="text-align: left;"><strong>Larger example</strong></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">Shape (batch, M, K)</td>
+<td style="text-align: left;"><code>(8, 256, 256)</code></td>
+<td style="text-align: left;"><code>(8, 4096, 4096)</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>globalDim</code> (K, M, batch)</td>
+<td style="text-align: left;"><code>[256, 256, 8]</code></td>
+<td style="text-align: left;"><code>[4096, 4096, 8]</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>globalStrides</code> (bytes)</td>
+<td style="text-align: left;"><code>[512, 131072]</code></td>
+<td style="text-align: left;"><code>[8192, 33554432]</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>boxDim</code></td>
+<td style="text-align: left;"><code>[64, 128, 1]</code></td>
+<td style="text-align: left;"><code>[64, 128, 1]</code></td>
+</tr>
+</tbody>
+</table>
+</div>
 <p>Only two strides appear because TMA infers the spacing of consecutive
 BF16 values from the element size. CuTe’s tiler
 <code>(1, 128, 64)</code> puts the batch axis first and the driver puts
@@ -1132,24 +1162,24 @@ padded case and 4,100 to the actual map.</p>
 <div class="code-title">
 <p>Reference code (excerpt)</p>
 </div>
-<div class="sourceCode" id="cb257"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb257-1"><a href="#cb257-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> tensor_map_strides(dims_inner_first, elem_bytes):</span>
-<span id="cb257-2"><a href="#cb257-2" aria-hidden="true" tabindex="-1"></a>    out, acc <span class="op">=</span> [], dims_inner_first[<span class="dv">0</span>] <span class="op">*</span> elem_bytes</span>
-<span id="cb257-3"><a href="#cb257-3" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> d <span class="kw">in</span> dims_inner_first[<span class="dv">1</span>:]:</span>
-<span id="cb257-4"><a href="#cb257-4" aria-hidden="true" tabindex="-1"></a>        out.append(acc)            <span class="co"># stride of dimension i = product of the inner sizes x element bytes</span></span>
-<span id="cb257-5"><a href="#cb257-5" aria-hidden="true" tabindex="-1"></a>        acc <span class="op">*=</span> d</span>
-<span id="cb257-6"><a href="#cb257-6" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> out</span>
-<span id="cb257-7"><a href="#cb257-7" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb257-8"><a href="#cb257-8" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> tensor_map_violations(dims_inner_first, elem_bytes, box, swizzle_bytes<span class="op">=</span><span class="dv">128</span>):</span>
-<span id="cb257-9"><a href="#cb257-9" aria-hidden="true" tabindex="-1"></a>    v <span class="op">=</span> []</span>
-<span id="cb257-10"><a href="#cb257-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> i, s <span class="kw">in</span> <span class="bu">enumerate</span>(tensor_map_strides(dims_inner_first, elem_bytes), start<span class="op">=</span><span class="dv">1</span>):</span>
-<span id="cb257-11"><a href="#cb257-11" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> s <span class="op">%</span> <span class="dv">16</span>: v.append(<span class="ss">f&quot;globalStrides[</span><span class="sc">{</span>i<span class="op">-</span><span class="dv">1</span><span class="sc">}</span><span class="ss">]=</span><span class="sc">{</span>s<span class="sc">}</span><span class="ss"> is not a multiple of 16&quot;</span>)</span>
-<span id="cb257-12"><a href="#cb257-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> i, b <span class="kw">in</span> <span class="bu">enumerate</span>(box):</span>
-<span id="cb257-13"><a href="#cb257-13" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> b <span class="op">&lt;</span> <span class="dv">1</span> <span class="kw">or</span> b <span class="op">&gt;</span> <span class="dv">256</span>: v.append(<span class="ss">f&quot;boxDim[</span><span class="sc">{</span>i<span class="sc">}</span><span class="ss">]=</span><span class="sc">{</span>b<span class="sc">}</span><span class="ss"> must be in 1..256&quot;</span>)</span>
-<span id="cb257-14"><a href="#cb257-14" aria-hidden="true" tabindex="-1"></a>    inner <span class="op">=</span> box[<span class="dv">0</span>] <span class="op">*</span> elem_bytes</span>
-<span id="cb257-15"><a href="#cb257-15" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> inner <span class="op">%</span> <span class="dv">16</span>: v.append(<span class="ss">f&quot;boxDim[0]*elem=</span><span class="sc">{</span>inner<span class="sc">}</span><span class="ss"> is not a multiple of 16&quot;</span>)</span>
-<span id="cb257-16"><a href="#cb257-16" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> swizzle_bytes <span class="kw">and</span> inner <span class="op">&gt;</span> swizzle_bytes: v.append(<span class="ss">f&quot;inner box </span><span class="sc">{</span>inner<span class="sc">}</span><span class="ss"> B exceeds swizzle span </span><span class="sc">{</span>swizzle_bytes<span class="sc">}</span><span class="ss"> B&quot;</span>)</span>
-<span id="cb257-17"><a href="#cb257-17" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> v</span></code></pre></div>
+<div class="sourceCode" id="cb173"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb173-1"><a href="#cb173-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> tensor_map_strides(dims_inner_first, elem_bytes):</span>
+<span id="cb173-2"><a href="#cb173-2" aria-hidden="true" tabindex="-1"></a>    out, acc <span class="op">=</span> [], dims_inner_first[<span class="dv">0</span>] <span class="op">*</span> elem_bytes</span>
+<span id="cb173-3"><a href="#cb173-3" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> d <span class="kw">in</span> dims_inner_first[<span class="dv">1</span>:]:</span>
+<span id="cb173-4"><a href="#cb173-4" aria-hidden="true" tabindex="-1"></a>        out.append(acc)            <span class="co"># stride of dimension i = product of the inner sizes x element bytes</span></span>
+<span id="cb173-5"><a href="#cb173-5" aria-hidden="true" tabindex="-1"></a>        acc <span class="op">*=</span> d</span>
+<span id="cb173-6"><a href="#cb173-6" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> out</span>
+<span id="cb173-7"><a href="#cb173-7" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb173-8"><a href="#cb173-8" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> tensor_map_violations(dims_inner_first, elem_bytes, box, swizzle_bytes<span class="op">=</span><span class="dv">128</span>):</span>
+<span id="cb173-9"><a href="#cb173-9" aria-hidden="true" tabindex="-1"></a>    v <span class="op">=</span> []</span>
+<span id="cb173-10"><a href="#cb173-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> i, s <span class="kw">in</span> <span class="bu">enumerate</span>(tensor_map_strides(dims_inner_first, elem_bytes), start<span class="op">=</span><span class="dv">1</span>):</span>
+<span id="cb173-11"><a href="#cb173-11" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> s <span class="op">%</span> <span class="dv">16</span>: v.append(<span class="ss">f&quot;globalStrides[</span><span class="sc">{</span>i<span class="op">-</span><span class="dv">1</span><span class="sc">}</span><span class="ss">]=</span><span class="sc">{</span>s<span class="sc">}</span><span class="ss"> is not a multiple of 16&quot;</span>)</span>
+<span id="cb173-12"><a href="#cb173-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> i, b <span class="kw">in</span> <span class="bu">enumerate</span>(box):</span>
+<span id="cb173-13"><a href="#cb173-13" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> b <span class="op">&lt;</span> <span class="dv">1</span> <span class="kw">or</span> b <span class="op">&gt;</span> <span class="dv">256</span>: v.append(<span class="ss">f&quot;boxDim[</span><span class="sc">{</span>i<span class="sc">}</span><span class="ss">]=</span><span class="sc">{</span>b<span class="sc">}</span><span class="ss"> must be in 1..256&quot;</span>)</span>
+<span id="cb173-14"><a href="#cb173-14" aria-hidden="true" tabindex="-1"></a>    inner <span class="op">=</span> box[<span class="dv">0</span>] <span class="op">*</span> elem_bytes</span>
+<span id="cb173-15"><a href="#cb173-15" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> inner <span class="op">%</span> <span class="dv">16</span>: v.append(<span class="ss">f&quot;boxDim[0]*elem=</span><span class="sc">{</span>inner<span class="sc">}</span><span class="ss"> is not a multiple of 16&quot;</span>)</span>
+<span id="cb173-16"><a href="#cb173-16" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> swizzle_bytes <span class="kw">and</span> inner <span class="op">&gt;</span> swizzle_bytes: v.append(<span class="ss">f&quot;inner box </span><span class="sc">{</span>inner<span class="sc">}</span><span class="ss"> B exceeds swizzle span </span><span class="sc">{</span>swizzle_bytes<span class="sc">}</span><span class="ss"> B&quot;</span>)</span>
+<span id="cb173-17"><a href="#cb173-17" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> v</span></code></pre></div>
 </div>
 <p>The call
 <code>tensor_map_violations([4100, 4096, 8], 2, [64, 128, 1])</code>
@@ -1164,9 +1194,13 @@ to row. The stride along K is implicit.</p>
 <code>(3, 1, 2)</code> selects batch 3, row tile 1 and column tile 2.
 The input coordinates for <code>gOut[1, 2]</code> come from the box
 origin and the local offset.</p>
-<pre class="text"><code>tile coordinate               (3,   1,   2)
-multiply by (1, 128, 64)      (3, 128, 128)   first element
-add local row 1, column 2     (3, 129, 130)   value we want</code></pre>
+<figure id="c08-box-cell" class="visual">
+<img src="../figures/c08-box-cell.png"
+alt="Box (3, 1, 2) starts at (3, 128, 128). Moving one row down and two columns right picks input (3, 129, 130), which lands at offset 66 in the plain shared layout." />
+<figcaption aria-hidden="true">Box (3, 1, 2) starts at (3, 128, 128).
+Moving one row down and two columns right picks input (3, 129, 130),
+which lands at offset 66 in the plain shared layout.</figcaption>
+</figure>
 <p>The expression <code>tAgA[(None, (b_idx, m_idx, k_idx))]</code> takes
 the <strong>tile</strong> coordinate <code>(3, 1, 2)</code>. CuTe’s
 tiled view already accounts for the box dimensions. Passing
@@ -1187,48 +1221,48 @@ elects its own lane internally. The generated PTX uses
 <p>labs/ch07_tma_pipeline_cute_b300.py · TMA 3D box load +
 PipelineTmaAsync · CuTe Python (4.9.0) · ran on B300 (sm_103a)</p>
 </div>
-<div class="sourceCode" id="cb259"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb259-1"><a href="#cb259-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb259-2"><a href="#cb259-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> load_one_box_3d(tma_atom: cute.CopyAtom, tma_gmem: cute.Tensor, gOut: cute.Tensor,</span>
-<span id="cb259-3"><a href="#cb259-3" aria-hidden="true" tabindex="-1"></a>                    m_idx: cutlass.Int32, k_idx: cutlass.Int32, b_idx: cutlass.Int32):</span>
-<span id="cb259-4"><a href="#cb259-4" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> arch.thread_idx()</span>
-<span id="cb259-5"><a href="#cb259-5" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cmem.SmemAllocator()</span>
-<span id="cb259-6"><a href="#cb259-6" aria-hidden="true" tabindex="-1"></a>    <span class="co"># 1-stage SMEM box: (1, 128, 64, 1) -&gt; 16,384 B, 1024 B aligned for 128B swizzle</span></span>
-<span id="cb259-7"><a href="#cb259-7" aria-hidden="true" tabindex="-1"></a>    sTile <span class="op">=</span> smem.allocate_tensor(</span>
-<span id="cb259-8"><a href="#cb259-8" aria-hidden="true" tabindex="-1"></a>        cutlass.BFloat16,</span>
-<span id="cb259-9"><a href="#cb259-9" aria-hidden="true" tabindex="-1"></a>        cute.make_layout((<span class="dv">1</span>, <span class="dv">128</span>, <span class="dv">64</span>, <span class="dv">1</span>), stride<span class="op">=</span>(<span class="dv">128</span> <span class="op">*</span> <span class="dv">64</span>, <span class="dv">64</span>, <span class="dv">1</span>, <span class="dv">128</span> <span class="op">*</span> <span class="dv">64</span>)), <span class="dv">1024</span>,</span>
-<span id="cb259-10"><a href="#cb259-10" aria-hidden="true" tabindex="-1"></a>    )</span>
-<span id="cb259-11"><a href="#cb259-11" aria-hidden="true" tabindex="-1"></a>    tma_pipe <span class="op">=</span> pipeline.PipelineTmaAsync.create(</span>
-<span id="cb259-12"><a href="#cb259-12" aria-hidden="true" tabindex="-1"></a>        num_stages<span class="op">=</span><span class="dv">1</span>,</span>
-<span id="cb259-13"><a href="#cb259-13" aria-hidden="true" tabindex="-1"></a>        producer_group<span class="op">=</span>pipeline.CooperativeGroup(pipeline.Agent.Thread),</span>
-<span id="cb259-14"><a href="#cb259-14" aria-hidden="true" tabindex="-1"></a>        consumer_group<span class="op">=</span>pipeline.CooperativeGroup(pipeline.Agent.Thread, <span class="dv">4</span>),  <span class="co"># 4 warps (1 signaling lane/warp)</span></span>
-<span id="cb259-15"><a href="#cb259-15" aria-hidden="true" tabindex="-1"></a>        tx_count<span class="op">=</span><span class="dv">128</span> <span class="op">*</span> <span class="dv">64</span> <span class="op">*</span> <span class="dv">2</span>,                                               <span class="co"># 16,384 B</span></span>
-<span id="cb259-16"><a href="#cb259-16" aria-hidden="true" tabindex="-1"></a>    )</span>
-<span id="cb259-17"><a href="#cb259-17" aria-hidden="true" tabindex="-1"></a>    prod_state <span class="op">=</span> pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, <span class="dv">1</span>)</span>
-<span id="cb259-18"><a href="#cb259-18" aria-hidden="true" tabindex="-1"></a>    cons_state <span class="op">=</span> pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, <span class="dv">1</span>)</span>
-<span id="cb259-19"><a href="#cb259-19" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb259-20"><a href="#cb259-20" aria-hidden="true" tabindex="-1"></a>    g_tiled <span class="op">=</span> cute.zipped_divide(tma_gmem, (<span class="dv">1</span>, <span class="dv">128</span>, <span class="dv">64</span>))</span>
-<span id="cb259-21"><a href="#cb259-21" aria-hidden="true" tabindex="-1"></a>    tAsA, tAgA <span class="op">=</span> cpasync.tma_partition(                   <span class="co"># returns (smem_view, gmem_view)</span></span>
-<span id="cb259-22"><a href="#cb259-22" aria-hidden="true" tabindex="-1"></a>        tma_atom, <span class="dv">0</span>, cute.make_layout(<span class="dv">1</span>), cute.group_modes(sTile, <span class="dv">0</span>, <span class="dv">3</span>), g_tiled,</span>
-<span id="cb259-23"><a href="#cb259-23" aria-hidden="true" tabindex="-1"></a>    )</span>
-<span id="cb259-24"><a href="#cb259-24" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> arch.warp_idx() <span class="op">==</span> <span class="dv">0</span>:                              <span class="co"># producer warp: elect.sync selects 1 lane internally</span></span>
-<span id="cb259-25"><a href="#cb259-25" aria-hidden="true" tabindex="-1"></a>        tma_pipe.producer_acquire(prod_state)             <span class="co"># empty[0].wait(1); full[0].arrive_and_expect_tx(16384)</span></span>
-<span id="cb259-26"><a href="#cb259-26" aria-hidden="true" tabindex="-1"></a>        cute.copy(tma_atom, tAgA[(<span class="va">None</span>, (b_idx, m_idx, k_idx))], tAsA[(<span class="va">None</span>, <span class="dv">0</span>)],</span>
-<span id="cb259-27"><a href="#cb259-27" aria-hidden="true" tabindex="-1"></a>                  tma_bar_ptr<span class="op">=</span>tma_pipe.producer_get_barrier(prod_state))</span>
-<span id="cb259-28"><a href="#cb259-28" aria-hidden="true" tabindex="-1"></a>    tma_pipe.consumer_wait(cons_state)                    <span class="co"># try_wait.parity 0 -&gt; all 16,384 B visible (.acquire)</span></span>
-<span id="cb259-29"><a href="#cb259-29" aria-hidden="true" tabindex="-1"></a>    c <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>)</span>
-<span id="cb259-30"><a href="#cb259-30" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> c <span class="op">&lt;</span> <span class="dv">64</span>:</span>
-<span id="cb259-31"><a href="#cb259-31" aria-hidden="true" tabindex="-1"></a>        gOut[(tidx, c)] <span class="op">=</span> sTile[(<span class="dv">0</span>, tidx, c, <span class="dv">0</span>)]</span>
-<span id="cb259-32"><a href="#cb259-32" aria-hidden="true" tabindex="-1"></a>        c <span class="op">=</span> c <span class="op">+</span> <span class="dv">1</span></span>
-<span id="cb259-33"><a href="#cb259-33" aria-hidden="true" tabindex="-1"></a>    tma_pipe.consumer_release(cons_state)</span>
-<span id="cb259-34"><a href="#cb259-34" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb259-35"><a href="#cb259-35" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
-<span id="cb259-36"><a href="#cb259-36" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> launch_3d(mIn: cute.Tensor, mOut: cute.Tensor, m_idx: cutlass.Int32, k_idx: cutlass.Int32, b_idx: cutlass.Int32):</span>
-<span id="cb259-37"><a href="#cb259-37" aria-hidden="true" tabindex="-1"></a>    smem_box <span class="op">=</span> cute.make_layout((<span class="dv">1</span>, <span class="dv">128</span>, <span class="dv">64</span>), stride<span class="op">=</span>(<span class="dv">128</span> <span class="op">*</span> <span class="dv">64</span>, <span class="dv">64</span>, <span class="dv">1</span>))</span>
-<span id="cb259-38"><a href="#cb259-38" aria-hidden="true" tabindex="-1"></a>    tma_atom, tma_tensor <span class="op">=</span> cpasync.make_tiled_tma_atom(</span>
-<span id="cb259-39"><a href="#cb259-39" aria-hidden="true" tabindex="-1"></a>        cpasync.CopyBulkTensorTileG2SOp(), mIn, smem_box, (<span class="dv">1</span>, <span class="dv">128</span>, <span class="dv">64</span>)</span>
-<span id="cb259-40"><a href="#cb259-40" aria-hidden="true" tabindex="-1"></a>    )</span>
-<span id="cb259-41"><a href="#cb259-41" aria-hidden="true" tabindex="-1"></a>    load_one_box_3d(tma_atom, tma_tensor, mOut, m_idx, k_idx, b_idx).launch(grid<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">1</span>, <span class="dv">1</span>), block<span class="op">=</span>(<span class="dv">128</span>, <span class="dv">1</span>, <span class="dv">1</span>))</span></code></pre></div>
+<div class="sourceCode" id="cb174"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb174-1"><a href="#cb174-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb174-2"><a href="#cb174-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> load_one_box_3d(tma_atom: cute.CopyAtom, tma_gmem: cute.Tensor, gOut: cute.Tensor,</span>
+<span id="cb174-3"><a href="#cb174-3" aria-hidden="true" tabindex="-1"></a>                    m_idx: cutlass.Int32, k_idx: cutlass.Int32, b_idx: cutlass.Int32):</span>
+<span id="cb174-4"><a href="#cb174-4" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> arch.thread_idx()</span>
+<span id="cb174-5"><a href="#cb174-5" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cmem.SmemAllocator()</span>
+<span id="cb174-6"><a href="#cb174-6" aria-hidden="true" tabindex="-1"></a>    <span class="co"># 1-stage SMEM box: (1, 128, 64, 1) -&gt; 16,384 B, 1024 B aligned for 128B swizzle</span></span>
+<span id="cb174-7"><a href="#cb174-7" aria-hidden="true" tabindex="-1"></a>    sTile <span class="op">=</span> smem.allocate_tensor(</span>
+<span id="cb174-8"><a href="#cb174-8" aria-hidden="true" tabindex="-1"></a>        cutlass.BFloat16,</span>
+<span id="cb174-9"><a href="#cb174-9" aria-hidden="true" tabindex="-1"></a>        cute.make_layout((<span class="dv">1</span>, <span class="dv">128</span>, <span class="dv">64</span>, <span class="dv">1</span>), stride<span class="op">=</span>(<span class="dv">128</span> <span class="op">*</span> <span class="dv">64</span>, <span class="dv">64</span>, <span class="dv">1</span>, <span class="dv">128</span> <span class="op">*</span> <span class="dv">64</span>)), <span class="dv">1024</span>,</span>
+<span id="cb174-10"><a href="#cb174-10" aria-hidden="true" tabindex="-1"></a>    )</span>
+<span id="cb174-11"><a href="#cb174-11" aria-hidden="true" tabindex="-1"></a>    tma_pipe <span class="op">=</span> pipeline.PipelineTmaAsync.create(</span>
+<span id="cb174-12"><a href="#cb174-12" aria-hidden="true" tabindex="-1"></a>        num_stages<span class="op">=</span><span class="dv">1</span>,</span>
+<span id="cb174-13"><a href="#cb174-13" aria-hidden="true" tabindex="-1"></a>        producer_group<span class="op">=</span>pipeline.CooperativeGroup(pipeline.Agent.Thread),</span>
+<span id="cb174-14"><a href="#cb174-14" aria-hidden="true" tabindex="-1"></a>        consumer_group<span class="op">=</span>pipeline.CooperativeGroup(pipeline.Agent.Thread, <span class="dv">4</span>),  <span class="co"># 4 warps (1 signaling lane/warp)</span></span>
+<span id="cb174-15"><a href="#cb174-15" aria-hidden="true" tabindex="-1"></a>        tx_count<span class="op">=</span><span class="dv">128</span> <span class="op">*</span> <span class="dv">64</span> <span class="op">*</span> <span class="dv">2</span>,                                               <span class="co"># 16,384 B</span></span>
+<span id="cb174-16"><a href="#cb174-16" aria-hidden="true" tabindex="-1"></a>    )</span>
+<span id="cb174-17"><a href="#cb174-17" aria-hidden="true" tabindex="-1"></a>    prod_state <span class="op">=</span> pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, <span class="dv">1</span>)</span>
+<span id="cb174-18"><a href="#cb174-18" aria-hidden="true" tabindex="-1"></a>    cons_state <span class="op">=</span> pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, <span class="dv">1</span>)</span>
+<span id="cb174-19"><a href="#cb174-19" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb174-20"><a href="#cb174-20" aria-hidden="true" tabindex="-1"></a>    g_tiled <span class="op">=</span> cute.zipped_divide(tma_gmem, (<span class="dv">1</span>, <span class="dv">128</span>, <span class="dv">64</span>))</span>
+<span id="cb174-21"><a href="#cb174-21" aria-hidden="true" tabindex="-1"></a>    tAsA, tAgA <span class="op">=</span> cpasync.tma_partition(                   <span class="co"># returns (smem_view, gmem_view)</span></span>
+<span id="cb174-22"><a href="#cb174-22" aria-hidden="true" tabindex="-1"></a>        tma_atom, <span class="dv">0</span>, cute.make_layout(<span class="dv">1</span>), cute.group_modes(sTile, <span class="dv">0</span>, <span class="dv">3</span>), g_tiled,</span>
+<span id="cb174-23"><a href="#cb174-23" aria-hidden="true" tabindex="-1"></a>    )</span>
+<span id="cb174-24"><a href="#cb174-24" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> arch.warp_idx() <span class="op">==</span> <span class="dv">0</span>:                              <span class="co"># producer warp: elect.sync selects 1 lane internally</span></span>
+<span id="cb174-25"><a href="#cb174-25" aria-hidden="true" tabindex="-1"></a>        tma_pipe.producer_acquire(prod_state)             <span class="co"># empty[0].wait(1); full[0].arrive_and_expect_tx(16384)</span></span>
+<span id="cb174-26"><a href="#cb174-26" aria-hidden="true" tabindex="-1"></a>        cute.copy(tma_atom, tAgA[(<span class="va">None</span>, (b_idx, m_idx, k_idx))], tAsA[(<span class="va">None</span>, <span class="dv">0</span>)],</span>
+<span id="cb174-27"><a href="#cb174-27" aria-hidden="true" tabindex="-1"></a>                  tma_bar_ptr<span class="op">=</span>tma_pipe.producer_get_barrier(prod_state))</span>
+<span id="cb174-28"><a href="#cb174-28" aria-hidden="true" tabindex="-1"></a>    tma_pipe.consumer_wait(cons_state)                    <span class="co"># try_wait.parity 0 -&gt; all 16,384 B visible (.acquire)</span></span>
+<span id="cb174-29"><a href="#cb174-29" aria-hidden="true" tabindex="-1"></a>    c <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>)</span>
+<span id="cb174-30"><a href="#cb174-30" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> c <span class="op">&lt;</span> <span class="dv">64</span>:</span>
+<span id="cb174-31"><a href="#cb174-31" aria-hidden="true" tabindex="-1"></a>        gOut[(tidx, c)] <span class="op">=</span> sTile[(<span class="dv">0</span>, tidx, c, <span class="dv">0</span>)]</span>
+<span id="cb174-32"><a href="#cb174-32" aria-hidden="true" tabindex="-1"></a>        c <span class="op">=</span> c <span class="op">+</span> <span class="dv">1</span></span>
+<span id="cb174-33"><a href="#cb174-33" aria-hidden="true" tabindex="-1"></a>    tma_pipe.consumer_release(cons_state)</span>
+<span id="cb174-34"><a href="#cb174-34" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb174-35"><a href="#cb174-35" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
+<span id="cb174-36"><a href="#cb174-36" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> launch_3d(mIn: cute.Tensor, mOut: cute.Tensor, m_idx: cutlass.Int32, k_idx: cutlass.Int32, b_idx: cutlass.Int32):</span>
+<span id="cb174-37"><a href="#cb174-37" aria-hidden="true" tabindex="-1"></a>    smem_box <span class="op">=</span> cute.make_layout((<span class="dv">1</span>, <span class="dv">128</span>, <span class="dv">64</span>), stride<span class="op">=</span>(<span class="dv">128</span> <span class="op">*</span> <span class="dv">64</span>, <span class="dv">64</span>, <span class="dv">1</span>))</span>
+<span id="cb174-38"><a href="#cb174-38" aria-hidden="true" tabindex="-1"></a>    tma_atom, tma_tensor <span class="op">=</span> cpasync.make_tiled_tma_atom(</span>
+<span id="cb174-39"><a href="#cb174-39" aria-hidden="true" tabindex="-1"></a>        cpasync.CopyBulkTensorTileG2SOp(), mIn, smem_box, (<span class="dv">1</span>, <span class="dv">128</span>, <span class="dv">64</span>)</span>
+<span id="cb174-40"><a href="#cb174-40" aria-hidden="true" tabindex="-1"></a>    )</span>
+<span id="cb174-41"><a href="#cb174-41" aria-hidden="true" tabindex="-1"></a>    load_one_box_3d(tma_atom, tma_tensor, mOut, m_idx, k_idx, b_idx).launch(grid<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">1</span>, <span class="dv">1</span>), block<span class="op">=</span>(<span class="dv">128</span>, <span class="dv">1</span>, <span class="dv">1</span>))</span></code></pre></div>
 </div>
 <div class="code-block">
 <div class="code-title">
@@ -1252,21 +1286,21 @@ use the same single-stage pipeline.</p>
 <p>labs/ch07_tma_pipeline_cute_b300.py · 2D single-stage TMA · CuTe
 Python (4.9.0) · ran on B300 (sm_103a)</p>
 </div>
-<div class="sourceCode" id="cb261"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb261-1"><a href="#cb261-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
-<span id="cb261-2"><a href="#cb261-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> launch_2d(mA: cute.Tensor, mOut: cute.Tensor):</span>
-<span id="cb261-3"><a href="#cb261-3" aria-hidden="true" tabindex="-1"></a>    smem_layout <span class="op">=</span> cute.make_layout((CTA_M, CTA_N), stride<span class="op">=</span>(CTA_N, <span class="dv">1</span>))</span>
-<span id="cb261-4"><a href="#cb261-4" aria-hidden="true" tabindex="-1"></a>    tma_atom, tma_tensor <span class="op">=</span> cpasync.make_tiled_tma_atom(</span>
-<span id="cb261-5"><a href="#cb261-5" aria-hidden="true" tabindex="-1"></a>        cpasync.CopyBulkTensorTileG2SOp(), mA, smem_layout, (CTA_M, CTA_N)</span>
-<span id="cb261-6"><a href="#cb261-6" aria-hidden="true" tabindex="-1"></a>    )</span>
-<span id="cb261-7"><a href="#cb261-7" aria-hidden="true" tabindex="-1"></a>    tma_2d_kernel(tma_atom, tma_tensor, mOut).launch(grid<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">1</span>, <span class="dv">1</span>), block<span class="op">=</span>(<span class="dv">64</span>, <span class="dv">1</span>, <span class="dv">1</span>))</span>
-<span id="cb261-8"><a href="#cb261-8" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb261-9"><a href="#cb261-9" aria-hidden="true" tabindex="-1"></a><span class="co"># inside @cute.kernel tma_2d_kernel:</span></span>
-<span id="cb261-10"><a href="#cb261-10" aria-hidden="true" tabindex="-1"></a>tAsA, tAgA <span class="op">=</span> cpasync.tma_partition(tma_atom, <span class="dv">0</span>, cute.make_layout(<span class="dv">1</span>), cute.group_modes(sA, <span class="dv">0</span>, <span class="dv">2</span>), g_tiled)</span>
-<span id="cb261-11"><a href="#cb261-11" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> arch.warp_idx() <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb261-12"><a href="#cb261-12" aria-hidden="true" tabindex="-1"></a>    tma_pipe.producer_acquire(prod_state)</span>
-<span id="cb261-13"><a href="#cb261-13" aria-hidden="true" tabindex="-1"></a>    cute.copy(tma_atom, tAgA[(<span class="va">None</span>, <span class="dv">0</span>)], tAsA[(<span class="va">None</span>, <span class="dv">0</span>)], tma_bar_ptr<span class="op">=</span>tma_pipe.producer_get_barrier(prod_state))</span>
-<span id="cb261-14"><a href="#cb261-14" aria-hidden="true" tabindex="-1"></a>tma_pipe.consumer_wait(cons_state)     <span class="co"># try_wait.parity 0; reuse in a loop flips parity via cons_state.advance()</span></span></code></pre></div>
+<div class="sourceCode" id="cb176"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb176-1"><a href="#cb176-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.jit</span></span>
+<span id="cb176-2"><a href="#cb176-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> launch_2d(mA: cute.Tensor, mOut: cute.Tensor):</span>
+<span id="cb176-3"><a href="#cb176-3" aria-hidden="true" tabindex="-1"></a>    smem_layout <span class="op">=</span> cute.make_layout((CTA_M, CTA_N), stride<span class="op">=</span>(CTA_N, <span class="dv">1</span>))</span>
+<span id="cb176-4"><a href="#cb176-4" aria-hidden="true" tabindex="-1"></a>    tma_atom, tma_tensor <span class="op">=</span> cpasync.make_tiled_tma_atom(</span>
+<span id="cb176-5"><a href="#cb176-5" aria-hidden="true" tabindex="-1"></a>        cpasync.CopyBulkTensorTileG2SOp(), mA, smem_layout, (CTA_M, CTA_N)</span>
+<span id="cb176-6"><a href="#cb176-6" aria-hidden="true" tabindex="-1"></a>    )</span>
+<span id="cb176-7"><a href="#cb176-7" aria-hidden="true" tabindex="-1"></a>    tma_2d_kernel(tma_atom, tma_tensor, mOut).launch(grid<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">1</span>, <span class="dv">1</span>), block<span class="op">=</span>(<span class="dv">64</span>, <span class="dv">1</span>, <span class="dv">1</span>))</span>
+<span id="cb176-8"><a href="#cb176-8" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb176-9"><a href="#cb176-9" aria-hidden="true" tabindex="-1"></a><span class="co"># inside @cute.kernel tma_2d_kernel:</span></span>
+<span id="cb176-10"><a href="#cb176-10" aria-hidden="true" tabindex="-1"></a>tAsA, tAgA <span class="op">=</span> cpasync.tma_partition(tma_atom, <span class="dv">0</span>, cute.make_layout(<span class="dv">1</span>), cute.group_modes(sA, <span class="dv">0</span>, <span class="dv">2</span>), g_tiled)</span>
+<span id="cb176-11"><a href="#cb176-11" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> arch.warp_idx() <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb176-12"><a href="#cb176-12" aria-hidden="true" tabindex="-1"></a>    tma_pipe.producer_acquire(prod_state)</span>
+<span id="cb176-13"><a href="#cb176-13" aria-hidden="true" tabindex="-1"></a>    cute.copy(tma_atom, tAgA[(<span class="va">None</span>, <span class="dv">0</span>)], tAsA[(<span class="va">None</span>, <span class="dv">0</span>)], tma_bar_ptr<span class="op">=</span>tma_pipe.producer_get_barrier(prod_state))</span>
+<span id="cb176-14"><a href="#cb176-14" aria-hidden="true" tabindex="-1"></a>tma_pipe.consumer_wait(cons_state)     <span class="co"># try_wait.parity 0; reuse in a loop flips parity via cons_state.advance()</span></span></code></pre></div>
 </div>
 <p>On B300, all 8,192 elements of the 3D box and all 4,096 elements of
 the 2D box matched the reference bit for bit. In the 3D example, three
@@ -1299,14 +1333,13 @@ completion. The next wait on this barrier needs parity 1.</p>
 slots 0, 1, 2 and 3. When TMA finishes writing tile 0, thread 1 can
 begin reading row 1. At that very moment the producer may be ready to
 load tile 4. Both tiles map to slot 0.</p>
-<pre class="text"><code>slot 0
-producer      load tile 0                         load tile 4
-                    |                                  ^
-                    v                                  |
-                full[0]                            empty[0]
-                    |                                  ^
-                    v                                  |
-consumer         read row 1 ... finish all rows ... release</code></pre>
+<figure id="c08-slot-handoff" class="visual">
+<img src="../figures/c08-slot-handoff.png"
+alt="The full barrier lets the consumer read tile 0. Only the return signal on the empty barrier lets the producer overwrite it with tile 4." />
+<figcaption aria-hidden="true">The full barrier lets the consumer read
+tile 0. Only the return signal on the empty barrier lets the producer
+overwrite it with tile 4.</figcaption>
+</figure>
 <p>If the producer waits only for <code>full[0]</code>, it can overwrite
 row 1 just as the consumer reaches it. The consumer signals
 <code>empty[0]</code> once it has finished reading. Only then can the
@@ -1441,18 +1474,18 @@ slot 0. The lab records ten steps for a four-slot ring.</p>
 <p>labs/ch07_tma_pipeline_cute_b300.py · PipelineState Producer/Consumer
 trace · CuTe Python (4.9.0) · ran on B300</p>
 </div>
-<div class="sourceCode" id="cb263"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb263-1"><a href="#cb263-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb263-2"><a href="#cb263-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> trace_state_kernel(gIdx: cute.Tensor, gProdP: cute.Tensor, gConsP: cute.Tensor):</span>
-<span id="cb263-3"><a href="#cb263-3" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> arch.thread_idx()</span>
-<span id="cb263-4"><a href="#cb263-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb263-5"><a href="#cb263-5" aria-hidden="true" tabindex="-1"></a>        prod <span class="op">=</span> pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, <span class="dv">4</span>)  <span class="co"># (index=0, phase=1, count=0)</span></span>
-<span id="cb263-6"><a href="#cb263-6" aria-hidden="true" tabindex="-1"></a>        cons <span class="op">=</span> pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, <span class="dv">4</span>)  <span class="co"># (index=0, phase=0, count=0)</span></span>
-<span id="cb263-7"><a href="#cb263-7" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> k <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">10</span>):</span>
-<span id="cb263-8"><a href="#cb263-8" aria-hidden="true" tabindex="-1"></a>            gIdx[k] <span class="op">=</span> prod.index<span class="op">;</span> gProdP[k] <span class="op">=</span> prod.phase<span class="op">;</span> gConsP[k] <span class="op">=</span> cons.phase</span>
-<span id="cb263-9"><a href="#cb263-9" aria-hidden="true" tabindex="-1"></a>            prod.advance()       <span class="co"># index += 1, count += 1; on wrap to 0, phase ^= 1</span></span>
-<span id="cb263-10"><a href="#cb263-10" aria-hidden="true" tabindex="-1"></a>            cons.advance()</span>
-<span id="cb263-11"><a href="#cb263-11" aria-hidden="true" tabindex="-1"></a><span class="co"># B300 output: PASS: PipelineState S=4 k=0..9 idx=[0,1,2,3,0,1,2,3,0,1] cons_p=[0,0,0,0,1,1,1,1,0,0] prod_p=[1,1,1,1,0,0,0,0,1,1]</span></span></code></pre></div>
+<div class="sourceCode" id="cb177"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb177-1"><a href="#cb177-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb177-2"><a href="#cb177-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> trace_state_kernel(gIdx: cute.Tensor, gProdP: cute.Tensor, gConsP: cute.Tensor):</span>
+<span id="cb177-3"><a href="#cb177-3" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> arch.thread_idx()</span>
+<span id="cb177-4"><a href="#cb177-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb177-5"><a href="#cb177-5" aria-hidden="true" tabindex="-1"></a>        prod <span class="op">=</span> pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, <span class="dv">4</span>)  <span class="co"># (index=0, phase=1, count=0)</span></span>
+<span id="cb177-6"><a href="#cb177-6" aria-hidden="true" tabindex="-1"></a>        cons <span class="op">=</span> pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, <span class="dv">4</span>)  <span class="co"># (index=0, phase=0, count=0)</span></span>
+<span id="cb177-7"><a href="#cb177-7" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> k <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">10</span>):</span>
+<span id="cb177-8"><a href="#cb177-8" aria-hidden="true" tabindex="-1"></a>            gIdx[k] <span class="op">=</span> prod.index<span class="op">;</span> gProdP[k] <span class="op">=</span> prod.phase<span class="op">;</span> gConsP[k] <span class="op">=</span> cons.phase</span>
+<span id="cb177-9"><a href="#cb177-9" aria-hidden="true" tabindex="-1"></a>            prod.advance()       <span class="co"># index += 1, count += 1; on wrap to 0, phase ^= 1</span></span>
+<span id="cb177-10"><a href="#cb177-10" aria-hidden="true" tabindex="-1"></a>            cons.advance()</span>
+<span id="cb177-11"><a href="#cb177-11" aria-hidden="true" tabindex="-1"></a><span class="co"># B300 output: PASS: PipelineState S=4 k=0..9 idx=[0,1,2,3,0,1,2,3,0,1] cons_p=[0,0,0,0,1,1,1,1,0,0] prod_p=[1,1,1,1,0,0,0,0,1,1]</span></span></code></pre></div>
 </div>
 <p>At
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>k</mi><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">k=5</annotation></semantics></math>
@@ -1748,9 +1781,13 @@ even though both requests went out together.</p>
 times 8, 10, 12, 14, 16 and 18. Each load must start at least eight
 units before its multiply. Slot 0 first becomes available for reuse at
 time 10.</p>
-<pre class="text"><code>tile                      0    1    2    3    4    5
-desired multiply start    8   10   12   14   16   18
-latest possible issue     0    2    4    6    8   10</code></pre>
+<figure id="c08-slot-lifetimes" class="visual">
+<img src="../figures/c08-slot-lifetimes.png"
+alt="Even if each load starts at the last possible moment, five tiles occupy slots from time 8 to 10. Tile 5 can take slot 0 as soon as the first multiply ends." />
+<figcaption aria-hidden="true">Even if each load starts at the last
+possible moment, five tiles occupy slots from time 8 to 10. Tile 5 can
+take slot 0 as soon as the first multiply ends.</figcaption>
+</figure>
 <p>Tile 4 must issue by time 8, just as the consumer starts using tile
 0. All five tiles therefore need storage at once. Tile 5 can reuse slot
 0. Dividing the load time by the multiply time gives only four slots
@@ -1950,39 +1987,39 @@ threads, so thread 33 has <code>cons_lane = 1</code> and sums row 1.</p>
 <p>labs/ch07_tma_pipeline_cute_b300.py · Warp-specialized
 PipelineTmaAsync mainloop · CuTe Python (4.9.0) · ran on B300</p>
 </div>
-<div class="sourceCode" id="cb265"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb265-1"><a href="#cb265-1" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> widx <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb265-2"><a href="#cb265-2" aria-hidden="true" tabindex="-1"></a>    <span class="co"># ---------------- Producer warp (elect.sync picks 1 lane inside acquire &amp; copy) ----------------</span></span>
-<span id="cb265-3"><a href="#cb265-3" aria-hidden="true" tabindex="-1"></a>    prod_state <span class="op">=</span> pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, STAGES)  <span class="co"># {0, phase 1, 0}</span></span>
-<span id="cb265-4"><a href="#cb265-4" aria-hidden="true" tabindex="-1"></a>    k <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>)</span>
-<span id="cb265-5"><a href="#cb265-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> k <span class="op">&lt;</span> k_tiles:</span>
-<span id="cb265-6"><a href="#cb265-6" aria-hidden="true" tabindex="-1"></a>        tma_pipe.producer_acquire(prod_state)          <span class="co"># empty[idx].wait(phase); full[idx].arrive_and_expect_tx(bytes)</span></span>
-<span id="cb265-7"><a href="#cb265-7" aria-hidden="true" tabindex="-1"></a>        cute.copy(</span>
-<span id="cb265-8"><a href="#cb265-8" aria-hidden="true" tabindex="-1"></a>            tma_atom,</span>
-<span id="cb265-9"><a href="#cb265-9" aria-hidden="true" tabindex="-1"></a>            tAgA[(<span class="va">None</span>, (<span class="dv">0</span>, k))],</span>
-<span id="cb265-10"><a href="#cb265-10" aria-hidden="true" tabindex="-1"></a>            tAsA[(<span class="va">None</span>, prod_state.index)],</span>
-<span id="cb265-11"><a href="#cb265-11" aria-hidden="true" tabindex="-1"></a>            tma_bar_ptr<span class="op">=</span>tma_pipe.producer_get_barrier(prod_state),</span>
-<span id="cb265-12"><a href="#cb265-12" aria-hidden="true" tabindex="-1"></a>        )</span>
-<span id="cb265-13"><a href="#cb265-13" aria-hidden="true" tabindex="-1"></a>        prod_state.advance()                           <span class="co"># index += 1, phase ^= 1 on wrap (producer_commit is a no-op)</span></span>
-<span id="cb265-14"><a href="#cb265-14" aria-hidden="true" tabindex="-1"></a>        k <span class="op">=</span> k <span class="op">+</span> <span class="dv">1</span></span>
-<span id="cb265-15"><a href="#cb265-15" aria-hidden="true" tabindex="-1"></a>    tma_pipe.producer_tail(prod_state)                 <span class="co"># wait on empty STAGES times before CTA exits</span></span>
-<span id="cb265-16"><a href="#cb265-16" aria-hidden="true" tabindex="-1"></a><span class="cf">else</span>:</span>
-<span id="cb265-17"><a href="#cb265-17" aria-hidden="true" tabindex="-1"></a>    <span class="co"># ---------------- Consumer warps (warps 1..2 = 64 threads) ----------------</span></span>
-<span id="cb265-18"><a href="#cb265-18" aria-hidden="true" tabindex="-1"></a>    cons_lane <span class="op">=</span> tidx <span class="op">-</span> <span class="dv">32</span></span>
-<span id="cb265-19"><a href="#cb265-19" aria-hidden="true" tabindex="-1"></a>    cons_state <span class="op">=</span> pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, STAGES)  <span class="co"># (index=0, phase=0, count=0)</span></span>
-<span id="cb265-20"><a href="#cb265-20" aria-hidden="true" tabindex="-1"></a>    acc <span class="op">=</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
-<span id="cb265-21"><a href="#cb265-21" aria-hidden="true" tabindex="-1"></a>    k <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>)</span>
-<span id="cb265-22"><a href="#cb265-22" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> k <span class="op">&lt;</span> k_tiles:</span>
-<span id="cb265-23"><a href="#cb265-23" aria-hidden="true" tabindex="-1"></a>        tma_pipe.consumer_wait(cons_state)             <span class="co"># full[idx].wait(phase): all TMA bytes have arrived</span></span>
-<span id="cb265-24"><a href="#cb265-24" aria-hidden="true" tabindex="-1"></a>        stage <span class="op">=</span> cons_state.index</span>
-<span id="cb265-25"><a href="#cb265-25" aria-hidden="true" tabindex="-1"></a>        c <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>)</span>
-<span id="cb265-26"><a href="#cb265-26" aria-hidden="true" tabindex="-1"></a>        <span class="cf">while</span> c <span class="op">&lt;</span> TILE_K:</span>
-<span id="cb265-27"><a href="#cb265-27" aria-hidden="true" tabindex="-1"></a>            acc <span class="op">=</span> acc <span class="op">+</span> cutlass.Float32(sA[(cons_lane, c, stage)])</span>
-<span id="cb265-28"><a href="#cb265-28" aria-hidden="true" tabindex="-1"></a>            c <span class="op">=</span> c <span class="op">+</span> <span class="dv">1</span></span>
-<span id="cb265-29"><a href="#cb265-29" aria-hidden="true" tabindex="-1"></a>        tma_pipe.consumer_release(cons_state)          <span class="co"># empty[idx].arrive: producer may overwrite this stage</span></span>
-<span id="cb265-30"><a href="#cb265-30" aria-hidden="true" tabindex="-1"></a>        cons_state.advance()</span>
-<span id="cb265-31"><a href="#cb265-31" aria-hidden="true" tabindex="-1"></a>        k <span class="op">=</span> k <span class="op">+</span> <span class="dv">1</span></span>
-<span id="cb265-32"><a href="#cb265-32" aria-hidden="true" tabindex="-1"></a>    gOut[cons_lane] <span class="op">=</span> acc</span></code></pre></div>
+<div class="sourceCode" id="cb178"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb178-1"><a href="#cb178-1" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> widx <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb178-2"><a href="#cb178-2" aria-hidden="true" tabindex="-1"></a>    <span class="co"># ---------------- Producer warp (elect.sync picks 1 lane inside acquire &amp; copy) ----------------</span></span>
+<span id="cb178-3"><a href="#cb178-3" aria-hidden="true" tabindex="-1"></a>    prod_state <span class="op">=</span> pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, STAGES)  <span class="co"># {0, phase 1, 0}</span></span>
+<span id="cb178-4"><a href="#cb178-4" aria-hidden="true" tabindex="-1"></a>    k <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>)</span>
+<span id="cb178-5"><a href="#cb178-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> k <span class="op">&lt;</span> k_tiles:</span>
+<span id="cb178-6"><a href="#cb178-6" aria-hidden="true" tabindex="-1"></a>        tma_pipe.producer_acquire(prod_state)          <span class="co"># empty[idx].wait(phase); full[idx].arrive_and_expect_tx(bytes)</span></span>
+<span id="cb178-7"><a href="#cb178-7" aria-hidden="true" tabindex="-1"></a>        cute.copy(</span>
+<span id="cb178-8"><a href="#cb178-8" aria-hidden="true" tabindex="-1"></a>            tma_atom,</span>
+<span id="cb178-9"><a href="#cb178-9" aria-hidden="true" tabindex="-1"></a>            tAgA[(<span class="va">None</span>, (<span class="dv">0</span>, k))],</span>
+<span id="cb178-10"><a href="#cb178-10" aria-hidden="true" tabindex="-1"></a>            tAsA[(<span class="va">None</span>, prod_state.index)],</span>
+<span id="cb178-11"><a href="#cb178-11" aria-hidden="true" tabindex="-1"></a>            tma_bar_ptr<span class="op">=</span>tma_pipe.producer_get_barrier(prod_state),</span>
+<span id="cb178-12"><a href="#cb178-12" aria-hidden="true" tabindex="-1"></a>        )</span>
+<span id="cb178-13"><a href="#cb178-13" aria-hidden="true" tabindex="-1"></a>        prod_state.advance()                           <span class="co"># index += 1, phase ^= 1 on wrap (producer_commit is a no-op)</span></span>
+<span id="cb178-14"><a href="#cb178-14" aria-hidden="true" tabindex="-1"></a>        k <span class="op">=</span> k <span class="op">+</span> <span class="dv">1</span></span>
+<span id="cb178-15"><a href="#cb178-15" aria-hidden="true" tabindex="-1"></a>    tma_pipe.producer_tail(prod_state)                 <span class="co"># wait on empty STAGES times before CTA exits</span></span>
+<span id="cb178-16"><a href="#cb178-16" aria-hidden="true" tabindex="-1"></a><span class="cf">else</span>:</span>
+<span id="cb178-17"><a href="#cb178-17" aria-hidden="true" tabindex="-1"></a>    <span class="co"># ---------------- Consumer warps (warps 1..2 = 64 threads) ----------------</span></span>
+<span id="cb178-18"><a href="#cb178-18" aria-hidden="true" tabindex="-1"></a>    cons_lane <span class="op">=</span> tidx <span class="op">-</span> <span class="dv">32</span></span>
+<span id="cb178-19"><a href="#cb178-19" aria-hidden="true" tabindex="-1"></a>    cons_state <span class="op">=</span> pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, STAGES)  <span class="co"># (index=0, phase=0, count=0)</span></span>
+<span id="cb178-20"><a href="#cb178-20" aria-hidden="true" tabindex="-1"></a>    acc <span class="op">=</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
+<span id="cb178-21"><a href="#cb178-21" aria-hidden="true" tabindex="-1"></a>    k <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>)</span>
+<span id="cb178-22"><a href="#cb178-22" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> k <span class="op">&lt;</span> k_tiles:</span>
+<span id="cb178-23"><a href="#cb178-23" aria-hidden="true" tabindex="-1"></a>        tma_pipe.consumer_wait(cons_state)             <span class="co"># full[idx].wait(phase): all TMA bytes have arrived</span></span>
+<span id="cb178-24"><a href="#cb178-24" aria-hidden="true" tabindex="-1"></a>        stage <span class="op">=</span> cons_state.index</span>
+<span id="cb178-25"><a href="#cb178-25" aria-hidden="true" tabindex="-1"></a>        c <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>)</span>
+<span id="cb178-26"><a href="#cb178-26" aria-hidden="true" tabindex="-1"></a>        <span class="cf">while</span> c <span class="op">&lt;</span> TILE_K:</span>
+<span id="cb178-27"><a href="#cb178-27" aria-hidden="true" tabindex="-1"></a>            acc <span class="op">=</span> acc <span class="op">+</span> cutlass.Float32(sA[(cons_lane, c, stage)])</span>
+<span id="cb178-28"><a href="#cb178-28" aria-hidden="true" tabindex="-1"></a>            c <span class="op">=</span> c <span class="op">+</span> <span class="dv">1</span></span>
+<span id="cb178-29"><a href="#cb178-29" aria-hidden="true" tabindex="-1"></a>        tma_pipe.consumer_release(cons_state)          <span class="co"># empty[idx].arrive: producer may overwrite this stage</span></span>
+<span id="cb178-30"><a href="#cb178-30" aria-hidden="true" tabindex="-1"></a>        cons_state.advance()</span>
+<span id="cb178-31"><a href="#cb178-31" aria-hidden="true" tabindex="-1"></a>        k <span class="op">=</span> k <span class="op">+</span> <span class="dv">1</span></span>
+<span id="cb178-32"><a href="#cb178-32" aria-hidden="true" tabindex="-1"></a>    gOut[cons_lane] <span class="op">=</span> acc</span></code></pre></div>
 </div>
 <p>On the first pass, thread 33 reads <code>sA[(1, c, 0)]</code> for
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>c</mi><mo>=</mo><mn>0</mn><mo>,</mo><mi>…</mi><mo>,</mo><mn>63</mn></mrow><annotation encoding="application/x-tex">c=0,\ldots,63</annotation></semantics></math>.
@@ -2070,13 +2107,17 @@ warpgroup stalls</td>
 </div>
 <p>In a four-slot Hopper loop, the number of outstanding batches
 determines how far the release cursor trails the issue cursor.</p>
-<pre class="text"><code>allowed   just issued   issue slot   safe through     release slot
-   1        tile 0          0            none           hold 0
-   1        tile 1          1           tile 0             0
-   2        tile 4          0           tile 2             2</code></pre>
-<p>In the last row, <code>warpgroup.wait_group(2)</code> can leave tiles
-3 and 4 in flight. The read cursor has wrapped to slot 0, but
-<code>release_state</code> still points to slot
+<figure id="c08-release-cursor" class="visual">
+<img src="../figures/c08-release-cursor.png"
+alt="After tile 4 issues in slot 0, wait_group(2) covers tiles 0 through 2. The consumer can release slot 2 while tiles 3 and 4 may still be in flight." />
+<figcaption aria-hidden="true">After tile 4 issues in slot 0,
+wait_group(2) covers tiles 0 through 2. The consumer can release slot 2
+while tiles 3 and 4 may still be in flight.</figcaption>
+</figure>
+<p>After the consumer issues tile 4,
+<code>warpgroup.wait_group(2)</code> can leave tiles 3 and 4 in flight.
+The read cursor has wrapped to slot 0, but <code>release_state</code>
+still points to slot
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>−</mo><mn>2</mn><mo>=</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">4-2=2</annotation></semantics></math>
 on the first lap (phase 0). That slot is safe to release.</p>
 </section>
@@ -2097,10 +2138,44 @@ per thread, rounded down to 168 in multiples of eight. A producer with a
 quota of 40 can return
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>168</mn><mo>−</mo><mn>40</mn><mo>=</mo><mn>128</mn></mrow><annotation encoding="application/x-tex">168-40=128</annotation></semantics></math>
 registers per thread.</p>
-<pre class="text"><code>                          producer    consumer 1    consumer 2
-initial per thread           168          168           168
-change per thread           -128          +64           +64
-final per thread              40          232           232</code></pre>
+<div class="tablewrap">
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr>
+<th style="text-align: left;"><strong>Registers per thread</strong></th>
+<th style="text-align: right;"><strong>Producer</strong></th>
+<th style="text-align: right;"><strong>Consumer 1</strong></th>
+<th style="text-align: right;"><strong>Consumer 2</strong></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">Initial quota</td>
+<td style="text-align: right;">168</td>
+<td style="text-align: right;">168</td>
+<td style="text-align: right;">168</td>
+</tr>
+<tr>
+<td style="text-align: left;">Change</td>
+<td style="text-align: right;">−128</td>
+<td style="text-align: right;">+64</td>
+<td style="text-align: right;">+64</td>
+</tr>
+<tr>
+<td style="text-align: left;">Final quota</td>
+<td style="text-align: right;">40</td>
+<td style="text-align: right;">232</td>
+<td style="text-align: right;">232</td>
+</tr>
+</tbody>
+</table>
+</div>
 <p>Every group has 128 threads. The 16,384 registers returned by the
 producer give 8,192 to each consumer group. The CTA still uses
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>384</mn><mo>×</mo><mn>168</mn><mo>=</mo><mn>64</mn><mo>,</mo><mn>512</mn></mrow><annotation encoding="application/x-tex">384\times168=64{,}512</annotation></semantics></math>
@@ -2255,12 +2330,12 @@ calling <code>setmaxnreg</code>.</p>
 <div class="code-title">
 <p>Reference code (excerpt)</p>
 </div>
-<div class="sourceCode" id="cb269"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb269-1"><a href="#cb269-1" aria-hidden="true" tabindex="-1"></a>REGFILE <span class="op">=</span> <span class="dv">65536</span></span>
-<span id="cb269-2"><a href="#cb269-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> max_consumer_regs(producer_regs, consumer_wgs, producer_wgs<span class="op">=</span><span class="dv">1</span>):</span>
-<span id="cb269-3"><a href="#cb269-3" aria-hidden="true" tabindex="-1"></a>    left <span class="op">=</span> REGFILE <span class="op">-</span> producer_wgs <span class="op">*</span> <span class="dv">128</span> <span class="op">*</span> producer_regs        <span class="co"># registers left after the producer share</span></span>
-<span id="cb269-4"><a href="#cb269-4" aria-hidden="true" tabindex="-1"></a>    per <span class="op">=</span> left <span class="op">//</span> (consumer_wgs <span class="op">*</span> <span class="dv">128</span>)                         <span class="co"># per consumer thread</span></span>
-<span id="cb269-5"><a href="#cb269-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">min</span>(<span class="dv">256</span>, per <span class="op">-</span> per <span class="op">%</span> <span class="dv">8</span>)                             <span class="co"># setmaxnreg needs a multiple of 8, at most 256</span></span></code></pre></div>
+<div class="sourceCode" id="cb180"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb180-1"><a href="#cb180-1" aria-hidden="true" tabindex="-1"></a>REGFILE <span class="op">=</span> <span class="dv">65536</span></span>
+<span id="cb180-2"><a href="#cb180-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> max_consumer_regs(producer_regs, consumer_wgs, producer_wgs<span class="op">=</span><span class="dv">1</span>):</span>
+<span id="cb180-3"><a href="#cb180-3" aria-hidden="true" tabindex="-1"></a>    left <span class="op">=</span> REGFILE <span class="op">-</span> producer_wgs <span class="op">*</span> <span class="dv">128</span> <span class="op">*</span> producer_regs        <span class="co"># registers left after the producer share</span></span>
+<span id="cb180-4"><a href="#cb180-4" aria-hidden="true" tabindex="-1"></a>    per <span class="op">=</span> left <span class="op">//</span> (consumer_wgs <span class="op">*</span> <span class="dv">128</span>)                         <span class="co"># per consumer thread</span></span>
+<span id="cb180-5"><a href="#cb180-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">min</span>(<span class="dv">256</span>, per <span class="op">-</span> per <span class="op">%</span> <span class="dv">8</span>)                             <span class="co"># setmaxnreg needs a multiple of 8, at most 256</span></span></code></pre></div>
 </div>
 <p>Both splits in part (b) also fit the actual CTA pool of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>384</mn><mo>×</mo><mn>168</mn><mo>=</mo><mn>64</mn><mo>,</mo><mn>512</mn></mrow><annotation encoding="application/x-tex">384\times168=64{,}512</annotation></semantics></math>
@@ -2283,9 +2358,50 @@ every input pair used by tile 0. For example, each output may take ten
 pairs along
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>K</mi><annotation encoding="application/x-tex">K</annotation></semantics></math>
 (<code>k_tile_count = 10</code>) in a ring of four slots.</p>
-<pre class="text"><code>input pair         0 1 2 3   4 5 6 7   8 9  | 10
-slot               0 1 2 3   0 1 2 3   0 1  |  2
-consumer parity    0 0 0 0   1 1 1 1   0 0  |  0</code></pre>
+<div class="tablewrap">
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr>
+<th style="text-align: left;"><strong>Output tile</strong></th>
+<th style="text-align: left;"><strong>Input pairs</strong></th>
+<th style="text-align: left;"><strong>Slots in order</strong></th>
+<th style="text-align: left;"><strong>Consumer parity</strong></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">0</td>
+<td style="text-align: left;">0–3</td>
+<td style="text-align: left;">0, 1, 2, 3</td>
+<td style="text-align: left;">0</td>
+</tr>
+<tr>
+<td style="text-align: left;">0</td>
+<td style="text-align: left;">4–7</td>
+<td style="text-align: left;">0, 1, 2, 3</td>
+<td style="text-align: left;">1</td>
+</tr>
+<tr>
+<td style="text-align: left;">0</td>
+<td style="text-align: left;">8–9</td>
+<td style="text-align: left;">0, 1</td>
+<td style="text-align: left;">0</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>1</strong></td>
+<td style="text-align: left;"><strong>10</strong></td>
+<td style="text-align: left;"><strong>2</strong></td>
+<td style="text-align: left;"><strong>0</strong></td>
+</tr>
+</tbody>
+</table>
+</div>
 <p>Starting at <code>(index=0, phase=0)</code>, ten advances take the
 cursor through two full laps and two more slots, leaving it at slot 2
 with parity 0. With 12 advances it returns to slot 0, but three laps
@@ -2365,33 +2481,33 @@ branches of the <code>if</code> compute the same coordinates.</p>
 <p>labs/ch07_tma_pipeline_cute_b300.py · Persistent 148-CTA TMA pipeline
 · CuTe Python (4.9.0) · ran on B300 (sm_103a)</p>
 </div>
-<div class="sourceCode" id="cb271"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb271-1"><a href="#cb271-1" aria-hidden="true" tabindex="-1"></a><span class="co"># grid = (NUM_SMS, 1, 1) = (148, 1, 1); PipelineTmaAsync and PipelineState initialize ONCE at kernel start</span></span>
-<span id="cb271-2"><a href="#cb271-2" aria-hidden="true" tabindex="-1"></a>bidx, _, _ <span class="op">=</span> arch.block_idx()</span>
-<span id="cb271-3"><a href="#cb271-3" aria-hidden="true" tabindex="-1"></a>gdim, _, _ <span class="op">=</span> arch.grid_dim()</span>
-<span id="cb271-4"><a href="#cb271-4" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> widx <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb271-5"><a href="#cb271-5" aria-hidden="true" tabindex="-1"></a>    prod_state <span class="op">=</span> pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, STAGES)</span>
-<span id="cb271-6"><a href="#cb271-6" aria-hidden="true" tabindex="-1"></a>    tile <span class="op">=</span> bidx</span>
-<span id="cb271-7"><a href="#cb271-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> tile <span class="op">&lt;</span> num_tiles:                                 <span class="co"># linear grid-stride tile scheduler</span></span>
-<span id="cb271-8"><a href="#cb271-8" aria-hidden="true" tabindex="-1"></a>        tm <span class="op">=</span> tile <span class="op">//</span> tiles_n<span class="op">;</span> tn <span class="op">=</span> tile <span class="op">%</span> tiles_n</span>
-<span id="cb271-9"><a href="#cb271-9" aria-hidden="true" tabindex="-1"></a>        tma_pipe.producer_acquire(prod_state)</span>
-<span id="cb271-10"><a href="#cb271-10" aria-hidden="true" tabindex="-1"></a>        cute.copy(tma_atom, tAgA[(<span class="va">None</span>, (tm, tn))], tAsA[(<span class="va">None</span>, prod_state.index)],</span>
-<span id="cb271-11"><a href="#cb271-11" aria-hidden="true" tabindex="-1"></a>                  tma_bar_ptr<span class="op">=</span>tma_pipe.producer_get_barrier(prod_state))</span>
-<span id="cb271-12"><a href="#cb271-12" aria-hidden="true" tabindex="-1"></a>        prod_state.advance()                                <span class="co"># ★ do not reset per tile: phase carries over</span></span>
-<span id="cb271-13"><a href="#cb271-13" aria-hidden="true" tabindex="-1"></a>        tile <span class="op">=</span> tile <span class="op">+</span> gdim</span>
-<span id="cb271-14"><a href="#cb271-14" aria-hidden="true" tabindex="-1"></a>    tma_pipe.producer_tail(prod_state)                      <span class="co"># do not exit before consumers finish</span></span>
-<span id="cb271-15"><a href="#cb271-15" aria-hidden="true" tabindex="-1"></a><span class="cf">else</span>:</span>
-<span id="cb271-16"><a href="#cb271-16" aria-hidden="true" tabindex="-1"></a>    cons_state <span class="op">=</span> pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, STAGES)</span>
-<span id="cb271-17"><a href="#cb271-17" aria-hidden="true" tabindex="-1"></a>    tile <span class="op">=</span> bidx</span>
-<span id="cb271-18"><a href="#cb271-18" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> tile <span class="op">&lt;</span> num_tiles:</span>
-<span id="cb271-19"><a href="#cb271-19" aria-hidden="true" tabindex="-1"></a>        tm <span class="op">=</span> tile <span class="op">//</span> tiles_n<span class="op">;</span> tn <span class="op">=</span> tile <span class="op">%</span> tiles_n</span>
-<span id="cb271-20"><a href="#cb271-20" aria-hidden="true" tabindex="-1"></a>        tma_pipe.consumer_wait(cons_state)</span>
-<span id="cb271-21"><a href="#cb271-21" aria-hidden="true" tabindex="-1"></a>        tSrc <span class="op">=</span> tc.partition_S(sTile[(<span class="va">None</span>, <span class="va">None</span>, cons_state.index)])</span>
-<span id="cb271-22"><a href="#cb271-22" aria-hidden="true" tabindex="-1"></a>        tDst <span class="op">=</span> tc.partition_D(cute.local_tile(gDst, (TILE, TILE), (tm, tn)))</span>
-<span id="cb271-23"><a href="#cb271-23" aria-hidden="true" tabindex="-1"></a>        cute.copy(copy_atom, tSrc, tDst)                    <span class="co"># 128-bit vectorized SMEM -&gt; GMEM store</span></span>
-<span id="cb271-24"><a href="#cb271-24" aria-hidden="true" tabindex="-1"></a>        tma_pipe.consumer_release(cons_state)</span>
-<span id="cb271-25"><a href="#cb271-25" aria-hidden="true" tabindex="-1"></a>        cons_state.advance()</span>
-<span id="cb271-26"><a href="#cb271-26" aria-hidden="true" tabindex="-1"></a>        tile <span class="op">=</span> tile <span class="op">+</span> gdim</span></code></pre></div>
+<div class="sourceCode" id="cb181"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb181-1"><a href="#cb181-1" aria-hidden="true" tabindex="-1"></a><span class="co"># grid = (NUM_SMS, 1, 1) = (148, 1, 1); PipelineTmaAsync and PipelineState initialize ONCE at kernel start</span></span>
+<span id="cb181-2"><a href="#cb181-2" aria-hidden="true" tabindex="-1"></a>bidx, _, _ <span class="op">=</span> arch.block_idx()</span>
+<span id="cb181-3"><a href="#cb181-3" aria-hidden="true" tabindex="-1"></a>gdim, _, _ <span class="op">=</span> arch.grid_dim()</span>
+<span id="cb181-4"><a href="#cb181-4" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> widx <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb181-5"><a href="#cb181-5" aria-hidden="true" tabindex="-1"></a>    prod_state <span class="op">=</span> pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, STAGES)</span>
+<span id="cb181-6"><a href="#cb181-6" aria-hidden="true" tabindex="-1"></a>    tile <span class="op">=</span> bidx</span>
+<span id="cb181-7"><a href="#cb181-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> tile <span class="op">&lt;</span> num_tiles:                                 <span class="co"># linear grid-stride tile scheduler</span></span>
+<span id="cb181-8"><a href="#cb181-8" aria-hidden="true" tabindex="-1"></a>        tm <span class="op">=</span> tile <span class="op">//</span> tiles_n<span class="op">;</span> tn <span class="op">=</span> tile <span class="op">%</span> tiles_n</span>
+<span id="cb181-9"><a href="#cb181-9" aria-hidden="true" tabindex="-1"></a>        tma_pipe.producer_acquire(prod_state)</span>
+<span id="cb181-10"><a href="#cb181-10" aria-hidden="true" tabindex="-1"></a>        cute.copy(tma_atom, tAgA[(<span class="va">None</span>, (tm, tn))], tAsA[(<span class="va">None</span>, prod_state.index)],</span>
+<span id="cb181-11"><a href="#cb181-11" aria-hidden="true" tabindex="-1"></a>                  tma_bar_ptr<span class="op">=</span>tma_pipe.producer_get_barrier(prod_state))</span>
+<span id="cb181-12"><a href="#cb181-12" aria-hidden="true" tabindex="-1"></a>        prod_state.advance()                                <span class="co"># ★ do not reset per tile: phase carries over</span></span>
+<span id="cb181-13"><a href="#cb181-13" aria-hidden="true" tabindex="-1"></a>        tile <span class="op">=</span> tile <span class="op">+</span> gdim</span>
+<span id="cb181-14"><a href="#cb181-14" aria-hidden="true" tabindex="-1"></a>    tma_pipe.producer_tail(prod_state)                      <span class="co"># do not exit before consumers finish</span></span>
+<span id="cb181-15"><a href="#cb181-15" aria-hidden="true" tabindex="-1"></a><span class="cf">else</span>:</span>
+<span id="cb181-16"><a href="#cb181-16" aria-hidden="true" tabindex="-1"></a>    cons_state <span class="op">=</span> pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, STAGES)</span>
+<span id="cb181-17"><a href="#cb181-17" aria-hidden="true" tabindex="-1"></a>    tile <span class="op">=</span> bidx</span>
+<span id="cb181-18"><a href="#cb181-18" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> tile <span class="op">&lt;</span> num_tiles:</span>
+<span id="cb181-19"><a href="#cb181-19" aria-hidden="true" tabindex="-1"></a>        tm <span class="op">=</span> tile <span class="op">//</span> tiles_n<span class="op">;</span> tn <span class="op">=</span> tile <span class="op">%</span> tiles_n</span>
+<span id="cb181-20"><a href="#cb181-20" aria-hidden="true" tabindex="-1"></a>        tma_pipe.consumer_wait(cons_state)</span>
+<span id="cb181-21"><a href="#cb181-21" aria-hidden="true" tabindex="-1"></a>        tSrc <span class="op">=</span> tc.partition_S(sTile[(<span class="va">None</span>, <span class="va">None</span>, cons_state.index)])</span>
+<span id="cb181-22"><a href="#cb181-22" aria-hidden="true" tabindex="-1"></a>        tDst <span class="op">=</span> tc.partition_D(cute.local_tile(gDst, (TILE, TILE), (tm, tn)))</span>
+<span id="cb181-23"><a href="#cb181-23" aria-hidden="true" tabindex="-1"></a>        cute.copy(copy_atom, tSrc, tDst)                    <span class="co"># 128-bit vectorized SMEM -&gt; GMEM store</span></span>
+<span id="cb181-24"><a href="#cb181-24" aria-hidden="true" tabindex="-1"></a>        tma_pipe.consumer_release(cons_state)</span>
+<span id="cb181-25"><a href="#cb181-25" aria-hidden="true" tabindex="-1"></a>        cons_state.advance()</span>
+<span id="cb181-26"><a href="#cb181-26" aria-hidden="true" tabindex="-1"></a>        tile <span class="op">=</span> tile <span class="op">+</span> gdim</span></code></pre></div>
 </div>
 <p>Block 0’s global tile number advances by 148, but
 <code>prod_state.advance()</code> and <code>cons_state.advance()</code>
@@ -2400,10 +2516,38 @@ their state across iterations.</p>
 <p>A GEMM needs several input pairs per output. With two slots and
 <code>k_tiles = 3</code>, the first output uses slots 0, 1, 0. That
 flips <code>full[0]</code> twice and <code>full[1]</code> once.</p>
-<pre class="text"><code>first output            input 0    input 1    input 2
-slot                       0          1          0
-full bits after copy     [1,0]      [1,1]      [0,1]
-next consumer wait      (1,0)      (0,1)      (1,1)    (slot, parity)</code></pre>
+<div class="tablewrap">
+<table>
+<thead>
+<tr>
+<th style="text-align: left;"><strong>First output</strong></th>
+<th style="text-align: left;"><strong>Input 0</strong></th>
+<th style="text-align: left;"><strong>Input 1</strong></th>
+<th style="text-align: left;"><strong>Input 2</strong></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">Slot</td>
+<td style="text-align: left;">0</td>
+<td style="text-align: left;">1</td>
+<td style="text-align: left;">0</td>
+</tr>
+<tr>
+<td style="text-align: left;">Full bits after copy</td>
+<td style="text-align: left;"><code>[1, 0]</code></td>
+<td style="text-align: left;"><code>[1, 1]</code></td>
+<td style="text-align: left;"><code>[0, 1]</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">Next consumer wait (slot, parity)</td>
+<td style="text-align: left;"><code>(1, 0)</code></td>
+<td style="text-align: left;"><code>(0, 1)</code></td>
+<td style="text-align: left;"><code>(1, 1)</code></td>
+</tr>
+</tbody>
+</table>
+</div>
 <p>The next wait belongs to slot 1 with parity 1. Resetting the cursors
 instead starts the second output at slot 0 with parity 0. That first
 read may succeed. The second wait tests slot 1 with parity 0, but its
@@ -2473,8 +2617,13 @@ Rank 2 shares
 with ranks 0, 1 and 3, and
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>B</mi><annotation encoding="application/x-tex">B</annotation></semantics></math>
 with rank 6.</p>
-<pre class="text"><code>rank       0   1   2   3       shares with rank 2     A   A   AB   A
-           4   5   6   7                              .   .    B   .</code></pre>
+<figure id="c08-cluster-release" class="visual">
+<img src="../figures/c08-cluster-release.png"
+alt="In a 4 by 2 cluster, five CTAs share a row or column with CTA 2, including itself. With two groups each, one of ten arrivals is still pending." />
+<figcaption aria-hidden="true">In a 4 by 2 cluster, five CTAs share a
+row or column with CTA 2, including itself. With two groups each, one of
+ten arrivals is still pending.</figcaption>
+</figure>
 <p>Rank 2 belongs to both lists. Count it once and we get
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>4</mn><mo>+</mo><mn>2</mn><mo>−</mo><mn>1</mn><mo>=</mo><mn>5</mn></mrow><annotation encoding="application/x-tex">4+2-1=5</annotation></semantics></math>
 CTAs. If each sends two releases, its <code>empty</code> barrier needs
@@ -2498,13 +2647,6 @@ and a cluster synchronization. It must also keep the barrier alive.
 Drain the pipeline with <code>producer_tail</code> and synchronize
 before exit. <a href="ch09.html#ch08">Chapter 9</a> applies the same lifetime
 rule to two-CTA <code>tcgen05</code> and TMEM on SM100/SM103.</p>
-<figure id="c08-cluster-release" class="visual">
-<img src="../figures/c08-cluster-release.png"
-alt="In a 4 by 2 cluster, five CTAs share a row or column with CTA 2, including itself. With two groups each, one of ten arrivals is still pending." />
-<figcaption aria-hidden="true">In a 4 by 2 cluster, five CTAs share a
-row or column with CTA 2, including itself. With two groups each, one of
-ten arrivals is still pending.</figcaption>
-</figure>
 <p><strong>How expensive is a remote read?</strong> On our 148-SM B300,
 a dependent DSMEM load (<code>mapa.shared::cluster</code> followed by
 <code>ld.shared::cluster.u32</code>) took <strong>205.5 cycles</strong>
@@ -2618,44 +2760,44 @@ promising zero bytes completes immediately.</p>
 <p>labs/ch07_tma_pipeline_cute_b300.py · 2-CTA cluster barrier &amp;
 remote mbarrier_arrive · CuTe Python (4.9.0) · ran on B300 (sm_103a)</p>
 </div>
-<div class="sourceCode" id="cb274"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb274-1"><a href="#cb274-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.struct</span></span>
-<span id="cb274-2"><a href="#cb274-2" aria-hidden="true" tabindex="-1"></a><span class="kw">class</span> BarStorage:</span>
-<span id="cb274-3"><a href="#cb274-3" aria-hidden="true" tabindex="-1"></a>    mbar: cute.struct.MemRange[cutlass.Int64, <span class="dv">1</span>]</span>
-<span id="cb274-4"><a href="#cb274-4" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb274-5"><a href="#cb274-5" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb274-6"><a href="#cb274-6" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> cluster_remote_arrive_kernel(gOut: cute.Tensor):</span>
-<span id="cb274-7"><a href="#cb274-7" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> arch.thread_idx()</span>
-<span id="cb274-8"><a href="#cb274-8" aria-hidden="true" tabindex="-1"></a>    rank <span class="op">=</span> arch.block_idx_in_cluster()</span>
-<span id="cb274-9"><a href="#cb274-9" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cmem.SmemAllocator()</span>
-<span id="cb274-10"><a href="#cb274-10" aria-hidden="true" tabindex="-1"></a>    storage <span class="op">=</span> smem.allocate(BarStorage)</span>
-<span id="cb274-11"><a href="#cb274-11" aria-hidden="true" tabindex="-1"></a>    mbar <span class="op">=</span> storage.mbar.data_ptr()</span>
-<span id="cb274-12"><a href="#cb274-12" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb274-13"><a href="#cb274-13" aria-hidden="true" tabindex="-1"></a>    <span class="co"># CTA 1 initializes its local mbarrier for 2 arrivals (1 local + 1 remote from CTA 0)</span></span>
-<span id="cb274-14"><a href="#cb274-14" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> rank <span class="op">==</span> <span class="dv">1</span> <span class="kw">and</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb274-15"><a href="#cb274-15" aria-hidden="true" tabindex="-1"></a>        arch.mbarrier_init(mbar, <span class="dv">2</span>)</span>
-<span id="cb274-16"><a href="#cb274-16" aria-hidden="true" tabindex="-1"></a>        arch.mbarrier_init_fence()</span>
-<span id="cb274-17"><a href="#cb274-17" aria-hidden="true" tabindex="-1"></a>    arch.cluster_arrive()</span>
-<span id="cb274-18"><a href="#cb274-18" aria-hidden="true" tabindex="-1"></a>    arch.cluster_wait()</span>
-<span id="cb274-19"><a href="#cb274-19" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb274-20"><a href="#cb274-20" aria-hidden="true" tabindex="-1"></a>    <span class="co"># CTA 0 arrives remotely on CTA 1&#39;s mbarrier (mapa.shared::cluster + mbarrier.arrive.shared::cluster)</span></span>
-<span id="cb274-21"><a href="#cb274-21" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> rank <span class="op">==</span> <span class="dv">0</span> <span class="kw">and</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb274-22"><a href="#cb274-22" aria-hidden="true" tabindex="-1"></a>        arch.mbarrier_arrive(mbar, peer_cta_rank_in_cluster<span class="op">=</span><span class="dv">1</span>)</span>
-<span id="cb274-23"><a href="#cb274-23" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> rank <span class="op">==</span> <span class="dv">1</span> <span class="kw">and</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb274-24"><a href="#cb274-24" aria-hidden="true" tabindex="-1"></a>        arch.mbarrier_arrive(mbar)          <span class="co"># local arrival, in either order with the remote one</span></span>
-<span id="cb274-25"><a href="#cb274-25" aria-hidden="true" tabindex="-1"></a>        arch.mbarrier_wait(mbar, <span class="dv">0</span>)</span>
-<span id="cb274-26"><a href="#cb274-26" aria-hidden="true" tabindex="-1"></a>        <span class="co"># Re-init for 1 arrival with expect_tx(0 B) to exercise the zero-byte transaction path</span></span>
-<span id="cb274-27"><a href="#cb274-27" aria-hidden="true" tabindex="-1"></a>        arch.mbarrier_init(mbar, <span class="dv">1</span>)</span>
-<span id="cb274-28"><a href="#cb274-28" aria-hidden="true" tabindex="-1"></a>        arch.mbarrier_init_fence()</span>
-<span id="cb274-29"><a href="#cb274-29" aria-hidden="true" tabindex="-1"></a>        arch.mbarrier_arrive_and_expect_tx(mbar, <span class="dv">0</span>)</span>
-<span id="cb274-30"><a href="#cb274-30" aria-hidden="true" tabindex="-1"></a>        arch.mbarrier_wait(mbar, <span class="dv">0</span>)</span>
-<span id="cb274-31"><a href="#cb274-31" aria-hidden="true" tabindex="-1"></a>        gOut[<span class="dv">0</span>] <span class="op">=</span> cutlass.Int32(<span class="dv">1</span>)</span>
-<span id="cb274-32"><a href="#cb274-32" aria-hidden="true" tabindex="-1"></a>    arch.cluster_arrive()</span>
-<span id="cb274-33"><a href="#cb274-33" aria-hidden="true" tabindex="-1"></a>    arch.cluster_wait()</span>
-<span id="cb274-34"><a href="#cb274-34" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb274-35"><a href="#cb274-35" aria-hidden="true" tabindex="-1"></a><span class="co"># B300 output (labs/ch07_tma_pipeline_cute_b300.log):</span></span>
-<span id="cb274-36"><a href="#cb274-36" aria-hidden="true" tabindex="-1"></a><span class="co"># [04_cluster_barrier]       PASS: 2-CTA cluster=(2,1,1) arrive/wait, ranks=[100, 101]</span></span>
-<span id="cb274-37"><a href="#cb274-37" aria-hidden="true" tabindex="-1"></a><span class="co"># [04b_cluster_remote_arrive] PASS: 2-CTA remote mbarrier_arrive(peer=1) + local arrive + expect_tx(0 B), flag=1</span></span></code></pre></div>
+<div class="sourceCode" id="cb182"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb182-1"><a href="#cb182-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.struct</span></span>
+<span id="cb182-2"><a href="#cb182-2" aria-hidden="true" tabindex="-1"></a><span class="kw">class</span> BarStorage:</span>
+<span id="cb182-3"><a href="#cb182-3" aria-hidden="true" tabindex="-1"></a>    mbar: cute.struct.MemRange[cutlass.Int64, <span class="dv">1</span>]</span>
+<span id="cb182-4"><a href="#cb182-4" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb182-5"><a href="#cb182-5" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb182-6"><a href="#cb182-6" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> cluster_remote_arrive_kernel(gOut: cute.Tensor):</span>
+<span id="cb182-7"><a href="#cb182-7" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> arch.thread_idx()</span>
+<span id="cb182-8"><a href="#cb182-8" aria-hidden="true" tabindex="-1"></a>    rank <span class="op">=</span> arch.block_idx_in_cluster()</span>
+<span id="cb182-9"><a href="#cb182-9" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cmem.SmemAllocator()</span>
+<span id="cb182-10"><a href="#cb182-10" aria-hidden="true" tabindex="-1"></a>    storage <span class="op">=</span> smem.allocate(BarStorage)</span>
+<span id="cb182-11"><a href="#cb182-11" aria-hidden="true" tabindex="-1"></a>    mbar <span class="op">=</span> storage.mbar.data_ptr()</span>
+<span id="cb182-12"><a href="#cb182-12" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb182-13"><a href="#cb182-13" aria-hidden="true" tabindex="-1"></a>    <span class="co"># CTA 1 initializes its local mbarrier for 2 arrivals (1 local + 1 remote from CTA 0)</span></span>
+<span id="cb182-14"><a href="#cb182-14" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> rank <span class="op">==</span> <span class="dv">1</span> <span class="kw">and</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb182-15"><a href="#cb182-15" aria-hidden="true" tabindex="-1"></a>        arch.mbarrier_init(mbar, <span class="dv">2</span>)</span>
+<span id="cb182-16"><a href="#cb182-16" aria-hidden="true" tabindex="-1"></a>        arch.mbarrier_init_fence()</span>
+<span id="cb182-17"><a href="#cb182-17" aria-hidden="true" tabindex="-1"></a>    arch.cluster_arrive()</span>
+<span id="cb182-18"><a href="#cb182-18" aria-hidden="true" tabindex="-1"></a>    arch.cluster_wait()</span>
+<span id="cb182-19"><a href="#cb182-19" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb182-20"><a href="#cb182-20" aria-hidden="true" tabindex="-1"></a>    <span class="co"># CTA 0 arrives remotely on CTA 1&#39;s mbarrier (mapa.shared::cluster + mbarrier.arrive.shared::cluster)</span></span>
+<span id="cb182-21"><a href="#cb182-21" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> rank <span class="op">==</span> <span class="dv">0</span> <span class="kw">and</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb182-22"><a href="#cb182-22" aria-hidden="true" tabindex="-1"></a>        arch.mbarrier_arrive(mbar, peer_cta_rank_in_cluster<span class="op">=</span><span class="dv">1</span>)</span>
+<span id="cb182-23"><a href="#cb182-23" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> rank <span class="op">==</span> <span class="dv">1</span> <span class="kw">and</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb182-24"><a href="#cb182-24" aria-hidden="true" tabindex="-1"></a>        arch.mbarrier_arrive(mbar)          <span class="co"># local arrival, in either order with the remote one</span></span>
+<span id="cb182-25"><a href="#cb182-25" aria-hidden="true" tabindex="-1"></a>        arch.mbarrier_wait(mbar, <span class="dv">0</span>)</span>
+<span id="cb182-26"><a href="#cb182-26" aria-hidden="true" tabindex="-1"></a>        <span class="co"># Re-init for 1 arrival with expect_tx(0 B) to exercise the zero-byte transaction path</span></span>
+<span id="cb182-27"><a href="#cb182-27" aria-hidden="true" tabindex="-1"></a>        arch.mbarrier_init(mbar, <span class="dv">1</span>)</span>
+<span id="cb182-28"><a href="#cb182-28" aria-hidden="true" tabindex="-1"></a>        arch.mbarrier_init_fence()</span>
+<span id="cb182-29"><a href="#cb182-29" aria-hidden="true" tabindex="-1"></a>        arch.mbarrier_arrive_and_expect_tx(mbar, <span class="dv">0</span>)</span>
+<span id="cb182-30"><a href="#cb182-30" aria-hidden="true" tabindex="-1"></a>        arch.mbarrier_wait(mbar, <span class="dv">0</span>)</span>
+<span id="cb182-31"><a href="#cb182-31" aria-hidden="true" tabindex="-1"></a>        gOut[<span class="dv">0</span>] <span class="op">=</span> cutlass.Int32(<span class="dv">1</span>)</span>
+<span id="cb182-32"><a href="#cb182-32" aria-hidden="true" tabindex="-1"></a>    arch.cluster_arrive()</span>
+<span id="cb182-33"><a href="#cb182-33" aria-hidden="true" tabindex="-1"></a>    arch.cluster_wait()</span>
+<span id="cb182-34"><a href="#cb182-34" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb182-35"><a href="#cb182-35" aria-hidden="true" tabindex="-1"></a><span class="co"># B300 output (labs/ch07_tma_pipeline_cute_b300.log):</span></span>
+<span id="cb182-36"><a href="#cb182-36" aria-hidden="true" tabindex="-1"></a><span class="co"># [04_cluster_barrier]       PASS: 2-CTA cluster=(2,1,1) arrive/wait, ranks=[100, 101]</span></span>
+<span id="cb182-37"><a href="#cb182-37" aria-hidden="true" tabindex="-1"></a><span class="co"># [04b_cluster_remote_arrive] PASS: 2-CTA remote mbarrier_arrive(peer=1) + local arrive + expect_tx(0 B), flag=1</span></span></code></pre></div>
 </div>
 </section>
 <section id="ch07:lab" class="level2">
@@ -3079,8 +3221,8 @@ and PTX snippets. A successful run prints
 <div class="code-title">
 <p>shell (from the book root)</p>
 </div>
-<div class="sourceCode" id="cb275"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb275-1"><a href="#cb275-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch07_mbarrier_pipeline_sim.py</span></code></pre></div>
+<div class="sourceCode" id="cb183"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb183-1"><a href="#cb183-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch07_mbarrier_pipeline_sim.py</span></code></pre></div>
 </div>
 <p><strong>Exercise <code>ex07</code>.</strong> In
 <code>exercises/problems/ex07_mbarrier_pipeline.md</code>, start with
@@ -3094,8 +3236,8 @@ recurrence</a>.</p>
 <div class="code-title">
 <p>shell (from the book root)</p>
 </div>
-<div class="sourceCode" id="cb276"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb276-1"><a href="#cb276-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-m</span> pytest exercises/test_part2.py <span class="at">-k</span> ex07 <span class="at">-q</span></span></code></pre></div>
+<div class="sourceCode" id="cb184"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb184-1"><a href="#cb184-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-m</span> pytest exercises/test_part2.py <span class="at">-k</span> ex07 <span class="at">-q</span></span></code></pre></div>
 </div>
 <section id="ch07:b300-measured" class="level3 unnumbered">
 <h3 class="unnumbered">Measured: this lab on NVIDIA B300</h3>
@@ -3136,8 +3278,8 @@ must synchronize before the TMA store.</p>
 <div class="code-title">
 <p>shell (run on B300, from the book root)</p>
 </div>
-<div class="sourceCode" id="cb277"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb277-1"><a href="#cb277-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch07_tma_pipeline_cute_b300.py</span></code></pre></div>
+<div class="sourceCode" id="cb185"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb185-1"><a href="#cb185-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> labs/ch07_tma_pipeline_cute_b300.py</span></code></pre></div>
 </div>
 <div class="code-block">
 <div class="code-title">
@@ -3221,8 +3363,8 @@ memory per CTA.</p>
 <div class="code-title">
 <p>from the book root</p>
 </div>
-<div class="sourceCode" id="cb279"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb279-1"><a href="#cb279-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-m</span> pytest <span class="at">-q</span> exercises/test_practice_ch07.py</span></code></pre></div>
+<div class="sourceCode" id="cb187"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb187-1"><a href="#cb187-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-m</span> pytest <span class="at">-q</span> exercises/test_practice_ch07.py</span></code></pre></div>
 </div>
 </div>
 <div id="ch07:p04" class="practice">
@@ -3349,50 +3491,50 @@ output boundary.</p>
 <div class="code-title">
 <p>Simulator (plain Python, runs as is)</p>
 </div>
-<div class="sourceCode" id="cb280"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb280-1"><a href="#cb280-1" aria-hidden="true" tabindex="-1"></a><span class="kw">class</span> MBarrier:</span>
-<span id="cb280-2"><a href="#cb280-2" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> <span class="fu">__init__</span>(<span class="va">self</span>, count):</span>
-<span id="cb280-3"><a href="#cb280-3" aria-hidden="true" tabindex="-1"></a>        <span class="va">self</span>.expected <span class="op">=</span> <span class="va">self</span>.pending <span class="op">=</span> count<span class="op">;</span> <span class="va">self</span>.tx <span class="op">=</span> <span class="dv">0</span><span class="op">;</span> <span class="va">self</span>.phase <span class="op">=</span> <span class="dv">0</span></span>
-<span id="cb280-4"><a href="#cb280-4" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> _maybe_complete(<span class="va">self</span>):</span>
-<span id="cb280-5"><a href="#cb280-5" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> <span class="va">self</span>.pending <span class="op">==</span> <span class="dv">0</span> <span class="kw">and</span> <span class="va">self</span>.tx <span class="op">==</span> <span class="dv">0</span>:     <span class="co"># thread condition AND byte condition</span></span>
-<span id="cb280-6"><a href="#cb280-6" aria-hidden="true" tabindex="-1"></a>            <span class="va">self</span>.phase <span class="op">+=</span> <span class="dv">1</span><span class="op">;</span> <span class="va">self</span>.pending <span class="op">=</span> <span class="va">self</span>.expected   <span class="co"># automatic re-arm</span></span>
-<span id="cb280-7"><a href="#cb280-7" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> arrive_expect_tx(<span class="va">self</span>, n): <span class="va">self</span>.tx <span class="op">+=</span> n<span class="op">;</span> <span class="va">self</span>.pending <span class="op">-=</span> <span class="dv">1</span><span class="op">;</span> <span class="va">self</span>._maybe_complete()</span>
-<span id="cb280-8"><a href="#cb280-8" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> complete_tx(<span class="va">self</span>, n):      <span class="va">self</span>.tx <span class="op">-=</span> n<span class="op">;</span>  <span class="va">self</span>._maybe_complete()</span>
-<span id="cb280-9"><a href="#cb280-9" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> arrive(<span class="va">self</span>):              <span class="va">self</span>.pending <span class="op">-=</span> <span class="dv">1</span><span class="op">;</span> <span class="va">self</span>._maybe_complete()</span>
-<span id="cb280-10"><a href="#cb280-10" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> try_wait_parity(<span class="va">self</span>, p):  <span class="cf">return</span> (<span class="va">self</span>.phase <span class="op">&amp;</span> <span class="dv">1</span>) <span class="op">!=</span> p</span>
-<span id="cb280-11"><a href="#cb280-11" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb280-12"><a href="#cb280-12" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> advance(st, S):                                  <span class="co"># PipelineState.advance()</span></span>
-<span id="cb280-13"><a href="#cb280-13" aria-hidden="true" tabindex="-1"></a>    st[<span class="st">&quot;idx&quot;</span>] <span class="op">+=</span> <span class="dv">1</span><span class="op">;</span> st[<span class="st">&quot;count&quot;</span>] <span class="op">+=</span> <span class="dv">1</span></span>
-<span id="cb280-14"><a href="#cb280-14" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> st[<span class="st">&quot;idx&quot;</span>] <span class="op">==</span> S:</span>
-<span id="cb280-15"><a href="#cb280-15" aria-hidden="true" tabindex="-1"></a>        st[<span class="st">&quot;idx&quot;</span>], st[<span class="st">&quot;phase&quot;</span>] <span class="op">=</span> <span class="dv">0</span>, st[<span class="st">&quot;phase&quot;</span>] <span class="op">^</span> <span class="dv">1</span></span>
-<span id="cb280-16"><a href="#cb280-16" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb280-17"><a href="#cb280-17" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> run(S, ntiles, producer_parity):</span>
-<span id="cb280-18"><a href="#cb280-18" aria-hidden="true" tabindex="-1"></a>    full  <span class="op">=</span> [MBarrier(<span class="dv">1</span>) <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(S)]</span>
-<span id="cb280-19"><a href="#cb280-19" aria-hidden="true" tabindex="-1"></a>    empty <span class="op">=</span> [MBarrier(<span class="dv">1</span>) <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(S)]</span>
-<span id="cb280-20"><a href="#cb280-20" aria-hidden="true" tabindex="-1"></a>    filled <span class="op">=</span> [<span class="va">False</span>] <span class="op">*</span> S</span>
-<span id="cb280-21"><a href="#cb280-21" aria-hidden="true" tabindex="-1"></a>    p <span class="op">=</span> {<span class="st">&quot;idx&quot;</span>: <span class="dv">0</span>, <span class="st">&quot;phase&quot;</span>: producer_parity, <span class="st">&quot;count&quot;</span>: <span class="dv">0</span>}</span>
-<span id="cb280-22"><a href="#cb280-22" aria-hidden="true" tabindex="-1"></a>    c <span class="op">=</span> {<span class="st">&quot;idx&quot;</span>: <span class="dv">0</span>, <span class="st">&quot;phase&quot;</span>: <span class="dv">0</span>, <span class="st">&quot;count&quot;</span>: <span class="dv">0</span>}</span>
-<span id="cb280-23"><a href="#cb280-23" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> <span class="va">True</span>:</span>
-<span id="cb280-24"><a href="#cb280-24" aria-hidden="true" tabindex="-1"></a>        moved <span class="op">=</span> <span class="va">False</span></span>
-<span id="cb280-25"><a href="#cb280-25" aria-hidden="true" tabindex="-1"></a>        i, ph <span class="op">=</span> p[<span class="st">&quot;idx&quot;</span>], p[<span class="st">&quot;phase&quot;</span>]</span>
-<span id="cb280-26"><a href="#cb280-26" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> p[<span class="st">&quot;count&quot;</span>] <span class="op">&lt;</span> ntiles <span class="kw">and</span> empty[i].try_wait_parity(ph):</span>
-<span id="cb280-27"><a href="#cb280-27" aria-hidden="true" tabindex="-1"></a>            full[i].arrive_expect_tx(<span class="dv">1</span>)<span class="op">;</span> full[i].complete_tx(<span class="dv">1</span>)   <span class="co"># arrival plus the 1-byte transaction</span></span>
-<span id="cb280-28"><a href="#cb280-28" aria-hidden="true" tabindex="-1"></a>            filled[i] <span class="op">=</span> <span class="va">True</span></span>
-<span id="cb280-29"><a href="#cb280-29" aria-hidden="true" tabindex="-1"></a>            advance(p, S)<span class="op">;</span> moved <span class="op">=</span> <span class="va">True</span></span>
-<span id="cb280-30"><a href="#cb280-30" aria-hidden="true" tabindex="-1"></a>        i, ph <span class="op">=</span> c[<span class="st">&quot;idx&quot;</span>], c[<span class="st">&quot;phase&quot;</span>]</span>
-<span id="cb280-31"><a href="#cb280-31" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> c[<span class="st">&quot;count&quot;</span>] <span class="op">&lt;</span> ntiles <span class="kw">and</span> full[i].try_wait_parity(ph):</span>
-<span id="cb280-32"><a href="#cb280-32" aria-hidden="true" tabindex="-1"></a>            <span class="cf">if</span> <span class="kw">not</span> filled[i]:</span>
-<span id="cb280-33"><a href="#cb280-33" aria-hidden="true" tabindex="-1"></a>                <span class="cf">return</span> <span class="ss">f&quot;race after </span><span class="sc">{</span>c[<span class="st">&#39;count&#39;</span>]<span class="sc">}</span><span class="ss"> tiles consumed&quot;</span></span>
-<span id="cb280-34"><a href="#cb280-34" aria-hidden="true" tabindex="-1"></a>            filled[i] <span class="op">=</span> <span class="va">False</span></span>
-<span id="cb280-35"><a href="#cb280-35" aria-hidden="true" tabindex="-1"></a>            empty[i].arrive()</span>
-<span id="cb280-36"><a href="#cb280-36" aria-hidden="true" tabindex="-1"></a>            advance(c, S)<span class="op">;</span> moved <span class="op">=</span> <span class="va">True</span></span>
-<span id="cb280-37"><a href="#cb280-37" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> c[<span class="st">&quot;count&quot;</span>] <span class="op">==</span> ntiles:</span>
-<span id="cb280-38"><a href="#cb280-38" aria-hidden="true" tabindex="-1"></a>            <span class="cf">return</span> <span class="ss">f&quot;all </span><span class="sc">{</span>ntiles<span class="sc">}</span><span class="ss"> tiles consumed&quot;</span></span>
-<span id="cb280-39"><a href="#cb280-39" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> <span class="kw">not</span> moved:</span>
-<span id="cb280-40"><a href="#cb280-40" aria-hidden="true" tabindex="-1"></a>            <span class="cf">return</span> <span class="ss">f&quot;hang: </span><span class="sc">{</span>p[<span class="st">&#39;count&#39;</span>]<span class="sc">}</span><span class="ss"> issued, </span><span class="sc">{</span>c[<span class="st">&#39;count&#39;</span>]<span class="sc">}</span><span class="ss"> consumed&quot;</span></span>
-<span id="cb280-41"><a href="#cb280-41" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb280-42"><a href="#cb280-42" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(run(S<span class="op">=</span><span class="dv">4</span>, ntiles<span class="op">=</span><span class="dv">10</span>, producer_parity<span class="op">=</span><span class="dv">1</span>))   <span class="co"># correct run</span></span>
-<span id="cb280-43"><a href="#cb280-43" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(run(S<span class="op">=</span><span class="dv">4</span>, ntiles<span class="op">=</span><span class="dv">10</span>, producer_parity<span class="op">=</span><span class="dv">0</span>))   <span class="co"># fault run: report (a)</span></span></code></pre></div>
+<div class="sourceCode" id="cb188"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb188-1"><a href="#cb188-1" aria-hidden="true" tabindex="-1"></a><span class="kw">class</span> MBarrier:</span>
+<span id="cb188-2"><a href="#cb188-2" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> <span class="fu">__init__</span>(<span class="va">self</span>, count):</span>
+<span id="cb188-3"><a href="#cb188-3" aria-hidden="true" tabindex="-1"></a>        <span class="va">self</span>.expected <span class="op">=</span> <span class="va">self</span>.pending <span class="op">=</span> count<span class="op">;</span> <span class="va">self</span>.tx <span class="op">=</span> <span class="dv">0</span><span class="op">;</span> <span class="va">self</span>.phase <span class="op">=</span> <span class="dv">0</span></span>
+<span id="cb188-4"><a href="#cb188-4" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> _maybe_complete(<span class="va">self</span>):</span>
+<span id="cb188-5"><a href="#cb188-5" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> <span class="va">self</span>.pending <span class="op">==</span> <span class="dv">0</span> <span class="kw">and</span> <span class="va">self</span>.tx <span class="op">==</span> <span class="dv">0</span>:     <span class="co"># thread condition AND byte condition</span></span>
+<span id="cb188-6"><a href="#cb188-6" aria-hidden="true" tabindex="-1"></a>            <span class="va">self</span>.phase <span class="op">+=</span> <span class="dv">1</span><span class="op">;</span> <span class="va">self</span>.pending <span class="op">=</span> <span class="va">self</span>.expected   <span class="co"># automatic re-arm</span></span>
+<span id="cb188-7"><a href="#cb188-7" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> arrive_expect_tx(<span class="va">self</span>, n): <span class="va">self</span>.tx <span class="op">+=</span> n<span class="op">;</span> <span class="va">self</span>.pending <span class="op">-=</span> <span class="dv">1</span><span class="op">;</span> <span class="va">self</span>._maybe_complete()</span>
+<span id="cb188-8"><a href="#cb188-8" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> complete_tx(<span class="va">self</span>, n):      <span class="va">self</span>.tx <span class="op">-=</span> n<span class="op">;</span>  <span class="va">self</span>._maybe_complete()</span>
+<span id="cb188-9"><a href="#cb188-9" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> arrive(<span class="va">self</span>):              <span class="va">self</span>.pending <span class="op">-=</span> <span class="dv">1</span><span class="op">;</span> <span class="va">self</span>._maybe_complete()</span>
+<span id="cb188-10"><a href="#cb188-10" aria-hidden="true" tabindex="-1"></a>    <span class="kw">def</span> try_wait_parity(<span class="va">self</span>, p):  <span class="cf">return</span> (<span class="va">self</span>.phase <span class="op">&amp;</span> <span class="dv">1</span>) <span class="op">!=</span> p</span>
+<span id="cb188-11"><a href="#cb188-11" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb188-12"><a href="#cb188-12" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> advance(st, S):                                  <span class="co"># PipelineState.advance()</span></span>
+<span id="cb188-13"><a href="#cb188-13" aria-hidden="true" tabindex="-1"></a>    st[<span class="st">&quot;idx&quot;</span>] <span class="op">+=</span> <span class="dv">1</span><span class="op">;</span> st[<span class="st">&quot;count&quot;</span>] <span class="op">+=</span> <span class="dv">1</span></span>
+<span id="cb188-14"><a href="#cb188-14" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> st[<span class="st">&quot;idx&quot;</span>] <span class="op">==</span> S:</span>
+<span id="cb188-15"><a href="#cb188-15" aria-hidden="true" tabindex="-1"></a>        st[<span class="st">&quot;idx&quot;</span>], st[<span class="st">&quot;phase&quot;</span>] <span class="op">=</span> <span class="dv">0</span>, st[<span class="st">&quot;phase&quot;</span>] <span class="op">^</span> <span class="dv">1</span></span>
+<span id="cb188-16"><a href="#cb188-16" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb188-17"><a href="#cb188-17" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> run(S, ntiles, producer_parity):</span>
+<span id="cb188-18"><a href="#cb188-18" aria-hidden="true" tabindex="-1"></a>    full  <span class="op">=</span> [MBarrier(<span class="dv">1</span>) <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(S)]</span>
+<span id="cb188-19"><a href="#cb188-19" aria-hidden="true" tabindex="-1"></a>    empty <span class="op">=</span> [MBarrier(<span class="dv">1</span>) <span class="cf">for</span> _ <span class="kw">in</span> <span class="bu">range</span>(S)]</span>
+<span id="cb188-20"><a href="#cb188-20" aria-hidden="true" tabindex="-1"></a>    filled <span class="op">=</span> [<span class="va">False</span>] <span class="op">*</span> S</span>
+<span id="cb188-21"><a href="#cb188-21" aria-hidden="true" tabindex="-1"></a>    p <span class="op">=</span> {<span class="st">&quot;idx&quot;</span>: <span class="dv">0</span>, <span class="st">&quot;phase&quot;</span>: producer_parity, <span class="st">&quot;count&quot;</span>: <span class="dv">0</span>}</span>
+<span id="cb188-22"><a href="#cb188-22" aria-hidden="true" tabindex="-1"></a>    c <span class="op">=</span> {<span class="st">&quot;idx&quot;</span>: <span class="dv">0</span>, <span class="st">&quot;phase&quot;</span>: <span class="dv">0</span>, <span class="st">&quot;count&quot;</span>: <span class="dv">0</span>}</span>
+<span id="cb188-23"><a href="#cb188-23" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> <span class="va">True</span>:</span>
+<span id="cb188-24"><a href="#cb188-24" aria-hidden="true" tabindex="-1"></a>        moved <span class="op">=</span> <span class="va">False</span></span>
+<span id="cb188-25"><a href="#cb188-25" aria-hidden="true" tabindex="-1"></a>        i, ph <span class="op">=</span> p[<span class="st">&quot;idx&quot;</span>], p[<span class="st">&quot;phase&quot;</span>]</span>
+<span id="cb188-26"><a href="#cb188-26" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> p[<span class="st">&quot;count&quot;</span>] <span class="op">&lt;</span> ntiles <span class="kw">and</span> empty[i].try_wait_parity(ph):</span>
+<span id="cb188-27"><a href="#cb188-27" aria-hidden="true" tabindex="-1"></a>            full[i].arrive_expect_tx(<span class="dv">1</span>)<span class="op">;</span> full[i].complete_tx(<span class="dv">1</span>)   <span class="co"># arrival plus the 1-byte transaction</span></span>
+<span id="cb188-28"><a href="#cb188-28" aria-hidden="true" tabindex="-1"></a>            filled[i] <span class="op">=</span> <span class="va">True</span></span>
+<span id="cb188-29"><a href="#cb188-29" aria-hidden="true" tabindex="-1"></a>            advance(p, S)<span class="op">;</span> moved <span class="op">=</span> <span class="va">True</span></span>
+<span id="cb188-30"><a href="#cb188-30" aria-hidden="true" tabindex="-1"></a>        i, ph <span class="op">=</span> c[<span class="st">&quot;idx&quot;</span>], c[<span class="st">&quot;phase&quot;</span>]</span>
+<span id="cb188-31"><a href="#cb188-31" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> c[<span class="st">&quot;count&quot;</span>] <span class="op">&lt;</span> ntiles <span class="kw">and</span> full[i].try_wait_parity(ph):</span>
+<span id="cb188-32"><a href="#cb188-32" aria-hidden="true" tabindex="-1"></a>            <span class="cf">if</span> <span class="kw">not</span> filled[i]:</span>
+<span id="cb188-33"><a href="#cb188-33" aria-hidden="true" tabindex="-1"></a>                <span class="cf">return</span> <span class="ss">f&quot;race after </span><span class="sc">{</span>c[<span class="st">&#39;count&#39;</span>]<span class="sc">}</span><span class="ss"> tiles consumed&quot;</span></span>
+<span id="cb188-34"><a href="#cb188-34" aria-hidden="true" tabindex="-1"></a>            filled[i] <span class="op">=</span> <span class="va">False</span></span>
+<span id="cb188-35"><a href="#cb188-35" aria-hidden="true" tabindex="-1"></a>            empty[i].arrive()</span>
+<span id="cb188-36"><a href="#cb188-36" aria-hidden="true" tabindex="-1"></a>            advance(c, S)<span class="op">;</span> moved <span class="op">=</span> <span class="va">True</span></span>
+<span id="cb188-37"><a href="#cb188-37" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> c[<span class="st">&quot;count&quot;</span>] <span class="op">==</span> ntiles:</span>
+<span id="cb188-38"><a href="#cb188-38" aria-hidden="true" tabindex="-1"></a>            <span class="cf">return</span> <span class="ss">f&quot;all </span><span class="sc">{</span>ntiles<span class="sc">}</span><span class="ss"> tiles consumed&quot;</span></span>
+<span id="cb188-39"><a href="#cb188-39" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> <span class="kw">not</span> moved:</span>
+<span id="cb188-40"><a href="#cb188-40" aria-hidden="true" tabindex="-1"></a>            <span class="cf">return</span> <span class="ss">f&quot;hang: </span><span class="sc">{</span>p[<span class="st">&#39;count&#39;</span>]<span class="sc">}</span><span class="ss"> issued, </span><span class="sc">{</span>c[<span class="st">&#39;count&#39;</span>]<span class="sc">}</span><span class="ss"> consumed&quot;</span></span>
+<span id="cb188-41"><a href="#cb188-41" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb188-42"><a href="#cb188-42" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(run(S<span class="op">=</span><span class="dv">4</span>, ntiles<span class="op">=</span><span class="dv">10</span>, producer_parity<span class="op">=</span><span class="dv">1</span>))   <span class="co"># correct run</span></span>
+<span id="cb188-43"><a href="#cb188-43" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(run(S<span class="op">=</span><span class="dv">4</span>, ntiles<span class="op">=</span><span class="dv">10</span>, producer_parity<span class="op">=</span><span class="dv">0</span>))   <span class="co"># fault run: report (a)</span></span></code></pre></div>
 </div>
 <div class="code-block">
 <div class="code-title">
@@ -3568,19 +3710,19 @@ gap.</p>
 <div class="code-title">
 <p>Reference code (excerpt)</p>
 </div>
-<div class="sourceCode" id="cb282"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb282-1"><a href="#cb282-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> math</span>
-<span id="cb282-2"><a href="#cb282-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> s_min(t_load, t_mma, t_xfer<span class="op">=</span><span class="dv">0</span>):</span>
-<span id="cb282-3"><a href="#cb282-3" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> math.ceil((t_load <span class="op">+</span> t_mma) <span class="op">/</span> <span class="bu">max</span>(t_mma, t_xfer))</span>
-<span id="cb282-4"><a href="#cb282-4" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb282-5"><a href="#cb282-5" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> pipeline_time(n, s, t_load, t_mma, t_xfer<span class="op">=</span><span class="dv">0</span>):</span>
-<span id="cb282-6"><a href="#cb282-6" aria-hidden="true" tabindex="-1"></a>    start, arrive, done <span class="op">=</span> [<span class="dv">0</span>]<span class="op">*</span>n, [<span class="dv">0</span>]<span class="op">*</span>n, [<span class="dv">0</span>]<span class="op">*</span>n</span>
-<span id="cb282-7"><a href="#cb282-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> k <span class="kw">in</span> <span class="bu">range</span>(n):</span>
-<span id="cb282-8"><a href="#cb282-8" aria-hidden="true" tabindex="-1"></a>        free <span class="op">=</span> done[k <span class="op">-</span> s] <span class="cf">if</span> k <span class="op">&gt;=</span> s <span class="cf">else</span> <span class="dv">0</span>                  <span class="co"># when the slot frees up</span></span>
-<span id="cb282-9"><a href="#cb282-9" aria-hidden="true" tabindex="-1"></a>        start[k] <span class="op">=</span> <span class="bu">max</span>(start[k<span class="op">-</span><span class="dv">1</span>] <span class="cf">if</span> k <span class="cf">else</span> <span class="dv">0</span>, free)</span>
-<span id="cb282-10"><a href="#cb282-10" aria-hidden="true" tabindex="-1"></a>        arrive[k] <span class="op">=</span> <span class="bu">max</span>(start[k] <span class="op">+</span> t_load, (arrive[k<span class="op">-</span><span class="dv">1</span>] <span class="op">+</span> t_xfer) <span class="cf">if</span> k <span class="cf">else</span> <span class="dv">0</span>)</span>
-<span id="cb282-11"><a href="#cb282-11" aria-hidden="true" tabindex="-1"></a>        done[k] <span class="op">=</span> <span class="bu">max</span>(arrive[k], done[k<span class="op">-</span><span class="dv">1</span>] <span class="cf">if</span> k <span class="cf">else</span> <span class="dv">0</span>) <span class="op">+</span> t_mma</span>
-<span id="cb282-12"><a href="#cb282-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> done[<span class="op">-</span><span class="dv">1</span>]</span></code></pre></div>
+<div class="sourceCode" id="cb190"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb190-1"><a href="#cb190-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> math</span>
+<span id="cb190-2"><a href="#cb190-2" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> s_min(t_load, t_mma, t_xfer<span class="op">=</span><span class="dv">0</span>):</span>
+<span id="cb190-3"><a href="#cb190-3" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> math.ceil((t_load <span class="op">+</span> t_mma) <span class="op">/</span> <span class="bu">max</span>(t_mma, t_xfer))</span>
+<span id="cb190-4"><a href="#cb190-4" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb190-5"><a href="#cb190-5" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> pipeline_time(n, s, t_load, t_mma, t_xfer<span class="op">=</span><span class="dv">0</span>):</span>
+<span id="cb190-6"><a href="#cb190-6" aria-hidden="true" tabindex="-1"></a>    start, arrive, done <span class="op">=</span> [<span class="dv">0</span>]<span class="op">*</span>n, [<span class="dv">0</span>]<span class="op">*</span>n, [<span class="dv">0</span>]<span class="op">*</span>n</span>
+<span id="cb190-7"><a href="#cb190-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> k <span class="kw">in</span> <span class="bu">range</span>(n):</span>
+<span id="cb190-8"><a href="#cb190-8" aria-hidden="true" tabindex="-1"></a>        free <span class="op">=</span> done[k <span class="op">-</span> s] <span class="cf">if</span> k <span class="op">&gt;=</span> s <span class="cf">else</span> <span class="dv">0</span>                  <span class="co"># when the slot frees up</span></span>
+<span id="cb190-9"><a href="#cb190-9" aria-hidden="true" tabindex="-1"></a>        start[k] <span class="op">=</span> <span class="bu">max</span>(start[k<span class="op">-</span><span class="dv">1</span>] <span class="cf">if</span> k <span class="cf">else</span> <span class="dv">0</span>, free)</span>
+<span id="cb190-10"><a href="#cb190-10" aria-hidden="true" tabindex="-1"></a>        arrive[k] <span class="op">=</span> <span class="bu">max</span>(start[k] <span class="op">+</span> t_load, (arrive[k<span class="op">-</span><span class="dv">1</span>] <span class="op">+</span> t_xfer) <span class="cf">if</span> k <span class="cf">else</span> <span class="dv">0</span>)</span>
+<span id="cb190-11"><a href="#cb190-11" aria-hidden="true" tabindex="-1"></a>        done[k] <span class="op">=</span> <span class="bu">max</span>(arrive[k], done[k<span class="op">-</span><span class="dv">1</span>] <span class="cf">if</span> k <span class="cf">else</span> <span class="dv">0</span>) <span class="op">+</span> t_mma</span>
+<span id="cb190-12"><a href="#cb190-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> done[<span class="op">-</span><span class="dv">1</span>]</span></code></pre></div>
 </div>
 <p>Run <code>pipeline_time(64, 4, 1800, 500)</code> and
 <code>pipeline_time(128, 8, 1700, 250)</code>. Five wide stages would
@@ -3767,10 +3909,16 @@ produces and consumes each tile as it moves through several
 </main>
 <script src="../nav.js"></script>
 <script src="../web/visuals/draw.js"></script>
+<script src="../web/visuals/c08-double-buffer.js"></script>
+<script src="../web/visuals/c08-last-commit.js"></script>
 <script src="../web/visuals/c08-barrier.js"></script>
 <script src="../web/visuals/c08-tma-tail.js"></script>
+<script src="../web/visuals/c08-box-cell.js"></script>
+<script src="../web/visuals/c08-slot-handoff.js"></script>
 <script src="../web/visuals/c08-wrap.js"></script>
+<script src="../web/visuals/c08-slot-lifetimes.js"></script>
 <script src="../web/visuals/c08-stage-budget.js"></script>
+<script src="../web/visuals/c08-release-cursor.js"></script>
 <script src="../web/visuals/c08-cluster-release.js"></script>
 <script src="../web/visuals/viewer.js"></script>
 </body>

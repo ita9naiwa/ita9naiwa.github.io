@@ -44,13 +44,15 @@ timings with cuBLAS at the same precision.</p></li>
 update <code>acc += A[17, 3] * B[3, 2]</code> adds 30 to the running sum
 at <code>k = 3</code>. We count the multiply and the addition as two
 FLOP, even when one fused multiply-add (FMA) instruction does both.</p>
-<p>The next column uses the same 6 and the next row uses the same 5. For
-a 2×2 rectangle of C, the four contributions at <code>k = 3</code>
-are</p>
-<pre class="text"><code>                      B[3, 2]     B[3, 3]
-                         5           7
-A[17, 3] = 6            30          42
-A[18, 3] = 4            20          28</code></pre>
+<p>The next column uses the same 6 and the next row uses the same 5.
+Together, two values from A and two from B supply all four updates in a
+2×2 rectangle of C.</p>
+<figure id="c07-outer-update" class="visual">
+<img src="../figures/c07-outer-update.png"
+alt="At k = 3 the same four inputs add 30, 42, 20 and 28 to four neighboring entries of C." />
+<figcaption aria-hidden="true">At k = 3 the same four inputs add 30, 42,
+20 and 28 to four neighboring entries of C.</figcaption>
+</figure>
 <p>Four threads working independently would each load two inputs. Can
 the block fetch the four distinct values just once?</p>
 </div>
@@ -77,11 +79,11 @@ together.</p>
 computes each entry of
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>C</mi><mo>=</mo><mi>A</mi><mi>B</mi></mrow><annotation encoding="application/x-tex">C=AB</annotation></semantics></math>
 with a loop like this one.</p>
-<div class="sourceCode" id="cb214"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb214-1"><a href="#cb214-1" aria-hidden="true" tabindex="-1"></a>acc <span class="op">=</span> <span class="fl">0.0</span></span>
-<span id="cb214-2"><a href="#cb214-2" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> k <span class="kw">in</span> <span class="bu">range</span>(K):</span>
-<span id="cb214-3"><a href="#cb214-3" aria-hidden="true" tabindex="-1"></a>    acc <span class="op">+=</span> A[<span class="dv">17</span>, k] <span class="op">*</span> B[k, <span class="dv">2</span>]</span>
-<span id="cb214-4"><a href="#cb214-4" aria-hidden="true" tabindex="-1"></a>C[<span class="dv">17</span>, <span class="dv">2</span>] <span class="op">=</span> acc</span></code></pre></div>
+<div class="sourceCode" id="cb139"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb139-1"><a href="#cb139-1" aria-hidden="true" tabindex="-1"></a>acc <span class="op">=</span> <span class="fl">0.0</span></span>
+<span id="cb139-2"><a href="#cb139-2" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> k <span class="kw">in</span> <span class="bu">range</span>(K):</span>
+<span id="cb139-3"><a href="#cb139-3" aria-hidden="true" tabindex="-1"></a>    acc <span class="op">+=</span> A[<span class="dv">17</span>, k] <span class="op">*</span> B[k, <span class="dv">2</span>]</span>
+<span id="cb139-4"><a href="#cb139-4" aria-hidden="true" tabindex="-1"></a>C[<span class="dv">17</span>, <span class="dv">2</span>] <span class="op">=</span> acc</span></code></pre></div>
 <p>For a dot product of length
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>=</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">K=4096</annotation></semantics></math>,
 the loop asks for 4,096 values from each input. At four bytes per FP32
@@ -358,22 +360,22 @@ share one A value.</figcaption>
 <p>sgemm_naive · CuTe Python · verified on B300
 (labs/ch04_gemm_ladder_dsl_b300.py)</p>
 </div>
-<div class="sourceCode" id="cb215"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb215-1"><a href="#cb215-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Step 1: naive. One thread computes one element of C (straight from the definition).</span></span>
-<span id="cb215-2"><a href="#cb215-2" aria-hidden="true" tabindex="-1"></a><span class="co"># tx maps to row, so the 32 threads of a warp touch 32 different rows (A[row, k] strides by K*4 B).</span></span>
-<span id="cb215-3"><a href="#cb215-3" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb215-4"><a href="#cb215-4" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> sgemm_naive_kernel(mA: cute.Tensor, mB: cute.Tensor, mC: cute.Tensor,</span>
-<span id="cb215-5"><a href="#cb215-5" aria-hidden="true" tabindex="-1"></a>                       M: cutlass.Int32, N: cutlass.Int32, K: cutlass.Int32):</span>
-<span id="cb215-6"><a href="#cb215-6" aria-hidden="true" tabindex="-1"></a>    tx, ty, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb215-7"><a href="#cb215-7" aria-hidden="true" tabindex="-1"></a>    bx, by, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb215-8"><a href="#cb215-8" aria-hidden="true" tabindex="-1"></a>    row <span class="op">=</span> bx <span class="op">*</span> <span class="dv">32</span> <span class="op">+</span> tx                       <span class="co"># x = row (bad mapping)</span></span>
-<span id="cb215-9"><a href="#cb215-9" aria-hidden="true" tabindex="-1"></a>    col <span class="op">=</span> by <span class="op">*</span> <span class="dv">32</span> <span class="op">+</span> ty</span>
-<span id="cb215-10"><a href="#cb215-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> row <span class="op">&lt;</span> M <span class="kw">and</span> col <span class="op">&lt;</span> N:</span>
-<span id="cb215-11"><a href="#cb215-11" aria-hidden="true" tabindex="-1"></a>        acc <span class="op">=</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
-<span id="cb215-12"><a href="#cb215-12" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> k <span class="kw">in</span> <span class="bu">range</span>(K):</span>
-<span id="cb215-13"><a href="#cb215-13" aria-hidden="true" tabindex="-1"></a>            acc <span class="op">=</span> acc <span class="op">+</span> mA[row, k] <span class="op">*</span> mB[k, col]   <span class="co"># one FMA = two GMEM loads</span></span>
-<span id="cb215-14"><a href="#cb215-14" aria-hidden="true" tabindex="-1"></a>        mC[row, col] <span class="op">=</span> acc</span>
-<span id="cb215-15"><a href="#cb215-15" aria-hidden="true" tabindex="-1"></a><span class="co"># Launch: grid=((M + 31) // 32, (N + 31) // 32, 1), block=(32, 32, 1)</span></span></code></pre></div>
+<div class="sourceCode" id="cb140"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb140-1"><a href="#cb140-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Step 1: naive. One thread computes one element of C (straight from the definition).</span></span>
+<span id="cb140-2"><a href="#cb140-2" aria-hidden="true" tabindex="-1"></a><span class="co"># tx maps to row, so the 32 threads of a warp touch 32 different rows (A[row, k] strides by K*4 B).</span></span>
+<span id="cb140-3"><a href="#cb140-3" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb140-4"><a href="#cb140-4" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> sgemm_naive_kernel(mA: cute.Tensor, mB: cute.Tensor, mC: cute.Tensor,</span>
+<span id="cb140-5"><a href="#cb140-5" aria-hidden="true" tabindex="-1"></a>                       M: cutlass.Int32, N: cutlass.Int32, K: cutlass.Int32):</span>
+<span id="cb140-6"><a href="#cb140-6" aria-hidden="true" tabindex="-1"></a>    tx, ty, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb140-7"><a href="#cb140-7" aria-hidden="true" tabindex="-1"></a>    bx, by, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb140-8"><a href="#cb140-8" aria-hidden="true" tabindex="-1"></a>    row <span class="op">=</span> bx <span class="op">*</span> <span class="dv">32</span> <span class="op">+</span> tx                       <span class="co"># x = row (bad mapping)</span></span>
+<span id="cb140-9"><a href="#cb140-9" aria-hidden="true" tabindex="-1"></a>    col <span class="op">=</span> by <span class="op">*</span> <span class="dv">32</span> <span class="op">+</span> ty</span>
+<span id="cb140-10"><a href="#cb140-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> row <span class="op">&lt;</span> M <span class="kw">and</span> col <span class="op">&lt;</span> N:</span>
+<span id="cb140-11"><a href="#cb140-11" aria-hidden="true" tabindex="-1"></a>        acc <span class="op">=</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
+<span id="cb140-12"><a href="#cb140-12" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> k <span class="kw">in</span> <span class="bu">range</span>(K):</span>
+<span id="cb140-13"><a href="#cb140-13" aria-hidden="true" tabindex="-1"></a>            acc <span class="op">=</span> acc <span class="op">+</span> mA[row, k] <span class="op">*</span> mB[k, col]   <span class="co"># one FMA = two GMEM loads</span></span>
+<span id="cb140-14"><a href="#cb140-14" aria-hidden="true" tabindex="-1"></a>        mC[row, col] <span class="op">=</span> acc</span>
+<span id="cb140-15"><a href="#cb140-15" aria-hidden="true" tabindex="-1"></a><span class="co"># Launch: grid=((M + 31) // 32, (N + 31) // 32, 1), block=(32, 32, 1)</span></span></code></pre></div>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
@@ -391,10 +393,9 @@ threads from reading or writing.</p>
 <p>At <code>k = 3</code>, thread (17, 2) and its neighbors in the first
 block all read the 5 in <code>B[3, 2]</code>. Their A values come from
 three different rows.</p>
-<pre class="text"><code>lane          16         17         18
-output     C[16, 2]   C[17, 2]   C[18, 2]
-A input    A[16, 3]   A[17, 3]   A[18, 3]
-offset       65539      69635      73731   floats</code></pre>
+<p>Lanes 16, 17 and 18 read A at offsets 65,539, 69,635 and 73,731
+floats. For example, the offset for <code>A[17, 3]</code> is
+<code>17 * 4096 + 3</code>.</p>
 <p>Each step skips a whole row,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi><mo>=</mo><mn>4096</mn></mrow><annotation encoding="application/x-tex">K=4096</annotation></semantics></math>
 floats or 16 KiB. The first warp does the same thing in column 0. Each
@@ -409,6 +410,13 @@ GFLOP/s, just 0.76% of B300’s FP32 peak.</p>
 <p>A 130×130 output needs four 128×128 tiles. In the bottom-right block
 only rows 128 and 129 and columns 128 and 129 belong to the matrix. That
 block produces just <strong>four</strong> useful results.</p>
+<figure id="c07-tile-efficiency" class="visual">
+<img src="../figures/c07-tile-efficiency.png"
+alt="A 130 × 130 output fills one tile, two narrow strips and the four orange squares in the enlarged corner. The gray positions fall outside C." />
+<figcaption aria-hidden="true">A 130 × 130 output fills one tile, two
+narrow strips and the four orange squares in the enlarged corner. The
+gray positions fall outside C.</figcaption>
+</figure>
 <p>Across all four blocks,
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mn>130</mn><mn>2</mn></msup><mo>=</mo><mn>16</mn><mo>,</mo><mn>900</mn></mrow><annotation encoding="application/x-tex">130^2=16{,}900</annotation></semantics></math>
 of the
@@ -441,29 +449,33 @@ columns 1 and 3 of the same row.</p>
 <p>sgemm_coalesced · CuTe Python with index mapping swapped · verified
 on B300</p>
 </div>
-<div class="sourceCode" id="cb217"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb217-1"><a href="#cb217-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Step 2: coalescing. Same math; only the index mapping changes (x = column).</span></span>
-<span id="cb217-2"><a href="#cb217-2" aria-hidden="true" tabindex="-1"></a><span class="co"># Warp lanes touch consecutive B[k, col..col+31] and C[row, col..col+31] (one 128 B transaction),</span></span>
-<span id="cb217-3"><a href="#cb217-3" aria-hidden="true" tabindex="-1"></a><span class="co"># while all 32 lanes read the same A[row, k] via one hardware broadcast.</span></span>
-<span id="cb217-4"><a href="#cb217-4" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb217-5"><a href="#cb217-5" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> sgemm_coalesced_kernel(mA: cute.Tensor, mB: cute.Tensor, mC: cute.Tensor,</span>
-<span id="cb217-6"><a href="#cb217-6" aria-hidden="true" tabindex="-1"></a>                           M: cutlass.Int32, N: cutlass.Int32, K: cutlass.Int32):</span>
-<span id="cb217-7"><a href="#cb217-7" aria-hidden="true" tabindex="-1"></a>    tx, ty, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb217-8"><a href="#cb217-8" aria-hidden="true" tabindex="-1"></a>    bx, by, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb217-9"><a href="#cb217-9" aria-hidden="true" tabindex="-1"></a>    row <span class="op">=</span> by <span class="op">*</span> <span class="dv">32</span> <span class="op">+</span> ty</span>
-<span id="cb217-10"><a href="#cb217-10" aria-hidden="true" tabindex="-1"></a>    col <span class="op">=</span> bx <span class="op">*</span> <span class="dv">32</span> <span class="op">+</span> tx                       <span class="co"># x = column (good mapping)</span></span>
-<span id="cb217-11"><a href="#cb217-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> row <span class="op">&lt;</span> M <span class="kw">and</span> col <span class="op">&lt;</span> N:</span>
-<span id="cb217-12"><a href="#cb217-12" aria-hidden="true" tabindex="-1"></a>        acc <span class="op">=</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
-<span id="cb217-13"><a href="#cb217-13" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> k <span class="kw">in</span> <span class="bu">range</span>(K):</span>
-<span id="cb217-14"><a href="#cb217-14" aria-hidden="true" tabindex="-1"></a>            acc <span class="op">=</span> acc <span class="op">+</span> mA[row, k] <span class="op">*</span> mB[k, col]</span>
-<span id="cb217-15"><a href="#cb217-15" aria-hidden="true" tabindex="-1"></a>        mC[row, col] <span class="op">=</span> acc</span></code></pre></div>
+<div class="sourceCode" id="cb141"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb141-1"><a href="#cb141-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Step 2: coalescing. Same math; only the index mapping changes (x = column).</span></span>
+<span id="cb141-2"><a href="#cb141-2" aria-hidden="true" tabindex="-1"></a><span class="co"># Warp lanes touch consecutive B[k, col..col+31] and C[row, col..col+31] (one 128 B transaction),</span></span>
+<span id="cb141-3"><a href="#cb141-3" aria-hidden="true" tabindex="-1"></a><span class="co"># while all 32 lanes read the same A[row, k] via one hardware broadcast.</span></span>
+<span id="cb141-4"><a href="#cb141-4" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb141-5"><a href="#cb141-5" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> sgemm_coalesced_kernel(mA: cute.Tensor, mB: cute.Tensor, mC: cute.Tensor,</span>
+<span id="cb141-6"><a href="#cb141-6" aria-hidden="true" tabindex="-1"></a>                           M: cutlass.Int32, N: cutlass.Int32, K: cutlass.Int32):</span>
+<span id="cb141-7"><a href="#cb141-7" aria-hidden="true" tabindex="-1"></a>    tx, ty, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb141-8"><a href="#cb141-8" aria-hidden="true" tabindex="-1"></a>    bx, by, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb141-9"><a href="#cb141-9" aria-hidden="true" tabindex="-1"></a>    row <span class="op">=</span> by <span class="op">*</span> <span class="dv">32</span> <span class="op">+</span> ty</span>
+<span id="cb141-10"><a href="#cb141-10" aria-hidden="true" tabindex="-1"></a>    col <span class="op">=</span> bx <span class="op">*</span> <span class="dv">32</span> <span class="op">+</span> tx                       <span class="co"># x = column (good mapping)</span></span>
+<span id="cb141-11"><a href="#cb141-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> row <span class="op">&lt;</span> M <span class="kw">and</span> col <span class="op">&lt;</span> N:</span>
+<span id="cb141-12"><a href="#cb141-12" aria-hidden="true" tabindex="-1"></a>        acc <span class="op">=</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
+<span id="cb141-13"><a href="#cb141-13" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> k <span class="kw">in</span> <span class="bu">range</span>(K):</span>
+<span id="cb141-14"><a href="#cb141-14" aria-hidden="true" tabindex="-1"></a>            acc <span class="op">=</span> acc <span class="op">+</span> mA[row, k] <span class="op">*</span> mB[k, col]</span>
+<span id="cb141-15"><a href="#cb141-15" aria-hidden="true" tabindex="-1"></a>        mC[row, col] <span class="op">=</span> acc</span></code></pre></div>
 </div>
 <p>At <code>k = 3</code>, all 32 lanes read the 6 from
 <code>A[17, 3]</code>. Lane 2 multiplies it by 5 and lane 3 by 7.</p>
-<pre class="text"><code>lane              1          2          3
-output         C[17, 1]   C[17, 2]   C[17, 3]
-B input        B[3, 1]    B[3, 2]    B[3, 3]
-offset           12289      12290      12291   floats</code></pre>
+<figure id="c07-sector-offsets" class="visual">
+<img src="../figures/c07-sector-offsets.png"
+alt="At k = 3, three neighboring lanes in the first kernel read A from three separate sectors. In the second kernel the three B values fit in one sector. Offsets count FP32 values from the start of each matrix." />
+<figcaption aria-hidden="true">At k = 3, three neighboring lanes in the
+first kernel read A from three separate sectors. In the second kernel
+the three B values fit in one sector. Offsets count FP32 values from the
+start of each matrix.</figcaption>
+</figure>
 <p>The addresses for both B and the final store to C are
 <strong>coalesced</strong>. Why is thread (3, 17) in the same warp as
 (2, 17)? For <code>bdx, bdy, _ = cute.arch.block_dim()</code> the
@@ -523,9 +535,13 @@ For the first 32 values of <code>k</code>, each of the 1,024 threads
 copies one element of A and one of B into the block’s shared arrays,
 <code>sA</code> and <code>sB</code>. At <code>k = 3</code>, both
 operands for thread (2, 17) come from other threads.</p>
-<pre class="text"><code>thread (3, 17)   A[17, 3] = 6  --&gt;  sA[17, 3]  --+
-                                                  +--&gt; thread (2, 17)
-thread (2,  3)   B[ 3, 2] = 5  --&gt;  sB[ 3, 2]  --+</code></pre>
+<figure id="c07-cta-handoff" class="visual">
+<img src="../figures/c07-cta-handoff.png"
+alt="Thread (3, 17) copies the 6 and thread (2, 3) copies the 5. After the block barrier, thread (2, 17) reads both values from shared memory for its update at k = 3." />
+<figcaption aria-hidden="true">Thread (3, 17) copies the 6 and thread
+(2, 3) copies the 5. After the block barrier, thread (2, 17) reads both
+values from shared memory for its update at k = 3.</figcaption>
+</figure>
 <p>Thread (2, 17) itself copies <code>A[17, 2]</code> and
 <code>B[17, 2]</code>. It uses the first at <code>k = 2</code> and the
 second at <code>k = 17</code>. Every thread producing row 17 shares the
@@ -569,26 +585,26 @@ the store of the 5 in <code>sB</code> from its use in the update to
 <p>sgemm_smem · CuTe Python · 32×32 tile · SMEM 2·32·32·4 B = 8 KiB ·
 verified on B300</p>
 </div>
-<div class="sourceCode" id="cb220"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb220-1"><a href="#cb220-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Step 3: shared-memory tiling. Load one 32x32 tile into SMEM and reuse it 32 times.</span></span>
-<span id="cb220-2"><a href="#cb220-2" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb220-3"><a href="#cb220-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> sgemm_smem_kernel(mA: cute.Tensor, mB: cute.Tensor, mC: cute.Tensor, K: cutlass.Int32):</span>
-<span id="cb220-4"><a href="#cb220-4" aria-hidden="true" tabindex="-1"></a>    tx, ty, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb220-5"><a href="#cb220-5" aria-hidden="true" tabindex="-1"></a>    bx, by, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb220-6"><a href="#cb220-6" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
-<span id="cb220-7"><a href="#cb220-7" aria-hidden="true" tabindex="-1"></a>    s_lay <span class="op">=</span> cute.make_ordered_layout((<span class="dv">32</span>, <span class="dv">32</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>))</span>
-<span id="cb220-8"><a href="#cb220-8" aria-hidden="true" tabindex="-1"></a>    sA <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, s_lay, <span class="dv">16</span>)   <span class="co"># 2 * 32 * 32 * 4 B = 8 KiB</span></span>
-<span id="cb220-9"><a href="#cb220-9" aria-hidden="true" tabindex="-1"></a>    sB <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, s_lay, <span class="dv">16</span>)</span>
-<span id="cb220-10"><a href="#cb220-10" aria-hidden="true" tabindex="-1"></a>    row, col <span class="op">=</span> by <span class="op">*</span> <span class="dv">32</span> <span class="op">+</span> ty, bx <span class="op">*</span> <span class="dv">32</span> <span class="op">+</span> tx</span>
-<span id="cb220-11"><a href="#cb220-11" aria-hidden="true" tabindex="-1"></a>    acc <span class="op">=</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
-<span id="cb220-12"><a href="#cb220-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> bk <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">0</span>, K, <span class="dv">32</span>):</span>
-<span id="cb220-13"><a href="#cb220-13" aria-hidden="true" tabindex="-1"></a>        sA[ty, tx] <span class="op">=</span> mA[row, bk <span class="op">+</span> tx]                       <span class="co"># coalesced</span></span>
-<span id="cb220-14"><a href="#cb220-14" aria-hidden="true" tabindex="-1"></a>        sB[ty, tx] <span class="op">=</span> mB[bk <span class="op">+</span> ty, col]                       <span class="co"># coalesced</span></span>
-<span id="cb220-15"><a href="#cb220-15" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()                            <span class="co"># (a) wait until the whole tile is loaded</span></span>
-<span id="cb220-16"><a href="#cb220-16" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> k <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">32</span>):</span>
-<span id="cb220-17"><a href="#cb220-17" aria-hidden="true" tabindex="-1"></a>            acc <span class="op">=</span> acc <span class="op">+</span> sA[ty, k] <span class="op">*</span> sB[k, tx]               <span class="co"># 1 FMA = 2 SMEM loads</span></span>
-<span id="cb220-18"><a href="#cb220-18" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()                            <span class="co"># (b) wait until all reads finish</span></span>
-<span id="cb220-19"><a href="#cb220-19" aria-hidden="true" tabindex="-1"></a>    mC[row, col] <span class="op">=</span> acc</span></code></pre></div>
+<div class="sourceCode" id="cb142"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb142-1"><a href="#cb142-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Step 3: shared-memory tiling. Load one 32x32 tile into SMEM and reuse it 32 times.</span></span>
+<span id="cb142-2"><a href="#cb142-2" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb142-3"><a href="#cb142-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> sgemm_smem_kernel(mA: cute.Tensor, mB: cute.Tensor, mC: cute.Tensor, K: cutlass.Int32):</span>
+<span id="cb142-4"><a href="#cb142-4" aria-hidden="true" tabindex="-1"></a>    tx, ty, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb142-5"><a href="#cb142-5" aria-hidden="true" tabindex="-1"></a>    bx, by, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb142-6"><a href="#cb142-6" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
+<span id="cb142-7"><a href="#cb142-7" aria-hidden="true" tabindex="-1"></a>    s_lay <span class="op">=</span> cute.make_ordered_layout((<span class="dv">32</span>, <span class="dv">32</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>))</span>
+<span id="cb142-8"><a href="#cb142-8" aria-hidden="true" tabindex="-1"></a>    sA <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, s_lay, <span class="dv">16</span>)   <span class="co"># 2 * 32 * 32 * 4 B = 8 KiB</span></span>
+<span id="cb142-9"><a href="#cb142-9" aria-hidden="true" tabindex="-1"></a>    sB <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, s_lay, <span class="dv">16</span>)</span>
+<span id="cb142-10"><a href="#cb142-10" aria-hidden="true" tabindex="-1"></a>    row, col <span class="op">=</span> by <span class="op">*</span> <span class="dv">32</span> <span class="op">+</span> ty, bx <span class="op">*</span> <span class="dv">32</span> <span class="op">+</span> tx</span>
+<span id="cb142-11"><a href="#cb142-11" aria-hidden="true" tabindex="-1"></a>    acc <span class="op">=</span> cutlass.Float32(<span class="fl">0.0</span>)</span>
+<span id="cb142-12"><a href="#cb142-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> bk <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">0</span>, K, <span class="dv">32</span>):</span>
+<span id="cb142-13"><a href="#cb142-13" aria-hidden="true" tabindex="-1"></a>        sA[ty, tx] <span class="op">=</span> mA[row, bk <span class="op">+</span> tx]                       <span class="co"># coalesced</span></span>
+<span id="cb142-14"><a href="#cb142-14" aria-hidden="true" tabindex="-1"></a>        sB[ty, tx] <span class="op">=</span> mB[bk <span class="op">+</span> ty, col]                       <span class="co"># coalesced</span></span>
+<span id="cb142-15"><a href="#cb142-15" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()                            <span class="co"># (a) wait until the whole tile is loaded</span></span>
+<span id="cb142-16"><a href="#cb142-16" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> k <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">32</span>):</span>
+<span id="cb142-17"><a href="#cb142-17" aria-hidden="true" tabindex="-1"></a>            acc <span class="op">=</span> acc <span class="op">+</span> sA[ty, k] <span class="op">*</span> sB[k, tx]               <span class="co"># 1 FMA = 2 SMEM loads</span></span>
+<span id="cb142-18"><a href="#cb142-18" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()                            <span class="co"># (b) wait until all reads finish</span></span>
+<span id="cb142-19"><a href="#cb142-19" aria-hidden="true" tabindex="-1"></a>    mC[row, col] <span class="op">=</span> acc</span></code></pre></div>
 </div>
 <p>The code assumes all three dimensions are multiples of 32. If the
 last tile is short, the threads that have no valid output may still have
@@ -723,32 +739,32 @@ vectors.</p>
 <p>sgemm_1d_blocktile · CuTe Python · BM=BN=64, BK=8, TM=8 · 512
 threads/CTA · verified on B300</p>
 </div>
-<div class="sourceCode" id="cb221"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb221-1"><a href="#cb221-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Step 4: 1D register tiling. One thread computes TM=8 values of C in one column.</span></span>
-<span id="cb221-2"><a href="#cb221-2" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb221-3"><a href="#cb221-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> sgemm_1d_blocktile_kernel(mA: cute.Tensor, mB: cute.Tensor, mC: cute.Tensor, K: cutlass.Int32):</span>
-<span id="cb221-4"><a href="#cb221-4" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()                <span class="co"># BM*BN/TM = 64*64/8 = 512 threads</span></span>
-<span id="cb221-5"><a href="#cb221-5" aria-hidden="true" tabindex="-1"></a>    bx, by, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb221-6"><a href="#cb221-6" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
-<span id="cb221-7"><a href="#cb221-7" aria-hidden="true" tabindex="-1"></a>    sA <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_ordered_layout((<span class="dv">64</span>, <span class="dv">8</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)), <span class="dv">16</span>)</span>
-<span id="cb221-8"><a href="#cb221-8" aria-hidden="true" tabindex="-1"></a>    sB <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_ordered_layout((<span class="dv">8</span>, <span class="dv">64</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)), <span class="dv">16</span>)</span>
-<span id="cb221-9"><a href="#cb221-9" aria-hidden="true" tabindex="-1"></a>    thread_col, thread_row <span class="op">=</span> tid <span class="op">%</span> <span class="dv">64</span>, tid <span class="op">//</span> <span class="dv">64</span>      <span class="co"># thread_row: 0 .. BM/TM - 1</span></span>
-<span id="cb221-10"><a href="#cb221-10" aria-hidden="true" tabindex="-1"></a>    a_row, a_col <span class="op">=</span> tid <span class="op">//</span> <span class="dv">8</span>, tid <span class="op">%</span> <span class="dv">8</span></span>
-<span id="cb221-11"><a href="#cb221-11" aria-hidden="true" tabindex="-1"></a>    b_row, b_col <span class="op">=</span> tid <span class="op">//</span> <span class="dv">64</span>, tid <span class="op">%</span> <span class="dv">64</span></span>
-<span id="cb221-12"><a href="#cb221-12" aria-hidden="true" tabindex="-1"></a>    row_base, col_base <span class="op">=</span> by <span class="op">*</span> <span class="dv">64</span>, bx <span class="op">*</span> <span class="dv">64</span></span>
-<span id="cb221-13"><a href="#cb221-13" aria-hidden="true" tabindex="-1"></a>    res <span class="op">=</span> cute.make_rmem_tensor(cute.make_ordered_layout((<span class="dv">8</span>,), order<span class="op">=</span>(<span class="dv">0</span>,)), cutlass.Float32)</span>
-<span id="cb221-14"><a href="#cb221-14" aria-hidden="true" tabindex="-1"></a>    res.fill(<span class="fl">0.0</span>)</span>
-<span id="cb221-15"><a href="#cb221-15" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> bk <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">0</span>, K, <span class="dv">8</span>):</span>
-<span id="cb221-16"><a href="#cb221-16" aria-hidden="true" tabindex="-1"></a>        sA[a_row, a_col] <span class="op">=</span> mA[row_base <span class="op">+</span> a_row, bk <span class="op">+</span> a_col]</span>
-<span id="cb221-17"><a href="#cb221-17" aria-hidden="true" tabindex="-1"></a>        sB[b_row, b_col] <span class="op">=</span> mB[bk <span class="op">+</span> b_row, col_base <span class="op">+</span> b_col]</span>
-<span id="cb221-18"><a href="#cb221-18" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()</span>
-<span id="cb221-19"><a href="#cb221-19" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> dot <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
-<span id="cb221-20"><a href="#cb221-20" aria-hidden="true" tabindex="-1"></a>            b_val <span class="op">=</span> sB[dot, thread_col]               <span class="co"># read once into register</span></span>
-<span id="cb221-21"><a href="#cb221-21" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> r <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
-<span id="cb221-22"><a href="#cb221-22" aria-hidden="true" tabindex="-1"></a>                res[r] <span class="op">=</span> res[r] <span class="op">+</span> sA[thread_row <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> r, dot] <span class="op">*</span> b_val</span>
-<span id="cb221-23"><a href="#cb221-23" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()</span>
-<span id="cb221-24"><a href="#cb221-24" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> r <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
-<span id="cb221-25"><a href="#cb221-25" aria-hidden="true" tabindex="-1"></a>        mC[row_base <span class="op">+</span> thread_row <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> r, col_base <span class="op">+</span> thread_col] <span class="op">=</span> res[r]</span></code></pre></div>
+<div class="sourceCode" id="cb143"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb143-1"><a href="#cb143-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Step 4: 1D register tiling. One thread computes TM=8 values of C in one column.</span></span>
+<span id="cb143-2"><a href="#cb143-2" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb143-3"><a href="#cb143-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> sgemm_1d_blocktile_kernel(mA: cute.Tensor, mB: cute.Tensor, mC: cute.Tensor, K: cutlass.Int32):</span>
+<span id="cb143-4"><a href="#cb143-4" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()                <span class="co"># BM*BN/TM = 64*64/8 = 512 threads</span></span>
+<span id="cb143-5"><a href="#cb143-5" aria-hidden="true" tabindex="-1"></a>    bx, by, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb143-6"><a href="#cb143-6" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
+<span id="cb143-7"><a href="#cb143-7" aria-hidden="true" tabindex="-1"></a>    sA <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_ordered_layout((<span class="dv">64</span>, <span class="dv">8</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)), <span class="dv">16</span>)</span>
+<span id="cb143-8"><a href="#cb143-8" aria-hidden="true" tabindex="-1"></a>    sB <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_ordered_layout((<span class="dv">8</span>, <span class="dv">64</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)), <span class="dv">16</span>)</span>
+<span id="cb143-9"><a href="#cb143-9" aria-hidden="true" tabindex="-1"></a>    thread_col, thread_row <span class="op">=</span> tid <span class="op">%</span> <span class="dv">64</span>, tid <span class="op">//</span> <span class="dv">64</span>      <span class="co"># thread_row: 0 .. BM/TM - 1</span></span>
+<span id="cb143-10"><a href="#cb143-10" aria-hidden="true" tabindex="-1"></a>    a_row, a_col <span class="op">=</span> tid <span class="op">//</span> <span class="dv">8</span>, tid <span class="op">%</span> <span class="dv">8</span></span>
+<span id="cb143-11"><a href="#cb143-11" aria-hidden="true" tabindex="-1"></a>    b_row, b_col <span class="op">=</span> tid <span class="op">//</span> <span class="dv">64</span>, tid <span class="op">%</span> <span class="dv">64</span></span>
+<span id="cb143-12"><a href="#cb143-12" aria-hidden="true" tabindex="-1"></a>    row_base, col_base <span class="op">=</span> by <span class="op">*</span> <span class="dv">64</span>, bx <span class="op">*</span> <span class="dv">64</span></span>
+<span id="cb143-13"><a href="#cb143-13" aria-hidden="true" tabindex="-1"></a>    res <span class="op">=</span> cute.make_rmem_tensor(cute.make_ordered_layout((<span class="dv">8</span>,), order<span class="op">=</span>(<span class="dv">0</span>,)), cutlass.Float32)</span>
+<span id="cb143-14"><a href="#cb143-14" aria-hidden="true" tabindex="-1"></a>    res.fill(<span class="fl">0.0</span>)</span>
+<span id="cb143-15"><a href="#cb143-15" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> bk <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">0</span>, K, <span class="dv">8</span>):</span>
+<span id="cb143-16"><a href="#cb143-16" aria-hidden="true" tabindex="-1"></a>        sA[a_row, a_col] <span class="op">=</span> mA[row_base <span class="op">+</span> a_row, bk <span class="op">+</span> a_col]</span>
+<span id="cb143-17"><a href="#cb143-17" aria-hidden="true" tabindex="-1"></a>        sB[b_row, b_col] <span class="op">=</span> mB[bk <span class="op">+</span> b_row, col_base <span class="op">+</span> b_col]</span>
+<span id="cb143-18"><a href="#cb143-18" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()</span>
+<span id="cb143-19"><a href="#cb143-19" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> dot <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
+<span id="cb143-20"><a href="#cb143-20" aria-hidden="true" tabindex="-1"></a>            b_val <span class="op">=</span> sB[dot, thread_col]               <span class="co"># read once into register</span></span>
+<span id="cb143-21"><a href="#cb143-21" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> r <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
+<span id="cb143-22"><a href="#cb143-22" aria-hidden="true" tabindex="-1"></a>                res[r] <span class="op">=</span> res[r] <span class="op">+</span> sA[thread_row <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> r, dot] <span class="op">*</span> b_val</span>
+<span id="cb143-23"><a href="#cb143-23" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()</span>
+<span id="cb143-24"><a href="#cb143-24" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> r <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
+<span id="cb143-25"><a href="#cb143-25" aria-hidden="true" tabindex="-1"></a>        mC[row_base <span class="op">+</span> thread_row <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> r, col_base <span class="op">+</span> thread_col] <span class="op">=</span> res[r]</span></code></pre></div>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
@@ -845,39 +861,39 @@ tile rows down, in the first column of tiles, giving
 <p>sgemm_2d_blocktile · CuTe Python · BM=BN=128, BK=8, TM=TN=8 · 256
 threads/CTA · verified on B300</p>
 </div>
-<div class="sourceCode" id="cb222"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb222-1"><a href="#cb222-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Step 5: 2D register tiling. Each thread holds TM*TN = 8*8 = 64 accumulators in registers.</span></span>
-<span id="cb222-2"><a href="#cb222-2" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb222-3"><a href="#cb222-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> sgemm_2d_blocktile_kernel(mA: cute.Tensor, mB: cute.Tensor, mC: cute.Tensor, K: cutlass.Int32):</span>
-<span id="cb222-4"><a href="#cb222-4" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()               <span class="co"># 128*128/64 = 256 threads</span></span>
-<span id="cb222-5"><a href="#cb222-5" aria-hidden="true" tabindex="-1"></a>    bx, by, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb222-6"><a href="#cb222-6" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
-<span id="cb222-7"><a href="#cb222-7" aria-hidden="true" tabindex="-1"></a>    sA <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_ordered_layout((<span class="dv">128</span>, <span class="dv">8</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)), <span class="dv">16</span>)</span>
-<span id="cb222-8"><a href="#cb222-8" aria-hidden="true" tabindex="-1"></a>    sB <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_ordered_layout((<span class="dv">8</span>, <span class="dv">128</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)), <span class="dv">16</span>)</span>
-<span id="cb222-9"><a href="#cb222-9" aria-hidden="true" tabindex="-1"></a>    thread_col, thread_row <span class="op">=</span> tid <span class="op">%</span> <span class="dv">16</span>, tid <span class="op">//</span> <span class="dv">16</span></span>
-<span id="cb222-10"><a href="#cb222-10" aria-hidden="true" tabindex="-1"></a>    a_row, a_col <span class="op">=</span> tid <span class="op">//</span> <span class="dv">8</span>, tid <span class="op">%</span> <span class="dv">8</span>                 <span class="co"># strideA = 256/8 = 32 rows/pass</span></span>
-<span id="cb222-11"><a href="#cb222-11" aria-hidden="true" tabindex="-1"></a>    b_row, b_col <span class="op">=</span> tid <span class="op">//</span> <span class="dv">128</span>, tid <span class="op">%</span> <span class="dv">128</span>             <span class="co"># strideB = 256/128 = 2 rows/pass</span></span>
-<span id="cb222-12"><a href="#cb222-12" aria-hidden="true" tabindex="-1"></a>    row_base, col_base <span class="op">=</span> by <span class="op">*</span> <span class="dv">128</span>, bx <span class="op">*</span> <span class="dv">128</span></span>
-<span id="cb222-13"><a href="#cb222-13" aria-hidden="true" tabindex="-1"></a>    acc <span class="op">=</span> cute.make_rmem_tensor(cute.make_ordered_layout((<span class="dv">8</span>, <span class="dv">8</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)), cutlass.Float32)</span>
-<span id="cb222-14"><a href="#cb222-14" aria-hidden="true" tabindex="-1"></a>    regM <span class="op">=</span> cute.make_rmem_tensor(cute.make_ordered_layout((<span class="dv">8</span>,), order<span class="op">=</span>(<span class="dv">0</span>,)), cutlass.Float32)</span>
-<span id="cb222-15"><a href="#cb222-15" aria-hidden="true" tabindex="-1"></a>    regN <span class="op">=</span> cute.make_rmem_tensor(cute.make_ordered_layout((<span class="dv">8</span>,), order<span class="op">=</span>(<span class="dv">0</span>,)), cutlass.Float32)</span>
-<span id="cb222-16"><a href="#cb222-16" aria-hidden="true" tabindex="-1"></a>    acc.fill(<span class="fl">0.0</span>)</span>
-<span id="cb222-17"><a href="#cb222-17" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> bk <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">0</span>, K, <span class="dv">8</span>):</span>
-<span id="cb222-18"><a href="#cb222-18" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> off <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">0</span>, <span class="dv">128</span>, <span class="dv">32</span>):</span>
-<span id="cb222-19"><a href="#cb222-19" aria-hidden="true" tabindex="-1"></a>            sA[a_row <span class="op">+</span> off, a_col] <span class="op">=</span> mA[row_base <span class="op">+</span> a_row <span class="op">+</span> off, bk <span class="op">+</span> a_col]</span>
-<span id="cb222-20"><a href="#cb222-20" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> off <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">0</span>, <span class="dv">8</span>, <span class="dv">2</span>):</span>
-<span id="cb222-21"><a href="#cb222-21" aria-hidden="true" tabindex="-1"></a>            sB[b_row <span class="op">+</span> off, b_col] <span class="op">=</span> mB[bk <span class="op">+</span> b_row <span class="op">+</span> off, col_base <span class="op">+</span> b_col]</span>
-<span id="cb222-22"><a href="#cb222-22" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()</span>
-<span id="cb222-23"><a href="#cb222-23" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> dot <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
-<span id="cb222-24"><a href="#cb222-24" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> i <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>): regM[i] <span class="op">=</span> sA[thread_row <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> i, dot]</span>
-<span id="cb222-25"><a href="#cb222-25" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>): regN[j] <span class="op">=</span> sB[dot, thread_col <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> j]</span>
-<span id="cb222-26"><a href="#cb222-26" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> i <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
-<span id="cb222-27"><a href="#cb222-27" aria-hidden="true" tabindex="-1"></a>                <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
-<span id="cb222-28"><a href="#cb222-28" aria-hidden="true" tabindex="-1"></a>                    acc[i, j] <span class="op">=</span> acc[i, j] <span class="op">+</span> regM[i] <span class="op">*</span> regN[j]   <span class="co"># outer product</span></span>
-<span id="cb222-29"><a href="#cb222-29" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()</span>
-<span id="cb222-30"><a href="#cb222-30" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> i <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
-<span id="cb222-31"><a href="#cb222-31" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
-<span id="cb222-32"><a href="#cb222-32" aria-hidden="true" tabindex="-1"></a>            mC[row_base <span class="op">+</span> thread_row <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> i, col_base <span class="op">+</span> thread_col <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> j] <span class="op">=</span> acc[i, j]</span></code></pre></div>
+<div class="sourceCode" id="cb144"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb144-1"><a href="#cb144-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Step 5: 2D register tiling. Each thread holds TM*TN = 8*8 = 64 accumulators in registers.</span></span>
+<span id="cb144-2"><a href="#cb144-2" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb144-3"><a href="#cb144-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> sgemm_2d_blocktile_kernel(mA: cute.Tensor, mB: cute.Tensor, mC: cute.Tensor, K: cutlass.Int32):</span>
+<span id="cb144-4"><a href="#cb144-4" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()               <span class="co"># 128*128/64 = 256 threads</span></span>
+<span id="cb144-5"><a href="#cb144-5" aria-hidden="true" tabindex="-1"></a>    bx, by, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb144-6"><a href="#cb144-6" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
+<span id="cb144-7"><a href="#cb144-7" aria-hidden="true" tabindex="-1"></a>    sA <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_ordered_layout((<span class="dv">128</span>, <span class="dv">8</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)), <span class="dv">16</span>)</span>
+<span id="cb144-8"><a href="#cb144-8" aria-hidden="true" tabindex="-1"></a>    sB <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_ordered_layout((<span class="dv">8</span>, <span class="dv">128</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)), <span class="dv">16</span>)</span>
+<span id="cb144-9"><a href="#cb144-9" aria-hidden="true" tabindex="-1"></a>    thread_col, thread_row <span class="op">=</span> tid <span class="op">%</span> <span class="dv">16</span>, tid <span class="op">//</span> <span class="dv">16</span></span>
+<span id="cb144-10"><a href="#cb144-10" aria-hidden="true" tabindex="-1"></a>    a_row, a_col <span class="op">=</span> tid <span class="op">//</span> <span class="dv">8</span>, tid <span class="op">%</span> <span class="dv">8</span>                 <span class="co"># strideA = 256/8 = 32 rows/pass</span></span>
+<span id="cb144-11"><a href="#cb144-11" aria-hidden="true" tabindex="-1"></a>    b_row, b_col <span class="op">=</span> tid <span class="op">//</span> <span class="dv">128</span>, tid <span class="op">%</span> <span class="dv">128</span>             <span class="co"># strideB = 256/128 = 2 rows/pass</span></span>
+<span id="cb144-12"><a href="#cb144-12" aria-hidden="true" tabindex="-1"></a>    row_base, col_base <span class="op">=</span> by <span class="op">*</span> <span class="dv">128</span>, bx <span class="op">*</span> <span class="dv">128</span></span>
+<span id="cb144-13"><a href="#cb144-13" aria-hidden="true" tabindex="-1"></a>    acc <span class="op">=</span> cute.make_rmem_tensor(cute.make_ordered_layout((<span class="dv">8</span>, <span class="dv">8</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)), cutlass.Float32)</span>
+<span id="cb144-14"><a href="#cb144-14" aria-hidden="true" tabindex="-1"></a>    regM <span class="op">=</span> cute.make_rmem_tensor(cute.make_ordered_layout((<span class="dv">8</span>,), order<span class="op">=</span>(<span class="dv">0</span>,)), cutlass.Float32)</span>
+<span id="cb144-15"><a href="#cb144-15" aria-hidden="true" tabindex="-1"></a>    regN <span class="op">=</span> cute.make_rmem_tensor(cute.make_ordered_layout((<span class="dv">8</span>,), order<span class="op">=</span>(<span class="dv">0</span>,)), cutlass.Float32)</span>
+<span id="cb144-16"><a href="#cb144-16" aria-hidden="true" tabindex="-1"></a>    acc.fill(<span class="fl">0.0</span>)</span>
+<span id="cb144-17"><a href="#cb144-17" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> bk <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">0</span>, K, <span class="dv">8</span>):</span>
+<span id="cb144-18"><a href="#cb144-18" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> off <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">0</span>, <span class="dv">128</span>, <span class="dv">32</span>):</span>
+<span id="cb144-19"><a href="#cb144-19" aria-hidden="true" tabindex="-1"></a>            sA[a_row <span class="op">+</span> off, a_col] <span class="op">=</span> mA[row_base <span class="op">+</span> a_row <span class="op">+</span> off, bk <span class="op">+</span> a_col]</span>
+<span id="cb144-20"><a href="#cb144-20" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> off <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">0</span>, <span class="dv">8</span>, <span class="dv">2</span>):</span>
+<span id="cb144-21"><a href="#cb144-21" aria-hidden="true" tabindex="-1"></a>            sB[b_row <span class="op">+</span> off, b_col] <span class="op">=</span> mB[bk <span class="op">+</span> b_row <span class="op">+</span> off, col_base <span class="op">+</span> b_col]</span>
+<span id="cb144-22"><a href="#cb144-22" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()</span>
+<span id="cb144-23"><a href="#cb144-23" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> dot <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
+<span id="cb144-24"><a href="#cb144-24" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> i <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>): regM[i] <span class="op">=</span> sA[thread_row <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> i, dot]</span>
+<span id="cb144-25"><a href="#cb144-25" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>): regN[j] <span class="op">=</span> sB[dot, thread_col <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> j]</span>
+<span id="cb144-26"><a href="#cb144-26" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> i <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
+<span id="cb144-27"><a href="#cb144-27" aria-hidden="true" tabindex="-1"></a>                <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
+<span id="cb144-28"><a href="#cb144-28" aria-hidden="true" tabindex="-1"></a>                    acc[i, j] <span class="op">=</span> acc[i, j] <span class="op">+</span> regM[i] <span class="op">*</span> regN[j]   <span class="co"># outer product</span></span>
+<span id="cb144-29"><a href="#cb144-29" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()</span>
+<span id="cb144-30"><a href="#cb144-30" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> i <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
+<span id="cb144-31"><a href="#cb144-31" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
+<span id="cb144-32"><a href="#cb144-32" aria-hidden="true" tabindex="-1"></a>            mC[row_base <span class="op">+</span> thread_row <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> i, col_base <span class="op">+</span> thread_col <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> j] <span class="op">=</span> acc[i, j]</span></code></pre></div>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
@@ -923,13 +939,13 @@ beyond the end of C.</p>
 <p>2D CTA tile store excerpt (CuTe Python) · BM=64, BN=128, TM=8, TN=4,
 block=256</p>
 </div>
-<div class="sourceCode" id="cb223"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb223-1"><a href="#cb223-1" aria-hidden="true" tabindex="-1"></a>tid, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb223-2"><a href="#cb223-2" aria-hidden="true" tabindex="-1"></a>thread_row <span class="op">=</span> tid <span class="op">//</span> (BM <span class="op">//</span> TM)</span>
-<span id="cb223-3"><a href="#cb223-3" aria-hidden="true" tabindex="-1"></a>thread_col <span class="op">=</span> tid <span class="op">%</span> (BM <span class="op">//</span> TM)</span>
-<span id="cb223-4"><a href="#cb223-4" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> i <span class="kw">in</span> cutlass.range_constexpr(TM):</span>
-<span id="cb223-5"><a href="#cb223-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(TN):</span>
-<span id="cb223-6"><a href="#cb223-6" aria-hidden="true" tabindex="-1"></a>        mC[thread_row <span class="op">*</span> TM <span class="op">+</span> i, thread_col <span class="op">*</span> TN <span class="op">+</span> j] <span class="op">=</span> acc[i, j]   <span class="co"># N = 128</span></span></code></pre></div>
+<div class="sourceCode" id="cb145"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb145-1"><a href="#cb145-1" aria-hidden="true" tabindex="-1"></a>tid, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb145-2"><a href="#cb145-2" aria-hidden="true" tabindex="-1"></a>thread_row <span class="op">=</span> tid <span class="op">//</span> (BM <span class="op">//</span> TM)</span>
+<span id="cb145-3"><a href="#cb145-3" aria-hidden="true" tabindex="-1"></a>thread_col <span class="op">=</span> tid <span class="op">%</span> (BM <span class="op">//</span> TM)</span>
+<span id="cb145-4"><a href="#cb145-4" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> i <span class="kw">in</span> cutlass.range_constexpr(TM):</span>
+<span id="cb145-5"><a href="#cb145-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(TN):</span>
+<span id="cb145-6"><a href="#cb145-6" aria-hidden="true" tabindex="-1"></a>        mC[thread_row <span class="op">*</span> TM <span class="op">+</span> i, thread_col <span class="op">*</span> TN <span class="op">+</span> j] <span class="op">=</span> acc[i, j]   <span class="co"># N = 128</span></span></code></pre></div>
 </div>
 <ol type="a">
 <li>Find the first thread that starts a new row of tiles too early. Fix
@@ -948,6 +964,14 @@ tiles <strong>per row</strong>. Use
 <code>thread_row = tid // (BN // TN)</code> and
 <code>thread_col = tid % (BN // TN)</code>. On a square grid of thread
 tiles the two divisors happened to agree.</p>
+<figure id="c07-rectangular-store" class="visual">
+<img src="../figures/c07-rectangular-store.png"
+alt="Each small rectangle covers eight rows and four columns of C. With a divisor of eight, thread 8 starts a new row of tiles too early. A divisor of 32 places its first store at row 0, column 32." />
+<figcaption aria-hidden="true">Each small rectangle covers eight rows
+and four columns of C. With a divisor of eight, thread 8 starts a new
+row of tiles too early. A divisor of 32 places its first store at row 0,
+column 32.</figcaption>
+</figure>
 <p><strong>(b)</strong> After eight groups of eight threads, the old
 mapping reaches row 64. Threads 0–63 have written columns 0–31 in every
 valid row exactly once. That is
@@ -1029,11 +1053,17 @@ each 16 B load.</p>
 <strong>fixed</strong> <code>dot</code>. In step 5 they were eight
 floats apart. Transposing A on the way into shared memory puts those
 values side by side.</p>
-<pre class="text"><code>                        row 16    row 17    row 18    ...    row 23
-old   sA[row, 3]          131       139       147              187
-new   sA[3, row]          400       401       402              407</code></pre>
-<p>The offsets are in floats. With the new <code>(8, 128)</code> tile,
-thread 34 writes the 6 to offset
+<figure id="c07-vector-transpose" class="visual">
+<img src="../figures/c07-vector-transpose.png"
+alt="Thread 32 reads eight values from rows 16 through 23 of A. At dot = 3 their offsets in shared memory are eight floats apart in step 5. In step 6 the same values occupy two aligned groups of four floats." />
+<figcaption aria-hidden="true">Thread 32 reads eight values from rows 16
+through 23 of A. At dot = 3 their offsets in shared memory are eight
+floats apart in step 5. In step 6 the same values occupy two aligned
+groups of four floats.</figcaption>
+</figure>
+<p>The two strips list offsets in floats, in order of increasing row of
+A. With the new <code>(8, 128)</code> tile, thread 34 writes the 6 to
+offset
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>3</mn><mo>×</mo><mn>128</mn><mo>+</mo><mn>17</mn><mo>=</mo><mn>401</mn></mrow><annotation encoding="application/x-tex">3\times128+17=401</annotation></semantics></math>.
 Two <code>LDS.128</code> reads by thread 32 cover offsets 400–407.</p>
 <div class="callout callout-info">
@@ -1050,40 +1080,40 @@ bytes moves in a quarter as many instructions.</p>
 <p>sgemm_2d_vec4 · CuTe Python · 128-bit CopyUniversalOp + transposed sA
 · verified on B300</p>
 </div>
-<div class="sourceCode" id="cb226"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb226-1"><a href="#cb226-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Step 6: vectorized 128-bit (16 B, 4 x FP32) loads + transposed sA [BK, BM] for contiguous regM reads.</span></span>
-<span id="cb226-2"><a href="#cb226-2" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb226-3"><a href="#cb226-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> sgemm_2d_vec4_kernel(mA: cute.Tensor, mB: cute.Tensor, mC: cute.Tensor, K: cutlass.Int32):</span>
-<span id="cb226-4"><a href="#cb226-4" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb226-5"><a href="#cb226-5" aria-hidden="true" tabindex="-1"></a>    bx, by, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb226-6"><a href="#cb226-6" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
-<span id="cb226-7"><a href="#cb226-7" aria-hidden="true" tabindex="-1"></a>    sA <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_ordered_layout((<span class="dv">8</span>, <span class="dv">128</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)), <span class="dv">16</span>)</span>
-<span id="cb226-8"><a href="#cb226-8" aria-hidden="true" tabindex="-1"></a>    sB <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_ordered_layout((<span class="dv">8</span>, <span class="dv">128</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)), <span class="dv">16</span>)</span>
-<span id="cb226-9"><a href="#cb226-9" aria-hidden="true" tabindex="-1"></a>    thread_col, thread_row <span class="op">=</span> tid <span class="op">%</span> <span class="dv">16</span>, tid <span class="op">//</span> <span class="dv">16</span></span>
-<span id="cb226-10"><a href="#cb226-10" aria-hidden="true" tabindex="-1"></a>    a_row, a_col4 <span class="op">=</span> tid <span class="op">//</span> <span class="dv">2</span>, (tid <span class="op">%</span> <span class="dv">2</span>) <span class="op">*</span> <span class="dv">4</span></span>
-<span id="cb226-11"><a href="#cb226-11" aria-hidden="true" tabindex="-1"></a>    atom128 <span class="op">=</span> cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.Float32, num_bits_per_copy<span class="op">=</span><span class="dv">128</span>)</span>
-<span id="cb226-12"><a href="#cb226-12" aria-hidden="true" tabindex="-1"></a>    tcA <span class="op">=</span> cute.make_tiled_copy_tv(atom128, cute.make_ordered_layout((<span class="dv">128</span>, <span class="dv">2</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)),</span>
-<span id="cb226-13"><a href="#cb226-13" aria-hidden="true" tabindex="-1"></a>                                  cute.make_ordered_layout((<span class="dv">1</span>, <span class="dv">4</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>))).get_slice(tid)</span>
-<span id="cb226-14"><a href="#cb226-14" aria-hidden="true" tabindex="-1"></a>    tcB <span class="op">=</span> cute.make_tiled_copy_tv(atom128, cute.make_ordered_layout((<span class="dv">8</span>, <span class="dv">32</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)),</span>
-<span id="cb226-15"><a href="#cb226-15" aria-hidden="true" tabindex="-1"></a>                                  cute.make_ordered_layout((<span class="dv">1</span>, <span class="dv">4</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>))).get_slice(tid)</span>
-<span id="cb226-16"><a href="#cb226-16" aria-hidden="true" tabindex="-1"></a>    gA_tiles, gB_tiles <span class="op">=</span> cute.zipped_divide(mA, (<span class="dv">128</span>, <span class="dv">8</span>)), cute.zipped_divide(mB, (<span class="dv">8</span>, <span class="dv">128</span>))</span>
-<span id="cb226-17"><a href="#cb226-17" aria-hidden="true" tabindex="-1"></a>    rA_vec <span class="op">=</span> cute.make_fragment_like(tcA.partition_S(gA_tiles[(<span class="va">None</span>, <span class="va">None</span>), (by, <span class="dv">0</span>)]))</span>
-<span id="cb226-18"><a href="#cb226-18" aria-hidden="true" tabindex="-1"></a>    acc <span class="op">=</span> cute.make_rmem_tensor(cute.make_ordered_layout((<span class="dv">8</span>, <span class="dv">8</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)), cutlass.Float32)</span>
-<span id="cb226-19"><a href="#cb226-19" aria-hidden="true" tabindex="-1"></a>    regM <span class="op">=</span> cute.make_rmem_tensor(cute.make_ordered_layout((<span class="dv">8</span>,), order<span class="op">=</span>(<span class="dv">0</span>,)), cutlass.Float32)</span>
-<span id="cb226-20"><a href="#cb226-20" aria-hidden="true" tabindex="-1"></a>    regN <span class="op">=</span> cute.make_rmem_tensor(cute.make_ordered_layout((<span class="dv">8</span>,), order<span class="op">=</span>(<span class="dv">0</span>,)), cutlass.Float32)</span>
-<span id="cb226-21"><a href="#cb226-21" aria-hidden="true" tabindex="-1"></a>    acc.fill(<span class="fl">0.0</span>)</span>
-<span id="cb226-22"><a href="#cb226-22" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> kt <span class="kw">in</span> <span class="bu">range</span>(K <span class="op">//</span> <span class="dv">8</span>):</span>
-<span id="cb226-23"><a href="#cb226-23" aria-hidden="true" tabindex="-1"></a>        cute.copy(atom128, tcA.partition_S(gA_tiles[(<span class="va">None</span>, <span class="va">None</span>), (by, kt)]), rA_vec)  <span class="co"># LDG.128</span></span>
-<span id="cb226-24"><a href="#cb226-24" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> c <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">4</span>): sA[a_col4 <span class="op">+</span> c, a_row] <span class="op">=</span> rA_vec[c]         <span class="co"># transposed store</span></span>
-<span id="cb226-25"><a href="#cb226-25" aria-hidden="true" tabindex="-1"></a>        cute.copy(atom128, tcB.partition_S(gB_tiles[(<span class="va">None</span>, <span class="va">None</span>), (kt, bx)]), tcB.partition_D(sB))</span>
-<span id="cb226-26"><a href="#cb226-26" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()</span>
-<span id="cb226-27"><a href="#cb226-27" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> dot <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
-<span id="cb226-28"><a href="#cb226-28" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> i <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>): regM[i] <span class="op">=</span> sA[dot, thread_row <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> i]  <span class="co"># contiguous LDS.128</span></span>
-<span id="cb226-29"><a href="#cb226-29" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>): regN[j] <span class="op">=</span> sB[dot, thread_col <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> j]</span>
-<span id="cb226-30"><a href="#cb226-30" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> i <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
-<span id="cb226-31"><a href="#cb226-31" aria-hidden="true" tabindex="-1"></a>                <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>): acc[i, j] <span class="op">=</span> acc[i, j] <span class="op">+</span> regM[i] <span class="op">*</span> regN[j]</span>
-<span id="cb226-32"><a href="#cb226-32" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()</span>
-<span id="cb226-33"><a href="#cb226-33" aria-hidden="true" tabindex="-1"></a>    <span class="co"># Epilogue stores acc to gC_cta (see labs/ch04_gemm_ladder_dsl_b300.py; 36,441.3 GFLOP/s at N=2048 on B300)</span></span></code></pre></div>
+<div class="sourceCode" id="cb147"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb147-1"><a href="#cb147-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Step 6: vectorized 128-bit (16 B, 4 x FP32) loads + transposed sA [BK, BM] for contiguous regM reads.</span></span>
+<span id="cb147-2"><a href="#cb147-2" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb147-3"><a href="#cb147-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> sgemm_2d_vec4_kernel(mA: cute.Tensor, mB: cute.Tensor, mC: cute.Tensor, K: cutlass.Int32):</span>
+<span id="cb147-4"><a href="#cb147-4" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb147-5"><a href="#cb147-5" aria-hidden="true" tabindex="-1"></a>    bx, by, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb147-6"><a href="#cb147-6" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
+<span id="cb147-7"><a href="#cb147-7" aria-hidden="true" tabindex="-1"></a>    sA <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_ordered_layout((<span class="dv">8</span>, <span class="dv">128</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)), <span class="dv">16</span>)</span>
+<span id="cb147-8"><a href="#cb147-8" aria-hidden="true" tabindex="-1"></a>    sB <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, cute.make_ordered_layout((<span class="dv">8</span>, <span class="dv">128</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)), <span class="dv">16</span>)</span>
+<span id="cb147-9"><a href="#cb147-9" aria-hidden="true" tabindex="-1"></a>    thread_col, thread_row <span class="op">=</span> tid <span class="op">%</span> <span class="dv">16</span>, tid <span class="op">//</span> <span class="dv">16</span></span>
+<span id="cb147-10"><a href="#cb147-10" aria-hidden="true" tabindex="-1"></a>    a_row, a_col4 <span class="op">=</span> tid <span class="op">//</span> <span class="dv">2</span>, (tid <span class="op">%</span> <span class="dv">2</span>) <span class="op">*</span> <span class="dv">4</span></span>
+<span id="cb147-11"><a href="#cb147-11" aria-hidden="true" tabindex="-1"></a>    atom128 <span class="op">=</span> cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.Float32, num_bits_per_copy<span class="op">=</span><span class="dv">128</span>)</span>
+<span id="cb147-12"><a href="#cb147-12" aria-hidden="true" tabindex="-1"></a>    tcA <span class="op">=</span> cute.make_tiled_copy_tv(atom128, cute.make_ordered_layout((<span class="dv">128</span>, <span class="dv">2</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)),</span>
+<span id="cb147-13"><a href="#cb147-13" aria-hidden="true" tabindex="-1"></a>                                  cute.make_ordered_layout((<span class="dv">1</span>, <span class="dv">4</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>))).get_slice(tid)</span>
+<span id="cb147-14"><a href="#cb147-14" aria-hidden="true" tabindex="-1"></a>    tcB <span class="op">=</span> cute.make_tiled_copy_tv(atom128, cute.make_ordered_layout((<span class="dv">8</span>, <span class="dv">32</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)),</span>
+<span id="cb147-15"><a href="#cb147-15" aria-hidden="true" tabindex="-1"></a>                                  cute.make_ordered_layout((<span class="dv">1</span>, <span class="dv">4</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>))).get_slice(tid)</span>
+<span id="cb147-16"><a href="#cb147-16" aria-hidden="true" tabindex="-1"></a>    gA_tiles, gB_tiles <span class="op">=</span> cute.zipped_divide(mA, (<span class="dv">128</span>, <span class="dv">8</span>)), cute.zipped_divide(mB, (<span class="dv">8</span>, <span class="dv">128</span>))</span>
+<span id="cb147-17"><a href="#cb147-17" aria-hidden="true" tabindex="-1"></a>    rA_vec <span class="op">=</span> cute.make_fragment_like(tcA.partition_S(gA_tiles[(<span class="va">None</span>, <span class="va">None</span>), (by, <span class="dv">0</span>)]))</span>
+<span id="cb147-18"><a href="#cb147-18" aria-hidden="true" tabindex="-1"></a>    acc <span class="op">=</span> cute.make_rmem_tensor(cute.make_ordered_layout((<span class="dv">8</span>, <span class="dv">8</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)), cutlass.Float32)</span>
+<span id="cb147-19"><a href="#cb147-19" aria-hidden="true" tabindex="-1"></a>    regM <span class="op">=</span> cute.make_rmem_tensor(cute.make_ordered_layout((<span class="dv">8</span>,), order<span class="op">=</span>(<span class="dv">0</span>,)), cutlass.Float32)</span>
+<span id="cb147-20"><a href="#cb147-20" aria-hidden="true" tabindex="-1"></a>    regN <span class="op">=</span> cute.make_rmem_tensor(cute.make_ordered_layout((<span class="dv">8</span>,), order<span class="op">=</span>(<span class="dv">0</span>,)), cutlass.Float32)</span>
+<span id="cb147-21"><a href="#cb147-21" aria-hidden="true" tabindex="-1"></a>    acc.fill(<span class="fl">0.0</span>)</span>
+<span id="cb147-22"><a href="#cb147-22" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> kt <span class="kw">in</span> <span class="bu">range</span>(K <span class="op">//</span> <span class="dv">8</span>):</span>
+<span id="cb147-23"><a href="#cb147-23" aria-hidden="true" tabindex="-1"></a>        cute.copy(atom128, tcA.partition_S(gA_tiles[(<span class="va">None</span>, <span class="va">None</span>), (by, kt)]), rA_vec)  <span class="co"># LDG.128</span></span>
+<span id="cb147-24"><a href="#cb147-24" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> c <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">4</span>): sA[a_col4 <span class="op">+</span> c, a_row] <span class="op">=</span> rA_vec[c]         <span class="co"># transposed store</span></span>
+<span id="cb147-25"><a href="#cb147-25" aria-hidden="true" tabindex="-1"></a>        cute.copy(atom128, tcB.partition_S(gB_tiles[(<span class="va">None</span>, <span class="va">None</span>), (kt, bx)]), tcB.partition_D(sB))</span>
+<span id="cb147-26"><a href="#cb147-26" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()</span>
+<span id="cb147-27"><a href="#cb147-27" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> dot <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
+<span id="cb147-28"><a href="#cb147-28" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> i <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>): regM[i] <span class="op">=</span> sA[dot, thread_row <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> i]  <span class="co"># contiguous LDS.128</span></span>
+<span id="cb147-29"><a href="#cb147-29" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>): regN[j] <span class="op">=</span> sB[dot, thread_col <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> j]</span>
+<span id="cb147-30"><a href="#cb147-30" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> i <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
+<span id="cb147-31"><a href="#cb147-31" aria-hidden="true" tabindex="-1"></a>                <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>): acc[i, j] <span class="op">=</span> acc[i, j] <span class="op">+</span> regM[i] <span class="op">*</span> regN[j]</span>
+<span id="cb147-32"><a href="#cb147-32" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()</span>
+<span id="cb147-33"><a href="#cb147-33" aria-hidden="true" tabindex="-1"></a>    <span class="co"># Epilogue stores acc to gC_cta (see labs/ch04_gemm_ladder_dsl_b300.py; 36,441.3 GFLOP/s at N=2048 on B300)</span></span></code></pre></div>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
@@ -1340,52 +1370,52 @@ step 6 applies to <code>from_dlpack(..., assumed_align=16)</code>.</p>
 <p>sgemm_2d_dbuf · CuTe Python · cp.async 2-stage double buffer ·
 verified on B300</p>
 </div>
-<div class="sourceCode" id="cb227"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb227-1"><a href="#cb227-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Step 8: 2-stage cp.async double buffering (CopyG2SOp + assumed_align=16).</span></span>
-<span id="cb227-2"><a href="#cb227-2" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb227-3"><a href="#cb227-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> sgemm_2d_dbuf_kernel(mA: cute.Tensor, mB: cute.Tensor, mC: cute.Tensor, K: cutlass.Int32):</span>
-<span id="cb227-4"><a href="#cb227-4" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb227-5"><a href="#cb227-5" aria-hidden="true" tabindex="-1"></a>    bx, by, _ <span class="op">=</span> cute.arch.block_idx()</span>
-<span id="cb227-6"><a href="#cb227-6" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
-<span id="cb227-7"><a href="#cb227-7" aria-hidden="true" tabindex="-1"></a>    sA_lay <span class="op">=</span> cute.make_ordered_layout((<span class="dv">128</span>, <span class="dv">8</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>))</span>
-<span id="cb227-8"><a href="#cb227-8" aria-hidden="true" tabindex="-1"></a>    sB_lay <span class="op">=</span> cute.make_ordered_layout((<span class="dv">8</span>, <span class="dv">128</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>))</span>
-<span id="cb227-9"><a href="#cb227-9" aria-hidden="true" tabindex="-1"></a>    sA0, sA1 <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, sA_lay, <span class="dv">16</span>), smem.allocate_tensor(cutlass.Float32, sA_lay, <span class="dv">16</span>)</span>
-<span id="cb227-10"><a href="#cb227-10" aria-hidden="true" tabindex="-1"></a>    sB0, sB1 <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, sB_lay, <span class="dv">16</span>), smem.allocate_tensor(cutlass.Float32, sB_lay, <span class="dv">16</span>)</span>
-<span id="cb227-11"><a href="#cb227-11" aria-hidden="true" tabindex="-1"></a>    thread_col, thread_row <span class="op">=</span> tid <span class="op">%</span> <span class="dv">16</span>, tid <span class="op">//</span> <span class="dv">16</span></span>
-<span id="cb227-12"><a href="#cb227-12" aria-hidden="true" tabindex="-1"></a>    cp_atom <span class="op">=</span> cute.make_copy_atom(cute.nvgpu.cpasync.CopyG2SOp(), cutlass.Float32, num_bits_per_copy<span class="op">=</span><span class="dv">128</span>)</span>
-<span id="cb227-13"><a href="#cb227-13" aria-hidden="true" tabindex="-1"></a>    tcA <span class="op">=</span> cute.make_tiled_copy_tv(cp_atom, cute.make_ordered_layout((<span class="dv">128</span>, <span class="dv">2</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)),</span>
-<span id="cb227-14"><a href="#cb227-14" aria-hidden="true" tabindex="-1"></a>                                  cute.make_ordered_layout((<span class="dv">1</span>, <span class="dv">4</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>))).get_slice(tid)</span>
-<span id="cb227-15"><a href="#cb227-15" aria-hidden="true" tabindex="-1"></a>    tcB <span class="op">=</span> cute.make_tiled_copy_tv(cp_atom, cute.make_ordered_layout((<span class="dv">8</span>, <span class="dv">32</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)),</span>
-<span id="cb227-16"><a href="#cb227-16" aria-hidden="true" tabindex="-1"></a>                                  cute.make_ordered_layout((<span class="dv">1</span>, <span class="dv">4</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>))).get_slice(tid)</span>
-<span id="cb227-17"><a href="#cb227-17" aria-hidden="true" tabindex="-1"></a>    gA_tiles, gB_tiles <span class="op">=</span> cute.zipped_divide(mA, (<span class="dv">128</span>, <span class="dv">8</span>)), cute.zipped_divide(mB, (<span class="dv">8</span>, <span class="dv">128</span>))</span>
-<span id="cb227-18"><a href="#cb227-18" aria-hidden="true" tabindex="-1"></a>    acc <span class="op">=</span> cute.make_rmem_tensor(cute.make_ordered_layout((<span class="dv">8</span>, <span class="dv">8</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)), cutlass.Float32)</span>
-<span id="cb227-19"><a href="#cb227-19" aria-hidden="true" tabindex="-1"></a>    regM <span class="op">=</span> cute.make_rmem_tensor(cute.make_ordered_layout((<span class="dv">8</span>,), order<span class="op">=</span>(<span class="dv">0</span>,)), cutlass.Float32)</span>
-<span id="cb227-20"><a href="#cb227-20" aria-hidden="true" tabindex="-1"></a>    regN <span class="op">=</span> cute.make_rmem_tensor(cute.make_ordered_layout((<span class="dv">8</span>,), order<span class="op">=</span>(<span class="dv">0</span>,)), cutlass.Float32)</span>
-<span id="cb227-21"><a href="#cb227-21" aria-hidden="true" tabindex="-1"></a>    acc.fill(<span class="fl">0.0</span>)</span>
-<span id="cb227-22"><a href="#cb227-22" aria-hidden="true" tabindex="-1"></a>    num_k_tiles <span class="op">=</span> K <span class="op">//</span> <span class="dv">8</span></span>
-<span id="cb227-23"><a href="#cb227-23" aria-hidden="true" tabindex="-1"></a>    <span class="co"># Prologue: issue tile 0 into stage 0 and commit group 0</span></span>
-<span id="cb227-24"><a href="#cb227-24" aria-hidden="true" tabindex="-1"></a>    cute.copy(cp_atom, tcA.partition_S(gA_tiles[(<span class="va">None</span>, <span class="va">None</span>), (by, <span class="dv">0</span>)]), tcA.partition_D(sA0))</span>
-<span id="cb227-25"><a href="#cb227-25" aria-hidden="true" tabindex="-1"></a>    cute.copy(cp_atom, tcB.partition_S(gB_tiles[(<span class="va">None</span>, <span class="va">None</span>), (<span class="dv">0</span>, bx)]), tcB.partition_D(sB0))</span>
-<span id="cb227-26"><a href="#cb227-26" aria-hidden="true" tabindex="-1"></a>    cute.arch.cp_async_commit_group()</span>
-<span id="cb227-27"><a href="#cb227-27" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> kt <span class="kw">in</span> <span class="bu">range</span>(num_k_tiles):</span>
-<span id="cb227-28"><a href="#cb227-28" aria-hidden="true" tabindex="-1"></a>        stage <span class="op">=</span> kt <span class="op">&amp;</span> <span class="dv">1</span></span>
-<span id="cb227-29"><a href="#cb227-29" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> kt <span class="op">+</span> <span class="dv">1</span> <span class="op">&lt;</span> num_k_tiles:</span>
-<span id="cb227-30"><a href="#cb227-30" aria-hidden="true" tabindex="-1"></a>            sA_next, sB_next <span class="op">=</span> (sA1, sB1) <span class="cf">if</span> stage <span class="op">==</span> <span class="dv">0</span> <span class="cf">else</span> (sA0, sB0)</span>
-<span id="cb227-31"><a href="#cb227-31" aria-hidden="true" tabindex="-1"></a>            cute.copy(cp_atom, tcA.partition_S(gA_tiles[(<span class="va">None</span>, <span class="va">None</span>), (by, kt <span class="op">+</span> <span class="dv">1</span>)]), tcA.partition_D(sA_next))</span>
-<span id="cb227-32"><a href="#cb227-32" aria-hidden="true" tabindex="-1"></a>            cute.copy(cp_atom, tcB.partition_S(gB_tiles[(<span class="va">None</span>, <span class="va">None</span>), (kt <span class="op">+</span> <span class="dv">1</span>, bx)]), tcB.partition_D(sB_next))</span>
-<span id="cb227-33"><a href="#cb227-33" aria-hidden="true" tabindex="-1"></a>            cute.arch.cp_async_commit_group()</span>
-<span id="cb227-34"><a href="#cb227-34" aria-hidden="true" tabindex="-1"></a>            cute.arch.cp_async_wait_group(<span class="dv">1</span>)   <span class="co"># wait for tile kt; tile kt+1 stays in flight</span></span>
-<span id="cb227-35"><a href="#cb227-35" aria-hidden="true" tabindex="-1"></a>        <span class="cf">else</span>:</span>
-<span id="cb227-36"><a href="#cb227-36" aria-hidden="true" tabindex="-1"></a>            cute.arch.cp_async_wait_group(<span class="dv">0</span>)   <span class="co"># final tile: drain all groups</span></span>
-<span id="cb227-37"><a href="#cb227-37" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()</span>
-<span id="cb227-38"><a href="#cb227-38" aria-hidden="true" tabindex="-1"></a>        sA_cur, sB_cur <span class="op">=</span> (sA0, sB0) <span class="cf">if</span> stage <span class="op">==</span> <span class="dv">0</span> <span class="cf">else</span> (sA1, sB1)</span>
-<span id="cb227-39"><a href="#cb227-39" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> dot <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
-<span id="cb227-40"><a href="#cb227-40" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> i <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>): regM[i] <span class="op">=</span> sA_cur[thread_row <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> i, dot]</span>
-<span id="cb227-41"><a href="#cb227-41" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>): regN[j] <span class="op">=</span> sB_cur[dot, thread_col <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> j]</span>
-<span id="cb227-42"><a href="#cb227-42" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> i <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
-<span id="cb227-43"><a href="#cb227-43" aria-hidden="true" tabindex="-1"></a>                <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>): acc[i, j] <span class="op">=</span> acc[i, j] <span class="op">+</span> regM[i] <span class="op">*</span> regN[j]</span>
-<span id="cb227-44"><a href="#cb227-44" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()</span>
-<span id="cb227-45"><a href="#cb227-45" aria-hidden="true" tabindex="-1"></a>    <span class="co"># Epilogue stores acc to gC_cta (see labs/ch04_gemm_ladder_dsl_b300.py; 19,449.0 GFLOP/s at N=2048 on B300)</span></span></code></pre></div>
+<div class="sourceCode" id="cb148"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb148-1"><a href="#cb148-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Step 8: 2-stage cp.async double buffering (CopyG2SOp + assumed_align=16).</span></span>
+<span id="cb148-2"><a href="#cb148-2" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb148-3"><a href="#cb148-3" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> sgemm_2d_dbuf_kernel(mA: cute.Tensor, mB: cute.Tensor, mC: cute.Tensor, K: cutlass.Int32):</span>
+<span id="cb148-4"><a href="#cb148-4" aria-hidden="true" tabindex="-1"></a>    tid, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb148-5"><a href="#cb148-5" aria-hidden="true" tabindex="-1"></a>    bx, by, _ <span class="op">=</span> cute.arch.block_idx()</span>
+<span id="cb148-6"><a href="#cb148-6" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> cutlass.memory.SmemAllocator()</span>
+<span id="cb148-7"><a href="#cb148-7" aria-hidden="true" tabindex="-1"></a>    sA_lay <span class="op">=</span> cute.make_ordered_layout((<span class="dv">128</span>, <span class="dv">8</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>))</span>
+<span id="cb148-8"><a href="#cb148-8" aria-hidden="true" tabindex="-1"></a>    sB_lay <span class="op">=</span> cute.make_ordered_layout((<span class="dv">8</span>, <span class="dv">128</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>))</span>
+<span id="cb148-9"><a href="#cb148-9" aria-hidden="true" tabindex="-1"></a>    sA0, sA1 <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, sA_lay, <span class="dv">16</span>), smem.allocate_tensor(cutlass.Float32, sA_lay, <span class="dv">16</span>)</span>
+<span id="cb148-10"><a href="#cb148-10" aria-hidden="true" tabindex="-1"></a>    sB0, sB1 <span class="op">=</span> smem.allocate_tensor(cutlass.Float32, sB_lay, <span class="dv">16</span>), smem.allocate_tensor(cutlass.Float32, sB_lay, <span class="dv">16</span>)</span>
+<span id="cb148-11"><a href="#cb148-11" aria-hidden="true" tabindex="-1"></a>    thread_col, thread_row <span class="op">=</span> tid <span class="op">%</span> <span class="dv">16</span>, tid <span class="op">//</span> <span class="dv">16</span></span>
+<span id="cb148-12"><a href="#cb148-12" aria-hidden="true" tabindex="-1"></a>    cp_atom <span class="op">=</span> cute.make_copy_atom(cute.nvgpu.cpasync.CopyG2SOp(), cutlass.Float32, num_bits_per_copy<span class="op">=</span><span class="dv">128</span>)</span>
+<span id="cb148-13"><a href="#cb148-13" aria-hidden="true" tabindex="-1"></a>    tcA <span class="op">=</span> cute.make_tiled_copy_tv(cp_atom, cute.make_ordered_layout((<span class="dv">128</span>, <span class="dv">2</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)),</span>
+<span id="cb148-14"><a href="#cb148-14" aria-hidden="true" tabindex="-1"></a>                                  cute.make_ordered_layout((<span class="dv">1</span>, <span class="dv">4</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>))).get_slice(tid)</span>
+<span id="cb148-15"><a href="#cb148-15" aria-hidden="true" tabindex="-1"></a>    tcB <span class="op">=</span> cute.make_tiled_copy_tv(cp_atom, cute.make_ordered_layout((<span class="dv">8</span>, <span class="dv">32</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)),</span>
+<span id="cb148-16"><a href="#cb148-16" aria-hidden="true" tabindex="-1"></a>                                  cute.make_ordered_layout((<span class="dv">1</span>, <span class="dv">4</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>))).get_slice(tid)</span>
+<span id="cb148-17"><a href="#cb148-17" aria-hidden="true" tabindex="-1"></a>    gA_tiles, gB_tiles <span class="op">=</span> cute.zipped_divide(mA, (<span class="dv">128</span>, <span class="dv">8</span>)), cute.zipped_divide(mB, (<span class="dv">8</span>, <span class="dv">128</span>))</span>
+<span id="cb148-18"><a href="#cb148-18" aria-hidden="true" tabindex="-1"></a>    acc <span class="op">=</span> cute.make_rmem_tensor(cute.make_ordered_layout((<span class="dv">8</span>, <span class="dv">8</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)), cutlass.Float32)</span>
+<span id="cb148-19"><a href="#cb148-19" aria-hidden="true" tabindex="-1"></a>    regM <span class="op">=</span> cute.make_rmem_tensor(cute.make_ordered_layout((<span class="dv">8</span>,), order<span class="op">=</span>(<span class="dv">0</span>,)), cutlass.Float32)</span>
+<span id="cb148-20"><a href="#cb148-20" aria-hidden="true" tabindex="-1"></a>    regN <span class="op">=</span> cute.make_rmem_tensor(cute.make_ordered_layout((<span class="dv">8</span>,), order<span class="op">=</span>(<span class="dv">0</span>,)), cutlass.Float32)</span>
+<span id="cb148-21"><a href="#cb148-21" aria-hidden="true" tabindex="-1"></a>    acc.fill(<span class="fl">0.0</span>)</span>
+<span id="cb148-22"><a href="#cb148-22" aria-hidden="true" tabindex="-1"></a>    num_k_tiles <span class="op">=</span> K <span class="op">//</span> <span class="dv">8</span></span>
+<span id="cb148-23"><a href="#cb148-23" aria-hidden="true" tabindex="-1"></a>    <span class="co"># Prologue: issue tile 0 into stage 0 and commit group 0</span></span>
+<span id="cb148-24"><a href="#cb148-24" aria-hidden="true" tabindex="-1"></a>    cute.copy(cp_atom, tcA.partition_S(gA_tiles[(<span class="va">None</span>, <span class="va">None</span>), (by, <span class="dv">0</span>)]), tcA.partition_D(sA0))</span>
+<span id="cb148-25"><a href="#cb148-25" aria-hidden="true" tabindex="-1"></a>    cute.copy(cp_atom, tcB.partition_S(gB_tiles[(<span class="va">None</span>, <span class="va">None</span>), (<span class="dv">0</span>, bx)]), tcB.partition_D(sB0))</span>
+<span id="cb148-26"><a href="#cb148-26" aria-hidden="true" tabindex="-1"></a>    cute.arch.cp_async_commit_group()</span>
+<span id="cb148-27"><a href="#cb148-27" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> kt <span class="kw">in</span> <span class="bu">range</span>(num_k_tiles):</span>
+<span id="cb148-28"><a href="#cb148-28" aria-hidden="true" tabindex="-1"></a>        stage <span class="op">=</span> kt <span class="op">&amp;</span> <span class="dv">1</span></span>
+<span id="cb148-29"><a href="#cb148-29" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> kt <span class="op">+</span> <span class="dv">1</span> <span class="op">&lt;</span> num_k_tiles:</span>
+<span id="cb148-30"><a href="#cb148-30" aria-hidden="true" tabindex="-1"></a>            sA_next, sB_next <span class="op">=</span> (sA1, sB1) <span class="cf">if</span> stage <span class="op">==</span> <span class="dv">0</span> <span class="cf">else</span> (sA0, sB0)</span>
+<span id="cb148-31"><a href="#cb148-31" aria-hidden="true" tabindex="-1"></a>            cute.copy(cp_atom, tcA.partition_S(gA_tiles[(<span class="va">None</span>, <span class="va">None</span>), (by, kt <span class="op">+</span> <span class="dv">1</span>)]), tcA.partition_D(sA_next))</span>
+<span id="cb148-32"><a href="#cb148-32" aria-hidden="true" tabindex="-1"></a>            cute.copy(cp_atom, tcB.partition_S(gB_tiles[(<span class="va">None</span>, <span class="va">None</span>), (kt <span class="op">+</span> <span class="dv">1</span>, bx)]), tcB.partition_D(sB_next))</span>
+<span id="cb148-33"><a href="#cb148-33" aria-hidden="true" tabindex="-1"></a>            cute.arch.cp_async_commit_group()</span>
+<span id="cb148-34"><a href="#cb148-34" aria-hidden="true" tabindex="-1"></a>            cute.arch.cp_async_wait_group(<span class="dv">1</span>)   <span class="co"># wait for tile kt; tile kt+1 stays in flight</span></span>
+<span id="cb148-35"><a href="#cb148-35" aria-hidden="true" tabindex="-1"></a>        <span class="cf">else</span>:</span>
+<span id="cb148-36"><a href="#cb148-36" aria-hidden="true" tabindex="-1"></a>            cute.arch.cp_async_wait_group(<span class="dv">0</span>)   <span class="co"># final tile: drain all groups</span></span>
+<span id="cb148-37"><a href="#cb148-37" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()</span>
+<span id="cb148-38"><a href="#cb148-38" aria-hidden="true" tabindex="-1"></a>        sA_cur, sB_cur <span class="op">=</span> (sA0, sB0) <span class="cf">if</span> stage <span class="op">==</span> <span class="dv">0</span> <span class="cf">else</span> (sA1, sB1)</span>
+<span id="cb148-39"><a href="#cb148-39" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> dot <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
+<span id="cb148-40"><a href="#cb148-40" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> i <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>): regM[i] <span class="op">=</span> sA_cur[thread_row <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> i, dot]</span>
+<span id="cb148-41"><a href="#cb148-41" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>): regN[j] <span class="op">=</span> sB_cur[dot, thread_col <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> j]</span>
+<span id="cb148-42"><a href="#cb148-42" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> i <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
+<span id="cb148-43"><a href="#cb148-43" aria-hidden="true" tabindex="-1"></a>                <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>): acc[i, j] <span class="op">=</span> acc[i, j] <span class="op">+</span> regM[i] <span class="op">*</span> regN[j]</span>
+<span id="cb148-44"><a href="#cb148-44" aria-hidden="true" tabindex="-1"></a>        cute.arch.sync_threads()</span>
+<span id="cb148-45"><a href="#cb148-45" aria-hidden="true" tabindex="-1"></a>    <span class="co"># Epilogue stores acc to gC_cta (see labs/ch04_gemm_ladder_dsl_b300.py; 19,449.0 GFLOP/s at N=2048 on B300)</span></span></code></pre></div>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
@@ -1547,17 +1577,17 @@ call?</p>
 <p>3-stage cp.async excerpt (CuTe Python) · BM=BN=128, BK=32, BF16,
 T=8</p>
 </div>
-<div class="sourceCode" id="cb229"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb229-1"><a href="#cb229-1" aria-hidden="true" tabindex="-1"></a>load_tile(<span class="dv">0</span>)<span class="op">;</span> cute.arch.cp_async_commit_group()   <span class="co"># group 0: tile 0</span></span>
-<span id="cb229-2"><a href="#cb229-2" aria-hidden="true" tabindex="-1"></a>load_tile(<span class="dv">1</span>)<span class="op">;</span> cute.arch.cp_async_commit_group()   <span class="co"># group 1: tile 1</span></span>
-<span id="cb229-3"><a href="#cb229-3" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> k <span class="kw">in</span> <span class="bu">range</span>(T):</span>
-<span id="cb229-4"><a href="#cb229-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> k <span class="op">+</span> <span class="dv">2</span> <span class="op">&lt;</span> T:</span>
-<span id="cb229-5"><a href="#cb229-5" aria-hidden="true" tabindex="-1"></a>        load_tile(k <span class="op">+</span> <span class="dv">2</span>)</span>
-<span id="cb229-6"><a href="#cb229-6" aria-hidden="true" tabindex="-1"></a>        cute.arch.cp_async_commit_group()         <span class="co"># commit only when the tile exists</span></span>
-<span id="cb229-7"><a href="#cb229-7" aria-hidden="true" tabindex="-1"></a>    cute.arch.cp_async_wait_group(<span class="dv">2</span>)              <span class="co"># always 2  &lt;- suspect line</span></span>
-<span id="cb229-8"><a href="#cb229-8" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
-<span id="cb229-9"><a href="#cb229-9" aria-hidden="true" tabindex="-1"></a>    compute(k <span class="op">%</span> <span class="dv">3</span>)</span>
-<span id="cb229-10"><a href="#cb229-10" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span></code></pre></div>
+<div class="sourceCode" id="cb150"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb150-1"><a href="#cb150-1" aria-hidden="true" tabindex="-1"></a>load_tile(<span class="dv">0</span>)<span class="op">;</span> cute.arch.cp_async_commit_group()   <span class="co"># group 0: tile 0</span></span>
+<span id="cb150-2"><a href="#cb150-2" aria-hidden="true" tabindex="-1"></a>load_tile(<span class="dv">1</span>)<span class="op">;</span> cute.arch.cp_async_commit_group()   <span class="co"># group 1: tile 1</span></span>
+<span id="cb150-3"><a href="#cb150-3" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> k <span class="kw">in</span> <span class="bu">range</span>(T):</span>
+<span id="cb150-4"><a href="#cb150-4" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> k <span class="op">+</span> <span class="dv">2</span> <span class="op">&lt;</span> T:</span>
+<span id="cb150-5"><a href="#cb150-5" aria-hidden="true" tabindex="-1"></a>        load_tile(k <span class="op">+</span> <span class="dv">2</span>)</span>
+<span id="cb150-6"><a href="#cb150-6" aria-hidden="true" tabindex="-1"></a>        cute.arch.cp_async_commit_group()         <span class="co"># commit only when the tile exists</span></span>
+<span id="cb150-7"><a href="#cb150-7" aria-hidden="true" tabindex="-1"></a>    cute.arch.cp_async_wait_group(<span class="dv">2</span>)              <span class="co"># always 2  &lt;- suspect line</span></span>
+<span id="cb150-8"><a href="#cb150-8" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span>
+<span id="cb150-9"><a href="#cb150-9" aria-hidden="true" tabindex="-1"></a>    compute(k <span class="op">%</span> <span class="dv">3</span>)</span>
+<span id="cb150-10"><a href="#cb150-10" aria-hidden="true" tabindex="-1"></a>    cute.arch.sync_threads()</span></code></pre></div>
 </div>
 <ol type="a">
 <li>For each iteration, list the newest group and check whether the wait
@@ -1575,93 +1605,13 @@ The two newest groups may still be unfinished when
 <code>wait_group(2)</code> returns. Tile
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>k</mi><annotation encoding="application/x-tex">k</annotation></semantics></math>
 is safe only if at least two groups were committed after it.</p>
-<div class="tablewrap">
-<table>
-<colgroup>
-<col style="width: 20%" />
-<col style="width: 20%" />
-<col style="width: 20%" />
-<col style="width: 20%" />
-<col style="width: 20%" />
-</colgroup>
-<thead>
-<tr>
-<th style="text-align: left;"><strong>k</strong></th>
-<th style="text-align: right;"><strong>Newest committed
-tile</strong></th>
-<th style="text-align: right;"><strong>Groups after tile k</strong></th>
-<th style="text-align: right;"><strong>N used (bug)</strong></th>
-<th style="text-align: left;"><strong>Safe?</strong></th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td style="text-align: left;">0</td>
-<td style="text-align: right;">2</td>
-<td style="text-align: right;">2</td>
-<td style="text-align: right;">2</td>
-<td
-style="text-align: left;"><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>✓</mi><annotation encoding="application/x-tex">✓</annotation></semantics></math></td>
-</tr>
-<tr>
-<td style="text-align: left;">1</td>
-<td style="text-align: right;">3</td>
-<td style="text-align: right;">2</td>
-<td style="text-align: right;">2</td>
-<td
-style="text-align: left;"><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>✓</mi><annotation encoding="application/x-tex">✓</annotation></semantics></math></td>
-</tr>
-<tr>
-<td style="text-align: left;">2</td>
-<td style="text-align: right;">4</td>
-<td style="text-align: right;">2</td>
-<td style="text-align: right;">2</td>
-<td
-style="text-align: left;"><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>✓</mi><annotation encoding="application/x-tex">✓</annotation></semantics></math></td>
-</tr>
-<tr>
-<td style="text-align: left;">3</td>
-<td style="text-align: right;">5</td>
-<td style="text-align: right;">2</td>
-<td style="text-align: right;">2</td>
-<td
-style="text-align: left;"><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>✓</mi><annotation encoding="application/x-tex">✓</annotation></semantics></math></td>
-</tr>
-<tr>
-<td style="text-align: left;">4</td>
-<td style="text-align: right;">6</td>
-<td style="text-align: right;">2</td>
-<td style="text-align: right;">2</td>
-<td
-style="text-align: left;"><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>✓</mi><annotation encoding="application/x-tex">✓</annotation></semantics></math></td>
-</tr>
-<tr>
-<td style="text-align: left;">5</td>
-<td style="text-align: right;">7</td>
-<td style="text-align: right;">2</td>
-<td style="text-align: right;">2</td>
-<td
-style="text-align: left;"><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>✓</mi><annotation encoding="application/x-tex">✓</annotation></semantics></math></td>
-</tr>
-<tr>
-<td style="text-align: left;">6</td>
-<td style="text-align: right;">7</td>
-<td style="text-align: right;">1</td>
-<td style="text-align: right;">2</td>
-<td
-style="text-align: left;"><strong><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>×</mi><annotation encoding="application/x-tex">\times</annotation></semantics></math></strong></td>
-</tr>
-<tr>
-<td style="text-align: left;">7</td>
-<td style="text-align: right;">7</td>
-<td style="text-align: right;">0</td>
-<td style="text-align: right;">2</td>
-<td
-style="text-align: left;"><strong><math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>×</mi><annotation encoding="application/x-tex">\times</annotation></semantics></math></strong></td>
-</tr>
-</tbody>
-</table>
-</div>
+<figure id="c07-wait-tail" class="visual">
+<img src="../figures/c07-wait-tail.png"
+alt="At iteration 5 the outlined tile is ready. In iterations 6 and 7 the outline falls on a group that may still be in flight." />
+<figcaption aria-hidden="true">At iteration 5 the outlined tile is
+ready. In iterations 6 and 7 the outline falls on a group that may still
+be in flight.</figcaption>
+</figure>
 <p>In iteration 5 the two newest groups are 6 and 7. The wait guarantees
 tile 5 is ready. In iteration 6 there is no new commit, so the same wait
 can return while tile 6 is loading. Iterations <strong>6 and 7</strong>
@@ -1676,15 +1626,15 @@ a constant.</p>
 <p>Fixed wait (CuTe Python) · N = min(2, T-1-k) as a compile-time
 constant</p>
 </div>
-<div class="sourceCode" id="cb230"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb230-1"><a href="#cb230-1" aria-hidden="true" tabindex="-1"></a>n <span class="op">=</span> <span class="bu">min</span>(<span class="dv">2</span>, T <span class="op">-</span> <span class="dv">1</span> <span class="op">-</span> k)                             <span class="co"># groups committed after tile k</span></span>
-<span id="cb230-2"><a href="#cb230-2" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> n <span class="op">==</span> <span class="dv">2</span>:</span>
-<span id="cb230-3"><a href="#cb230-3" aria-hidden="true" tabindex="-1"></a>    cute.arch.cp_async_wait_group(<span class="dv">2</span>)</span>
-<span id="cb230-4"><a href="#cb230-4" aria-hidden="true" tabindex="-1"></a><span class="cf">elif</span> n <span class="op">==</span> <span class="dv">1</span>:</span>
-<span id="cb230-5"><a href="#cb230-5" aria-hidden="true" tabindex="-1"></a>    cute.arch.cp_async_wait_group(<span class="dv">1</span>)</span>
-<span id="cb230-6"><a href="#cb230-6" aria-hidden="true" tabindex="-1"></a><span class="cf">else</span>:</span>
-<span id="cb230-7"><a href="#cb230-7" aria-hidden="true" tabindex="-1"></a>    cute.arch.cp_async_wait_group(<span class="dv">0</span>)</span>
-<span id="cb230-8"><a href="#cb230-8" aria-hidden="true" tabindex="-1"></a>cute.arch.sync_threads()</span></code></pre></div>
+<div class="sourceCode" id="cb151"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb151-1"><a href="#cb151-1" aria-hidden="true" tabindex="-1"></a>n <span class="op">=</span> <span class="bu">min</span>(<span class="dv">2</span>, T <span class="op">-</span> <span class="dv">1</span> <span class="op">-</span> k)                             <span class="co"># groups committed after tile k</span></span>
+<span id="cb151-2"><a href="#cb151-2" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> n <span class="op">==</span> <span class="dv">2</span>:</span>
+<span id="cb151-3"><a href="#cb151-3" aria-hidden="true" tabindex="-1"></a>    cute.arch.cp_async_wait_group(<span class="dv">2</span>)</span>
+<span id="cb151-4"><a href="#cb151-4" aria-hidden="true" tabindex="-1"></a><span class="cf">elif</span> n <span class="op">==</span> <span class="dv">1</span>:</span>
+<span id="cb151-5"><a href="#cb151-5" aria-hidden="true" tabindex="-1"></a>    cute.arch.cp_async_wait_group(<span class="dv">1</span>)</span>
+<span id="cb151-6"><a href="#cb151-6" aria-hidden="true" tabindex="-1"></a><span class="cf">else</span>:</span>
+<span id="cb151-7"><a href="#cb151-7" aria-hidden="true" tabindex="-1"></a>    cute.arch.cp_async_wait_group(<span class="dv">0</span>)</span>
+<span id="cb151-8"><a href="#cb151-8" aria-hidden="true" tabindex="-1"></a>cute.arch.sync_threads()</span></code></pre></div>
 </div>
 <p>The B300 harness checked 10,240 outputs per launch for 2,000 launches
 of each version. The logs show the first and last launches.</p>
@@ -2091,30 +2041,30 @@ visible. In <code>nvidia-cutlass-dsl 4.9.0</code>,
 <div class="code-title">
 <p>mma_16x8x16 · one warp, one instruction · runs on sm_80 or newer</p>
 </div>
-<div class="sourceCode" id="cb233"><pre
-class="sourceCode cpp"><code class="sourceCode cpp"><span id="cb233-1"><a href="#cb233-1" aria-hidden="true" tabindex="-1"></a><span class="co">// Step 9a: mma.sync.m16n8k16. One warp (32 threads) computes the 16×8×16 matrix product D = A·B + C in one instruction.</span></span>
-<span id="cb233-2"><a href="#cb233-2" aria-hidden="true" tabindex="-1"></a><span class="co">// The indexing below is the fragment layout from the PTX ISA (lane = 0..31, g = lane/4, t = lane%4).</span></span>
-<span id="cb233-3"><a href="#cb233-3" aria-hidden="true" tabindex="-1"></a><span class="pp">#include </span><span class="im">&lt;cuda_fp16.h&gt;</span></span>
-<span id="cb233-4"><a href="#cb233-4" aria-hidden="true" tabindex="-1"></a><span class="pp">#include </span><span class="im">&lt;cstdint&gt;</span></span>
-<span id="cb233-5"><a href="#cb233-5" aria-hidden="true" tabindex="-1"></a>__global__ <span class="dt">void</span> mma_16x8x16<span class="op">(</span><span class="at">const</span> half<span class="op">*</span> A <span class="co">/*16x16 row-major*/</span><span class="op">,</span> <span class="at">const</span> half<span class="op">*</span> B <span class="co">/*16x8, B[n*16+k] (col-major)*/</span><span class="op">,</span> <span class="dt">float</span><span class="op">*</span> C <span class="co">/*16x8 row-major*/</span><span class="op">)</span> <span class="op">{</span></span>
-<span id="cb233-6"><a href="#cb233-6" aria-hidden="true" tabindex="-1"></a>  <span class="at">const</span> <span class="dt">int</span> lane <span class="op">=</span> threadIdx<span class="op">.</span>x<span class="op">,</span> g <span class="op">=</span> lane <span class="op">&gt;&gt;</span> <span class="dv">2</span><span class="op">,</span> t <span class="op">=</span> lane <span class="op">&amp;</span> <span class="dv">3</span><span class="op">;</span></span>
-<span id="cb233-7"><a href="#cb233-7" aria-hidden="true" tabindex="-1"></a>  <span class="kw">auto</span> ld2 <span class="op">=</span> <span class="op">[](</span><span class="at">const</span> half<span class="op">*</span> p<span class="op">)</span> <span class="op">{</span> <span class="cf">return</span> <span class="op">*</span><span class="kw">reinterpret_cast</span><span class="op">&lt;</span><span class="at">const</span> <span class="dt">uint32_t</span><span class="op">*&gt;(</span>p<span class="op">);</span> <span class="op">};</span>   <span class="co">// Two fp16 values (one half2) go into one 32-bit register</span></span>
-<span id="cb233-8"><a href="#cb233-8" aria-hidden="true" tabindex="-1"></a>  <span class="dt">uint32_t</span> a<span class="op">[</span><span class="dv">4</span><span class="op">],</span> b<span class="op">[</span><span class="dv">2</span><span class="op">];</span></span>
-<span id="cb233-9"><a href="#cb233-9" aria-hidden="true" tabindex="-1"></a>  a<span class="op">[</span><span class="dv">0</span><span class="op">]</span> <span class="op">=</span> ld2<span class="op">(&amp;</span>A<span class="op">[(</span>g    <span class="op">)</span> <span class="op">*</span> <span class="dv">16</span> <span class="op">+</span> t <span class="op">*</span> <span class="dv">2</span>    <span class="op">]);</span>   <span class="co">// (row g,   k = 2t, 2t+1)</span></span>
-<span id="cb233-10"><a href="#cb233-10" aria-hidden="true" tabindex="-1"></a>  a<span class="op">[</span><span class="dv">1</span><span class="op">]</span> <span class="op">=</span> ld2<span class="op">(&amp;</span>A<span class="op">[(</span>g <span class="op">+</span> <span class="dv">8</span><span class="op">)</span> <span class="op">*</span> <span class="dv">16</span> <span class="op">+</span> t <span class="op">*</span> <span class="dv">2</span>    <span class="op">]);</span>   <span class="co">// (row g+8, k = 2t, 2t+1)</span></span>
-<span id="cb233-11"><a href="#cb233-11" aria-hidden="true" tabindex="-1"></a>  a<span class="op">[</span><span class="dv">2</span><span class="op">]</span> <span class="op">=</span> ld2<span class="op">(&amp;</span>A<span class="op">[(</span>g    <span class="op">)</span> <span class="op">*</span> <span class="dv">16</span> <span class="op">+</span> t <span class="op">*</span> <span class="dv">2</span> <span class="op">+</span> <span class="dv">8</span><span class="op">]);</span>   <span class="co">// (row g,   k = 2t+8, 2t+9)</span></span>
-<span id="cb233-12"><a href="#cb233-12" aria-hidden="true" tabindex="-1"></a>  a<span class="op">[</span><span class="dv">3</span><span class="op">]</span> <span class="op">=</span> ld2<span class="op">(&amp;</span>A<span class="op">[(</span>g <span class="op">+</span> <span class="dv">8</span><span class="op">)</span> <span class="op">*</span> <span class="dv">16</span> <span class="op">+</span> t <span class="op">*</span> <span class="dv">2</span> <span class="op">+</span> <span class="dv">8</span><span class="op">]);</span>   <span class="co">// (row g+8, k = 2t+8, 2t+9)</span></span>
-<span id="cb233-13"><a href="#cb233-13" aria-hidden="true" tabindex="-1"></a>  b<span class="op">[</span><span class="dv">0</span><span class="op">]</span> <span class="op">=</span> ld2<span class="op">(&amp;</span>B<span class="op">[</span>g <span class="op">*</span> <span class="dv">16</span> <span class="op">+</span> t <span class="op">*</span> <span class="dv">2</span>    <span class="op">]);</span>         <span class="co">// (col g, k = 2t, 2t+1)</span></span>
-<span id="cb233-14"><a href="#cb233-14" aria-hidden="true" tabindex="-1"></a>  b<span class="op">[</span><span class="dv">1</span><span class="op">]</span> <span class="op">=</span> ld2<span class="op">(&amp;</span>B<span class="op">[</span>g <span class="op">*</span> <span class="dv">16</span> <span class="op">+</span> t <span class="op">*</span> <span class="dv">2</span> <span class="op">+</span> <span class="dv">8</span><span class="op">]);</span>         <span class="co">// (col g, k = 2t+8, 2t+9)</span></span>
-<span id="cb233-15"><a href="#cb233-15" aria-hidden="true" tabindex="-1"></a>  <span class="dt">float</span> c<span class="op">[</span><span class="dv">4</span><span class="op">]</span> <span class="op">=</span> <span class="op">{</span><span class="fl">0.</span><span class="bu">f</span><span class="op">,</span> <span class="fl">0.</span><span class="bu">f</span><span class="op">,</span> <span class="fl">0.</span><span class="bu">f</span><span class="op">,</span> <span class="fl">0.</span><span class="bu">f</span><span class="op">};</span></span>
-<span id="cb233-16"><a href="#cb233-16" aria-hidden="true" tabindex="-1"></a>  <span class="kw">asm</span> <span class="at">volatile</span><span class="op">(</span></span>
-<span id="cb233-17"><a href="#cb233-17" aria-hidden="true" tabindex="-1"></a>      <span class="st">&quot;mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};</span><span class="sc">\n</span><span class="st">&quot;</span></span>
-<span id="cb233-18"><a href="#cb233-18" aria-hidden="true" tabindex="-1"></a>      <span class="op">:</span> <span class="st">&quot;+f&quot;</span><span class="op">(</span>c<span class="op">[</span><span class="dv">0</span><span class="op">]),</span> <span class="st">&quot;+f&quot;</span><span class="op">(</span>c<span class="op">[</span><span class="dv">1</span><span class="op">]),</span> <span class="st">&quot;+f&quot;</span><span class="op">(</span>c<span class="op">[</span><span class="dv">2</span><span class="op">]),</span> <span class="st">&quot;+f&quot;</span><span class="op">(</span>c<span class="op">[</span><span class="dv">3</span><span class="op">])</span></span>
-<span id="cb233-19"><a href="#cb233-19" aria-hidden="true" tabindex="-1"></a>      <span class="op">:</span> <span class="st">&quot;r&quot;</span><span class="op">(</span>a<span class="op">[</span><span class="dv">0</span><span class="op">]),</span> <span class="st">&quot;r&quot;</span><span class="op">(</span>a<span class="op">[</span><span class="dv">1</span><span class="op">]),</span> <span class="st">&quot;r&quot;</span><span class="op">(</span>a<span class="op">[</span><span class="dv">2</span><span class="op">]),</span> <span class="st">&quot;r&quot;</span><span class="op">(</span>a<span class="op">[</span><span class="dv">3</span><span class="op">]),</span> <span class="st">&quot;r&quot;</span><span class="op">(</span>b<span class="op">[</span><span class="dv">0</span><span class="op">]),</span> <span class="st">&quot;r&quot;</span><span class="op">(</span>b<span class="op">[</span><span class="dv">1</span><span class="op">]));</span></span>
-<span id="cb233-20"><a href="#cb233-20" aria-hidden="true" tabindex="-1"></a>  C<span class="op">[(</span>g    <span class="op">)</span> <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> t <span class="op">*</span> <span class="dv">2</span>    <span class="op">]</span> <span class="op">=</span> c<span class="op">[</span><span class="dv">0</span><span class="op">];</span>  C<span class="op">[(</span>g    <span class="op">)</span> <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> t <span class="op">*</span> <span class="dv">2</span> <span class="op">+</span> <span class="dv">1</span><span class="op">]</span> <span class="op">=</span> c<span class="op">[</span><span class="dv">1</span><span class="op">];</span>   <span class="co">// c0,c1: row g</span></span>
-<span id="cb233-21"><a href="#cb233-21" aria-hidden="true" tabindex="-1"></a>  C<span class="op">[(</span>g <span class="op">+</span> <span class="dv">8</span><span class="op">)</span> <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> t <span class="op">*</span> <span class="dv">2</span>    <span class="op">]</span> <span class="op">=</span> c<span class="op">[</span><span class="dv">2</span><span class="op">];</span>  C<span class="op">[(</span>g <span class="op">+</span> <span class="dv">8</span><span class="op">)</span> <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> t <span class="op">*</span> <span class="dv">2</span> <span class="op">+</span> <span class="dv">1</span><span class="op">]</span> <span class="op">=</span> c<span class="op">[</span><span class="dv">3</span><span class="op">];</span>   <span class="co">// c2,c3: row g+8</span></span>
-<span id="cb233-22"><a href="#cb233-22" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span>
-<span id="cb233-23"><a href="#cb233-23" aria-hidden="true" tabindex="-1"></a><span class="co">// Launch: mma_16x8x16&lt;&lt;&lt;1, 32&gt;&gt;&gt;(dA, dB, dC);  &lt;- the whole warp (32 threads) must run this same instruction (.aligned)</span></span></code></pre></div>
+<div class="sourceCode" id="cb154"><pre
+class="sourceCode cpp"><code class="sourceCode cpp"><span id="cb154-1"><a href="#cb154-1" aria-hidden="true" tabindex="-1"></a><span class="co">// Step 9a: mma.sync.m16n8k16. One warp (32 threads) computes the 16×8×16 matrix product D = A·B + C in one instruction.</span></span>
+<span id="cb154-2"><a href="#cb154-2" aria-hidden="true" tabindex="-1"></a><span class="co">// The indexing below is the fragment layout from the PTX ISA (lane = 0..31, g = lane/4, t = lane%4).</span></span>
+<span id="cb154-3"><a href="#cb154-3" aria-hidden="true" tabindex="-1"></a><span class="pp">#include </span><span class="im">&lt;cuda_fp16.h&gt;</span></span>
+<span id="cb154-4"><a href="#cb154-4" aria-hidden="true" tabindex="-1"></a><span class="pp">#include </span><span class="im">&lt;cstdint&gt;</span></span>
+<span id="cb154-5"><a href="#cb154-5" aria-hidden="true" tabindex="-1"></a>__global__ <span class="dt">void</span> mma_16x8x16<span class="op">(</span><span class="at">const</span> half<span class="op">*</span> A <span class="co">/*16x16 row-major*/</span><span class="op">,</span> <span class="at">const</span> half<span class="op">*</span> B <span class="co">/*16x8, B[n*16+k] (col-major)*/</span><span class="op">,</span> <span class="dt">float</span><span class="op">*</span> C <span class="co">/*16x8 row-major*/</span><span class="op">)</span> <span class="op">{</span></span>
+<span id="cb154-6"><a href="#cb154-6" aria-hidden="true" tabindex="-1"></a>  <span class="at">const</span> <span class="dt">int</span> lane <span class="op">=</span> threadIdx<span class="op">.</span>x<span class="op">,</span> g <span class="op">=</span> lane <span class="op">&gt;&gt;</span> <span class="dv">2</span><span class="op">,</span> t <span class="op">=</span> lane <span class="op">&amp;</span> <span class="dv">3</span><span class="op">;</span></span>
+<span id="cb154-7"><a href="#cb154-7" aria-hidden="true" tabindex="-1"></a>  <span class="kw">auto</span> ld2 <span class="op">=</span> <span class="op">[](</span><span class="at">const</span> half<span class="op">*</span> p<span class="op">)</span> <span class="op">{</span> <span class="cf">return</span> <span class="op">*</span><span class="kw">reinterpret_cast</span><span class="op">&lt;</span><span class="at">const</span> <span class="dt">uint32_t</span><span class="op">*&gt;(</span>p<span class="op">);</span> <span class="op">};</span>   <span class="co">// Two fp16 values (one half2) go into one 32-bit register</span></span>
+<span id="cb154-8"><a href="#cb154-8" aria-hidden="true" tabindex="-1"></a>  <span class="dt">uint32_t</span> a<span class="op">[</span><span class="dv">4</span><span class="op">],</span> b<span class="op">[</span><span class="dv">2</span><span class="op">];</span></span>
+<span id="cb154-9"><a href="#cb154-9" aria-hidden="true" tabindex="-1"></a>  a<span class="op">[</span><span class="dv">0</span><span class="op">]</span> <span class="op">=</span> ld2<span class="op">(&amp;</span>A<span class="op">[(</span>g    <span class="op">)</span> <span class="op">*</span> <span class="dv">16</span> <span class="op">+</span> t <span class="op">*</span> <span class="dv">2</span>    <span class="op">]);</span>   <span class="co">// (row g,   k = 2t, 2t+1)</span></span>
+<span id="cb154-10"><a href="#cb154-10" aria-hidden="true" tabindex="-1"></a>  a<span class="op">[</span><span class="dv">1</span><span class="op">]</span> <span class="op">=</span> ld2<span class="op">(&amp;</span>A<span class="op">[(</span>g <span class="op">+</span> <span class="dv">8</span><span class="op">)</span> <span class="op">*</span> <span class="dv">16</span> <span class="op">+</span> t <span class="op">*</span> <span class="dv">2</span>    <span class="op">]);</span>   <span class="co">// (row g+8, k = 2t, 2t+1)</span></span>
+<span id="cb154-11"><a href="#cb154-11" aria-hidden="true" tabindex="-1"></a>  a<span class="op">[</span><span class="dv">2</span><span class="op">]</span> <span class="op">=</span> ld2<span class="op">(&amp;</span>A<span class="op">[(</span>g    <span class="op">)</span> <span class="op">*</span> <span class="dv">16</span> <span class="op">+</span> t <span class="op">*</span> <span class="dv">2</span> <span class="op">+</span> <span class="dv">8</span><span class="op">]);</span>   <span class="co">// (row g,   k = 2t+8, 2t+9)</span></span>
+<span id="cb154-12"><a href="#cb154-12" aria-hidden="true" tabindex="-1"></a>  a<span class="op">[</span><span class="dv">3</span><span class="op">]</span> <span class="op">=</span> ld2<span class="op">(&amp;</span>A<span class="op">[(</span>g <span class="op">+</span> <span class="dv">8</span><span class="op">)</span> <span class="op">*</span> <span class="dv">16</span> <span class="op">+</span> t <span class="op">*</span> <span class="dv">2</span> <span class="op">+</span> <span class="dv">8</span><span class="op">]);</span>   <span class="co">// (row g+8, k = 2t+8, 2t+9)</span></span>
+<span id="cb154-13"><a href="#cb154-13" aria-hidden="true" tabindex="-1"></a>  b<span class="op">[</span><span class="dv">0</span><span class="op">]</span> <span class="op">=</span> ld2<span class="op">(&amp;</span>B<span class="op">[</span>g <span class="op">*</span> <span class="dv">16</span> <span class="op">+</span> t <span class="op">*</span> <span class="dv">2</span>    <span class="op">]);</span>         <span class="co">// (col g, k = 2t, 2t+1)</span></span>
+<span id="cb154-14"><a href="#cb154-14" aria-hidden="true" tabindex="-1"></a>  b<span class="op">[</span><span class="dv">1</span><span class="op">]</span> <span class="op">=</span> ld2<span class="op">(&amp;</span>B<span class="op">[</span>g <span class="op">*</span> <span class="dv">16</span> <span class="op">+</span> t <span class="op">*</span> <span class="dv">2</span> <span class="op">+</span> <span class="dv">8</span><span class="op">]);</span>         <span class="co">// (col g, k = 2t+8, 2t+9)</span></span>
+<span id="cb154-15"><a href="#cb154-15" aria-hidden="true" tabindex="-1"></a>  <span class="dt">float</span> c<span class="op">[</span><span class="dv">4</span><span class="op">]</span> <span class="op">=</span> <span class="op">{</span><span class="fl">0.</span><span class="bu">f</span><span class="op">,</span> <span class="fl">0.</span><span class="bu">f</span><span class="op">,</span> <span class="fl">0.</span><span class="bu">f</span><span class="op">,</span> <span class="fl">0.</span><span class="bu">f</span><span class="op">};</span></span>
+<span id="cb154-16"><a href="#cb154-16" aria-hidden="true" tabindex="-1"></a>  <span class="kw">asm</span> <span class="at">volatile</span><span class="op">(</span></span>
+<span id="cb154-17"><a href="#cb154-17" aria-hidden="true" tabindex="-1"></a>      <span class="st">&quot;mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};</span><span class="sc">\n</span><span class="st">&quot;</span></span>
+<span id="cb154-18"><a href="#cb154-18" aria-hidden="true" tabindex="-1"></a>      <span class="op">:</span> <span class="st">&quot;+f&quot;</span><span class="op">(</span>c<span class="op">[</span><span class="dv">0</span><span class="op">]),</span> <span class="st">&quot;+f&quot;</span><span class="op">(</span>c<span class="op">[</span><span class="dv">1</span><span class="op">]),</span> <span class="st">&quot;+f&quot;</span><span class="op">(</span>c<span class="op">[</span><span class="dv">2</span><span class="op">]),</span> <span class="st">&quot;+f&quot;</span><span class="op">(</span>c<span class="op">[</span><span class="dv">3</span><span class="op">])</span></span>
+<span id="cb154-19"><a href="#cb154-19" aria-hidden="true" tabindex="-1"></a>      <span class="op">:</span> <span class="st">&quot;r&quot;</span><span class="op">(</span>a<span class="op">[</span><span class="dv">0</span><span class="op">]),</span> <span class="st">&quot;r&quot;</span><span class="op">(</span>a<span class="op">[</span><span class="dv">1</span><span class="op">]),</span> <span class="st">&quot;r&quot;</span><span class="op">(</span>a<span class="op">[</span><span class="dv">2</span><span class="op">]),</span> <span class="st">&quot;r&quot;</span><span class="op">(</span>a<span class="op">[</span><span class="dv">3</span><span class="op">]),</span> <span class="st">&quot;r&quot;</span><span class="op">(</span>b<span class="op">[</span><span class="dv">0</span><span class="op">]),</span> <span class="st">&quot;r&quot;</span><span class="op">(</span>b<span class="op">[</span><span class="dv">1</span><span class="op">]));</span></span>
+<span id="cb154-20"><a href="#cb154-20" aria-hidden="true" tabindex="-1"></a>  C<span class="op">[(</span>g    <span class="op">)</span> <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> t <span class="op">*</span> <span class="dv">2</span>    <span class="op">]</span> <span class="op">=</span> c<span class="op">[</span><span class="dv">0</span><span class="op">];</span>  C<span class="op">[(</span>g    <span class="op">)</span> <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> t <span class="op">*</span> <span class="dv">2</span> <span class="op">+</span> <span class="dv">1</span><span class="op">]</span> <span class="op">=</span> c<span class="op">[</span><span class="dv">1</span><span class="op">];</span>   <span class="co">// c0,c1: row g</span></span>
+<span id="cb154-21"><a href="#cb154-21" aria-hidden="true" tabindex="-1"></a>  C<span class="op">[(</span>g <span class="op">+</span> <span class="dv">8</span><span class="op">)</span> <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> t <span class="op">*</span> <span class="dv">2</span>    <span class="op">]</span> <span class="op">=</span> c<span class="op">[</span><span class="dv">2</span><span class="op">];</span>  C<span class="op">[(</span>g <span class="op">+</span> <span class="dv">8</span><span class="op">)</span> <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> t <span class="op">*</span> <span class="dv">2</span> <span class="op">+</span> <span class="dv">1</span><span class="op">]</span> <span class="op">=</span> c<span class="op">[</span><span class="dv">3</span><span class="op">];</span>   <span class="co">// c2,c3: row g+8</span></span>
+<span id="cb154-22"><a href="#cb154-22" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span>
+<span id="cb154-23"><a href="#cb154-23" aria-hidden="true" tabindex="-1"></a><span class="co">// Launch: mma_16x8x16&lt;&lt;&lt;1, 32&gt;&gt;&gt;(dA, dB, dC);  &lt;- the whole warp (32 threads) must run this same instruction (.aligned)</span></span></code></pre></div>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
@@ -2149,24 +2099,24 @@ FP32 results.</p>
 <p>bf16_warp_mma · CuTe Python MmaF16BF16Op + LdMatrix8x8x16bOp +
 make_swizzle(3,3,3) + cute.gemm · verified on B300</p>
 </div>
-<div class="sourceCode" id="cb234"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb234-1"><a href="#cb234-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Step 9 in CuTe Python (labs/ch04_gemm_ladder_dsl_b300.py): 207.2 TFLOP/s at 4096^3, 217.7 TFLOP/s at 8192^3 on B300.</span></span>
-<span id="cb234-2"><a href="#cb234-2" aria-hidden="true" tabindex="-1"></a>mma_op <span class="op">=</span> warp.MmaF16BF16Op(cutlass.BFloat16, cutlass.Float32, (<span class="dv">16</span>, <span class="dv">8</span>, <span class="dv">16</span>))</span>
-<span id="cb234-3"><a href="#cb234-3" aria-hidden="true" tabindex="-1"></a>tiled_mma <span class="op">=</span> cute.make_tiled_mma(mma_op, cute.make_layout((<span class="dv">2</span>, <span class="dv">4</span>, <span class="dv">1</span>)), permutation_mnk<span class="op">=</span>(<span class="dv">32</span>, <span class="dv">32</span>, <span class="dv">16</span>))</span>
-<span id="cb234-4"><a href="#cb234-4" aria-hidden="true" tabindex="-1"></a>thr_mma <span class="op">=</span> tiled_mma.get_slice(tid)</span>
-<span id="cb234-5"><a href="#cb234-5" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb234-6"><a href="#cb234-6" aria-hidden="true" tabindex="-1"></a>sw_atom <span class="op">=</span> cute.make_composed_layout(cute.make_swizzle(<span class="dv">3</span>, <span class="dv">3</span>, <span class="dv">3</span>), <span class="dv">0</span>, cute.make_ordered_layout((<span class="dv">8</span>, <span class="dv">64</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)))</span>
-<span id="cb234-7"><a href="#cb234-7" aria-hidden="true" tabindex="-1"></a>sA <span class="op">=</span> smem.allocate_tensor(cutlass.BFloat16, cute.tile_to_shape(sw_atom, (<span class="dv">128</span>, <span class="dv">64</span>), (<span class="dv">0</span>, <span class="dv">1</span>)), <span class="dv">128</span>)</span>
-<span id="cb234-8"><a href="#cb234-8" aria-hidden="true" tabindex="-1"></a>sB <span class="op">=</span> smem.allocate_tensor(cutlass.BFloat16, cute.tile_to_shape(sw_atom, (<span class="dv">128</span>, <span class="dv">64</span>), (<span class="dv">0</span>, <span class="dv">1</span>)), <span class="dv">128</span>)</span>
-<span id="cb234-9"><a href="#cb234-9" aria-hidden="true" tabindex="-1"></a>tCrA <span class="op">=</span> tiled_mma.make_fragment_A(thr_mma.partition_A(sA))</span>
-<span id="cb234-10"><a href="#cb234-10" aria-hidden="true" tabindex="-1"></a>tCrB <span class="op">=</span> tiled_mma.make_fragment_B(thr_mma.partition_B(sB))</span>
-<span id="cb234-11"><a href="#cb234-11" aria-hidden="true" tabindex="-1"></a>tCrC <span class="op">=</span> tiled_mma.make_fragment_C(thr_mma.partition_C(gC_cta))</span>
-<span id="cb234-12"><a href="#cb234-12" aria-hidden="true" tabindex="-1"></a>tCrC.fill(<span class="fl">0.0</span>)</span>
-<span id="cb234-13"><a href="#cb234-13" aria-hidden="true" tabindex="-1"></a><span class="co"># Inside each 64-element K-tile: ldmatrix.x4 loads swizzled SMEM -&gt; fragments, then cute.gemm accumulates</span></span>
-<span id="cb234-14"><a href="#cb234-14" aria-hidden="true" tabindex="-1"></a>cute.autovec_copy(thr_ldA.partition_S(sA), thr_ldA.retile(tCrA))</span>
-<span id="cb234-15"><a href="#cb234-15" aria-hidden="true" tabindex="-1"></a>cute.autovec_copy(thr_ldB.partition_S(sB), thr_ldB.retile(tCrB))</span>
-<span id="cb234-16"><a href="#cb234-16" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> kb <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">4</span>):   <span class="co"># four k=16 steps per BK=64 tile</span></span>
-<span id="cb234-17"><a href="#cb234-17" aria-hidden="true" tabindex="-1"></a>    cute.gemm(tiled_mma, tCrC, tCrA[<span class="va">None</span>, <span class="va">None</span>, kb], tCrB[<span class="va">None</span>, <span class="va">None</span>, kb], tCrC)</span></code></pre></div>
+<div class="sourceCode" id="cb155"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb155-1"><a href="#cb155-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Step 9 in CuTe Python (labs/ch04_gemm_ladder_dsl_b300.py): 207.2 TFLOP/s at 4096^3, 217.7 TFLOP/s at 8192^3 on B300.</span></span>
+<span id="cb155-2"><a href="#cb155-2" aria-hidden="true" tabindex="-1"></a>mma_op <span class="op">=</span> warp.MmaF16BF16Op(cutlass.BFloat16, cutlass.Float32, (<span class="dv">16</span>, <span class="dv">8</span>, <span class="dv">16</span>))</span>
+<span id="cb155-3"><a href="#cb155-3" aria-hidden="true" tabindex="-1"></a>tiled_mma <span class="op">=</span> cute.make_tiled_mma(mma_op, cute.make_layout((<span class="dv">2</span>, <span class="dv">4</span>, <span class="dv">1</span>)), permutation_mnk<span class="op">=</span>(<span class="dv">32</span>, <span class="dv">32</span>, <span class="dv">16</span>))</span>
+<span id="cb155-4"><a href="#cb155-4" aria-hidden="true" tabindex="-1"></a>thr_mma <span class="op">=</span> tiled_mma.get_slice(tid)</span>
+<span id="cb155-5"><a href="#cb155-5" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb155-6"><a href="#cb155-6" aria-hidden="true" tabindex="-1"></a>sw_atom <span class="op">=</span> cute.make_composed_layout(cute.make_swizzle(<span class="dv">3</span>, <span class="dv">3</span>, <span class="dv">3</span>), <span class="dv">0</span>, cute.make_ordered_layout((<span class="dv">8</span>, <span class="dv">64</span>), order<span class="op">=</span>(<span class="dv">1</span>, <span class="dv">0</span>)))</span>
+<span id="cb155-7"><a href="#cb155-7" aria-hidden="true" tabindex="-1"></a>sA <span class="op">=</span> smem.allocate_tensor(cutlass.BFloat16, cute.tile_to_shape(sw_atom, (<span class="dv">128</span>, <span class="dv">64</span>), (<span class="dv">0</span>, <span class="dv">1</span>)), <span class="dv">128</span>)</span>
+<span id="cb155-8"><a href="#cb155-8" aria-hidden="true" tabindex="-1"></a>sB <span class="op">=</span> smem.allocate_tensor(cutlass.BFloat16, cute.tile_to_shape(sw_atom, (<span class="dv">128</span>, <span class="dv">64</span>), (<span class="dv">0</span>, <span class="dv">1</span>)), <span class="dv">128</span>)</span>
+<span id="cb155-9"><a href="#cb155-9" aria-hidden="true" tabindex="-1"></a>tCrA <span class="op">=</span> tiled_mma.make_fragment_A(thr_mma.partition_A(sA))</span>
+<span id="cb155-10"><a href="#cb155-10" aria-hidden="true" tabindex="-1"></a>tCrB <span class="op">=</span> tiled_mma.make_fragment_B(thr_mma.partition_B(sB))</span>
+<span id="cb155-11"><a href="#cb155-11" aria-hidden="true" tabindex="-1"></a>tCrC <span class="op">=</span> tiled_mma.make_fragment_C(thr_mma.partition_C(gC_cta))</span>
+<span id="cb155-12"><a href="#cb155-12" aria-hidden="true" tabindex="-1"></a>tCrC.fill(<span class="fl">0.0</span>)</span>
+<span id="cb155-13"><a href="#cb155-13" aria-hidden="true" tabindex="-1"></a><span class="co"># Inside each 64-element K-tile: ldmatrix.x4 loads swizzled SMEM -&gt; fragments, then cute.gemm accumulates</span></span>
+<span id="cb155-14"><a href="#cb155-14" aria-hidden="true" tabindex="-1"></a>cute.autovec_copy(thr_ldA.partition_S(sA), thr_ldA.retile(tCrA))</span>
+<span id="cb155-15"><a href="#cb155-15" aria-hidden="true" tabindex="-1"></a>cute.autovec_copy(thr_ldB.partition_S(sB), thr_ldB.retile(tCrB))</span>
+<span id="cb155-16"><a href="#cb155-16" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> kb <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">4</span>):   <span class="co"># four k=16 steps per BK=64 tile</span></span>
+<span id="cb155-17"><a href="#cb155-17" aria-hidden="true" tabindex="-1"></a>    cute.gemm(tiled_mma, tCrC, tCrA[<span class="va">None</span>, <span class="va">None</span>, kb], tCrB[<span class="va">None</span>, <span class="va">None</span>, kb], tCrC)</span></code></pre></div>
 </div>
 </section>
 <section id="ch04:hopper-wgmma-a-warpgroup-that-runs-a" class="level3">
@@ -2207,17 +2157,17 @@ a multiple of eight from 8 through 256.</p>
 <p>wgmma pseudocode (sketch with the descA, descB, scaleD declarations
 and the register list omitted) · Hopper (sm_90a) only</p>
 </div>
-<div class="sourceCode" id="cb236"><pre
-class="sourceCode cpp"><code class="sourceCode cpp"><span id="cb236-1"><a href="#cb236-1" aria-hidden="true" tabindex="-1"></a><span class="co">// Step 9b: Hopper wgmma. This is a sketch: the declarations of descA, descB, scaleD and d[], and the register list, are left out. A warpgroup (128 threads) issues this asynchronous MMA as a collective.</span></span>
-<span id="cb236-2"><a href="#cb236-2" aria-hidden="true" tabindex="-1"></a><span class="co">//   A and B point to shared memory through descriptors (A can also come from registers). The accumulator D lives in registers.</span></span>
-<span id="cb236-3"><a href="#cb236-3" aria-hidden="true" tabindex="-1"></a><span class="co">//   M is always 64. N is a multiple of 8 from 8 to 256. K is 16 (bf16/fp16).</span></span>
-<span id="cb236-4"><a href="#cb236-4" aria-hidden="true" tabindex="-1"></a><span class="kw">asm</span> <span class="at">volatile</span><span class="op">(</span><span class="st">&quot;wgmma.fence.sync.aligned;</span><span class="sc">\n</span><span class="st">&quot;</span><span class="op">);</span>                         <span class="co">// Orders earlier accumulator and A register accesses before wgmma (shared memory writes need fence.proxy.async)</span></span>
-<span id="cb236-5"><a href="#cb236-5" aria-hidden="true" tabindex="-1"></a><span class="kw">asm</span> <span class="at">volatile</span><span class="op">(</span><span class="st">&quot;wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 &quot;</span></span>
-<span id="cb236-6"><a href="#cb236-6" aria-hidden="true" tabindex="-1"></a>             <span class="st">&quot;{%0, %1, ... , %63}, descA, descB, p, 1, 1, 0, 0;</span><span class="sc">\n</span><span class="st">&quot;</span>    <span class="co">// 64 f32 accumulator registers per thread (m64n128 over 128 threads)</span></span>
-<span id="cb236-7"><a href="#cb236-7" aria-hidden="true" tabindex="-1"></a>             <span class="op">:</span> <span class="st">&quot;+f&quot;</span><span class="op">(</span>d<span class="op">[</span><span class="dv">0</span><span class="op">]),</span> <span class="op">...,</span> <span class="st">&quot;+f&quot;</span><span class="op">(</span>d<span class="op">[</span><span class="dv">63</span><span class="op">])</span> <span class="op">:</span> <span class="st">&quot;l&quot;</span><span class="op">(</span>descA<span class="op">),</span> <span class="st">&quot;l&quot;</span><span class="op">(</span>descB<span class="op">),</span> <span class="st">&quot;r&quot;</span><span class="op">(</span>scaleD<span class="op">));</span></span>
-<span id="cb236-8"><a href="#cb236-8" aria-hidden="true" tabindex="-1"></a><span class="kw">asm</span> <span class="at">volatile</span><span class="op">(</span><span class="st">&quot;wgmma.commit_group.sync.aligned;</span><span class="sc">\n</span><span class="st">&quot;</span><span class="op">);</span>                   <span class="co">// Groups the wgmma issued so far into one group</span></span>
-<span id="cb236-9"><a href="#cb236-9" aria-hidden="true" tabindex="-1"></a><span class="kw">asm</span> <span class="at">volatile</span><span class="op">(</span><span class="st">&quot;wgmma.wait_group.sync.aligned 0;</span><span class="sc">\n</span><span class="st">&quot;</span><span class="op">);</span>                   <span class="co">// Waits until the group finishes. Only then read d[]</span></span>
-<span id="cb236-10"><a href="#cb236-10" aria-hidden="true" tabindex="-1"></a><span class="co">// If BK=64, issue the mma_async above four times with K=16 each (moving the descriptor along K), then commit and wait.</span></span></code></pre></div>
+<div class="sourceCode" id="cb157"><pre
+class="sourceCode cpp"><code class="sourceCode cpp"><span id="cb157-1"><a href="#cb157-1" aria-hidden="true" tabindex="-1"></a><span class="co">// Step 9b: Hopper wgmma. This is a sketch: the declarations of descA, descB, scaleD and d[], and the register list, are left out. A warpgroup (128 threads) issues this asynchronous MMA as a collective.</span></span>
+<span id="cb157-2"><a href="#cb157-2" aria-hidden="true" tabindex="-1"></a><span class="co">//   A and B point to shared memory through descriptors (A can also come from registers). The accumulator D lives in registers.</span></span>
+<span id="cb157-3"><a href="#cb157-3" aria-hidden="true" tabindex="-1"></a><span class="co">//   M is always 64. N is a multiple of 8 from 8 to 256. K is 16 (bf16/fp16).</span></span>
+<span id="cb157-4"><a href="#cb157-4" aria-hidden="true" tabindex="-1"></a><span class="kw">asm</span> <span class="at">volatile</span><span class="op">(</span><span class="st">&quot;wgmma.fence.sync.aligned;</span><span class="sc">\n</span><span class="st">&quot;</span><span class="op">);</span>                         <span class="co">// Orders earlier accumulator and A register accesses before wgmma (shared memory writes need fence.proxy.async)</span></span>
+<span id="cb157-5"><a href="#cb157-5" aria-hidden="true" tabindex="-1"></a><span class="kw">asm</span> <span class="at">volatile</span><span class="op">(</span><span class="st">&quot;wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 &quot;</span></span>
+<span id="cb157-6"><a href="#cb157-6" aria-hidden="true" tabindex="-1"></a>             <span class="st">&quot;{%0, %1, ... , %63}, descA, descB, p, 1, 1, 0, 0;</span><span class="sc">\n</span><span class="st">&quot;</span>    <span class="co">// 64 f32 accumulator registers per thread (m64n128 over 128 threads)</span></span>
+<span id="cb157-7"><a href="#cb157-7" aria-hidden="true" tabindex="-1"></a>             <span class="op">:</span> <span class="st">&quot;+f&quot;</span><span class="op">(</span>d<span class="op">[</span><span class="dv">0</span><span class="op">]),</span> <span class="op">...,</span> <span class="st">&quot;+f&quot;</span><span class="op">(</span>d<span class="op">[</span><span class="dv">63</span><span class="op">])</span> <span class="op">:</span> <span class="st">&quot;l&quot;</span><span class="op">(</span>descA<span class="op">),</span> <span class="st">&quot;l&quot;</span><span class="op">(</span>descB<span class="op">),</span> <span class="st">&quot;r&quot;</span><span class="op">(</span>scaleD<span class="op">));</span></span>
+<span id="cb157-8"><a href="#cb157-8" aria-hidden="true" tabindex="-1"></a><span class="kw">asm</span> <span class="at">volatile</span><span class="op">(</span><span class="st">&quot;wgmma.commit_group.sync.aligned;</span><span class="sc">\n</span><span class="st">&quot;</span><span class="op">);</span>                   <span class="co">// Groups the wgmma issued so far into one group</span></span>
+<span id="cb157-9"><a href="#cb157-9" aria-hidden="true" tabindex="-1"></a><span class="kw">asm</span> <span class="at">volatile</span><span class="op">(</span><span class="st">&quot;wgmma.wait_group.sync.aligned 0;</span><span class="sc">\n</span><span class="st">&quot;</span><span class="op">);</span>                   <span class="co">// Waits until the group finishes. Only then read d[]</span></span>
+<span id="cb157-10"><a href="#cb157-10" aria-hidden="true" tabindex="-1"></a><span class="co">// If BK=64, issue the mma_async above four times with K=16 each (moving the descriptor along K), then commit and wait.</span></span></code></pre></div>
 </div>
 <div class="callout callout-info">
 <div class="callout-title">
@@ -2516,38 +2466,38 @@ visible in <a href="ch10.html#ch10:triton-matmul">Triton’s block-level
 <div class="code-title">
 <p>CuTe Python (hand-indexed) · core loop from step 5 above</p>
 </div>
-<div class="sourceCode" id="cb237"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb237-1"><a href="#cb237-1" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> bk <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">0</span>, K, <span class="dv">8</span>):</span>
-<span id="cb237-2"><a href="#cb237-2" aria-hidden="true" tabindex="-1"></a>    <span class="co"># (1) Load global memory (GMEM) -&gt; SMEM tile by explicit thread coordinates, then sync_threads()</span></span>
-<span id="cb237-3"><a href="#cb237-3" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> off <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">0</span>, <span class="dv">128</span>, <span class="dv">32</span>):</span>
-<span id="cb237-4"><a href="#cb237-4" aria-hidden="true" tabindex="-1"></a>        sA[a_row <span class="op">+</span> off, a_col] <span class="op">=</span> mA[row_base <span class="op">+</span> a_row <span class="op">+</span> off, bk <span class="op">+</span> a_col]</span>
-<span id="cb237-5"><a href="#cb237-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> off <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">0</span>, <span class="dv">8</span>, <span class="dv">2</span>):</span>
-<span id="cb237-6"><a href="#cb237-6" aria-hidden="true" tabindex="-1"></a>        sB[b_row <span class="op">+</span> off, b_col] <span class="op">=</span> mB[bk <span class="op">+</span> b_row <span class="op">+</span> off, col_base <span class="op">+</span> b_col]</span>
-<span id="cb237-7"><a href="#cb237-7" aria-hidden="true" tabindex="-1"></a>    arch.sync_threads()</span>
-<span id="cb237-8"><a href="#cb237-8" aria-hidden="true" tabindex="-1"></a>    <span class="co"># (2) SMEM -&gt; registers -&gt; 8x8 outer-product FMA per thread</span></span>
-<span id="cb237-9"><a href="#cb237-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> dot <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
-<span id="cb237-10"><a href="#cb237-10" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> i <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>): regM[i] <span class="op">=</span> sA[thread_row <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> i, dot]</span>
-<span id="cb237-11"><a href="#cb237-11" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>): regN[j] <span class="op">=</span> sB[dot, thread_col <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> j]</span>
-<span id="cb237-12"><a href="#cb237-12" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> i <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
-<span id="cb237-13"><a href="#cb237-13" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>): acc[i, j] <span class="op">=</span> acc[i, j] <span class="op">+</span> regM[i] <span class="op">*</span> regN[j]</span>
-<span id="cb237-14"><a href="#cb237-14" aria-hidden="true" tabindex="-1"></a>    arch.sync_threads()</span></code></pre></div>
+<div class="sourceCode" id="cb158"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb158-1"><a href="#cb158-1" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> bk <span class="kw">in</span> <span class="bu">range</span>(<span class="dv">0</span>, K, <span class="dv">8</span>):</span>
+<span id="cb158-2"><a href="#cb158-2" aria-hidden="true" tabindex="-1"></a>    <span class="co"># (1) Load global memory (GMEM) -&gt; SMEM tile by explicit thread coordinates, then sync_threads()</span></span>
+<span id="cb158-3"><a href="#cb158-3" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> off <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">0</span>, <span class="dv">128</span>, <span class="dv">32</span>):</span>
+<span id="cb158-4"><a href="#cb158-4" aria-hidden="true" tabindex="-1"></a>        sA[a_row <span class="op">+</span> off, a_col] <span class="op">=</span> mA[row_base <span class="op">+</span> a_row <span class="op">+</span> off, bk <span class="op">+</span> a_col]</span>
+<span id="cb158-5"><a href="#cb158-5" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> off <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">0</span>, <span class="dv">8</span>, <span class="dv">2</span>):</span>
+<span id="cb158-6"><a href="#cb158-6" aria-hidden="true" tabindex="-1"></a>        sB[b_row <span class="op">+</span> off, b_col] <span class="op">=</span> mB[bk <span class="op">+</span> b_row <span class="op">+</span> off, col_base <span class="op">+</span> b_col]</span>
+<span id="cb158-7"><a href="#cb158-7" aria-hidden="true" tabindex="-1"></a>    arch.sync_threads()</span>
+<span id="cb158-8"><a href="#cb158-8" aria-hidden="true" tabindex="-1"></a>    <span class="co"># (2) SMEM -&gt; registers -&gt; 8x8 outer-product FMA per thread</span></span>
+<span id="cb158-9"><a href="#cb158-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> dot <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
+<span id="cb158-10"><a href="#cb158-10" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> i <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>): regM[i] <span class="op">=</span> sA[thread_row <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> i, dot]</span>
+<span id="cb158-11"><a href="#cb158-11" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>): regN[j] <span class="op">=</span> sB[dot, thread_col <span class="op">*</span> <span class="dv">8</span> <span class="op">+</span> j]</span>
+<span id="cb158-12"><a href="#cb158-12" aria-hidden="true" tabindex="-1"></a>        <span class="cf">for</span> i <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>):</span>
+<span id="cb158-13"><a href="#cb158-13" aria-hidden="true" tabindex="-1"></a>            <span class="cf">for</span> j <span class="kw">in</span> cutlass.range_constexpr(<span class="dv">8</span>): acc[i, j] <span class="op">=</span> acc[i, j] <span class="op">+</span> regM[i] <span class="op">*</span> regN[j]</span>
+<span id="cb158-14"><a href="#cb158-14" aria-hidden="true" tabindex="-1"></a>    arch.sync_threads()</span></code></pre></div>
 </div>
 <div class="code-block">
 <div class="code-title">
 <p>CuTe Python (layout-partitioned) · zipped_divide + cute.copy +
 cute.gemm</p>
 </div>
-<div class="sourceCode" id="cb238"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb238-1"><a href="#cb238-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Same 128x128x8 CTA tile in CuTe layout algebra (Chapter 2 + Step 9): layouts replace index arithmetic.</span></span>
-<span id="cb238-2"><a href="#cb238-2" aria-hidden="true" tabindex="-1"></a>gA_tiles <span class="op">=</span> cute.zipped_divide(mA, (<span class="dv">128</span>, <span class="dv">8</span>))                 <span class="co"># ((128, 8), (M // 128, K // 8))</span></span>
-<span id="cb238-3"><a href="#cb238-3" aria-hidden="true" tabindex="-1"></a>gB_tiles <span class="op">=</span> cute.zipped_divide(mB, (<span class="dv">8</span>, <span class="dv">128</span>))                 <span class="co"># ((8, 128), (K // 8, N // 128))</span></span>
-<span id="cb238-4"><a href="#cb238-4" aria-hidden="true" tabindex="-1"></a><span class="co"># tcA (32x8 threads) and tcB (8x32 threads) partition GMEM/SMEM; tiled_mma partitions 256 threads over 128x128</span></span>
-<span id="cb238-5"><a href="#cb238-5" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> kt <span class="kw">in</span> <span class="bu">range</span>(K <span class="op">//</span> <span class="dv">8</span>):</span>
-<span id="cb238-6"><a href="#cb238-6" aria-hidden="true" tabindex="-1"></a>    cute.copy(cp_atom, tcA.partition_S(gA_tiles[(<span class="va">None</span>, <span class="va">None</span>), (by, kt)]), tcA.partition_D(sA))</span>
-<span id="cb238-7"><a href="#cb238-7" aria-hidden="true" tabindex="-1"></a>    cute.copy(cp_atom, tcB.partition_S(gB_tiles[(<span class="va">None</span>, <span class="va">None</span>), (kt, bx)]), tcB.partition_D(sB))</span>
-<span id="cb238-8"><a href="#cb238-8" aria-hidden="true" tabindex="-1"></a>    arch.sync_threads()</span>
-<span id="cb238-9"><a href="#cb238-9" aria-hidden="true" tabindex="-1"></a>    cute.gemm(tiled_mma, tCrC, tCsA, tCsB, tCrC)            <span class="co"># SMEM -&gt; accumulator tile</span></span>
-<span id="cb238-10"><a href="#cb238-10" aria-hidden="true" tabindex="-1"></a>    arch.sync_threads()</span></code></pre></div>
+<div class="sourceCode" id="cb159"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb159-1"><a href="#cb159-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Same 128x128x8 CTA tile in CuTe layout algebra (Chapter 2 + Step 9): layouts replace index arithmetic.</span></span>
+<span id="cb159-2"><a href="#cb159-2" aria-hidden="true" tabindex="-1"></a>gA_tiles <span class="op">=</span> cute.zipped_divide(mA, (<span class="dv">128</span>, <span class="dv">8</span>))                 <span class="co"># ((128, 8), (M // 128, K // 8))</span></span>
+<span id="cb159-3"><a href="#cb159-3" aria-hidden="true" tabindex="-1"></a>gB_tiles <span class="op">=</span> cute.zipped_divide(mB, (<span class="dv">8</span>, <span class="dv">128</span>))                 <span class="co"># ((8, 128), (K // 8, N // 128))</span></span>
+<span id="cb159-4"><a href="#cb159-4" aria-hidden="true" tabindex="-1"></a><span class="co"># tcA (32x8 threads) and tcB (8x32 threads) partition GMEM/SMEM; tiled_mma partitions 256 threads over 128x128</span></span>
+<span id="cb159-5"><a href="#cb159-5" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> kt <span class="kw">in</span> <span class="bu">range</span>(K <span class="op">//</span> <span class="dv">8</span>):</span>
+<span id="cb159-6"><a href="#cb159-6" aria-hidden="true" tabindex="-1"></a>    cute.copy(cp_atom, tcA.partition_S(gA_tiles[(<span class="va">None</span>, <span class="va">None</span>), (by, kt)]), tcA.partition_D(sA))</span>
+<span id="cb159-7"><a href="#cb159-7" aria-hidden="true" tabindex="-1"></a>    cute.copy(cp_atom, tcB.partition_S(gB_tiles[(<span class="va">None</span>, <span class="va">None</span>), (kt, bx)]), tcB.partition_D(sB))</span>
+<span id="cb159-8"><a href="#cb159-8" aria-hidden="true" tabindex="-1"></a>    arch.sync_threads()</span>
+<span id="cb159-9"><a href="#cb159-9" aria-hidden="true" tabindex="-1"></a>    cute.gemm(tiled_mma, tCrC, tCsA, tCsB, tCrC)            <span class="co"># SMEM -&gt; accumulator tile</span></span>
+<span id="cb159-10"><a href="#cb159-10" aria-hidden="true" tabindex="-1"></a>    arch.sync_threads()</span></code></pre></div>
 </div>
 <div class="tablewrap" data-widths="0,34,40">
 <table style="width:94%;">
@@ -3115,13 +3065,13 @@ extra buffer in step 8.</p>
 tile shapes. The C++ references are
 <code>labs/ch04_gemm_ladder.cu</code> and
 <code>labs/ch04_tensor_core_ladder_b300.cu</code>.</p>
-<div class="sourceCode" id="cb239"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb239-1"><a href="#cb239-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-W</span> ignore labs/ch04_gemm_ladder_dsl_b300.py</span>
-<span id="cb239-2"><a href="#cb239-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-W</span> ignore labs/ch04_tiles_bf16_cute_b300.py</span></code></pre></div>
+<div class="sourceCode" id="cb160"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb160-1"><a href="#cb160-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-W</span> ignore labs/ch04_gemm_ladder_dsl_b300.py</span>
+<span id="cb160-2"><a href="#cb160-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-W</span> ignore labs/ch04_tiles_bf16_cute_b300.py</span></code></pre></div>
 <p>For exercise <code>ex04_gemm_tiling.md</code>, run the CPU
 verification suite from the book root.</p>
-<div class="sourceCode" id="cb240"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb240-1"><a href="#cb240-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="at">-m</span> pytest <span class="at">-q</span> exercises/test_solutions.py</span></code></pre></div>
+<div class="sourceCode" id="cb161"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb161-1"><a href="#cb161-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="at">-m</span> pytest <span class="at">-q</span> exercises/test_solutions.py</span></code></pre></div>
 <section id="ch04:b300-measured" class="level3">
 <h3>15.1 Reading the B300 logs</h3>
 <div class="callout callout-info">
@@ -3317,16 +3267,16 @@ launch count and average time per launch.</p>
 <p>shell · B300, trimmed output (labs/ch11_ncu_profile_playbook.sh
 nsys)</p>
 </div>
-<div class="sourceCode" id="cb242"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb242-1"><a href="#cb242-1" aria-hidden="true" tabindex="-1"></a><span class="ex">$</span> bash labs/ch11_ncu_profile_playbook.sh nsys <span class="at">--run</span> <span class="at">-o</span> prof <span class="at">--</span> ./ch04 1024</span>
-<span id="cb242-2"><a href="#cb242-2" aria-hidden="true" tabindex="-1"></a><span class="ex">$</span> nsys stats <span class="at">--report</span> cuda_gpu_kern_sum <span class="at">--format</span> table prof/timeline.nsys-rep</span>
-<span id="cb242-3"><a href="#cb242-3" aria-hidden="true" tabindex="-1"></a> <span class="ex">Time</span> <span class="er">(</span><span class="ex">%</span><span class="kw">)</span>  <span class="ex">Total</span> Time <span class="er">(</span><span class="ex">ns</span><span class="kw">)</span>  <span class="ex">Instances</span>  Avg <span class="er">(</span><span class="ex">ns</span><span class="kw">)</span>      <span class="ex">Name</span></span>
-<span id="cb242-4"><a href="#cb242-4" aria-hidden="true" tabindex="-1"></a>     <span class="ex">64.9</span>        15085153          4   3771288.3     sgemm_naive</span>
-<span id="cb242-5"><a href="#cb242-5" aria-hidden="true" tabindex="-1"></a>      <span class="ex">8.1</span>         1881420          6    313570.0     sgemm_coalesced</span>
-<span id="cb242-6"><a href="#cb242-6" aria-hidden="true" tabindex="-1"></a>      <span class="ex">7.3</span>         1689611         11    153601.0     sgemm_2d_vec4<span class="op">&lt;</span>128, 128, 8, 8, <span class="dv">8</span><span class="op">&gt;</span></span>
-<span id="cb242-7"><a href="#cb242-7" aria-hidden="true" tabindex="-1"></a>      <span class="ex">7.1</span>         1654122         11    150374.7     sgemm_2d_blocktile<span class="op">&lt;</span>128, 128, 8, 8, <span class="dv">8</span><span class="op">&gt;</span></span>
-<span id="cb242-8"><a href="#cb242-8" aria-hidden="true" tabindex="-1"></a>      <span class="ex">...</span></span>
-<span id="cb242-9"><a href="#cb242-9" aria-hidden="true" tabindex="-1"></a><span class="ex">ALL</span> CHECKS PASSED</span></code></pre></div>
+<div class="sourceCode" id="cb163"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb163-1"><a href="#cb163-1" aria-hidden="true" tabindex="-1"></a><span class="ex">$</span> bash labs/ch11_ncu_profile_playbook.sh nsys <span class="at">--run</span> <span class="at">-o</span> prof <span class="at">--</span> ./ch04 1024</span>
+<span id="cb163-2"><a href="#cb163-2" aria-hidden="true" tabindex="-1"></a><span class="ex">$</span> nsys stats <span class="at">--report</span> cuda_gpu_kern_sum <span class="at">--format</span> table prof/timeline.nsys-rep</span>
+<span id="cb163-3"><a href="#cb163-3" aria-hidden="true" tabindex="-1"></a> <span class="ex">Time</span> <span class="er">(</span><span class="ex">%</span><span class="kw">)</span>  <span class="ex">Total</span> Time <span class="er">(</span><span class="ex">ns</span><span class="kw">)</span>  <span class="ex">Instances</span>  Avg <span class="er">(</span><span class="ex">ns</span><span class="kw">)</span>      <span class="ex">Name</span></span>
+<span id="cb163-4"><a href="#cb163-4" aria-hidden="true" tabindex="-1"></a>     <span class="ex">64.9</span>        15085153          4   3771288.3     sgemm_naive</span>
+<span id="cb163-5"><a href="#cb163-5" aria-hidden="true" tabindex="-1"></a>      <span class="ex">8.1</span>         1881420          6    313570.0     sgemm_coalesced</span>
+<span id="cb163-6"><a href="#cb163-6" aria-hidden="true" tabindex="-1"></a>      <span class="ex">7.3</span>         1689611         11    153601.0     sgemm_2d_vec4<span class="op">&lt;</span>128, 128, 8, 8, <span class="dv">8</span><span class="op">&gt;</span></span>
+<span id="cb163-7"><a href="#cb163-7" aria-hidden="true" tabindex="-1"></a>      <span class="ex">7.1</span>         1654122         11    150374.7     sgemm_2d_blocktile<span class="op">&lt;</span>128, 128, 8, 8, <span class="dv">8</span><span class="op">&gt;</span></span>
+<span id="cb163-8"><a href="#cb163-8" aria-hidden="true" tabindex="-1"></a>      <span class="ex">...</span></span>
+<span id="cb163-9"><a href="#cb163-9" aria-hidden="true" tabindex="-1"></a><span class="ex">ALL</span> CHECKS PASSED</span></code></pre></div>
 </div>
 <p>The naive kernel runs just four times, but together those calls
 account for 64.9% of the measured GPU time. The following estimate
@@ -3817,8 +3767,8 @@ drills in the chapter and the three problems below.</p>
 <div class="code-title">
 <p>Practice tests · from the book root</p>
 </div>
-<div class="sourceCode" id="cb244"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb244-1"><a href="#cb244-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="at">-m</span> pytest <span class="at">-q</span> exercises/test_practice_ch04.py</span></code></pre></div>
+<div class="sourceCode" id="cb165"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb165-1"><a href="#cb165-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="at">-m</span> pytest <span class="at">-q</span> exercises/test_practice_ch04.py</span></code></pre></div>
 </div>
 </div>
 <div id="ch04:p02" class="practice">
@@ -4059,40 +4009,40 @@ shapes outside the original 81.</p>
 <div class="code-title">
 <p>Rule check function (Python example)</p>
 </div>
-<div class="sourceCode" id="cb245"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb245-1"><a href="#cb245-1" aria-hidden="true" tabindex="-1"></a>MAX_THREADS_PER_BLOCK <span class="op">=</span> <span class="dv">1024</span>          <span class="co"># max threads per CTA (CUDA limit)</span></span>
-<span id="cb245-2"><a href="#cb245-2" aria-hidden="true" tabindex="-1"></a>MAX_REGS_PER_THREAD <span class="op">=</span> <span class="dv">255</span>             <span class="co"># max 32-bit registers per thread</span></span>
-<span id="cb245-3"><a href="#cb245-3" aria-hidden="true" tabindex="-1"></a>REGS_PER_SM <span class="op">=</span> <span class="dv">65536</span>                   <span class="co"># 32-bit registers per SM (B300)</span></span>
-<span id="cb245-4"><a href="#cb245-4" aria-hidden="true" tabindex="-1"></a>SMEM_PER_BLOCK_MAX <span class="op">=</span> <span class="dv">232448</span>           <span class="co"># max SMEM per CTA (227 KiB, opt-in)</span></span>
-<span id="cb245-5"><a href="#cb245-5" aria-hidden="true" tabindex="-1"></a>SMEM_PER_SM <span class="op">=</span> <span class="dv">233472</span>                  <span class="co"># SMEM per SM (228 KiB, B300)</span></span>
-<span id="cb245-6"><a href="#cb245-6" aria-hidden="true" tabindex="-1"></a>P2_STAGES <span class="op">=</span> <span class="dv">2</span></span>
-<span id="cb245-7"><a href="#cb245-7" aria-hidden="true" tabindex="-1"></a>P2_ELEM <span class="op">=</span> <span class="dv">2</span>                           <span class="co"># bf16</span></span>
-<span id="cb245-8"><a href="#cb245-8" aria-hidden="true" tabindex="-1"></a>P2_MIN_BLOCKS_BY_REGS <span class="op">=</span> <span class="dv">2</span>             <span class="co"># this problem only: at least 2 CTAs per SM</span></span>
-<span id="cb245-9"><a href="#cb245-9" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb245-10"><a href="#cb245-10" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> config_reject_reason(BM, BN, BK, TM, TN, stages<span class="op">=</span>P2_STAGES, elem_bytes<span class="op">=</span>P2_ELEM):</span>
-<span id="cb245-11"><a href="#cb245-11" aria-hidden="true" tabindex="-1"></a>    <span class="co">&quot;&quot;&quot;Check order: shape -&gt; threads -&gt; regs_thread -&gt; regs_block -&gt; smem -&gt; occupancy.&quot;&quot;&quot;</span></span>
-<span id="cb245-12"><a href="#cb245-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> BM <span class="op">%</span> TM <span class="kw">or</span> BN <span class="op">%</span> TN:</span>
-<span id="cb245-13"><a href="#cb245-13" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> <span class="st">&quot;shape&quot;</span>, {}</span>
-<span id="cb245-14"><a href="#cb245-14" aria-hidden="true" tabindex="-1"></a>    threads <span class="op">=</span> (BM <span class="op">//</span> TM) <span class="op">*</span> (BN <span class="op">//</span> TN)</span>
-<span id="cb245-15"><a href="#cb245-15" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> threads <span class="op">&gt;</span> MAX_THREADS_PER_BLOCK <span class="kw">or</span> threads <span class="op">%</span> <span class="dv">32</span>:</span>
-<span id="cb245-16"><a href="#cb245-16" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> <span class="st">&quot;threads&quot;</span>, {}</span>
-<span id="cb245-17"><a href="#cb245-17" aria-hidden="true" tabindex="-1"></a>    regs_thread <span class="op">=</span> TM <span class="op">*</span> TN <span class="op">+</span> TM <span class="op">+</span> TN <span class="op">+</span> <span class="dv">24</span></span>
-<span id="cb245-18"><a href="#cb245-18" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> regs_thread <span class="op">&gt;</span> MAX_REGS_PER_THREAD:</span>
-<span id="cb245-19"><a href="#cb245-19" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> <span class="st">&quot;regs_thread&quot;</span>, {}</span>
-<span id="cb245-20"><a href="#cb245-20" aria-hidden="true" tabindex="-1"></a>    regs_block <span class="op">=</span> threads <span class="op">*</span> regs_thread</span>
-<span id="cb245-21"><a href="#cb245-21" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> regs_block <span class="op">&gt;</span> REGS_PER_SM:</span>
-<span id="cb245-22"><a href="#cb245-22" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> <span class="st">&quot;regs_block&quot;</span>, {}</span>
-<span id="cb245-23"><a href="#cb245-23" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> stages <span class="op">*</span> (BM <span class="op">*</span> BK <span class="op">+</span> BK <span class="op">*</span> BN) <span class="op">*</span> elem_bytes   <span class="co"># one stage = A tile + B tile</span></span>
-<span id="cb245-24"><a href="#cb245-24" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> smem <span class="op">&gt;</span> SMEM_PER_BLOCK_MAX:</span>
-<span id="cb245-25"><a href="#cb245-25" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> <span class="st">&quot;smem&quot;</span>, {}</span>
-<span id="cb245-26"><a href="#cb245-26" aria-hidden="true" tabindex="-1"></a>    blocks_by_regs <span class="op">=</span> REGS_PER_SM <span class="op">//</span> regs_block</span>
-<span id="cb245-27"><a href="#cb245-27" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> blocks_by_regs <span class="op">&lt;</span> P2_MIN_BLOCKS_BY_REGS:</span>
-<span id="cb245-28"><a href="#cb245-28" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> <span class="st">&quot;occupancy&quot;</span>, {}</span>
-<span id="cb245-29"><a href="#cb245-29" aria-hidden="true" tabindex="-1"></a>    info <span class="op">=</span> <span class="bu">dict</span>(BM<span class="op">=</span>BM, BN<span class="op">=</span>BN, BK<span class="op">=</span>BK, TM<span class="op">=</span>TM, TN<span class="op">=</span>TN, threads<span class="op">=</span>threads, regs_thread<span class="op">=</span>regs_thread,</span>
-<span id="cb245-30"><a href="#cb245-30" aria-hidden="true" tabindex="-1"></a>                regs_block<span class="op">=</span>regs_block, smem<span class="op">=</span>smem, blocks_by_regs<span class="op">=</span>blocks_by_regs,</span>
-<span id="cb245-31"><a href="#cb245-31" aria-hidden="true" tabindex="-1"></a>                blocks_by_smem<span class="op">=</span>SMEM_PER_SM <span class="op">//</span> smem,</span>
-<span id="cb245-32"><a href="#cb245-32" aria-hidden="true" tabindex="-1"></a>                ai<span class="op">=</span><span class="dv">2</span> <span class="op">*</span> BM <span class="op">*</span> BN <span class="op">/</span> ((BM <span class="op">+</span> BN) <span class="op">*</span> elem_bytes))</span>
-<span id="cb245-33"><a href="#cb245-33" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="va">None</span>, info</span></code></pre></div>
+<div class="sourceCode" id="cb166"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb166-1"><a href="#cb166-1" aria-hidden="true" tabindex="-1"></a>MAX_THREADS_PER_BLOCK <span class="op">=</span> <span class="dv">1024</span>          <span class="co"># max threads per CTA (CUDA limit)</span></span>
+<span id="cb166-2"><a href="#cb166-2" aria-hidden="true" tabindex="-1"></a>MAX_REGS_PER_THREAD <span class="op">=</span> <span class="dv">255</span>             <span class="co"># max 32-bit registers per thread</span></span>
+<span id="cb166-3"><a href="#cb166-3" aria-hidden="true" tabindex="-1"></a>REGS_PER_SM <span class="op">=</span> <span class="dv">65536</span>                   <span class="co"># 32-bit registers per SM (B300)</span></span>
+<span id="cb166-4"><a href="#cb166-4" aria-hidden="true" tabindex="-1"></a>SMEM_PER_BLOCK_MAX <span class="op">=</span> <span class="dv">232448</span>           <span class="co"># max SMEM per CTA (227 KiB, opt-in)</span></span>
+<span id="cb166-5"><a href="#cb166-5" aria-hidden="true" tabindex="-1"></a>SMEM_PER_SM <span class="op">=</span> <span class="dv">233472</span>                  <span class="co"># SMEM per SM (228 KiB, B300)</span></span>
+<span id="cb166-6"><a href="#cb166-6" aria-hidden="true" tabindex="-1"></a>P2_STAGES <span class="op">=</span> <span class="dv">2</span></span>
+<span id="cb166-7"><a href="#cb166-7" aria-hidden="true" tabindex="-1"></a>P2_ELEM <span class="op">=</span> <span class="dv">2</span>                           <span class="co"># bf16</span></span>
+<span id="cb166-8"><a href="#cb166-8" aria-hidden="true" tabindex="-1"></a>P2_MIN_BLOCKS_BY_REGS <span class="op">=</span> <span class="dv">2</span>             <span class="co"># this problem only: at least 2 CTAs per SM</span></span>
+<span id="cb166-9"><a href="#cb166-9" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb166-10"><a href="#cb166-10" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> config_reject_reason(BM, BN, BK, TM, TN, stages<span class="op">=</span>P2_STAGES, elem_bytes<span class="op">=</span>P2_ELEM):</span>
+<span id="cb166-11"><a href="#cb166-11" aria-hidden="true" tabindex="-1"></a>    <span class="co">&quot;&quot;&quot;Check order: shape -&gt; threads -&gt; regs_thread -&gt; regs_block -&gt; smem -&gt; occupancy.&quot;&quot;&quot;</span></span>
+<span id="cb166-12"><a href="#cb166-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> BM <span class="op">%</span> TM <span class="kw">or</span> BN <span class="op">%</span> TN:</span>
+<span id="cb166-13"><a href="#cb166-13" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> <span class="st">&quot;shape&quot;</span>, {}</span>
+<span id="cb166-14"><a href="#cb166-14" aria-hidden="true" tabindex="-1"></a>    threads <span class="op">=</span> (BM <span class="op">//</span> TM) <span class="op">*</span> (BN <span class="op">//</span> TN)</span>
+<span id="cb166-15"><a href="#cb166-15" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> threads <span class="op">&gt;</span> MAX_THREADS_PER_BLOCK <span class="kw">or</span> threads <span class="op">%</span> <span class="dv">32</span>:</span>
+<span id="cb166-16"><a href="#cb166-16" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> <span class="st">&quot;threads&quot;</span>, {}</span>
+<span id="cb166-17"><a href="#cb166-17" aria-hidden="true" tabindex="-1"></a>    regs_thread <span class="op">=</span> TM <span class="op">*</span> TN <span class="op">+</span> TM <span class="op">+</span> TN <span class="op">+</span> <span class="dv">24</span></span>
+<span id="cb166-18"><a href="#cb166-18" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> regs_thread <span class="op">&gt;</span> MAX_REGS_PER_THREAD:</span>
+<span id="cb166-19"><a href="#cb166-19" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> <span class="st">&quot;regs_thread&quot;</span>, {}</span>
+<span id="cb166-20"><a href="#cb166-20" aria-hidden="true" tabindex="-1"></a>    regs_block <span class="op">=</span> threads <span class="op">*</span> regs_thread</span>
+<span id="cb166-21"><a href="#cb166-21" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> regs_block <span class="op">&gt;</span> REGS_PER_SM:</span>
+<span id="cb166-22"><a href="#cb166-22" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> <span class="st">&quot;regs_block&quot;</span>, {}</span>
+<span id="cb166-23"><a href="#cb166-23" aria-hidden="true" tabindex="-1"></a>    smem <span class="op">=</span> stages <span class="op">*</span> (BM <span class="op">*</span> BK <span class="op">+</span> BK <span class="op">*</span> BN) <span class="op">*</span> elem_bytes   <span class="co"># one stage = A tile + B tile</span></span>
+<span id="cb166-24"><a href="#cb166-24" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> smem <span class="op">&gt;</span> SMEM_PER_BLOCK_MAX:</span>
+<span id="cb166-25"><a href="#cb166-25" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> <span class="st">&quot;smem&quot;</span>, {}</span>
+<span id="cb166-26"><a href="#cb166-26" aria-hidden="true" tabindex="-1"></a>    blocks_by_regs <span class="op">=</span> REGS_PER_SM <span class="op">//</span> regs_block</span>
+<span id="cb166-27"><a href="#cb166-27" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> blocks_by_regs <span class="op">&lt;</span> P2_MIN_BLOCKS_BY_REGS:</span>
+<span id="cb166-28"><a href="#cb166-28" aria-hidden="true" tabindex="-1"></a>        <span class="cf">return</span> <span class="st">&quot;occupancy&quot;</span>, {}</span>
+<span id="cb166-29"><a href="#cb166-29" aria-hidden="true" tabindex="-1"></a>    info <span class="op">=</span> <span class="bu">dict</span>(BM<span class="op">=</span>BM, BN<span class="op">=</span>BN, BK<span class="op">=</span>BK, TM<span class="op">=</span>TM, TN<span class="op">=</span>TN, threads<span class="op">=</span>threads, regs_thread<span class="op">=</span>regs_thread,</span>
+<span id="cb166-30"><a href="#cb166-30" aria-hidden="true" tabindex="-1"></a>                regs_block<span class="op">=</span>regs_block, smem<span class="op">=</span>smem, blocks_by_regs<span class="op">=</span>blocks_by_regs,</span>
+<span id="cb166-31"><a href="#cb166-31" aria-hidden="true" tabindex="-1"></a>                blocks_by_smem<span class="op">=</span>SMEM_PER_SM <span class="op">//</span> smem,</span>
+<span id="cb166-32"><a href="#cb166-32" aria-hidden="true" tabindex="-1"></a>                ai<span class="op">=</span><span class="dv">2</span> <span class="op">*</span> BM <span class="op">*</span> BN <span class="op">/</span> ((BM <span class="op">+</span> BN) <span class="op">*</span> elem_bytes))</span>
+<span id="cb166-33"><a href="#cb166-33" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="va">None</span>, info</span></code></pre></div>
 </div>
 <p>Moving the occupancy check ahead of the register check would still
 leave 36 candidates but would classify the 106,496-register block as an
@@ -4351,6 +4301,13 @@ positions still need guards and zero fill.</p>
 more reduction work. Zero the added columns of A and rows of B, set the
 new leading dimension of A and keep the row guard. Include repacking
 time if the inputs already exist.</p>
+<figure id="c07-bf16-tail" class="visual">
+<img src="../figures/c07-bf16-tail.png"
+alt="At K = 4,100 the last tile contains four data values. Padding to 4,104 completes one 16 B vector. Padding to 4,128 makes all four vectors safe to read from the row." />
+<figcaption aria-hidden="true">At K = 4,100 the last tile contains four
+data values. Padding to 4,104 completes one 16 B vector. Padding to
+4,128 makes all four vectors safe to read from the row.</figcaption>
+</figure>
 <p>The planner assumes positive dimensions and requires
 <code>math</code> for <code>math.ceil</code>. Both
 <code>tail_plan(4100, 32)</code> and <code>tail_plan(4128, 32)</code>
@@ -4360,24 +4317,24 @@ the final tile, four in the first case and 32 in the second.</p>
 <div class="code-title">
 <p>K padding and tail planning function (Python example)</p>
 </div>
-<div class="sourceCode" id="cb246"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb246-1"><a href="#cb246-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> pad_to(x: <span class="bu">int</span>, m: <span class="bu">int</span>) <span class="op">-&gt;</span> <span class="bu">int</span>:</span>
-<span id="cb246-2"><a href="#cb246-2" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="op">-</span>(<span class="op">-</span>x <span class="op">//</span> m) <span class="op">*</span> m</span>
-<span id="cb246-3"><a href="#cb246-3" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb246-4"><a href="#cb246-4" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> misaligned_rows(M: <span class="bu">int</span>, K: <span class="bu">int</span>, elem_bytes: <span class="bu">int</span>, align: <span class="bu">int</span> <span class="op">=</span> <span class="dv">16</span>) <span class="op">-&gt;</span> <span class="bu">list</span>[<span class="bu">int</span>]:</span>
-<span id="cb246-5"><a href="#cb246-5" aria-hidden="true" tabindex="-1"></a>    <span class="co">&quot;&quot;&quot;Return the rows whose start address is not on an align-byte boundary. Assumes the base address is aligned, row-major, lda = K.&quot;&quot;&quot;</span></span>
-<span id="cb246-6"><a href="#cb246-6" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> [r <span class="cf">for</span> r <span class="kw">in</span> <span class="bu">range</span>(M) <span class="cf">if</span> (r <span class="op">*</span> K <span class="op">*</span> elem_bytes) <span class="op">%</span> align <span class="op">!=</span> <span class="dv">0</span>]</span>
-<span id="cb246-7"><a href="#cb246-7" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb246-8"><a href="#cb246-8" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> tail_plan(K: <span class="bu">int</span>, BK: <span class="bu">int</span>) <span class="op">-&gt;</span> <span class="bu">dict</span>:</span>
-<span id="cb246-9"><a href="#cb246-9" aria-hidden="true" tabindex="-1"></a>    tiles <span class="op">=</span> math.ceil(K <span class="op">/</span> BK)</span>
-<span id="cb246-10"><a href="#cb246-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">dict</span>(tiles<span class="op">=</span>tiles, full<span class="op">=</span>K <span class="op">//</span> BK, tail<span class="op">=</span>K <span class="op">-</span> (tiles <span class="op">-</span> <span class="dv">1</span>) <span class="op">*</span> BK)</span>
-<span id="cb246-11"><a href="#cb246-11" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb246-12"><a href="#cb246-12" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> k_padding_options(K: <span class="bu">int</span>, BK: <span class="bu">int</span>, elem_bytes: <span class="bu">int</span> <span class="op">=</span> <span class="dv">2</span>, align: <span class="bu">int</span> <span class="op">=</span> <span class="dv">16</span>) <span class="op">-&gt;</span> <span class="bu">dict</span>:</span>
-<span id="cb246-13"><a href="#cb246-13" aria-hidden="true" tabindex="-1"></a>    vec <span class="op">=</span> align <span class="op">//</span> elem_bytes                       <span class="co"># bf16: 8 elements</span></span>
-<span id="cb246-14"><a href="#cb246-14" aria-hidden="true" tabindex="-1"></a>    k_vec <span class="op">=</span> pad_to(K, vec)                          <span class="co"># smallest padding that puts row starts on 16 B</span></span>
-<span id="cb246-15"><a href="#cb246-15" aria-hidden="true" tabindex="-1"></a>    k_tile <span class="op">=</span> pad_to(K, BK)                          <span class="co"># padding that removes the tile tail</span></span>
-<span id="cb246-16"><a href="#cb246-16" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">dict</span>(vec_elems<span class="op">=</span>vec, k_vec<span class="op">=</span>k_vec, waste_vec<span class="op">=</span>(k_vec <span class="op">-</span> K) <span class="op">/</span> K,</span>
-<span id="cb246-17"><a href="#cb246-17" aria-hidden="true" tabindex="-1"></a>                k_tile<span class="op">=</span>k_tile, waste_tile<span class="op">=</span>(k_tile <span class="op">-</span> K) <span class="op">/</span> K)</span></code></pre></div>
+<div class="sourceCode" id="cb167"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb167-1"><a href="#cb167-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> pad_to(x: <span class="bu">int</span>, m: <span class="bu">int</span>) <span class="op">-&gt;</span> <span class="bu">int</span>:</span>
+<span id="cb167-2"><a href="#cb167-2" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="op">-</span>(<span class="op">-</span>x <span class="op">//</span> m) <span class="op">*</span> m</span>
+<span id="cb167-3"><a href="#cb167-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb167-4"><a href="#cb167-4" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> misaligned_rows(M: <span class="bu">int</span>, K: <span class="bu">int</span>, elem_bytes: <span class="bu">int</span>, align: <span class="bu">int</span> <span class="op">=</span> <span class="dv">16</span>) <span class="op">-&gt;</span> <span class="bu">list</span>[<span class="bu">int</span>]:</span>
+<span id="cb167-5"><a href="#cb167-5" aria-hidden="true" tabindex="-1"></a>    <span class="co">&quot;&quot;&quot;Return the rows whose start address is not on an align-byte boundary. Assumes the base address is aligned, row-major, lda = K.&quot;&quot;&quot;</span></span>
+<span id="cb167-6"><a href="#cb167-6" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> [r <span class="cf">for</span> r <span class="kw">in</span> <span class="bu">range</span>(M) <span class="cf">if</span> (r <span class="op">*</span> K <span class="op">*</span> elem_bytes) <span class="op">%</span> align <span class="op">!=</span> <span class="dv">0</span>]</span>
+<span id="cb167-7"><a href="#cb167-7" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb167-8"><a href="#cb167-8" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> tail_plan(K: <span class="bu">int</span>, BK: <span class="bu">int</span>) <span class="op">-&gt;</span> <span class="bu">dict</span>:</span>
+<span id="cb167-9"><a href="#cb167-9" aria-hidden="true" tabindex="-1"></a>    tiles <span class="op">=</span> math.ceil(K <span class="op">/</span> BK)</span>
+<span id="cb167-10"><a href="#cb167-10" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">dict</span>(tiles<span class="op">=</span>tiles, full<span class="op">=</span>K <span class="op">//</span> BK, tail<span class="op">=</span>K <span class="op">-</span> (tiles <span class="op">-</span> <span class="dv">1</span>) <span class="op">*</span> BK)</span>
+<span id="cb167-11"><a href="#cb167-11" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb167-12"><a href="#cb167-12" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> k_padding_options(K: <span class="bu">int</span>, BK: <span class="bu">int</span>, elem_bytes: <span class="bu">int</span> <span class="op">=</span> <span class="dv">2</span>, align: <span class="bu">int</span> <span class="op">=</span> <span class="dv">16</span>) <span class="op">-&gt;</span> <span class="bu">dict</span>:</span>
+<span id="cb167-13"><a href="#cb167-13" aria-hidden="true" tabindex="-1"></a>    vec <span class="op">=</span> align <span class="op">//</span> elem_bytes                       <span class="co"># bf16: 8 elements</span></span>
+<span id="cb167-14"><a href="#cb167-14" aria-hidden="true" tabindex="-1"></a>    k_vec <span class="op">=</span> pad_to(K, vec)                          <span class="co"># smallest padding that puts row starts on 16 B</span></span>
+<span id="cb167-15"><a href="#cb167-15" aria-hidden="true" tabindex="-1"></a>    k_tile <span class="op">=</span> pad_to(K, BK)                          <span class="co"># padding that removes the tile tail</span></span>
+<span id="cb167-16"><a href="#cb167-16" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="bu">dict</span>(vec_elems<span class="op">=</span>vec, k_vec<span class="op">=</span>k_vec, waste_vec<span class="op">=</span>(k_vec <span class="op">-</span> K) <span class="op">/</span> K,</span>
+<span id="cb167-17"><a href="#cb167-17" aria-hidden="true" tabindex="-1"></a>                k_tile<span class="op">=</span>k_tile, waste_tile<span class="op">=</span>(k_tile <span class="op">-</span> K) <span class="op">/</span> K)</span></code></pre></div>
 </div>
 </details>
 </div>
@@ -4389,14 +4346,62 @@ class="sourceCode python"><code class="sourceCode python"><span id="cb246-1"><a 
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>6</mn><mo>×</mo><mn>5</mn><mo>=</mo><mn>30</mn></mrow><annotation encoding="application/x-tex">6\times5=30</annotation></semantics></math>.
 The same partial sum belongs to different threads as the output mapping
 changes.</p>
-<pre class="text"><code>first block or tile           where to find the result
-step 1    row varies          warp 2, lane 17
-step 2    column varies       warp 17, lane 2
-step 3    shared inputs       same lane, two other threads copy 6 and 5
-step 4    eight rows          thread 130, res[1]
-step 5    eight by eight      thread 32, acc[1, 2]
-step 9    16x8 warp tile      lane 5, c0 in the tile starting at row 16
-step 10   C++ kernel 9c2      TMEM row 17, column 2, then warp 0 lane 17</code></pre>
+<div class="tablewrap" data-widths="0,28,54">
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 28%" />
+<col style="width: 54%" />
+</colgroup>
+<thead>
+<tr>
+<th style="text-align: left;">Step</th>
+<th style="text-align: left;">First block or tile</th>
+<th style="text-align: left;">Where to find <code>C[17, 2]</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">1</td>
+<td style="text-align: left;">Row varies</td>
+<td style="text-align: left;">Warp 2, lane 17</td>
+</tr>
+<tr>
+<td style="text-align: left;">2</td>
+<td style="text-align: left;">Column varies</td>
+<td style="text-align: left;">Warp 17, lane 2</td>
+</tr>
+<tr>
+<td style="text-align: left;">3</td>
+<td style="text-align: left;">Shared inputs</td>
+<td style="text-align: left;">Warp 17, lane 2. Two other threads copy
+the 6 and the 5.</td>
+</tr>
+<tr>
+<td style="text-align: left;">4</td>
+<td style="text-align: left;">Eight rows</td>
+<td style="text-align: left;">Thread 130, <code>res[1]</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">5</td>
+<td style="text-align: left;">Eight by eight</td>
+<td style="text-align: left;">Thread 32, <code>acc[1, 2]</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">9</td>
+<td style="text-align: left;">16×8 warp tile</td>
+<td style="text-align: left;">Lane 5, <code>c0</code> in the tile
+starting at row 16</td>
+</tr>
+<tr>
+<td style="text-align: left;">10</td>
+<td style="text-align: left;">C++ kernel 9c2</td>
+<td style="text-align: left;">TMEM row 17, column 2, then warp 0, lane
+17</td>
+</tr>
+</tbody>
+</table>
+</div>
 <p>The first two kernels do the same arithmetic and request the same
 number of input values. Changing which lane owns each output changes how
 many <a href="ch03.html#ch02:transactions">sectors</a> carry those values.
@@ -4518,13 +4523,21 @@ for dense BF16 and 8 TB/s, the same division gives 281.3 FLOP/B.</p>
 </main>
 <script src="../nav.js"></script>
 <script src="../web/visuals/draw.js"></script>
+<script src="../web/visuals/c07-outer-update.js"></script>
 <script src="../web/visuals/c07-axis.js"></script>
+<script src="../web/visuals/c07-tile-efficiency.js"></script>
+<script src="../web/visuals/c07-sector-offsets.js"></script>
+<script src="../web/visuals/c07-cta-handoff.js"></script>
 <script src="../web/visuals/c07-cta-broadcast.js"></script>
 <script src="../web/visuals/c07-register-tile.js"></script>
+<script src="../web/visuals/c07-rectangular-store.js"></script>
+<script src="../web/visuals/c07-vector-transpose.js"></script>
 <script src="../web/visuals/c07-vector-alignment.js"></script>
 <script src="../web/visuals/c07-tiling.js"></script>
+<script src="../web/visuals/c07-wait-tail.js"></script>
 <script src="../web/visuals/c07-cta-reuse.js"></script>
 <script src="../web/visuals/c07-fragment.js"></script>
+<script src="../web/visuals/c07-bf16-tail.js"></script>
 <script src="../web/visuals/viewer.js"></script>
 </body>
 </html>

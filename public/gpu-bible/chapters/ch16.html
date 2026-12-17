@@ -65,13 +65,15 @@ another block is still writing projections for a different token?</p>
 <p>In a sequence of kernels on one stream, attention waits for the last
 projection block. Up to 147 other SMs can sit idle. A decoder layer can
 encounter the same wait several times in one pass.</p>
-<pre class="text"><code>1  normalize
-2  project Q, K and V, apply RoPE, update the KV cache
-3  compute split-KV attention
-4  project the output and add the residual
-5  normalize again
-6  compute gate and up projections and apply SwiGLU
-7  project down and add the residual</code></pre>
+<ol type="1">
+<li>Normalize.</li>
+<li>Project Q, K and V, apply RoPE and update the KV cache.</li>
+<li>Compute split-KV attention.</li>
+<li>Project the output and add the residual.</li>
+<li>Normalize again.</li>
+<li>Compute gate and up projections and apply SwiGLU.</li>
+<li>Project down and add the residual.</li>
+</ol>
 <p>Seven launches give six boundaries within the layer. Each new kernel
 gets fresh registers and shared memory. A value needed across a boundary
 must survive in global memory, though it may still be in L2. A
@@ -171,10 +173,32 @@ thread in CTA 0 of the cluster issues
 <p>If the request cancels the launch for tile 148, the original block
 for that tile will never start. Worker 12 takes over tile 148 but keeps
 its original block index.</p>
-<pre class="text"><code>                          first pass     next pass
-block_idx().x                 12            12
-tile to compute               12           148
-source of tile index       block_idx     response</code></pre>
+<div class="tablewrap">
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Pass</th>
+<th style="text-align: right;"><code>block_idx().x</code></th>
+<th style="text-align: right;">Tile to compute</th>
+<th style="text-align: left;">Source of tile index</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">First</td>
+<td style="text-align: right;">12</td>
+<td style="text-align: right;">12</td>
+<td style="text-align: left;"><code>block_idx()</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">Next</td>
+<td style="text-align: right;">12</td>
+<td style="text-align: right;">148</td>
+<td style="text-align: left;">CLC response</td>
+</tr>
+</tbody>
+</table>
+</div>
 <p>Rereading <code>block_idx()</code> would repeat tile 12. The worker
 uses the coordinates in the response for its next pass, keeping the
 resources it initialized on the first pass. It can ask again after a
@@ -246,25 +270,25 @@ zero maximum error (<code>ch16_cute_companions_b300.log</code>).</p>
 <p>Low-level 2-CTA multicast CLC work-stealing loop in CuTe Python
 (labs/ch16/ch16_cute_companions_b300.py).</p>
 </div>
-<div class="sourceCode" id="cb561"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb561-1"><a href="#cb561-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Both CTAs in the 2-CTA cluster arm local mbarrier expect_tx(16) convergently</span></span>
-<span id="cb561-2"><a href="#cb561-2" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> warp_idx <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb561-3"><a href="#cb561-3" aria-hidden="true" tabindex="-1"></a>    <span class="cf">with</span> cute.arch.elect_one():</span>
-<span id="cb561-4"><a href="#cb561-4" aria-hidden="true" tabindex="-1"></a>        cute.arch.mbarrier_arrive_and_expect_tx(mbar_ptr, <span class="dv">16</span>)</span>
-<span id="cb561-5"><a href="#cb561-5" aria-hidden="true" tabindex="-1"></a>cute.arch.cluster_arrive()</span>
-<span id="cb561-6"><a href="#cb561-6" aria-hidden="true" tabindex="-1"></a>cute.arch.cluster_wait()</span>
-<span id="cb561-7"><a href="#cb561-7" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> cta_rank <span class="op">==</span> <span class="dv">0</span> <span class="kw">and</span> warp_idx <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb561-8"><a href="#cb561-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">with</span> cute.arch.elect_one():</span>
-<span id="cb561-9"><a href="#cb561-9" aria-hidden="true" tabindex="-1"></a>        cute.arch.issue_clc_query(mbar_ptr, resp_ptr, multicast<span class="op">=</span><span class="va">True</span>)</span>
-<span id="cb561-10"><a href="#cb561-10" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb561-11"><a href="#cb561-11" aria-hidden="true" tabindex="-1"></a>cute.arch.mbarrier_wait(mbar_ptr, phase)</span>
-<span id="cb561-12"><a href="#cb561-12" aria-hidden="true" tabindex="-1"></a>phase <span class="op">=</span> phase <span class="op">^</span> cutlass.Int32(<span class="dv">1</span>)</span>
-<span id="cb561-13"><a href="#cb561-13" aria-hidden="true" tabindex="-1"></a>m_idx, _, _, is_valid <span class="op">=</span> cute.arch.clc_response(resp_ptr)</span>
-<span id="cb561-14"><a href="#cb561-14" aria-hidden="true" tabindex="-1"></a>cute.arch.fence_view_async_shared()   <span class="co"># generic -&gt; async proxy fence (FENCE.VIEW.ASYNC.S)</span></span>
-<span id="cb561-15"><a href="#cb561-15" aria-hidden="true" tabindex="-1"></a>cute.arch.cluster_arrive()</span>
-<span id="cb561-16"><a href="#cb561-16" aria-hidden="true" tabindex="-1"></a>cute.arch.cluster_wait()</span>
-<span id="cb561-17"><a href="#cb561-17" aria-hidden="true" tabindex="-1"></a>cur_tile <span class="op">=</span> m_idx <span class="op">+</span> cta_rank</span>
-<span id="cb561-18"><a href="#cb561-18" aria-hidden="true" tabindex="-1"></a>keep_going <span class="op">=</span> is_valid</span></code></pre></div>
+<div class="sourceCode" id="cb424"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb424-1"><a href="#cb424-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Both CTAs in the 2-CTA cluster arm local mbarrier expect_tx(16) convergently</span></span>
+<span id="cb424-2"><a href="#cb424-2" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> warp_idx <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb424-3"><a href="#cb424-3" aria-hidden="true" tabindex="-1"></a>    <span class="cf">with</span> cute.arch.elect_one():</span>
+<span id="cb424-4"><a href="#cb424-4" aria-hidden="true" tabindex="-1"></a>        cute.arch.mbarrier_arrive_and_expect_tx(mbar_ptr, <span class="dv">16</span>)</span>
+<span id="cb424-5"><a href="#cb424-5" aria-hidden="true" tabindex="-1"></a>cute.arch.cluster_arrive()</span>
+<span id="cb424-6"><a href="#cb424-6" aria-hidden="true" tabindex="-1"></a>cute.arch.cluster_wait()</span>
+<span id="cb424-7"><a href="#cb424-7" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> cta_rank <span class="op">==</span> <span class="dv">0</span> <span class="kw">and</span> warp_idx <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb424-8"><a href="#cb424-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">with</span> cute.arch.elect_one():</span>
+<span id="cb424-9"><a href="#cb424-9" aria-hidden="true" tabindex="-1"></a>        cute.arch.issue_clc_query(mbar_ptr, resp_ptr, multicast<span class="op">=</span><span class="va">True</span>)</span>
+<span id="cb424-10"><a href="#cb424-10" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb424-11"><a href="#cb424-11" aria-hidden="true" tabindex="-1"></a>cute.arch.mbarrier_wait(mbar_ptr, phase)</span>
+<span id="cb424-12"><a href="#cb424-12" aria-hidden="true" tabindex="-1"></a>phase <span class="op">=</span> phase <span class="op">^</span> cutlass.Int32(<span class="dv">1</span>)</span>
+<span id="cb424-13"><a href="#cb424-13" aria-hidden="true" tabindex="-1"></a>m_idx, _, _, is_valid <span class="op">=</span> cute.arch.clc_response(resp_ptr)</span>
+<span id="cb424-14"><a href="#cb424-14" aria-hidden="true" tabindex="-1"></a>cute.arch.fence_view_async_shared()   <span class="co"># generic -&gt; async proxy fence (FENCE.VIEW.ASYNC.S)</span></span>
+<span id="cb424-15"><a href="#cb424-15" aria-hidden="true" tabindex="-1"></a>cute.arch.cluster_arrive()</span>
+<span id="cb424-16"><a href="#cb424-16" aria-hidden="true" tabindex="-1"></a>cute.arch.cluster_wait()</span>
+<span id="cb424-17"><a href="#cb424-17" aria-hidden="true" tabindex="-1"></a>cur_tile <span class="op">=</span> m_idx <span class="op">+</span> cta_rank</span>
+<span id="cb424-18"><a href="#cb424-18" aria-hidden="true" tabindex="-1"></a>keep_going <span class="op">=</span> is_valid</span></code></pre></div>
 </div>
 <p>If <code>p_ok</code> is false, the third PTX instruction must be
 skipped even if the caller discards <code>nx</code>. The coordinate
@@ -326,6 +350,13 @@ and rank 3 takes
 Check the four results in
 <code>exercises/solutions/practice_ch16.py</code>
 (<code>p3_decode_clc_2x2</code>).</p>
+<figure id="c16-clc-rank" class="visual">
+<img src="../figures/c16-clc-rank.png"
+alt="In this SM103 build the low bit of R6 is set. Rank 2 adds one to the y coordinate in the low half of R5, giving tile (28, 11, 3)." />
+<figcaption aria-hidden="true">In this SM103 build the low bit of R6 is
+set. Rank 2 adds one to the y coordinate in the low half of R5, giving
+tile (28, 11, 3).</figcaption>
+</figure>
 </details>
 </section>
 <section id="ch16:clc-pipeline" class="level3">
@@ -351,54 +382,54 @@ timestamps have different origins.</p>
 PipelineClcFetchAsync, arch.clock64(), and arch.smid() telemetry
 (labs/ch16/ch16_clc_scheduler_cute_b300.py).</p>
 </div>
-<div class="sourceCode" id="cb564"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb564-1"><a href="#cb564-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.struct</span></span>
-<span id="cb564-2"><a href="#cb564-2" aria-hidden="true" tabindex="-1"></a><span class="kw">class</span> ClcSharedStorage:</span>
-<span id="cb564-3"><a href="#cb564-3" aria-hidden="true" tabindex="-1"></a>    clc_mbar: cute.struct.MemRange[cutlass.Int64, <span class="dv">2</span>]</span>
-<span id="cb564-4"><a href="#cb564-4" aria-hidden="true" tabindex="-1"></a>    clc_resp: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, <span class="dv">4</span>], <span class="dv">16</span>]</span>
-<span id="cb564-5"><a href="#cb564-5" aria-hidden="true" tabindex="-1"></a>    tile_buf: cute.struct.Align[cute.struct.MemRange[cutlass.Int8, <span class="dv">120</span> <span class="op">*</span> <span class="dv">1024</span>], <span class="dv">128</span>]</span>
-<span id="cb564-6"><a href="#cb564-6" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb564-7"><a href="#cb564-7" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
-<span id="cb564-8"><a href="#cb564-8" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> clc_dynamic_telemetry_kernel(</span>
-<span id="cb564-9"><a href="#cb564-9" aria-hidden="true" tabindex="-1"></a>    g_out: cute.Tensor, g_iters: cute.Tensor, g_sm: cute.Tensor,</span>
-<span id="cb564-10"><a href="#cb564-10" aria-hidden="true" tabindex="-1"></a>    g_cycles: cute.Tensor, g_steal: cute.Tensor, g_visit: cute.Tensor,</span>
-<span id="cb564-11"><a href="#cb564-11" aria-hidden="true" tabindex="-1"></a>    sched_params: utils.ClcDynamicPersistentTileSchedulerParams,</span>
-<span id="cb564-12"><a href="#cb564-12" aria-hidden="true" tabindex="-1"></a>):</span>
-<span id="cb564-13"><a href="#cb564-13" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
-<span id="cb564-14"><a href="#cb564-14" aria-hidden="true" tabindex="-1"></a>    warp_idx <span class="op">=</span> cute.arch.make_warp_uniform(cute.arch.warp_idx())</span>
-<span id="cb564-15"><a href="#cb564-15" aria-hidden="true" tabindex="-1"></a>    storage <span class="op">=</span> memory.SmemAllocator().allocate(ClcSharedStorage)</span>
-<span id="cb564-16"><a href="#cb564-16" aria-hidden="true" tabindex="-1"></a>    clc_pipe <span class="op">=</span> pipeline.PipelineClcFetchAsync.create(</span>
-<span id="cb564-17"><a href="#cb564-17" aria-hidden="true" tabindex="-1"></a>        barrier_storage<span class="op">=</span>storage.clc_mbar.data_ptr(), num_stages<span class="op">=</span><span class="dv">1</span>,</span>
-<span id="cb564-18"><a href="#cb564-18" aria-hidden="true" tabindex="-1"></a>        producer_group<span class="op">=</span>pipeline.CooperativeGroup(pipeline.Agent.Thread),</span>
-<span id="cb564-19"><a href="#cb564-19" aria-hidden="true" tabindex="-1"></a>        consumer_group<span class="op">=</span>pipeline.CooperativeGroup(pipeline.Agent.Thread, <span class="dv">128</span>),</span>
-<span id="cb564-20"><a href="#cb564-20" aria-hidden="true" tabindex="-1"></a>        tx_count<span class="op">=</span><span class="dv">16</span>, cta_layout_vmnk<span class="op">=</span>cute.make_layout((<span class="dv">1</span>, <span class="dv">1</span>, <span class="dv">1</span>, <span class="dv">1</span>)),</span>
-<span id="cb564-21"><a href="#cb564-21" aria-hidden="true" tabindex="-1"></a>    )</span>
-<span id="cb564-22"><a href="#cb564-22" aria-hidden="true" tabindex="-1"></a>    prod_state <span class="op">=</span> pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, <span class="dv">1</span>)</span>
-<span id="cb564-23"><a href="#cb564-23" aria-hidden="true" tabindex="-1"></a>    cons_state <span class="op">=</span> pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, <span class="dv">1</span>)</span>
-<span id="cb564-24"><a href="#cb564-24" aria-hidden="true" tabindex="-1"></a>    sched <span class="op">=</span> utils.ClcDynamicPersistentTileScheduler.create(</span>
-<span id="cb564-25"><a href="#cb564-25" aria-hidden="true" tabindex="-1"></a>        sched_params, cute.arch.block_idx(), cute.arch.grid_dim(),</span>
-<span id="cb564-26"><a href="#cb564-26" aria-hidden="true" tabindex="-1"></a>        storage.clc_resp.data_ptr(),</span>
-<span id="cb564-27"><a href="#cb564-27" aria-hidden="true" tabindex="-1"></a>    )</span>
-<span id="cb564-28"><a href="#cb564-28" aria-hidden="true" tabindex="-1"></a>    work <span class="op">=</span> sched.initial_work_tile_info()</span>
-<span id="cb564-29"><a href="#cb564-29" aria-hidden="true" tabindex="-1"></a>    step <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>)</span>
-<span id="cb564-30"><a href="#cb564-30" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> work.is_valid_tile:</span>
-<span id="cb564-31"><a href="#cb564-31" aria-hidden="true" tabindex="-1"></a>        tile_id <span class="op">=</span> work.tile_idx[<span class="dv">0</span>]</span>
-<span id="cb564-32"><a href="#cb564-32" aria-hidden="true" tabindex="-1"></a>        t0 <span class="op">=</span> cute.arch.clock64()</span>
-<span id="cb564-33"><a href="#cb564-33" aria-hidden="true" tabindex="-1"></a>        sm <span class="op">=</span> cute.arch.smid()</span>
-<span id="cb564-34"><a href="#cb564-34" aria-hidden="true" tabindex="-1"></a>        <span class="co"># ... execute variable-work tile_id (g_iters[tile_id] steps) ...</span></span>
-<span id="cb564-35"><a href="#cb564-35" aria-hidden="true" tabindex="-1"></a>        t1 <span class="op">=</span> cute.arch.clock64()</span>
-<span id="cb564-36"><a href="#cb564-36" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb564-37"><a href="#cb564-37" aria-hidden="true" tabindex="-1"></a>            g_sm[tile_id], g_cycles[tile_id], g_steal[tile_id] <span class="op">=</span> sm, t1 <span class="op">-</span> t0, step</span>
-<span id="cb564-38"><a href="#cb564-38" aria-hidden="true" tabindex="-1"></a>            g_visit[tile_id] <span class="op">=</span> g_visit[tile_id] <span class="op">+</span> cutlass.Int32(<span class="dv">1</span>)</span>
-<span id="cb564-39"><a href="#cb564-39" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> warp_idx <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb564-40"><a href="#cb564-40" aria-hidden="true" tabindex="-1"></a>            clc_pipe.producer_acquire(prod_state)</span>
-<span id="cb564-41"><a href="#cb564-41" aria-hidden="true" tabindex="-1"></a>            sched.advance_to_next_work(clc_pipe.producer_get_barrier(prod_state))</span>
-<span id="cb564-42"><a href="#cb564-42" aria-hidden="true" tabindex="-1"></a>        prod_state.advance()</span>
-<span id="cb564-43"><a href="#cb564-43" aria-hidden="true" tabindex="-1"></a>        clc_pipe.consumer_wait(cons_state)</span>
-<span id="cb564-44"><a href="#cb564-44" aria-hidden="true" tabindex="-1"></a>        work <span class="op">=</span> sched.get_current_work()        <span class="co"># decodes 128b response + proxy fence</span></span>
-<span id="cb564-45"><a href="#cb564-45" aria-hidden="true" tabindex="-1"></a>        clc_pipe.consumer_release(cons_state)</span>
-<span id="cb564-46"><a href="#cb564-46" aria-hidden="true" tabindex="-1"></a>        cons_state.advance()</span>
-<span id="cb564-47"><a href="#cb564-47" aria-hidden="true" tabindex="-1"></a>        step <span class="op">=</span> step <span class="op">+</span> cutlass.Int32(<span class="dv">1</span>)</span></code></pre></div>
+<div class="sourceCode" id="cb427"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb427-1"><a href="#cb427-1" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.struct</span></span>
+<span id="cb427-2"><a href="#cb427-2" aria-hidden="true" tabindex="-1"></a><span class="kw">class</span> ClcSharedStorage:</span>
+<span id="cb427-3"><a href="#cb427-3" aria-hidden="true" tabindex="-1"></a>    clc_mbar: cute.struct.MemRange[cutlass.Int64, <span class="dv">2</span>]</span>
+<span id="cb427-4"><a href="#cb427-4" aria-hidden="true" tabindex="-1"></a>    clc_resp: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, <span class="dv">4</span>], <span class="dv">16</span>]</span>
+<span id="cb427-5"><a href="#cb427-5" aria-hidden="true" tabindex="-1"></a>    tile_buf: cute.struct.Align[cute.struct.MemRange[cutlass.Int8, <span class="dv">120</span> <span class="op">*</span> <span class="dv">1024</span>], <span class="dv">128</span>]</span>
+<span id="cb427-6"><a href="#cb427-6" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb427-7"><a href="#cb427-7" aria-hidden="true" tabindex="-1"></a><span class="at">@cute.kernel</span></span>
+<span id="cb427-8"><a href="#cb427-8" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> clc_dynamic_telemetry_kernel(</span>
+<span id="cb427-9"><a href="#cb427-9" aria-hidden="true" tabindex="-1"></a>    g_out: cute.Tensor, g_iters: cute.Tensor, g_sm: cute.Tensor,</span>
+<span id="cb427-10"><a href="#cb427-10" aria-hidden="true" tabindex="-1"></a>    g_cycles: cute.Tensor, g_steal: cute.Tensor, g_visit: cute.Tensor,</span>
+<span id="cb427-11"><a href="#cb427-11" aria-hidden="true" tabindex="-1"></a>    sched_params: utils.ClcDynamicPersistentTileSchedulerParams,</span>
+<span id="cb427-12"><a href="#cb427-12" aria-hidden="true" tabindex="-1"></a>):</span>
+<span id="cb427-13"><a href="#cb427-13" aria-hidden="true" tabindex="-1"></a>    tidx, _, _ <span class="op">=</span> cute.arch.thread_idx()</span>
+<span id="cb427-14"><a href="#cb427-14" aria-hidden="true" tabindex="-1"></a>    warp_idx <span class="op">=</span> cute.arch.make_warp_uniform(cute.arch.warp_idx())</span>
+<span id="cb427-15"><a href="#cb427-15" aria-hidden="true" tabindex="-1"></a>    storage <span class="op">=</span> memory.SmemAllocator().allocate(ClcSharedStorage)</span>
+<span id="cb427-16"><a href="#cb427-16" aria-hidden="true" tabindex="-1"></a>    clc_pipe <span class="op">=</span> pipeline.PipelineClcFetchAsync.create(</span>
+<span id="cb427-17"><a href="#cb427-17" aria-hidden="true" tabindex="-1"></a>        barrier_storage<span class="op">=</span>storage.clc_mbar.data_ptr(), num_stages<span class="op">=</span><span class="dv">1</span>,</span>
+<span id="cb427-18"><a href="#cb427-18" aria-hidden="true" tabindex="-1"></a>        producer_group<span class="op">=</span>pipeline.CooperativeGroup(pipeline.Agent.Thread),</span>
+<span id="cb427-19"><a href="#cb427-19" aria-hidden="true" tabindex="-1"></a>        consumer_group<span class="op">=</span>pipeline.CooperativeGroup(pipeline.Agent.Thread, <span class="dv">128</span>),</span>
+<span id="cb427-20"><a href="#cb427-20" aria-hidden="true" tabindex="-1"></a>        tx_count<span class="op">=</span><span class="dv">16</span>, cta_layout_vmnk<span class="op">=</span>cute.make_layout((<span class="dv">1</span>, <span class="dv">1</span>, <span class="dv">1</span>, <span class="dv">1</span>)),</span>
+<span id="cb427-21"><a href="#cb427-21" aria-hidden="true" tabindex="-1"></a>    )</span>
+<span id="cb427-22"><a href="#cb427-22" aria-hidden="true" tabindex="-1"></a>    prod_state <span class="op">=</span> pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, <span class="dv">1</span>)</span>
+<span id="cb427-23"><a href="#cb427-23" aria-hidden="true" tabindex="-1"></a>    cons_state <span class="op">=</span> pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, <span class="dv">1</span>)</span>
+<span id="cb427-24"><a href="#cb427-24" aria-hidden="true" tabindex="-1"></a>    sched <span class="op">=</span> utils.ClcDynamicPersistentTileScheduler.create(</span>
+<span id="cb427-25"><a href="#cb427-25" aria-hidden="true" tabindex="-1"></a>        sched_params, cute.arch.block_idx(), cute.arch.grid_dim(),</span>
+<span id="cb427-26"><a href="#cb427-26" aria-hidden="true" tabindex="-1"></a>        storage.clc_resp.data_ptr(),</span>
+<span id="cb427-27"><a href="#cb427-27" aria-hidden="true" tabindex="-1"></a>    )</span>
+<span id="cb427-28"><a href="#cb427-28" aria-hidden="true" tabindex="-1"></a>    work <span class="op">=</span> sched.initial_work_tile_info()</span>
+<span id="cb427-29"><a href="#cb427-29" aria-hidden="true" tabindex="-1"></a>    step <span class="op">=</span> cutlass.Int32(<span class="dv">0</span>)</span>
+<span id="cb427-30"><a href="#cb427-30" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> work.is_valid_tile:</span>
+<span id="cb427-31"><a href="#cb427-31" aria-hidden="true" tabindex="-1"></a>        tile_id <span class="op">=</span> work.tile_idx[<span class="dv">0</span>]</span>
+<span id="cb427-32"><a href="#cb427-32" aria-hidden="true" tabindex="-1"></a>        t0 <span class="op">=</span> cute.arch.clock64()</span>
+<span id="cb427-33"><a href="#cb427-33" aria-hidden="true" tabindex="-1"></a>        sm <span class="op">=</span> cute.arch.smid()</span>
+<span id="cb427-34"><a href="#cb427-34" aria-hidden="true" tabindex="-1"></a>        <span class="co"># ... execute variable-work tile_id (g_iters[tile_id] steps) ...</span></span>
+<span id="cb427-35"><a href="#cb427-35" aria-hidden="true" tabindex="-1"></a>        t1 <span class="op">=</span> cute.arch.clock64()</span>
+<span id="cb427-36"><a href="#cb427-36" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb427-37"><a href="#cb427-37" aria-hidden="true" tabindex="-1"></a>            g_sm[tile_id], g_cycles[tile_id], g_steal[tile_id] <span class="op">=</span> sm, t1 <span class="op">-</span> t0, step</span>
+<span id="cb427-38"><a href="#cb427-38" aria-hidden="true" tabindex="-1"></a>            g_visit[tile_id] <span class="op">=</span> g_visit[tile_id] <span class="op">+</span> cutlass.Int32(<span class="dv">1</span>)</span>
+<span id="cb427-39"><a href="#cb427-39" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> warp_idx <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb427-40"><a href="#cb427-40" aria-hidden="true" tabindex="-1"></a>            clc_pipe.producer_acquire(prod_state)</span>
+<span id="cb427-41"><a href="#cb427-41" aria-hidden="true" tabindex="-1"></a>            sched.advance_to_next_work(clc_pipe.producer_get_barrier(prod_state))</span>
+<span id="cb427-42"><a href="#cb427-42" aria-hidden="true" tabindex="-1"></a>        prod_state.advance()</span>
+<span id="cb427-43"><a href="#cb427-43" aria-hidden="true" tabindex="-1"></a>        clc_pipe.consumer_wait(cons_state)</span>
+<span id="cb427-44"><a href="#cb427-44" aria-hidden="true" tabindex="-1"></a>        work <span class="op">=</span> sched.get_current_work()        <span class="co"># decodes 128b response + proxy fence</span></span>
+<span id="cb427-45"><a href="#cb427-45" aria-hidden="true" tabindex="-1"></a>        clc_pipe.consumer_release(cons_state)</span>
+<span id="cb427-46"><a href="#cb427-46" aria-hidden="true" tabindex="-1"></a>        cons_state.advance()</span>
+<span id="cb427-47"><a href="#cb427-47" aria-hidden="true" tabindex="-1"></a>        step <span class="op">=</span> step <span class="op">+</span> cutlass.Int32(<span class="dv">1</span>)</span></code></pre></div>
 </div>
 <p>Two 120 KiB buffers would exceed an SM’s 228 KiB of shared memory.
 With one CTA per SM, only 148 of the 512 tiles could be initial
@@ -477,10 +508,13 @@ steps each and the other 92 get ten each.</p>
 taken
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>11</mn><mo>×</mo><mn>11</mn><mo>=</mo><mn>121</mn></mrow><annotation encoding="application/x-tex">11\times11=121</annotation></semantics></math>
 steps. That leaves just seven steps in tile 148.</p>
-<pre class="text"><code>                     tile 148             tile 149
-worker 10            110 ... 120
-worker 11            121 ... 127           0 ...  3
-worker 12                                  4 ... 14</code></pre>
+<figure id="c16-worker-split" class="visual">
+<img src="../figures/c16-worker-split.png"
+alt="Worker 11 gets eleven consecutive steps. Seven finish tile 148 and four start tile 149, so the worker has two partial sums." />
+<figcaption aria-hidden="true">Worker 11 gets eleven consecutive steps.
+Seven finish tile 148 and four start tile 149, so the worker has two
+partial sums.</figcaption>
+</figure>
 <p>Worker 11 finishes tile 148 and takes the first four steps of tile
 149. The busiest worker does
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mn>128</mn><mo>+</mo><mn>11</mn><mo>=</mo><mn>139</mn></mrow><annotation encoding="application/x-tex">128+11=139</annotation></semantics></math>
@@ -681,12 +715,17 @@ the data that went with it. Even if the whole workspace fits in the
 B300’s 126 MiB L2, the cache gives neither guarantee.</p>
 <section id="ch16:co-residency" class="level3">
 <h3>4.1 When a grid barrier can deadlock</h3>
-<p>A grid barrier with 149 participants needs 149 arrivals. If each CTA
-spins until the counter reaches 149, the first 148 arrivals occupy all
-148 resident slots.</p>
-<pre class="text"><code>arrivals     waiting CTAs    free slots    CTAs yet to start
-  147             147              1                2
-  148             148              0                1</code></pre>
+<p>A grid barrier with 149 participants needs 149 arrivals. With one
+resident CTA per SM, the first 147 arrivals leave one slot for the two
+remaining CTAs. If every CTA spins until the counter reaches 149, the
+next arrival takes the last free slot.</p>
+<figure id="c16-grid-wait" class="visual">
+<img src="../figures/c16-grid-wait.png"
+alt="With one resident slot on each of 148 SMs, the 148th arrival takes the last free slot. The 149th CTA cannot start while the others wait for it." />
+<figcaption aria-hidden="true">With one resident slot on each of 148
+SMs, the 148th arrival takes the last free slot. The 149th CTA cannot
+start while the others wait for it.</figcaption>
+</figure>
 <p>The waiting blocks still own their registers and shared memory. The
 missing CTA needs one of those slots, and no CTA will release a slot
 before the missing arrival. The grid has deadlocked.</p>
@@ -886,26 +925,26 @@ other threads proceed after it sees the required count.</p>
 <p>Cross-CTA GPU-scope release/acquire handoff and nanosleep backoff in
 CuTe Python (labs/ch16/ch16_cute_companions_b300.py).</p>
 </div>
-<div class="sourceCode" id="cb567"><pre
-class="sourceCode python"><code class="sourceCode python"><span id="cb567-1"><a href="#cb567-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Producer CTA: drain TMA/CTA stores, then publish chunk completion with GPU release</span></span>
-<span id="cb567-2"><a href="#cb567-2" aria-hidden="true" tabindex="-1"></a>cute.arch.cp_async_bulk_wait_group(<span class="dv">0</span>)</span>
-<span id="cb567-3"><a href="#cb567-3" aria-hidden="true" tabindex="-1"></a>cute.arch.sync_threads()</span>
-<span id="cb567-4"><a href="#cb567-4" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb567-5"><a href="#cb567-5" aria-hidden="true" tabindex="-1"></a>    cute.arch.atomic_add(</span>
-<span id="cb567-6"><a href="#cb567-6" aria-hidden="true" tabindex="-1"></a>        g_chunk_ctr.iterator <span class="op">+</span> chunk_id, cutlass.Uint32(<span class="dv">1</span>), sem<span class="op">=</span><span class="st">&quot;release&quot;</span>, scope<span class="op">=</span><span class="st">&quot;gpu&quot;</span></span>
-<span id="cb567-7"><a href="#cb567-7" aria-hidden="true" tabindex="-1"></a>    )</span>
-<span id="cb567-8"><a href="#cb567-8" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb567-9"><a href="#cb567-9" aria-hidden="true" tabindex="-1"></a><span class="co"># Consumer CTA: acquire-poll chunk counter in L2 with nanosleep backoff</span></span>
-<span id="cb567-10"><a href="#cb567-10" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
-<span id="cb567-11"><a href="#cb567-11" aria-hidden="true" tabindex="-1"></a>    ready <span class="op">=</span> cute.arch.load(</span>
-<span id="cb567-12"><a href="#cb567-12" aria-hidden="true" tabindex="-1"></a>        g_chunk_ctr.iterator <span class="op">+</span> q, cutlass.Uint32, sem<span class="op">=</span><span class="st">&quot;acquire&quot;</span>, scope<span class="op">=</span><span class="st">&quot;gpu&quot;</span></span>
-<span id="cb567-13"><a href="#cb567-13" aria-hidden="true" tabindex="-1"></a>    )</span>
-<span id="cb567-14"><a href="#cb567-14" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> ready <span class="op">&lt;</span> cutlass.Uint32(ctas_per_chunk):</span>
-<span id="cb567-15"><a href="#cb567-15" aria-hidden="true" tabindex="-1"></a>        cute.arch.nanosleep(sleep_time<span class="op">=</span><span class="dv">20</span>)</span>
-<span id="cb567-16"><a href="#cb567-16" aria-hidden="true" tabindex="-1"></a>        ready <span class="op">=</span> cute.arch.load(</span>
-<span id="cb567-17"><a href="#cb567-17" aria-hidden="true" tabindex="-1"></a>            g_chunk_ctr.iterator <span class="op">+</span> q, cutlass.Uint32, sem<span class="op">=</span><span class="st">&quot;acquire&quot;</span>, scope<span class="op">=</span><span class="st">&quot;gpu&quot;</span></span>
-<span id="cb567-18"><a href="#cb567-18" aria-hidden="true" tabindex="-1"></a>        )</span>
-<span id="cb567-19"><a href="#cb567-19" aria-hidden="true" tabindex="-1"></a>cute.arch.sync_threads()</span></code></pre></div>
+<div class="sourceCode" id="cb428"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb428-1"><a href="#cb428-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Producer CTA: drain TMA/CTA stores, then publish chunk completion with GPU release</span></span>
+<span id="cb428-2"><a href="#cb428-2" aria-hidden="true" tabindex="-1"></a>cute.arch.cp_async_bulk_wait_group(<span class="dv">0</span>)</span>
+<span id="cb428-3"><a href="#cb428-3" aria-hidden="true" tabindex="-1"></a>cute.arch.sync_threads()</span>
+<span id="cb428-4"><a href="#cb428-4" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb428-5"><a href="#cb428-5" aria-hidden="true" tabindex="-1"></a>    cute.arch.atomic_add(</span>
+<span id="cb428-6"><a href="#cb428-6" aria-hidden="true" tabindex="-1"></a>        g_chunk_ctr.iterator <span class="op">+</span> chunk_id, cutlass.Uint32(<span class="dv">1</span>), sem<span class="op">=</span><span class="st">&quot;release&quot;</span>, scope<span class="op">=</span><span class="st">&quot;gpu&quot;</span></span>
+<span id="cb428-7"><a href="#cb428-7" aria-hidden="true" tabindex="-1"></a>    )</span>
+<span id="cb428-8"><a href="#cb428-8" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb428-9"><a href="#cb428-9" aria-hidden="true" tabindex="-1"></a><span class="co"># Consumer CTA: acquire-poll chunk counter in L2 with nanosleep backoff</span></span>
+<span id="cb428-10"><a href="#cb428-10" aria-hidden="true" tabindex="-1"></a><span class="cf">if</span> tidx <span class="op">==</span> <span class="dv">0</span>:</span>
+<span id="cb428-11"><a href="#cb428-11" aria-hidden="true" tabindex="-1"></a>    ready <span class="op">=</span> cute.arch.load(</span>
+<span id="cb428-12"><a href="#cb428-12" aria-hidden="true" tabindex="-1"></a>        g_chunk_ctr.iterator <span class="op">+</span> q, cutlass.Uint32, sem<span class="op">=</span><span class="st">&quot;acquire&quot;</span>, scope<span class="op">=</span><span class="st">&quot;gpu&quot;</span></span>
+<span id="cb428-13"><a href="#cb428-13" aria-hidden="true" tabindex="-1"></a>    )</span>
+<span id="cb428-14"><a href="#cb428-14" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> ready <span class="op">&lt;</span> cutlass.Uint32(ctas_per_chunk):</span>
+<span id="cb428-15"><a href="#cb428-15" aria-hidden="true" tabindex="-1"></a>        cute.arch.nanosleep(sleep_time<span class="op">=</span><span class="dv">20</span>)</span>
+<span id="cb428-16"><a href="#cb428-16" aria-hidden="true" tabindex="-1"></a>        ready <span class="op">=</span> cute.arch.load(</span>
+<span id="cb428-17"><a href="#cb428-17" aria-hidden="true" tabindex="-1"></a>            g_chunk_ctr.iterator <span class="op">+</span> q, cutlass.Uint32, sem<span class="op">=</span><span class="st">&quot;acquire&quot;</span>, scope<span class="op">=</span><span class="st">&quot;gpu&quot;</span></span>
+<span id="cb428-18"><a href="#cb428-18" aria-hidden="true" tabindex="-1"></a>        )</span>
+<span id="cb428-19"><a href="#cb428-19" aria-hidden="true" tabindex="-1"></a>cute.arch.sync_threads()</span></code></pre></div>
 </div>
 <p>In the SM103 build recorded in <code>exp2_cross_cta_sync.log</code>,
 the release became <code>MEMBAR.ALL.GPU</code> and
@@ -1011,9 +1050,15 @@ pages).</li>
 </ul>
 </div>
 <details class="solution"><summary>Solution</summary>
-<p>One allocation gives each operation a contiguous range of pages.</p>
-<pre class="text"><code>page       0  1    2  3  4  5  6    7  8  9 10 11 12
-owner      KV       GQA softmax       O-Proj weights</code></pre>
+<p>One allocation gives the KV store pages 0–1, softmax pages 2–6 and
+the output projection pages 7–12.</p>
+<figure id="c16-page-lifetime" class="visual">
+<img src="../figures/c16-page-lifetime.png"
+alt="The KV store releases pages 0 and 1 after reading them. The loader can prefetch the MLP there while the store finishes writing its destination." />
+<figcaption aria-hidden="true">The KV store releases pages 0 and 1 after
+reading them. The loader can prefetch the MLP there while the store
+finishes writing its destination.</figcaption>
+</figure>
 <p>With all thirteen pages in use, prefetching the MLP has to wait. Once
 the storer completes <code>cp.async.bulk.wait_group.read 0</code> and
 releases pages 0–1, the loader can use those two even if softmax still
@@ -1721,20 +1766,20 @@ Even the 96-register cap caused spills in variant B.</p>
 <p>The CPU tests check the scheduling arithmetic. For 160 tiles, the
 busiest worker should take 139 steps before accounting for the cost of
 combining partials.</p>
-<div class="sourceCode" id="cb569"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb569-1"><a href="#cb569-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="at">-m</span> pytest <span class="at">-q</span> exercises/test_practice_ch16.py</span>
-<span id="cb569-2"><a href="#cb569-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> labs/ch16/ch16_scheduler_oracle_cpu.py</span></code></pre></div>
+<div class="sourceCode" id="cb429"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb429-1"><a href="#cb429-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="at">-m</span> pytest <span class="at">-q</span> exercises/test_practice_ch16.py</span>
+<span id="cb429-2"><a href="#cb429-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> labs/ch16/ch16_scheduler_oracle_cpu.py</span></code></pre></div>
 <p>To trace real assignments, run the CuTe companion and the CLC
 scheduler below. Export <code>CUTLASS_DIR</code> pointing to a full
 checkout with <code>dense_gemm_persistent_dynamic.py</code> (tested at
 <code>b2f249ac</code>). The scripts write to
 <code>labs/ch16/logs/</code>. Save the archived logs elsewhere first if
 you want both sets.</p>
-<div class="sourceCode" id="cb570"><pre
-class="sourceCode bash"><code class="sourceCode bash"><span id="cb570-1"><a href="#cb570-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> labs/ch16/ch16_cute_companions_b300.py     <span class="co"># CuTe Python @cute.kernel Exp 1..5 companions</span></span>
-<span id="cb570-2"><a href="#cb570-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> labs/ch16/ch16_clc_scheduler_cute_b300.py  <span class="co"># CuTe Python PipelineClcFetchAsync + clock64/smid</span></span>
-<span id="cb570-3"><a href="#cb570-3" aria-hidden="true" tabindex="-1"></a><span class="fu">bash</span> labs/ch16/run_ch16_b300_part_a.sh             <span class="co"># Full PTX/SASS &amp; ncu sweep (Exp 1..3)</span></span>
-<span id="cb570-4"><a href="#cb570-4" aria-hidden="true" tabindex="-1"></a><span class="fu">bash</span> labs/ch16/run_ch16_b300_part_b.sh             <span class="co"># Full layer &amp; 32-step L2 sweep (Exp 4..5)</span></span></code></pre></div>
+<div class="sourceCode" id="cb430"><pre
+class="sourceCode bash"><code class="sourceCode bash"><span id="cb430-1"><a href="#cb430-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> labs/ch16/ch16_cute_companions_b300.py     <span class="co"># CuTe Python @cute.kernel Exp 1..5 companions</span></span>
+<span id="cb430-2"><a href="#cb430-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> labs/ch16/ch16_clc_scheduler_cute_b300.py  <span class="co"># CuTe Python PipelineClcFetchAsync + clock64/smid</span></span>
+<span id="cb430-3"><a href="#cb430-3" aria-hidden="true" tabindex="-1"></a><span class="fu">bash</span> labs/ch16/run_ch16_b300_part_a.sh             <span class="co"># Full PTX/SASS &amp; ncu sweep (Exp 1..3)</span></span>
+<span id="cb430-4"><a href="#cb430-4" aria-hidden="true" tabindex="-1"></a><span class="fu">bash</span> labs/ch16/run_ch16_b300_part_b.sh             <span class="co"># Full layer &amp; 32-step L2 sweep (Exp 4..5)</span></span></code></pre></div>
 <section id="ch16:b300-measured" class="level3">
 <h3>10.1 Measured on NVIDIA B300</h3>
 <p>The archived measurements use one B300 SXM6 PC (148 SMs, 268.6 GiB
@@ -2046,6 +2091,13 @@ of
 by the ready values. It accumulates the contributions from the other
 chunks into the same rows and writes each result once after all four
 contributions arrive.</p>
+<figure id="c16-down-chunks" class="visual">
+<img src="../figures/c16-down-chunks.png"
+alt="Once all 37 producers of chunk 0 publish, a CTA can multiply the first 3,584 columns of its output row by that chunk. It writes the result after all four contributions." />
+<figcaption aria-hidden="true">Once all 37 producers of chunk 0 publish,
+a CTA can multiply the first 3,584 columns of its output row by that
+chunk. It writes the result after all four contributions.</figcaption>
+</figure>
 <p>Compare with an unsplit FP32 calculation.
 <code>p11_chunked_swiglu_downproj_cpu</code> checks the decomposition on
 a smaller problem. On the GPU also check that all four counters finish
@@ -2165,9 +2217,14 @@ Multiplication on the GPU.</p>
 </main>
 <script src="../nav.js"></script>
 <script src="../web/visuals/draw.js"></script>
+<script src="../web/visuals/c16-clc-rank.js"></script>
+<script src="../web/visuals/c16-worker-split.js"></script>
 <script src="../web/visuals/c16-wave.js"></script>
+<script src="../web/visuals/c16-grid-wait.js"></script>
 <script src="../web/visuals/c16-barrier-word.js"></script>
+<script src="../web/visuals/c16-page-lifetime.js"></script>
 <script src="../web/visuals/c16-register-split.js"></script>
+<script src="../web/visuals/c16-down-chunks.js"></script>
 <script src="../web/visuals/viewer.js"></script>
 </body>
 </html>
