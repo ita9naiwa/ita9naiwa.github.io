@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Warp 메모리 접근 시뮬레이터 (브라우저에서 실행하는 주소 계산 모델, GPU 사용 안 함)</title>
+<link rel="stylesheet" href="book.css">
+<style>
+.mini-note { font-size: 13px; color: var(--muted); }
+ .lab-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin: 12px 0; }
+ .lab-sub { margin: 18px 0 6px; font-weight: 700; color: var(--text-strong); }
+ .lab-box.lab-input { width: 100%; }
+ .sim-svg { width: 100%; height: auto; display: block; background: var(--bg-elev); border: 1px solid var(--border); border-radius: 10px; }
+ .shfl-row { display: flex; flex-wrap: wrap; gap: 4px; margin: 8px 0; }
+ .shfl-cell { min-width: 38px; padding: 4px 6px; text-align: center; border: 1px solid var(--border); border-radius: 6px; font-family: var(--font-mono); font-size: 12px; background: var(--surface); }
+ .shfl-cell.lane0 { border-color: var(--green); color: var(--green); font-weight: 700; }
+ .shfl-cell small { display: block; color: var(--subtle); font-size: 9px; }
+ .warn-line { color: var(--rose); font-weight: 600; }
+</style>
+<style>/* added by build_all.py */
+body { overflow-x: hidden; }
+.lab-box { overflow-x: auto; }
+.lab-select, .lab-input, select, input { max-width: 100%; }
+.stat-value, .stat-label, .stat-sub { overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<div id="ch02-fig04"><div class="lab-box">
+        <div class="lab-header"><span class="lab-title">Warp 메모리 접근 시뮬레이터 (브라우저에서 실행하는 주소 계산 모델, GPU 사용 안 함)</span></div>
+        <div class="lab-controls">
+          <div class="control-group">
+            <label for="c2-preset">프리셋</label>
+            <select class="lab-select" id="c2-preset">
+              <option value="coalesced">stride 1 · Float32 (연속)</option>
+              <option value="stride2">stride 2 · Float32</option>
+              <option value="stride4">stride 4 · Float32</option>
+              <option value="stride8">stride 8 · Float32</option>
+              <option value="stride32">stride 32 · Float32 (열 방향 접근)</option>
+              <option value="misaligned">시작 주소 +4 B · Float32</option>
+              <option value="line32">시작 주소 +32 B (sector 경계에만 정렬)</option>
+              <option value="aos12">12 B AoS 구조체의 .x</option>
+              <option value="aos16">16 B AoS 구조체의 .x</option>
+              <option value="vec128">128-bit vector load (16 B, 4×Float32)</option>
+              <option value="float64">Float64 (8 B)</option>
+              <option value="broadcast">broadcast (모든 lane이 같은 주소에 접근)</option>
+            </select>
+          </div>
+          <div class="control-group">
+            <label for="c2-elem">접근 크기 (B/lane)</label>
+            <select class="lab-select" id="c2-elem">
+              <option value="2">2 B (Float16 / BFloat16)</option><option value="4" selected>4 B (Float32)</option><option value="8">8 B (Float64)</option><option value="16">16 B (128-bit, 4×Float32)</option>
+            </select>
+          </div>
+          <div class="control-group">
+            <label for="c2-stride">stride (lane당 원소 수)</label>
+            <input class="lab-input" type="number" id="c2-stride" min="0" max="128" step="1" value="1">
+          </div>
+          <div class="control-group">
+            <label for="c2-struct">구조체 크기 (B/struct, 0이면 미사용)</label>
+            <input class="lab-input" type="number" id="c2-struct" min="0" max="256" step="4" value="0">
+          </div>
+          <div class="control-group">
+            <label for="c2-base">기준 주소 (B)</label>
+            <input class="lab-input" type="number" id="c2-base" min="0" max="1024" step="4" value="0">
+          </div>
+          <div class="control-group">
+            <label for="c2-lanes">활성 lane 수</label>
+            <input class="lab-input" type="number" id="c2-lanes" min="1" max="32" step="1" value="32">
+          </div>
+          <div class="control-group">
+            <label for="c2-bw">GPU 최대 bandwidth (GPU당 TB/s)</label>
+            <input class="lab-input" type="number" id="c2-bw" min="0.1" max="20" step="0.05" value="8">
+          </div>
+        </div>
+        <svg class="sim-svg" id="c2-svg" viewBox="0 0 960 230" role="img" aria-label="접근한 sector 표시"></svg>
+        <p class="mini-note" id="c2-window"></p>
+        <div class="grid-3">
+          <div class="stat-card"><div class="stat-value" id="c2-sectors">–</div><div class="stat-label">32 B sector 수 (warp 요청당)</div></div>
+          <div class="stat-card"><div class="stat-value" id="c2-lines">–</div><div class="stat-label">128 B cache line 수 (warp 요청당)</div></div>
+          <div class="stat-card"><div class="stat-value" id="c2-moved">–</div><div class="stat-label">전송 바이트 수 (B/warp 요청, sector 수 × 32 B)</div></div>
+          <div class="stat-card"><div class="stat-value" id="c2-useful">–</div><div class="stat-label">유효 바이트 수 (B/warp 요청)</div></div>
+          <div class="stat-card"><div class="stat-value" id="c2-eff">–</div><div class="stat-label">Bandwidth 효율 (유효량 ÷ 전송량, %)</div></div>
+          <div class="stat-card"><div class="stat-value" id="c2-effbw">–</div><div class="stat-label">실효 bandwidth (최대값 × 효율, GPU당 TB/s)</div></div>
+        </div>
+        <p id="c2-verdict" class="mini-note"></p>
+
+        <div class="lab-sub">Warp shuffle reduction 단계별 추적 (4절)</div>
+        <div class="lab-controls">
+          <div class="control-group">
+            <label for="c2-sh-vals">Lane별 값</label>
+            <select class="lab-select" id="c2-sh-vals">
+              <option value="seq">1, 2, …, 32 (합계 528)</option><option value="ones">모두 1 (합계 32)</option><option value="pseudo">의사 난수 (seed 고정)</option>
+            </select>
+          </div>
+          <div class="control-group">
+            <label for="c2-sh-mode">모드</label>
+            <select class="lab-select" id="c2-sh-mode"><option value="down">arch.shuffle_sync_down (offset 16…1)</option><option value="xor">arch.shuffle_sync_bfly (mask 16…1)</option></select>
+          </div>
+          <div class="control-group">
+            <label for="c2-sh-step">단계 <span id="c2-sh-step-val">0</span> / 5</label>
+            <input class="lab-input" type="range" id="c2-sh-step" min="0" max="5" step="1" value="0">
+          </div>
+        </div>
+        <div class="shfl-row" id="c2-sh-row"></div>
+        <p class="mini-note" id="c2-sh-note"></p>
+      </div></div>
+
+<script>
+
+(function () {
+  "use strict";
+
+  // ---- Pure calculation (same formulas as section 2; testable outside the browser) ----
+  // Access range of lane l = [base + l*strideBytes, base + l*strideBytes + elem)
+  function analyze(p) {
+    var strideBytes = p.struct > 0 ? p.struct : p.stride * p.elem;
+    var bytes = {}, nbytes = 0, sectors = {}, lines = {}, owner = {};
+    for (var l = 0; l < p.lanes; l++) {
+      var a = p.base + l * strideBytes;
+      for (var b = a; b < a + p.elem; b++) { if (!bytes[b]) { bytes[b] = 1; nbytes++; } }
+      for (var s = Math.floor(a / 32); s <= Math.floor((a + p.elem - 1) / 32); s++) {
+        if (!(s in sectors)) { sectors[s] = 1; owner[s] = l; }
+      }
+      for (var ln = Math.floor(a / 128); ln <= Math.floor((a + p.elem - 1) / 128); ln++) lines[ln] = 1;
+    }
+    var sec = Object.keys(sectors).map(Number).sort(function (x, y) { return x - y; });
+    var lin = Object.keys(lines).map(Number).sort(function (x, y) { return x - y; });
+    var moved = sec.length * 32;
+    return { strideBytes: strideBytes, sectors: sec, lines: lin, owner: owner, moved: moved,
+             useful: nbytes, eff: moved ? nbytes / moved : 0 };
+  }
+
+  // shuffle_sync_down: an out-of-range lane keeps its own value. shuffle_sync_bfly: XOR partner lane. Returns 6 states (start + 5 steps).
+  function shflTrace(vals, mode) {
+    var v = vals.slice(), states = [v.slice()];
+    for (var off = 16; off >= 1; off >>= 1) {
+      var nv = new Array(32);
+      for (var i = 0; i < 32; i++) {
+        if (mode === "xor") nv[i] = v[i] + v[i ^ off];
+        else nv[i] = v[i] + (i + off < 32 ? v[i + off] : v[i]);
+      }
+      v = nv; states.push(v.slice());
+    }
+    return states;
+  }
+
+  if (typeof document === "undefined") {
+    if (typeof module !== "undefined") module.exports = { analyze: analyze, shflTrace: shflTrace };
+    return;
+  }
+
+  // ---- DOM ----
+  var $ = function (id) { return document.getElementById(id); };
+  var PRESETS = {
+    coalesced:  { elem: 4,  stride: 1,  struct: 0,  base: 0,  lanes: 32 },
+    stride2:    { elem: 4,  stride: 2,  struct: 0,  base: 0,  lanes: 32 },
+    stride4:    { elem: 4,  stride: 4,  struct: 0,  base: 0,  lanes: 32 },
+    stride8:    { elem: 4,  stride: 8,  struct: 0,  base: 0,  lanes: 32 },
+    stride32:   { elem: 4,  stride: 32, struct: 0,  base: 0,  lanes: 32 },
+    misaligned: { elem: 4,  stride: 1,  struct: 0,  base: 4,  lanes: 32 },
+    line32:     { elem: 4,  stride: 1,  struct: 0,  base: 32, lanes: 32 },
+    aos12:      { elem: 4,  stride: 1,  struct: 12, base: 0,  lanes: 32 },
+    aos16:      { elem: 4,  stride: 1,  struct: 16, base: 0,  lanes: 32 },
+    vec128:     { elem: 16, stride: 1,  struct: 0,  base: 0,  lanes: 32 },
+    float64:    { elem: 8,  stride: 1,  struct: 0,  base: 0,  lanes: 32 },
+    broadcast:  { elem: 4,  stride: 0,  struct: 0,  base: 0,  lanes: 32 }
+  };
+  var COLORS = ["#38bdf8", "#34d399", "#fbbf24", "#a78bfa", "#fb7185", "#22d3ee"];
+  var fields = { elem: "c2-elem", stride: "c2-stride", struct: "c2-struct", base: "c2-base", lanes: "c2-lanes" };
+
+  function readParams() {
+    var p = {};
+    Object.keys(fields).forEach(function (k) { p[k] = Math.max(0, parseInt($(fields[k]).value, 10) || 0); });
+    p.lanes = Math.min(32, Math.max(1, p.lanes));
+    p.elem = Math.max(1, p.elem);
+    return p;
+  }
+  function applyPreset(name) {
+    var p = PRESETS[name];
+    Object.keys(fields).forEach(function (k) { $(fields[k]).value = p[k]; });
+  }
+  function fmtB(n) { return n + " B"; }
+
+  function render() {
+    var p = readParams(), r = analyze(p);
+    var bw = parseFloat($("c2-bw").value) || 8;
+    $("c2-sectors").textContent = r.sectors.length;
+    $("c2-lines").textContent = r.lines.length;
+    $("c2-moved").textContent = fmtB(r.moved);
+    $("c2-useful").textContent = fmtB(r.useful);
+    $("c2-eff").textContent = (r.eff * 100).toFixed(1) + " %";
+    $("c2-effbw").textContent = (bw * r.eff).toFixed(2) + " TB/s";
+
+    var first = r.lines[0], W = 32, pitch = 29.5, cw = 27, y0 = 34, bh = 36;
+    var svg = '<text x="12" y="20" fill="#475569" font-size="13">128 B line (시작 L' + first + ', 32개) · 4행 = 32 B sector 4개 · 색 = sector 번호 % 6</text>';
+    for (var c = 0; c < W; c++) {
+      var ln = first + c, x = 12 + c * pitch;
+      for (var s = 0; s < 4; s++) {
+        var sec = ln * 4 + s, touched = (sec in r.owner);
+        var fill = touched ? COLORS[sec % 6] : "#f1f5f9";
+        var stroke = touched ? "#0f172a" : "#cbd5e1";
+        svg += '<rect x="' + x + '" y="' + (y0 + s * bh) + '" width="' + cw + '" height="' + (bh - 2) + '" fill="' + fill + '" stroke="' + stroke + '" stroke-width="1"/>';
+      }
+      svg += '<text x="' + (x + cw / 2) + '" y="' + (y0 + 4 * bh + 14) + '" fill="#475569" font-size="9" text-anchor="middle">L' + ln + '</text>';
+    }
+    svg += '<text x="12" y="' + (y0 + 4 * bh + 36) + '" fill="#1e293b" font-size="13">lane 간격 ' + r.strideBytes + ' B · 주소 범위 ' + p.base + ' … ' + (p.base + (p.lanes - 1) * r.strideBytes + p.elem - 1) + ' B</text>';
+    $("c2-svg").innerHTML = svg;
+
+    var last = r.lines[r.lines.length - 1];
+    $("c2-window").textContent = last >= first + W
+      ? "주소 범위가 포함하는 line 수는 " + (last - first + 1) + "개다. 처음 32개만 그리지만 계산에는 모두 반영한다."
+      : "표시된 line · L" + first + " … L" + (first + W - 1) + " (" + r.lines.length + "개 line에 접근).";
+
+    var ideal = Math.ceil(r.useful / 32);
+    var verdict;
+    if (r.eff >= 0.99) verdict = "완전한 coalescing · 모든 sector가 유효 데이터로 가득 찬다(이상적인 sector 수는 " + ideal + "개).";
+    else if (r.eff >= 0.6) verdict = "낭비가 적다. 읽은 sector 수는 " + r.sectors.length + "개, 이상적인 수는 " + ideal + " (" + (r.sectors.length / ideal).toFixed(2) + "배 전송).";
+    else verdict = "낭비가 크다. 이상적인 sector 수는 " + ideal + "개지만 실제로는 " + r.sectors.length + "개를 읽는다(" + (r.sectors.length / ideal).toFixed(1) + "배). 이웃한 lane이 이웃한 주소를 읽도록 index 계산을 바꾼다.";
+    if (p.stride === 0 && p.struct === 0) verdict = "Broadcast · 모든 lane이 같은 주소를 읽으므로 sector 하나면 충분하다. 고유 바이트 수가 적어 효율은 낮아 보이지만 같은 데이터를 여러 번 활용하는 경우다.";
+    if (p.elem >= 8 && (p.base % p.elem !== 0 || (p.lanes > 1 && r.strideBytes % p.elem !== 0))) {
+      verdict += " 정렬 위반 · vector load의 주소는 접근 크기(" + p.elem + " B)의 배수여야 한다. 기준 주소는 " + p.base + " B, lane 간격은 " + r.strideBytes + "B다. 위의 sector 수는 정렬 오류를 고려하지 않고 센 값이다.";
+    }
+    $("c2-verdict").textContent = verdict;
+  }
+
+  var PSEUDO = (function () {
+    var seed = 12345, out = [];
+    for (var i = 0; i < 32; i++) { seed = (seed * 1103515245 + 12345) % 2147483648; out.push(1 + (seed >> 8) % 9); }
+    return out;
+  })();
+  function laneVals() {
+    var t = $("c2-sh-vals").value, v = [];
+    for (var i = 0; i < 32; i++) v.push(t === "seq" ? i + 1 : t === "ones" ? 1 : PSEUDO[i]);
+    return v;
+  }
+  function renderShfl() {
+    var vals = laneVals(), mode = $("c2-sh-mode").value, step = parseInt($("c2-sh-step").value, 10);
+    var st = shflTrace(vals, mode), cur = st[step];
+    $("c2-sh-step-val").textContent = step;
+    var html = "";
+    for (var i = 0; i < 32; i++) html += '<div class="shfl-cell' + (i === 0 ? " lane0" : "") + '"><small>lane ' + i + '</small>' + cur[i] + '</div>';
+    $("c2-sh-row").innerHTML = html;
+    var total = vals.reduce(function (a, b) { return a + b; }, 0);
+    var offs = [0, 16, 8, 4, 2, 1];
+    var note = step === 0 ? "초기값. 예상 합계 = " + total + "."
+      : "단계 " + step + " (" + (mode === "xor" ? "mask " : "offset ") + offs[step] + ") 적용 후 lane 0 = " + cur[0] + ", lane 31 = " + cur[31] + ". 예상 합계 = " + total + ".";
+    if (step === 5) {
+      if (mode === "down") note += cur[0] === total ? " Lane 0만 합계를 보장한다. 입력에 따라 다른 lane도 우연히 같은 값이 될 수 있다." : " (불일치!)";
+      else note += cur.every(function (x) { return x === total; }) ? " 모든 lane에 같은 합계가 있다(butterfly)." : " (불일치!)";
+    }
+    $("c2-sh-note").textContent = note;
+  }
+
+  $("c2-preset").addEventListener("change", function () { applyPreset(this.value); render(); });
+  Object.keys(fields).forEach(function (k) { $(fields[k]).addEventListener("input", render); $(fields[k]).addEventListener("change", render); });
+  $("c2-bw").addEventListener("input", render);
+  ["c2-sh-vals", "c2-sh-mode", "c2-sh-step"].forEach(function (id) { $(id).addEventListener("input", renderShfl); $(id).addEventListener("change", renderShfl); });
+  applyPreset("coalesced"); render(); renderShfl();
+})();
+
+</script>
+<script>/* added by build_all.py: report the content height to the chapter page (html/nav.js) */
+(function () {
+  if (window.parent === window) return;
+  var last = -1;
+  function post() {
+    var h = Math.ceil(document.documentElement.getBoundingClientRect().height);
+    if (h !== last) { last = h; window.parent.postMessage({ gpuLabHeight: h }, '*'); }
+  }
+  if (window.ResizeObserver) new ResizeObserver(post).observe(document.documentElement);
+  window.addEventListener('load', post); window.addEventListener('resize', post);
+  document.addEventListener('DOMContentLoaded', post); post();
+})();
+</script>
+</body>
+</html>

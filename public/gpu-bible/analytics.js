@@ -1,5 +1,5 @@
 (() => {
-  if (location.pathname.startsWith('/gpu-bible/web/')) {
+  if (/^\/gpu-bible(?:-ko)?\/web\//.test(location.pathname)) {
     const frame = window.frameElement;
     // An embedded lab belongs to its chapter's page view and opt-out state.
     const track = frame?.matches('iframe.lab-frame') ? window.parent.gtag : window.gtag;
@@ -19,7 +19,7 @@
     return;
   }
 
-  if (!window.gtag || !location.pathname.startsWith('/gpu-bible/chapters/')) return;
+  if (!window.gtag || !/^\/gpu-bible(?:-ko)?\/chapters\//.test(location.pathname)) return;
   const pending = new Set(document.querySelectorAll('section.level2[id] > h2'));
   const observer = new IntersectionObserver(entries => {
     for (const entry of entries) {

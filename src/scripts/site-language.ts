@@ -91,6 +91,9 @@ function apply(value: string, persist = false) {
   if (persist) try { localStorage.setItem('blog.language', language); } catch {}
   document.documentElement.lang = language;
   document.documentElement.dataset.blogLanguage = language;
+  document.querySelectorAll<HTMLAnchorElement>('[data-gpu-book]').forEach(link => {
+    link.href = language === 'ko' ? '/gpu-bible-ko/' : '/gpu-bible/';
+  });
   document.querySelectorAll<HTMLSelectElement>('[data-site-language]').forEach(select => { select.value = language; });
   updateText();
   document.dispatchEvent(new CustomEvent('blog:languagechange', {detail: {language}}));

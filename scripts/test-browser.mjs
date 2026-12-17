@@ -328,6 +328,17 @@ try {
   const reference = page.locator('.visual-reference').filter({ has: page.locator('#ch09-fig02') });
   await reference.locator('summary').click();
   assert(await reference.locator('.diagram').isVisible());
+  await page.goto(origin + '/gpu-bible-ko/chapters/ch02.html#ch05:complement');
+  assert.equal(await page.locator('html').getAttribute('lang'), 'ko');
+  assert.match(await page.locator('[id="ch05:complement"] h2').innerText(), /Complement와 tile/);
+  assert.match(await page.locator('[id="ch05:divide"] h2').innerText(), /Logical divide와 logical product/);
+  await page.goto(origin + '/gpu-bible-ko/visuals.html');
+  await page.getByRole('searchbox', { name: '예제 검색' }).fill('더 큰 score');
+  await page.getByRole('combobox', { name: '장 선택' }).selectOption('11');
+  await page.locator('.visual-card:visible[href$="#c11-rescale"]').click();
+  await page.waitForURL('**/gpu-bible-ko/chapters/ch11.html#c11-rescale');
+  await example.getByRole('button', { name: '나누기' }).click();
+  assert.match(await example.locator('svg').textContent(), /0\.49894/);
   assert.deepEqual(errors, [], 'Browser runtime errors');
   console.log(`Browser verified: ${posts.filter(post => post.languages.length > 1).length} multilingual articles, title/body/persistence, global locale + translated cards/archive/search + source fallback, pagination, archive, light/dark persistence + code colors + prose contrast, keyboard mobile menu + overflow, private-path 404s, book playback and zoom. Screenshots: ${screenshots}`);
 } finally {

@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>make_swizzle(B, M, S) bank conflict 행렬과 실시간 XOR 변환 탐색기</title>
+<link rel="stylesheet" href="book.css">
+<style>
+.lab-box { background: #ffffff; border: 1px solid #dfe1e6; border-radius: 8px; padding: 18px 20px; color: #111827; }
+.stat-card { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 10px 12px; }
+.lab-btn-primary { background: #1d4ed8; border-color: #1d4ed8; color: #ffffff; }
+.lab-btn-primary:hover { background: #1e40af; border-color: #1e40af; color: #ffffff; }
+.latin td,.latin th { text-align: center; font-family: var(--font-mono, monospace); }
+ .latin td strong { color: #dc2626; }
+ .bits-table td:nth-child(2) { font-family: var(--font-mono, monospace); letter-spacing: 2px; white-space: nowrap; }
+ .mini-note { font-size: 13px; color: #475569; }
+ .sw-lab-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 10px; margin: 12px 0; }
+ .sw-lab-grid .control-group { min-width: 0; }
+ .sw-lab-grid input,.sw-lab-grid select { width: 100%; min-width: 0; box-sizing: border-box; }
+ .sw-sub { margin: 18px 0 6px; font-weight: 700; color: #111827; }
+ .sw-matrix { display: grid; gap: 1px; margin: 6px 0; overflow-x: auto; font-family: var(--font-mono, monospace); background: #f8fafc; padding: 6px; border: 1px solid #e2e8f0; border-radius: 6px; }
+ .sw-cell { min-width: 15px; height: 17px; font-size: 9px; line-height: 17px; text-align: center; border-radius: 2px; color: #111827; cursor: default; border: 1px solid rgba(15, 23, 42, 0.08); }
+ .sw-cell.hit { outline: 2px solid #111827; outline-offset: -2px; font-weight: 700; }
+ .sw-cell.dim { opacity:.28; }
+ .sw-hist { display: grid; grid-template-columns: repeat(32, 1fr); gap: 2px; align-items: end; height: 84px; margin: 8px 0 2px; background: #f8fafc; padding: 8px 6px 0; border: 1px solid #e2e8f0; border-radius: 6px; }
+ .sw-hist div { background: #2563eb; border-radius: 2px 2px 0 0; min-height: 1px; }
+ .sw-hist div.bad { background: #dc2626; }
+ .sw-hist-axis { display: grid; grid-template-columns: repeat(32, 1fr); gap: 2px; font-size: 9px; color: #475569; text-align: center; }
+ .sw-bits { display: flex; flex-wrap: wrap; gap: 3px; align-items: center; margin: 3px 0; font-family: var(--font-mono, monospace); }
+ .sw-bits .lbl { width: 210px; font-size: 12px; color: #475569; }
+ .sw-bits .b { width: 26px; height: 26px; line-height: 24px; text-align: center; border-radius: 4px; border: 1px solid #cbd5e1; background: #ffffff; color: #111827; font-weight: 700; }
+ .sw-bits .b.y { background: #fef3c7; border-color: #d97706; }
+ .sw-bits .b.z { background: #d1fae5; border-color: #059669; }
+ .sw-bits .b.m { background: #f1f5f9; border-color: #94a3b8; }
+ .sw-bits .b.flip { outline: 2px solid #dc2626; }
+ .sw-bits .val { margin-left: 10px; font-size: 13px; color: #111827; }
+ .sw-err { color: #dc2626; font-weight: 700; }
+ .sw-ok { color: #059669; font-weight: 700; }
+ .sw-legend { font-size: 12px; color: #475569; }
+</style>
+<style>/* added by build_all.py */
+body { overflow-x: hidden; }
+.lab-box { overflow-x: auto; }
+.lab-select, .lab-input, select, input { max-width: 100%; }
+.stat-value, .stat-label, .stat-sub { overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<div id="ch06-fig05"><div class="lab-box" id="ch06-lab">
+        <div class="lab-header"><span class="lab-title"><code>make_swizzle(B, M, S)</code> Bank conflict 행렬과 실시간 XOR 변환 탐색기</span></div>
+        <div class="lab-controls">
+          <div class="control-group" style="min-width:280px;">
+            <label for="ch06-preset">프리셋</label>
+            <select class="lab-select" id="ch06-preset"></select>
+          </div>
+          <div class="control-group">
+            <label>&nbsp;</label>
+            <button type="button" class="lab-btn lab-btn-primary" id="ch06-apply">프리셋 적용</button>
+          </div>
+        </div>
+        <p class="mini-note" id="ch06-note"></p>
+
+        <div class="sw-lab-grid">
+          <div class="control-group"><label for="ch06-E">원소 크기 E (B/원소)</label>
+            <select class="lab-select" id="ch06-E"><option value="1">1 B (INT8)</option><option value="2">2 B (FP16/BF16)</option><option value="4">4 B (FP32)</option></select></div>
+          <div class="control-group"><label for="ch06-W">접근 크기 W (B/lane)</label>
+            <select class="lab-select" id="ch06-W"><option value="4">4 B</option><option value="8">8 B</option><option value="16">16 B</option></select></div>
+          <div class="control-group"><label for="ch06-R">행 수 R</label><input class="lab-input" type="number" id="ch06-R" min="1" max="32"></div>
+          <div class="control-group"><label for="ch06-C">열 수 C (행당 원소 수)</label><input class="lab-input" type="number" id="ch06-C" min="1" max="128"></div>
+          <div class="control-group"><label for="ch06-P">Padding P (행당 원소 수)</label><input class="lab-input" type="number" id="ch06-P" min="0" max="16"></div>
+          <div class="control-group"><label for="ch06-pat">접근 패턴</label>
+            <select class="lab-select" id="ch06-pat"><option value="row">행 읽기 (lane t → t번째 16 B/W B vector)</option><option value="col">열 읽기 (lane t → sA[t mod R, c0])</option><option value="ldsm">ldmatrix.x4 (16×16 b16)</option></select></div>
+          <div class="control-group"><label for="ch06-r0">시작 행 r0</label><input class="lab-input" type="number" id="ch06-r0" min="0" max="31"></div>
+          <div class="control-group"><label for="ch06-c0">시작 열 c0</label><input class="lab-input" type="number" id="ch06-c0" min="0" max="127"></div>
+          <div class="control-group"><label for="ch06-dom">Swizzle 단위</label>
+            <select class="lab-select" id="ch06-dom"><option value="elem">원소 offset (make_composed_layout)</option><option value="byte">바이트 주소 (TMA / 16 B smem_ptr)</option></select></div>
+          <div class="control-group"><label for="ch06-B">B (필드 비트 수)</label><input class="lab-input" type="number" id="ch06-B" min="0" max="5"></div>
+          <div class="control-group"><label for="ch06-M">M (보존하는 하위 비트 수)</label><input class="lab-input" type="number" id="ch06-M" min="0" max="8"></div>
+          <div class="control-group"><label for="ch06-S">S (이동 거리)</label><input class="lab-input" type="number" id="ch06-S" min="-10" max="10"></div>
+        </div>
+        <div id="ch06-err" class="sw-err"></div>
+
+        <div class="grid-3">
+          <div class="stat-card"><div class="stat-value" id="ch06-ways">–</div><div class="stat-label">최대 conflict 차수 (N-way)</div></div>
+          <div class="stat-card"><div class="stat-value" id="ch06-wf">–</div><div class="stat-label">Wavefront 수 / 이상적인 wavefront 수 (warp 요청당)</div></div>
+          <div class="stat-card"><div class="stat-value" id="ch06-eff">–</div><div class="stat-label">Wavefront 효율 (이상값 ÷ 실제값)</div></div>
+          <div class="stat-card"><div class="stat-value" id="ch06-bytes">–</div><div class="stat-label">SMEM tile 크기 (B / KiB, padding 낭비율 %)</div></div>
+          <div class="stat-card"><div class="stat-value" id="ch06-vec">–</div><div class="stat-label">W B vector의 연속성과 정렬 유지 여부</div></div>
+          <div class="stat-card"><div class="stat-value" id="ch06-perm">–</div><div class="stat-label">물리 주소의 순열 여부 / 범위 이내 여부</div></div>
+        </div>
+
+        <div class="sw-sub">Bit mask 대상 <code>cute.make_swizzle(B, M, S)</code></div>
+        <div id="ch06-masks" class="mini-note" style="font-family:var(--font-mono, monospace);"></div>
+
+        <div class="lab-controls">
+          <div class="control-group"><label for="ch06-phase">표시할 phase</label><select class="lab-select" id="ch06-phase"></select></div>
+          <div class="control-group"><label for="ch06-focus"><input type="checkbox" id="ch06-focus" checked> 선택한 phase만 강조</label></div>
+        </div>
+        <div class="mini-note" id="ch06-phases"></div>
+
+        <div class="sw-sub">① 논리 tensor <code>sA[r, c]</code> (R × C) · 각 칸의 숫자는 물리 bank, 색상은 16 B 단위의 4개 bank 그룹(<code>bank // 4</code>)을 나타낸다. 테두리는 선택한 phase에서 읽은 칸이다. <code>sA[r, c]</code>의 칸을 클릭하면 ③에서 자세히 볼 수 있다.</div>
+        <div id="ch06-logical" class="sw-matrix"></div>
+
+        <div class="sw-sub">② 물리 SMEM (128 B line × 4바이트 bank 32개) · 각 칸의 색상은 논리 행(<code>r % 8</code>)을 나타낸다. 테두리는 선택한 phase에서 읽은 word, 진홍색은 conflict가 발생한 bank를 나타낸다.</div>
+        <div id="ch06-physical" class="sw-matrix"></div>
+        <div class="sw-hist" id="ch06-hist"></div>
+        <div class="sw-hist-axis" id="ch06-hist-axis"></div>
+        <div class="sw-legend">막대는 선택한 phase에서 bank별로 접근한 서로 다른 4 B word 수다. 진홍색은 2개 이상으로 bank conflict가 발생했음을 뜻한다.</div>
+
+        <div class="sw-sub">③ 실시간 XOR 변환 탐색기 <code>swz(offset) = offset ^ ((offset &amp; yyy_msk) &gt;&gt; S)</code></div>
+        <div class="lab-controls">
+          <div class="control-group"><label for="ch06-xo">offset (현재 swizzle 단위)</label><input class="lab-input" type="number" id="ch06-xo" min="0" value="338"></div>
+          <div class="control-group" style="flex:1;min-width:220px;"><label for="ch06-xr">슬라이더</label><input type="range" id="ch06-xr" min="0" max="511" value="338" style="width:100%;"></div>
+        </div>
+        <div id="ch06-bits"></div>
+        <div class="sw-legend"><span style="background:#fef3c7;border:1px solid #d97706;border-radius:3px;padding:0 6px;">Y</span> = YYY (보존되는 원본 비트) · <span style="background:#d1fae5;border:1px solid #059669;border-radius:3px;padding:0 6px;">Z</span> = ZZZ (XOR 대상 비트) · <span style="background:#f1f5f9;border:1px solid #94a3b8;border-radius:3px;padding:0 6px;">M</span> = M개 하위 비트 (보존) · 진홍색 테두리 = 반전된 비트</div>
+        <div id="ch06-xinfo" class="mini-note" style="margin-top:8px;"></div>
+      </div></div>
+
+<script>
+
+(function () {
+  "use strict";
+
+  // ---------- pure core: CuTe Python make_swizzle(B, M, S) bit-mask formulas ----------
+  function masks(B, M, S) {
+    var bit = (1 << B) - 1;
+    return { bit: bit, yyy: bit << (M + Math.max(0, S)), zzz: bit << (M - Math.min(0, S)) };
+  }
+  function shiftBits(x, s) { return s >= 0 ? (x >> s) : (x << -s); }
+  function swizzle(o, B, M, S) {           // offset ^ ((offset & yyy_msk) >> S)
+    return o ^ shiftBits(o & masks(B, M, S).yyy, S);
+  }
+  function bankOf(a) { return (a >> 2) & 31; }   // (addr / 4) mod 32
+  function physByte(r, c, cfg) {
+    var o = r * (cfg.C + cfg.P) + c;
+    if (cfg.dom === "elem") return swizzle(o, cfg.B, cfg.M, cfg.S) * cfg.E;
+    return swizzle(o * cfg.E, cfg.B, cfg.M, cfg.S);
+  }
+  function vecLen(cfg) { return Math.max(1, Math.floor(cfg.W / cfg.E)); }
+  function threadCoords(t, cfg) {
+    var v = vecLen(cfg), R = cfg.R, C = cfg.C, r0 = cfg.r0 || 0, c0 = cfg.c0 || 0;
+    if (cfg.pat === "row") {
+      var lin = c0 + t * v;
+      return [(r0 + Math.floor(lin / C)) % R, lin % C];
+    }
+    if (cfg.pat === "col") {
+      return [(r0 + (t % R)) % R, (c0 + Math.floor(t / R) * v) % C];
+    }
+    var j = t >> 3, i = t & 7;           // ldmatrix .x4: lane t -> row i of matrix j
+    return [(r0 + (j & 1) * 8 + i) % R, (c0 + (j >> 1) * 8) % C];
+  }
+  function validate(cfg) {
+    var e = [];
+    function intIn(name, v, lo, hi) { if (!Number.isInteger(v) || v < lo || v > hi) e.push(name + "의 허용 정수 범위 · " + lo + "…" + hi + "."); }
+    intIn("R", cfg.R, 1, 32); intIn("C", cfg.C, 1, 128); intIn("P", cfg.P, 0, 16);
+    intIn("B", cfg.B, 0, 5); intIn("M", cfg.M, 0, 8); intIn("S", cfg.S, -10, 10);
+    intIn("r0", cfg.r0, 0, 31); intIn("c0", cfg.c0, 0, 127);
+    if ([1, 2, 4].indexOf(cfg.E) < 0) e.push("E는 1, 2, 4 중 하나여야 한다.");
+    if ([4, 8, 16].indexOf(cfg.W) < 0) e.push("W는 4, 8, 16 중 하나여야 한다.");
+    if (cfg.W < cfg.E) e.push("W는 E 이상이어야 한다.");
+    if (Math.abs(cfg.S) < cfg.B) e.push("make_swizzle(B, M, S)에는 abs(S) >= B가 필요하다. |S| = " + Math.abs(cfg.S) + " < B = " + cfg.B + ". YYY와 ZZZ가 겹쳐서 XOR 매핑이 전단사가 아니다.");
+    if (cfg.C % vecLen(cfg) !== 0) e.push("C는 lane당 vector 원소 수의 배수여야 한다(원소 수" + vecLen(cfg) + ").");
+    if (cfg.pat === "ldsm" && (cfg.R < 16 || cfg.C < 16)) e.push("ldmatrix.x4(16×16)는 R, C >= 16이 필요하다.");
+    if (cfg.pat === "ldsm" && (cfg.r0 + 16 > cfg.R || cfg.c0 + 16 > cfg.C || cfg.c0 % 8 !== 0)) e.push("ldmatrix.x4의 제약은 r0+16<=R, c0+16<=C이며 c0는 8의 배수여야 한다.");
+    if (cfg.M + Math.abs(cfg.S) + cfg.B > 16) e.push("비트 그림은 최대 16비트까지 표시한다(M+|S|+B ≤ 16).");
+    return e;
+  }
+  function analyze(cfg) {
+    var v = vecLen(cfg), W = cfg.W, E = cfg.E, perPhase = 128 / W, nph = 32 / perPhase;
+    var phases = [], detail = [], vecOk = true;
+    for (var p = 0; p < nph; p++) {
+      var words = {}, cells = [];
+      for (var t = p * perPhase; t < (p + 1) * perPhase; t++) {
+        var rc = threadCoords(t, cfg), r = rc[0], c = rc[1];
+        var a0 = physByte(r, c, cfg);
+        if (a0 % W !== 0) vecOk = false;
+        for (var k = 0; k < v; k++) {
+          var a = physByte(r, c + k, cfg);
+          if (a !== a0 + k * E) vecOk = false;
+          cells.push([r, c + k, t]);
+          for (var b = a; b < a + E; b += 4) {
+            var bk = bankOf(b);
+            (words[bk] = words[bk] || {})[b >> 2] = true;
+          }
+        }
+      }
+      var counts = [];
+      for (var q = 0; q < 32; q++) counts.push(words[q] ? Object.keys(words[q]).length : 0);
+      phases.push(Math.max.apply(null, counts));
+      detail.push({ counts: counts, cells: cells, words: words });
+    }
+    var sum = phases.reduce(function (x, y) { return x + y; }, 0);
+    return { phases: phases, ways: Math.max.apply(null, phases), wavefronts: sum, ideal: nph, vecOk: vecOk, detail: detail };
+  }
+  function permCheck(cfg) {               // every logical element -> distinct word-aligned bytes inside the buffer?
+    var seen = {}, dup = 0, out = 0, size = cfg.R * (cfg.C + cfg.P) * cfg.E;
+    for (var r = 0; r < cfg.R; r++) for (var c = 0; c < cfg.C + cfg.P; c++) {
+      var a = physByte(r, c, cfg);
+      if (seen[a]) dup++; seen[a] = true;
+      if (a < 0 || a + cfg.E > size) out++;
+    }
+    return { dup: dup, out: out, size: size };
+  }
+
+  var PRESETS = [
+    { id: "t32", label: "① 32×32 FP32 열 읽기 (swizzle 없음, 32-way)", E: 4, W: 4, R: 32, C: 32, P: 0, B: 0, M: 0, S: 0, dom: "elem", pat: "col", r0: 0, c0: 5,
+      note: "SMEM 전치에서 sA[r, c]의 열을 읽는다. 32개 lane이 모두 bank 5에 접근해 32-way conflict가 발생한다. make_swizzle(0, 0, 0)은 항등 함수다." },
+    { id: "t33", label: "② 32×32 FP32 + 원소 하나만큼 padding (stride 33, P = 1)", E: 4, W: 4, R: 32, C: 32, P: 1, B: 0, M: 0, S: 0, dom: "elem", pat: "col", r0: 0, c0: 5,
+      note: "행 stride가 원소 33개이면 bank = (r + c) mod 32다. gcd(33, 32) = 1이므로 32개 lane이 서로 다른 bank에 접근한다(1-way). 추가 용량은 128 B(3.12%)다." },
+    { id: "t505", label: "③ 32×32 FP32 + make_swizzle(5, 0, 5) (0 B padding)", E: 4, W: 4, R: 32, C: 32, P: 0, B: 5, M: 0, S: 5, dom: "elem", pat: "col", r0: 0, c0: 5,
+      note: "make_composed_layout(make_swizzle(5, 0, 5), 0, base)는 행 비트 [9:5]를 열 비트 [4:0]과 XOR한다. 따라서 bank = c ⊕ r이고, 용량 낭비 없이 1-way가 된다." },
+    { id: "t506", label: "④ 32×64 FP32: make_swizzle(5, 0, 5) (2-way)", E: 4, W: 4, R: 32, C: 64, P: 0, B: 5, M: 0, S: 5, dom: "elem", pat: "col", r0: 0, c0: 0,
+      note: "너비가 64일 때 행 비트는 6번부터 시작한다. S = 5이면 열 비트 5와 행 비트 4개가 섞여 2-way conflict가 남는다. make_swizzle(5, 0, 6)으로 S를 6으로 높이면 1-way가 된다." },
+    { id: "l0", label: "⑤ 16×64 FP16 ldmatrix.x4, swizzle 없음 (8-way)", E: 2, W: 16, R: 16, C: 64, P: 0, B: 0, M: 0, S: 0, dom: "elem", pat: "ldsm", r0: 0, c0: 0,
+      note: "행 간격이 128 B이면 8개 lane의 행 주소 sA[r, c0]가 모두 bank 0~3에 몰려 phase마다 8-way conflict가 발생한다. 이상적인 wavefront 수는 4개지만 실제로는 32개다." },
+    { id: "l8", label: "⑥ 16×64 FP16 + 원소 8개 padding (16 B)", E: 2, W: 16, R: 16, C: 64, P: 8, B: 0, M: 0, S: 0, dom: "elem", pat: "ldsm", r0: 0, c0: 0,
+      note: "행 간격이 144 B이면 16 B chunk 번호는 9r mod 8 = r(1-way)이다. Padding에 256 B(12.5%)를 쓰며 16 B vector 정렬을 유지한다." },
+    { id: "l333", label: "⑦ 16×64 FP16 + make_swizzle(3, 3, 3) (element offset)", E: 2, W: 16, R: 16, C: 64, P: 0, B: 3, M: 3, S: 3, dom: "elem", pat: "ldsm", r0: 0, c0: 0,
+      note: "make_composed_layout(make_swizzle(3, 3, 3), 0, base)는 행 비트 [8:6]을 16 B chunk 비트 [5:3]과 XOR한다. 낭비가 없고 16 B vector가 유지되며 1-way다(bank conflict 0회)." },
+    { id: "b128", label: "⑧ TMA 128 B atom = make_swizzle(3, 4, 3) (byte address)", E: 2, W: 16, R: 16, C: 64, P: 0, B: 3, M: 4, S: 3, dom: "byte", pat: "ldsm", r0: 0, c0: 0,
+      note: "같은 128 B swizzle을 바이트 offset으로 표현하면 M이 3에서 4로 늘어난다(기준 단위 2^4 = 16 B). make_tiled_tma_atom의 TMA 128 B swizzle atom과 일치한다." },
+    { id: "b64", label: "⑨ TMA 64 B atom: 16×32 FP16 + make_swizzle(2, 4, 3)", E: 2, W: 16, R: 16, C: 32, P: 0, B: 2, M: 4, S: 3, dom: "byte", pat: "ldsm", r0: 0, c0: 0,
+      note: "행 간격이 64 B이면 128 B line에 행 두 개가 들어간다(swizzle이 없으면 4-way). make_swizzle(2, 4, 3)의 2비트 XOR을 적용하면 1-way로 돌아온다." },
+    { id: "b32", label: "⑩ TMA 32 B atom: 16×16 FP16 + make_swizzle(1, 4, 3)", E: 2, W: 16, R: 16, C: 16, P: 0, B: 1, M: 4, S: 3, dom: "byte", pat: "ldsm", r0: 0, c0: 0,
+      note: "행 간격이 32 B이면 128 B line에 행 네 개가 들어간다(swizzle이 없으면 2-way). make_swizzle(1, 4, 3)의 1비트 XOR을 적용하면 1-way로 돌아온다." },
+    { id: "w256", label: "⑪ 주의 · 256 B 행에 make_swizzle(3, 3, 3) 적용 (16×128 FP16)", E: 2, W: 16, R: 16, C: 128, P: 0, B: 3, M: 3, S: 3, dom: "elem", pat: "ldsm", r0: 0, c0: 0,
+      note: "행 index가 비트 7에서 시작하므로 YYY(비트 [8:6])에 열 비트 6과 행 비트 두 개만 들어간다(2-way conflict). S를 4로 높여 make_swizzle(3, 3, 4)를 사용한다." },
+    { id: "m0", label: "⑫ 주의 · M = 0 (make_swizzle(3, 0, 3), 16 B vector)", E: 2, W: 16, R: 16, C: 64, P: 0, B: 3, M: 0, S: 3, dom: "elem", pat: "ldsm", r0: 0, c0: 0,
+      note: "원소 단위로 섞으면 16 B vector의 연속성이 깨져 ldmatrix의 16 B 행 주소 정렬 조건을 위반한다." },
+    { id: "row", label: "⑬ make_swizzle(3, 3, 3)으로 행 읽기 (16 B vector)", E: 2, W: 16, R: 16, C: 64, P: 0, B: 3, M: 3, S: 3, dom: "elem", pat: "row", r0: 0, c0: 0,
+      note: "make_swizzle(3, 3, 3)은 행 안에서 16 B chunk의 순서를 바꾼다. 따라서 16 B vector 단위의 TiledCopy 행 읽기는 conflict 없이 1-way를 유지한다." }
+  ];
+  var Core = { masks: masks, shiftBits: shiftBits, swizzle: swizzle, bankOf: bankOf, physByte: physByte,
+               threadCoords: threadCoords, validate: validate, analyze: analyze, permCheck: permCheck, presets: PRESETS };
+  if (typeof module !== "undefined" && module.exports) module.exports = Core;   // node test harness
+  if (typeof document === "undefined") return;
+
+  // ---------- UI ----------
+  var $ = function (id) { return document.getElementById(id); };
+  var ids = ["E", "W", "R", "C", "P", "pat", "r0", "c0", "dom", "B", "M", "S"];
+  var lastPhaseCount = -1;
+
+  function setForm(p) {
+    ids.forEach(function (k) { $("ch06-" + k).value = String(p[k]); });
+    $("ch06-note").textContent = p.note || "";
+  }
+  function readCfg() {
+    var cfg = {};
+    ids.forEach(function (k) {
+      var v = $("ch06-" + k).value;
+      cfg[k] = (k === "pat" || k === "dom") ? v : Number(v);
+    });
+    var ld = cfg.pat === "ldsm";
+    if (ld) { cfg.E = 2; cfg.W = 16; $("ch06-E").value = "2"; $("ch06-W").value = "16"; }
+    $("ch06-E").disabled = ld; $("ch06-W").disabled = ld;
+    return cfg;
+  }
+  var GROUP_FILLS = ["#dbeafe", "#fef3c7", "#d1fae5", "#ede9fe", "#e0f2fe", "#ffedd5", "#dcfce7", "#f1f5f9"];
+  function hue(g) { return GROUP_FILLS[g & 7]; }
+  function bin(x, n) { var s = (x >>> 0).toString(2); while (s.length < n) s = "0" + s; return s.slice(-n); }
+  function bitLen(x) { var n = 0; while (x > 0) { n++; x = Math.floor(x / 2); } return n; }
+
+  function renderMasks(cfg) {
+    var m = masks(cfg.B, cfg.M, cfg.S), n = Math.max(9, bitLen(m.yyy | m.zzz));
+    $("ch06-masks").innerHTML =
+      "swz = cute.make_swizzle(" + cfg.B + ", " + cfg.M + ", " + cfg.S + ")" +
+      " &nbsp;|&nbsp; bit_msk = (1 &lt;&lt; " + cfg.B + ") - 1 = 0b" + bin(m.bit, Math.max(1, cfg.B)) +
+      " &nbsp;|&nbsp; yyy_msk = 0b" + bin(m.yyy, n) + " (0x" + m.yyy.toString(16).toUpperCase() + ")" +
+      " &nbsp;|&nbsp; zzz_msk = 0b" + bin(m.zzz, n) + " (0x" + m.zzz.toString(16).toUpperCase() + ")";
+  }
+
+  function render() {
+    var cfg = readCfg(), errs = validate(cfg);
+    $("ch06-err").textContent = errs.join(" ");
+    if (errs.length) {
+      ["ways", "wf", "eff", "bytes", "vec", "perm"].forEach(function (k) { $("ch06-" + k).textContent = "–"; });
+      $("ch06-logical").innerHTML = ""; $("ch06-physical").innerHTML = ""; $("ch06-hist").innerHTML = "";
+      $("ch06-bits").innerHTML = ""; $("ch06-xinfo").textContent = "";
+      $("ch06-masks").textContent = ""; $("ch06-phases").textContent = "";
+      return;
+    }
+    renderMasks(cfg);
+    var res = analyze(cfg), pc = permCheck(cfg);
+    var sel = $("ch06-phase");
+    if (res.phases.length !== lastPhaseCount || sel.dataset.auto === "1") {
+      var worst = res.phases.indexOf(res.ways);
+      sel.innerHTML = res.phases.map(function (w, i) { return "<option value=\"" + i + "\">phase " + i + " (" + w + "-way)</option>"; }).join("");
+      sel.value = String(worst); sel.dataset.auto = "1"; lastPhaseCount = res.phases.length;
+    } else {
+      Array.prototype.forEach.call(sel.options, function (o, i) { o.textContent = "phase " + i + " (" + res.phases[i] + "-way)"; });
+    }
+    var ph = Number(sel.value) || 0, det = res.detail[ph];
+
+    $("ch06-ways").textContent = res.ways + "-way";
+    $("ch06-wf").textContent = res.wavefronts + " / " + res.ideal + " wavefronts";
+    $("ch06-eff").textContent = (100 * res.ideal / res.wavefronts).toFixed(1) + "%";
+    if (!res.vecOk) {                       // illegal vector: the hardware wavefront count is not defined
+      ["ways", "wf", "eff"].forEach(function (k) { $("ch06-" + k).textContent = "해당 없음 (vector 연속성 또는 정렬 위반)"; });
+    }
+    var dense = cfg.R * cfg.C * cfg.E;
+    var kib = (pc.size / 1024).toFixed(pc.size % 1024 === 0 ? 0 : 2);
+    $("ch06-bytes").textContent = pc.size + " B = " + kib + " KiB (" + (100 * (pc.size - dense) / dense).toFixed(2) + "% 낭비)";
+    $("ch06-vec").innerHTML = res.vecOk ? "<span class=\"sw-ok\">예</span>" : "<span class=\"sw-err\">아니요</span>";
+    $("ch06-perm").innerHTML = (pc.dup === 0 ? "<span class=\"sw-ok\">순열</span>" : "<span class=\"sw-err\">중복 " + pc.dup + "</span>") +
+      " / " + (pc.out === 0 ? "<span class=\"sw-ok\">범위 내</span>" : "<span class=\"sw-err\">범위 밖 " + pc.out + "</span>");
+    $("ch06-phases").textContent = "Phase별 conflict 차수 · [" + res.phases.join(", ") + "] · " + (128 / cfg.W) + " lanes/phase · " + cfg.W + " B/lane";
+
+    // ① logical matrix
+    var focus = $("ch06-focus").checked, hit = {}, any = {};
+    det.cells.forEach(function (x) { hit[x[0] + "," + x[1]] = x[2]; });
+    res.detail.forEach(function (d) { d.cells.forEach(function (x) { any[x[0] + "," + x[1]] = true; }); });
+    var html = [], L = $("ch06-logical");
+    L.style.gridTemplateColumns = "repeat(" + cfg.C + ", minmax(15px, 1fr))";
+    for (var r = 0; r < cfg.R; r++) for (var c = 0; c < cfg.C; c++) {
+      var a = physByte(r, c, cfg), bk = bankOf(a), key = r + "," + c;
+      var cls = "sw-cell" + (key in hit ? " hit" : "") + (focus && !(key in hit) ? " dim" : (!focus && !any[key] ? " dim" : ""));
+      html.push("<div class=\"" + cls + "\" data-r=\"" + r + "\" data-c=\"" + c + "\" style=\"background:" + hue(bk >> 2) + "\" title=\"sA[" + r + ", " + c + "] → " + a + " B, bank " + bk + (key in hit ? ", lane " + hit[key] : "") + "\">" + bk + "</div>");
+    }
+    L.innerHTML = html.join("");
+
+    // ② physical smem lines x 32 banks
+    var owner = {};
+    for (var r2 = 0; r2 < cfg.R; r2++) for (var c2 = 0; c2 < cfg.C; c2++) {
+      var w = physByte(r2, c2, cfg) >> 2;
+      if (!(w in owner)) owner[w] = [r2, c2];
+    }
+    var lines = Math.min(64, Math.ceil(pc.size / 128)), ph2 = [], P = $("ch06-physical");
+    P.style.gridTemplateColumns = "repeat(32, minmax(12px, 1fr))";
+    for (var ln = 0; ln < lines; ln++) for (var b2 = 0; b2 < 32; b2++) {
+      var wd = ln * 32 + b2, o = owner[wd], touched = det.words[b2] && det.words[b2][wd];
+      var bad = touched && det.counts[b2] > 1;
+      var bg = bad ? "#fecaca" : (o ? hue(o[0] % 8) : "transparent");
+      ph2.push("<div class=\"sw-cell" + (touched ? " hit" : (focus ? " dim" : "")) + "\" style=\"background:" + bg + "\" title=\"word " + wd + " (" + (wd * 4) + " B), bank " + b2 + (o ? ", sA[" + o[0] + ", " + o[1] + "]" : ", padding 또는 빈칸") + "\">" + (o ? o[0] % 100 : "") + "</div>");
+    }
+    P.innerHTML = ph2.join("");
+    if (Math.ceil(pc.size / 128) > lines) P.innerHTML += "<div class=\"mini-note\" style=\"grid-column:1 / -1;\">(처음 64개 line만 표시 · 표시량 8 KiB, 전체 " + (pc.size / 1024).toFixed(2) + " KiB)</div>";
+
+    // histogram
+    var mx = Math.max(1, Math.max.apply(null, det.counts));
+    $("ch06-hist").innerHTML = det.counts.map(function (n) { return "<div class=\"" + (n > 1 ? "bad" : "") + "\" style=\"height:" + (100 * n / mx) + "%\" title=\"" + n + " word/bank\"></div>"; }).join("");
+    $("ch06-hist-axis").innerHTML = det.counts.map(function (n, i) { return "<span>" + (i % 4 === 0 ? i : "") + "</span>"; }).join("");
+
+    renderBits(cfg);
+  }
+
+  function renderBits(cfg) {
+    var m = masks(cfg.B, cfg.M, cfg.S), pitch = cfg.C + cfg.P;
+    var maxOff = cfg.R * pitch * (cfg.dom === "byte" ? cfg.E : 1) - 1;
+    var n = Math.min(16, Math.max(9, bitLen(m.yyy | m.zzz), bitLen(maxOff)));
+    var xr = $("ch06-xr"), xo = $("ch06-xo");
+    xr.max = String((1 << n) - 1);
+    var o = Math.max(0, Math.min((1 << n) - 1, Math.floor(Number(xo.value) || 0)));
+    xo.value = String(o); xr.value = String(o);
+    var and = o & m.yyy, sh = shiftBits(and, cfg.S), res = o ^ sh;
+    function row(label, val, cmp) {
+      var cells = [];
+      for (var i = n - 1; i >= 0; i--) {
+        var bitv = (val >> i) & 1, cls = "b";
+        if ((m.yyy >> i) & 1) cls += " y"; else if ((m.zzz >> i) & 1) cls += " z"; else if (i < cfg.M) cls += " m";
+        if (cmp !== undefined && (((cmp >> i) & 1) !== bitv)) cls += " flip";
+        cells.push("<span class=\"" + cls + "\" title=\"bit " + i + "\">" + bitv + "</span>");
+      }
+      return "<div class=\"sw-bits\"><span class=\"lbl\">" + label + "</span>" + cells.join("") + "<span class=\"val\">= " + val + " (0x" + (val >>> 0).toString(16).toUpperCase() + ")</span></div>";
+    }
+    var idx = [];
+    var shiftExpr = cfg.S >= 0 ? "(&amp; yyy_msk) &gt;&gt; " + cfg.S : "(&amp; yyy_msk) &lt;&lt; " + (-cfg.S);
+    for (var i = n - 1; i >= 0; i--) idx.push("<span class=\"b\" style=\"border:none;background:transparent;font-weight:400;font-size:10px;\">" + i + "</span>");
+    $("ch06-bits").innerHTML =
+      "<div class=\"sw-bits\"><span class=\"lbl\">bit</span>" + idx.join("") + "</div>" +
+      row("offset", o) + row("yyy_msk", m.yyy) + row("offset &amp; yyy_msk", and) +
+      row(shiftExpr, sh) + row("swz(offset) = offset ^ shifted", res, o);
+    var info;
+    if (cfg.dom === "elem") {
+      var elemsPerChunk = Math.max(1, Math.floor(16 / cfg.E));
+      info = "element offset " + o + " = sA[" + Math.floor(o / pitch) + ", " + (o % pitch) + "] (16 B chunk " + Math.floor((o % pitch) / elemsPerChunk) + ") → swizzled offset " + res +
+        " = slot (r=" + Math.floor(res / pitch) + ", c=" + (res % pitch) + ", chunk " + Math.floor((res % pitch) / elemsPerChunk) + "), " + (res * cfg.E) + " B, bank " + bankOf(res * cfg.E) +
+        " (unswizzled bank " + bankOf(o * cfg.E) + ")";
+    } else {
+      info = "byte offset " + o + " B (element " + Math.floor(o / cfg.E) + ") → swizzled " + res + " B, bank " + bankOf(o) + " → " + bankOf(res) +
+        ", 16 B slot " + ((o >> 4) & 7) + " → " + ((res >> 4) & 7) + " inside 128 B line " + (o >> 7);
+    }
+    info += " · 역연산 확인 · swz(swz(" + o + ")) = " + swizzle(res, cfg.B, cfg.M, cfg.S) + (swizzle(res, cfg.B, cfg.M, cfg.S) === o ? " ✓" : " ✗");
+    $("ch06-xinfo").textContent = info;
+  }
+
+  var presetSel = $("ch06-preset");
+  presetSel.innerHTML = PRESETS.map(function (p, i) { return "<option value=\"" + i + "\">" + p.label + "</option>"; }).join("");
+  function applyPreset() {
+    setForm(PRESETS[Number(presetSel.value)]);
+    $("ch06-phase").dataset.auto = "1";
+    var p = PRESETS[Number(presetSel.value)];
+    if (p.pat === "ldsm" || p.id === "row") $("ch06-xo").value = String(p.dom === "byte" ? 676 : 338);
+    else $("ch06-xo").value = String(p.c0 + 3 * (p.C + p.P));
+    render();
+  }
+  $("ch06-apply").addEventListener("click", applyPreset);
+  presetSel.addEventListener("change", applyPreset);
+  ids.forEach(function (k) {
+    $("ch06-" + k).addEventListener("input", function () { $("ch06-phase").dataset.auto = "1"; render(); });
+    $("ch06-" + k).addEventListener("change", function () { $("ch06-phase").dataset.auto = "1"; render(); });
+  });
+  $("ch06-phase").addEventListener("change", function () { $("ch06-phase").dataset.auto = "0"; render(); });
+  $("ch06-focus").addEventListener("change", render);
+  $("ch06-xo").addEventListener("input", function () { renderBits(readCfg()); });
+  $("ch06-xr").addEventListener("input", function () { $("ch06-xo").value = $("ch06-xr").value; renderBits(readCfg()); });
+  $("ch06-logical").addEventListener("click", function (ev) {
+    var t = ev.target;
+    if (!t || !t.dataset || t.dataset.r === undefined) return;
+    var cfg = readCfg(), off = Number(t.dataset.r) * (cfg.C + cfg.P) + Number(t.dataset.c);
+    $("ch06-xo").value = String(cfg.dom === "byte" ? off * cfg.E : off);
+    renderBits(cfg);
+  });
+  presetSel.value = "6";    // default: preset ⑦ make_swizzle(3, 3, 3) ldmatrix.x4
+  applyPreset();
+})();
+
+</script>
+<script>/* added by build_all.py: report the content height to the chapter page (html/nav.js) */
+(function () {
+  if (window.parent === window) return;
+  var last = -1;
+  function post() {
+    var h = Math.ceil(document.documentElement.getBoundingClientRect().height);
+    if (h !== last) { last = h; window.parent.postMessage({ gpuLabHeight: h }, '*'); }
+  }
+  if (window.ResizeObserver) new ResizeObserver(post).observe(document.documentElement);
+  window.addEventListener('load', post); window.addEventListener('resize', post);
+  document.addEventListener('DOMContentLoaded', post); post();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Register 예산(warpgroup_reg_dealloc/alloc)과 persistent wave quantization 계산기</title>
+<link rel="stylesheet" href="book.css">
+<style>
+.c7-note { font-size: 13px; color: var(--muted); }
+.lab-box input.lab-input { width: 100%; }
+</style>
+<style>/* added by build_all.py */
+body { overflow-x: hidden; }
+.lab-box { overflow-x: auto; }
+.lab-select, .lab-input, select, input { max-width: 100%; }
+.stat-value, .stat-label, .stat-sub { overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<div id="ch07-fig07"><div class="lab-box">
+  <div class="lab-header"><span class="lab-title">Register 예산(<code>warpgroup_reg_dealloc/alloc</code>)과 persistent wave quantization 계산기</span></div>
+  <div class="lab-controls">
+    <div class="control-group"><label for="c7-rp">Producer의 register 수 (regs/thread)</label><input class="lab-input" type="number" id="c7-rp" value="40" min="24" max="256" step="8"></div>
+    <div class="control-group"><label for="c7-rc">Consumer의 register 수 (regs/thread)</label><input class="lab-input" type="number" id="c7-rc" value="232" min="24" max="256" step="8"></div>
+    <div class="control-group"><label for="c7-nc">Consumer WG 수 (warpgroup)</label><input class="lab-input" type="number" id="c7-nc" value="2" min="1" max="3"></div>
+  </div>
+  <div class="grid-2">
+    <div class="stat-card"><div class="stat-value" id="c7-rused">–</div><div class="stat-label">128 × producer + WG × 128 × consumer (CTA당 32비트 register 수)</div></div>
+    <div class="stat-card"><div class="stat-value" id="c7-rok">–</div><div class="stat-label">판정 (24~256, 8의 배수, SM당 register 65,536개 이하)</div></div>
+  </div>
+  <div class="lab-controls">
+    <div class="control-group"><label for="c7-wm">M (원소 수)</label><input class="lab-input" type="number" id="c7-wm" value="4096" min="1"></div>
+    <div class="control-group"><label for="c7-wn">N (원소 수)</label><input class="lab-input" type="number" id="c7-wn" value="4096" min="1"></div>
+    <div class="control-group"><label for="c7-wbm">bM (원소 수)</label><input class="lab-input" type="number" id="c7-wbm" value="128" min="1"></div>
+    <div class="control-group"><label for="c7-wbn">bN (원소 수)</label><input class="lab-input" type="number" id="c7-wbn" value="256" min="1"></div>
+    <div class="control-group"><label for="c7-wsm">SM 수 (GPU당)</label><input class="lab-input" type="number" id="c7-wsm" value="148" min="1"></div>
+  </div>
+  <div class="grid-3">
+    <div class="stat-card"><div class="stat-value" id="c7-wtiles">–</div><div class="stat-label">Tile 수 ⌈M/bM⌉ · ⌈N/bN⌉</div></div>
+    <div class="stat-card"><div class="stat-value" id="c7-wwaves">–</div><div class="stat-label">Wave 수 = ⌈tile 수 / SM 수⌉</div></div>
+    <div class="stat-card"><div class="stat-value" id="c7-weff">–</div><div class="stat-label">효율 = tile 수 / (wave 수 · SM 수)</div></div>
+  </div>
+  <p class="c7-note">기본값은 NVIDIA B300(SM103)의 GPU당 SM 148개, SM당 32비트 register 65,536개(256 KiB/SM)다. 기본 할당 설정은 <code>arch.warpgroup_reg_dealloc(40)</code> 및 <code>arch.warpgroup_reg_alloc(232)</code>다.</p>
+</div></div>
+
+<script>
+(function () {
+  "use strict";
+  function regBudget(prodRegs, consRegs, nCons) {
+    var used = 128 * prodRegs + nCons * 128 * consRegs;
+    var okRange = [prodRegs, consRegs].every(function (r) { return r >= 24 && r <= 256 && r % 8 === 0; });
+    return { used: used, limit: 65536, fits: used <= 65536, okRange: okRange, threads: 128 * (1 + nCons) };
+  }
+  function waves(M, Nn, bM, bN, sms) {
+    var tiles = Math.ceil(M / bM) * Math.ceil(Nn / bN);
+    var w = Math.ceil(tiles / sms);
+    return { tiles: tiles, waves: w, eff: tiles / (w * sms), lastWave: tiles - (w - 1) * sms };
+  }
+  var api = { regBudget: regBudget, waves: waves };
+  if (typeof document === "undefined") { if (typeof module !== "undefined") module.exports = api; return; }
+  var $ = function (id) { return document.getElementById(id); };
+  if (!$("c7-rp")) return;
+  function runAux() {
+    var rb = regBudget(Number($("c7-rp").value), Number($("c7-rc").value), Number($("c7-nc").value));
+    $("c7-rused").textContent = rb.used.toLocaleString() + " / 65,536 regs/SM";
+    $("c7-rok").textContent = !rb.okRange ? "✗ 24~256 범위에서 8의 배수만 허용한다." : (rb.fits ? "✓ SM의 register 65,536개 한도 이내" : "✗ 65,536개 초과 · warpgroup_reg_alloc / setmaxnreg.inc가 멈추거나 실패한다.");
+    $("c7-rok").style.color = rb.okRange && rb.fits ? "var(--green)" : "var(--rose)";
+    var w = waves(Number($("c7-wm").value), Number($("c7-wn").value), Number($("c7-wbm").value), Number($("c7-wbn").value), Number($("c7-wsm").value));
+    $("c7-wtiles").textContent = w.tiles.toLocaleString() + "개 tile";
+    $("c7-wwaves").textContent = w.waves + " (마지막 wave " + w.lastWave + "개 tile)";
+    $("c7-weff").textContent = (100 * w.eff).toFixed(1) + "%";
+  }
+  ["c7-rp", "c7-rc", "c7-nc", "c7-wm", "c7-wn", "c7-wbm", "c7-wbn", "c7-wsm"].forEach(function (id) {
+    $(id).addEventListener("change", runAux); $(id).addEventListener("input", runAux);
+  });
+  runAux();
+})();
+</script>
+<script>/* added by build_all.py: report the content height to the chapter page (html/nav.js) */
+(function () {
+  if (window.parent === window) return;
+  var last = -1;
+  function post() {
+    var h = Math.ceil(document.documentElement.getBoundingClientRect().height);
+    if (h !== last) { last = h; window.parent.postMessage({ gpuLabHeight: h }, '*'); }
+  }
+  if (window.ResizeObserver) new ResizeObserver(post).observe(document.documentElement);
+  window.addEventListener('load', post); window.addEventListener('resize', post);
+  document.addEventListener('DOMContentLoaded', post); post();
+})();
+</script>
+</body>
+</html>
