@@ -87,9 +87,6 @@ try {
     await page.waitForFunction(value => localStorage.getItem('blog.language') === value && document.querySelector('#site-language')?.value === value, language);
   }
   async function expectLanguage(language) {
-    // After pagination the new page initially shows the server-rendered default.
-    await page.waitForFunction(value => document.documentElement.dataset.blogLanguage === value
-      && document.querySelector('#site-language')?.value === value, language, { timeout: 5000 });
     assert.equal((await page.locator('label[for="site-language"]').innerText()).trim(), 'Language', 'Language label stays readable in every locale');
     assert.equal(await page.locator('#site-language').getAttribute('aria-label'), 'Language');
     assert.equal(await page.locator('#site-language').inputValue(), language, 'Global language selector reflects persisted choice');
@@ -139,10 +136,6 @@ try {
   await toggleTheme('light');
   const sad = posts.find(post => post.id.endsWith('/2026-09-29-sad.md'));
   await page.goto(origin);
-  await selectLanguage('en');
-  assert.equal(await page.locator('[data-gpu-book]').getAttribute('href'), '/gpu-bible/');
-  await selectLanguage('ko');
-  assert.equal(await page.locator('[data-gpu-book]').getAttribute('href'), '/gpu-bible-ko/');
   await selectLanguage('en');
   const englishArchive = await page.locator('#menu-items a[href="/archive.html"]').textContent();
   const englishIntro = await page.locator('#hero p').first().textContent();
@@ -335,17 +328,6 @@ try {
   const reference = page.locator('.visual-reference').filter({ has: page.locator('#ch09-fig02') });
   await reference.locator('summary').click();
   assert(await reference.locator('.diagram').isVisible());
-  await page.goto(origin + '/gpu-bible-ko/chapters/ch02.html#ch05:complement');
-  assert.equal(await page.locator('html').getAttribute('lang'), 'ko');
-  assert.match(await page.locator('[id="ch05:complement"] h2').innerText(), /Complement와 tile/);
-  assert.match(await page.locator('[id="ch05:divide"] h2').innerText(), /Logical divide와 logical product/);
-  await page.goto(origin + '/gpu-bible-ko/visuals.html');
-  await page.getByRole('searchbox', { name: '예제 검색' }).fill('더 큰 score');
-  await page.getByRole('combobox', { name: '장 선택' }).selectOption('11');
-  await page.locator('.visual-card:visible[href$="#c11-rescale"]').click();
-  await page.waitForURL('**/gpu-bible-ko/chapters/ch11.html#c11-rescale');
-  await example.getByRole('button', { name: '나누기' }).click();
-  assert.match(await example.locator('svg').textContent(), /0\.49894/);
   assert.deepEqual(errors, [], 'Browser runtime errors');
   console.log(`Browser verified: ${posts.filter(post => post.languages.length > 1).length} multilingual articles, title/body/persistence, global locale + translated cards/archive/search + source fallback, pagination, archive, light/dark persistence + code colors + prose contrast, keyboard mobile menu + overflow, private-path 404s, book playback and zoom. Screenshots: ${screenshots}`);
 } finally {

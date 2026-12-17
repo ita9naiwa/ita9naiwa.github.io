@@ -1,4 +1,4 @@
-import { bookPages, bookMetadata, editions } from './gpu-book.mjs';
+import { bookPages, bookMetadata } from './gpu-book.mjs';
 import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -16,7 +16,7 @@ export async function preparePublic(production, site) {
       filter: source => !path.relative(root, source).split(path.sep).some(part => /^_?drafts?$/i.test(part) || part.startsWith('.')),
     });
   }
-  for (const app of ['itascanner', 'itaview', ...Object.values(editions)]) {
+  for (const app of ['itascanner', 'itaview', 'gpu-bible']) {
     await cp(path.join(root, 'public', app), path.join(output, app), {
       recursive: true,
       filter: source => !path.basename(source).startsWith('.'),
@@ -24,22 +24,20 @@ export async function preparePublic(production, site) {
   }
   if (production) {
     const analytics = await readFile(new URL('../src/layouts/analytics.html', import.meta.url), 'utf8');
-    for (const [lang, directory] of Object.entries(editions)) {
-      const pages = await bookPages(lang);
-      const book = path.join(output, directory);
-      for (const name of await readdir(book, { recursive: true })) {
-        if (!name.endsWith('.html')) continue;
-        const file = path.join(book, name);
-        let html = await readFile(file, 'utf8');
-        if (/<meta\s+http-equiv="refresh"/i.test(html)) continue;
-        if (pages.has(name)) {
-          const metadata = bookMetadata(name, html, pages.get(name), site, lang);
-          html = html.replace('</title>', () => '</title>\n' + metadata);
-        }
-        const bookScripts = analytics + '<script defer src="/gpu-bible/analytics.js"></script>';
-        const tagged = html.replace(/<\/head>|<body\b/i, match => bookScripts + match);
-        await writeFile(file, tagged);
+    const pages = await bookPages();
+    const book = path.join(output, 'gpu-bible');
+    for (const name of await readdir(book, { recursive: true })) {
+      if (!name.endsWith('.html')) continue;
+      const file = path.join(book, name);
+      let html = await readFile(file, 'utf8');
+      if (/<meta\s+http-equiv="refresh"/i.test(html)) continue;
+      if (pages.has(name)) {
+        const metadata = bookMetadata(name, html, pages.get(name), site);
+        html = html.replace('</title>', () => '</title>\n' + metadata);
       }
+      const bookScripts = analytics + '<script defer src="/gpu-bible/analytics.js"></script>';
+      const tagged = html.replace(/<\/head>|<body\b/i, match => bookScripts + match);
+      await writeFile(file, tagged);
     }
   }
   await writeFile(path.join(output, '.nojekyll'), '');

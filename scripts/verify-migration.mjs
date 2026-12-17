@@ -62,33 +62,29 @@ for (const post of sources.filter(post => post.excluded)) assert(!existsSync(out
 assert(posts.length > 0, 'No published posts loaded');
 const sitemap = requireRoute('/sitemap.xml');
 // Check the published reading pages against links, independently of the summary parser.
-for (const [lang, pathPrefix] of [['en', '/gpu-bible/'], ['ko', '/gpu-bible-ko/']]) {
-  const bookRoot = origin + pathPrefix;
-  const overview = requireRoute(bookRoot);
-  const bookLinks = new Set([bookRoot]);
-  for (const [, file] of overview.matchAll(/href="((?:chapters\/ch\d+|parts\/part-\d+|visuals|exercises|references|cheatsheet)\.html)"/g)) {
-    bookLinks.add(bookRoot + file);
-  }
-  const listed = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map(m => m[1]).filter(url => url.startsWith(bookRoot));
-  assert.deepEqual(listed.sort(), [...bookLinks].sort(), 'GPU book sitemap differs from the linked reading pages');
-  const descriptions = new Set();
-  for (const url of listed) {
-    const html = requireRoute(url);
-    const original = readFileSync(join(root, 'public', relative(dist, outputFor(url))), 'utf8');
-    assert(html.slice(html.indexOf('<body')) === original.slice(original.indexOf('<body')), 'GPU book body changed at ' + url);
-    assert(html.includes('<link rel="canonical" href="' + url + '">'), 'Wrong canonical at ' + url);
-    assert.equal(html.match(/rel="canonical"/g)?.length, 1, 'Duplicate canonical at ' + url);
-    const description = html.match(/<meta name="description" content="([^"]+)">/)?.[1];
-    assert(description && !descriptions.has(description), 'Missing or duplicate description at ' + url);
-    descriptions.add(description);
-    const data = JSON.parse(html.match(/<script type="application\/ld\+json">(.*?)<\/script>/s)[1]);
-    assert.equal(data.url, url);
-    assert.equal(data.inLanguage, lang);
-    assert(html.includes('hreflang="ko"') && html.includes('hreflang="en"'));
-    assert.equal(data['@type'], url === bookRoot ? 'Book' : url.includes('/chapters/') ? 'Chapter' : 'WebPage');
-  }
-  console.log('Verified GPU book sitemap, metadata and unchanged bodies for ' + listed.length + ' pages.');
+const bookRoot = origin + '/gpu-bible/';
+const overview = requireRoute(bookRoot);
+const bookLinks = new Set([bookRoot]);
+for (const [, file] of overview.matchAll(/href="((?:chapters\/ch\d+|parts\/part-\d+|visuals|exercises|references|cheatsheet)\.html)"/g)) {
+  bookLinks.add(bookRoot + file);
 }
+const listed = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map(m => m[1]).filter(url => url.startsWith(bookRoot));
+assert.deepEqual(listed.sort(), [...bookLinks].sort(), 'GPU book sitemap differs from the linked reading pages');
+const descriptions = new Set();
+for (const url of listed) {
+  const html = requireRoute(url);
+  const original = readFileSync(join(root, 'public', relative(dist, outputFor(url))), 'utf8');
+  assert(html.slice(html.indexOf('<body')) === original.slice(original.indexOf('<body')), 'GPU book body changed at ' + url);
+  assert(html.includes('<link rel="canonical" href="' + url + '">'), 'Wrong canonical at ' + url);
+  assert.equal(html.match(/rel="canonical"/g)?.length, 1, 'Duplicate canonical at ' + url);
+  const description = html.match(/<meta name="description" content="([^"]+)">/)?.[1];
+  assert(description && !descriptions.has(description), 'Missing or duplicate description at ' + url);
+  descriptions.add(description);
+  const data = JSON.parse(html.match(/<script type="application\/ld\+json">(.*?)<\/script>/s)[1]);
+  assert.equal(data.url, url);
+  assert.equal(data['@type'], url === bookRoot ? 'Book' : url.includes('/chapters/') ? 'Chapter' : 'WebPage');
+}
+console.log('Verified GPU book sitemap, metadata and unchanged bodies for ' + listed.length + ' pages.');
 
 let multilingual = 0;
 for (const post of posts) {
