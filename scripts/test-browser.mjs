@@ -87,6 +87,9 @@ try {
     await page.waitForFunction(value => localStorage.getItem('blog.language') === value && document.querySelector('#site-language')?.value === value, language);
   }
   async function expectLanguage(language) {
+    // After pagination the new page initially shows the server-rendered default.
+    await page.waitForFunction(value => document.documentElement.dataset.blogLanguage === value
+      && document.querySelector('#site-language')?.value === value, language, { timeout: 5000 });
     assert.equal((await page.locator('label[for="site-language"]').innerText()).trim(), 'Language', 'Language label stays readable in every locale');
     assert.equal(await page.locator('#site-language').getAttribute('aria-label'), 'Language');
     assert.equal(await page.locator('#site-language').inputValue(), language, 'Global language selector reflects persisted choice');
@@ -136,6 +139,10 @@ try {
   await toggleTheme('light');
   const sad = posts.find(post => post.id.endsWith('/2026-09-29-sad.md'));
   await page.goto(origin);
+  await selectLanguage('en');
+  assert.equal(await page.locator('[data-gpu-book]').getAttribute('href'), '/gpu-bible/');
+  await selectLanguage('ko');
+  assert.equal(await page.locator('[data-gpu-book]').getAttribute('href'), '/gpu-bible-ko/');
   await selectLanguage('en');
   const englishArchive = await page.locator('#menu-items a[href="/archive.html"]').textContent();
   const englishIntro = await page.locator('#hero p').first().textContent();
